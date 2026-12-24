@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import re
 from datetime import date
 from decimal import Decimal
 from pathlib import Path
@@ -13,7 +14,10 @@ import pytest
 
 from spicyentities.connector_engine import StatutoryWallViolationError
 from spicyentities.connector_spec import ConnectorContext, ConnectorInputPin
-from spicyentities.connectors.cms_open_payments import CmsOpenPaymentsConnector
+from spicyentities.connectors.cms_open_payments import (
+    CMS_OPEN_PAYMENTS_ASSERTER_HOSP_PAYMENTS,
+    CmsOpenPaymentsConnector,
+)
 from spicyentities.connectors.irs990_grants import Irs990GrantsConnector
 from spicyentities.connectors.lobbying_targets import LobbyingTargetsConnector
 from spicyentities.connectors.rulemaking_comments import RulemakingCommentsConnector
@@ -35,42 +39,43 @@ def _pin(path: Path, table: pa.Table, *, system: str = "spicy-regs", scope: str 
 def _build_base_tables(base_dir: Path) -> dict[str, Path]:
     base_dir.mkdir(parents=True, exist_ok=True)
     orgs = pa.table({
-        "org_id": ["org:ford", "org:pfizer", "org:jhh", "org:wilmer"],
+        "org_id": ["org:ford", "org:pfizer", "org:jhh", "org:wilmer", "org:fdic_bank"],
         "canonical_name": [
             "Ford Foundation",
             "Pfizer Inc.",
             "Johns Hopkins Hospital",
             "WilmerHale LLP",
+            "First Disallowed Bank Corp.",
         ],
-        "state": ["NY", "NY", "MD", "DC"],
-        "status": ["active", "active", "active", "active"],
-        "audience": ["publishable", "publishable", "publishable", "publishable"],
+        "state": ["NY", "NY", "MD", "DC", "NY"],
+        "status": ["active", "active", "active", "active", "active"],
+        "audience": ["publishable", "publishable", "publishable", "publishable", "publishable"],
     })
     ids = pa.table({
-        "entity_kind": [
-            "organization", "organization", "organization",
-            "organization", "organization", "organization", "organization",
-        ],
+        "entity_kind": ["organization"] * 8,
         "org_id": [
             "org:ford", "org:ford",
             "org:pfizer",
             "org:jhh", "org:jhh", "org:jhh",
             "org:wilmer",
+            "org:fdic_bank",
         ],
         "source_system": [
             "sam", "ein",
             "sec",
             "cms_pac_id", "cms_ccn", "npi",
             "sam",
+            "fdic_cert",  # Non-SAM/SEC base org to verify allowed_systems guard (P0-3)!
         ],
         "source_identifier": [
             "UEIFORD00001", "131684331",
             "0000078003",
             "0012345678", "210009", "1992999999",
             "UEIWILMER001",
+            "54321",
         ],
-        "is_primary": [True, False, True, True, False, False, True],
-        "audience": ["publishable"] * 7,
+        "is_primary": [True, False, True, True, False, False, True, True],
+        "audience": ["publishable"] * 8,
     })
     agencies = pa.table({
         "agency_id": [
@@ -104,7 +109,7 @@ def _build_base_tables(base_dir: Path) -> dict[str, Path]:
 # ---------------------------------------------------------------------------
 
 
-def test_irs990_grants_aggregates_org_to_org_and_never_merges_bare_ein(tmp_path: Path) -> None:
+def test_irs990_grants_aggregates_org_to_org_hash_keyed_and_never_merges_bare_ein(tmp_path: Path) -> None:
     base = _build_base_tables(tmp_path / "base")
 
     filings_pin = _pin(
@@ -131,7 +136,7 @@ def test_irs990_grants_aggregates_org_to_org_and_never_merges_bare_ein(tmp_path:
                 "F-2023-A",  # Planted individual grant (NULL recipient_ein -> MUST DROP)
                 "F-2023-A",  # Planted placeholder EIN 000000000 -> MUST DROP
                 "F-2023-A",  # Planted self-grant -> review_queue held
-                "F-2023-SHARED",  # Same EIN as Ford Foundation, different org name -> MUST NOT merge to sam:UEIFORD00001
+                "F-2023-SHARED",  # Same EIN as Ford Foundation, different org name -> MUST NOT merge to sam:UEIFORD00001!
             ],
             "ein": ["131684331", "131684331", "131684331", "131684331", "131684331", "131684331"],
             "recipient_ein": ["530196605", "530196605", None, "000000000", "131684331", "237394620"],
@@ -164,25 +169,38 @@ def test_irs990_grants_aggregates_org_to_org_and_never_merges_bare_ein(tmp_path:
     rels = out.rel_claim.to_pylist()
     assert len(rels) == 2
 
+    # P0-2: Every Tier-2 irs990_grant_org anchor MUST be hash-keyed (`irs990-org:<16hex>`), NEVER bare EIN!
+    obs = out.entity_obs.to_pylist()
+    for o in obs:
+        assert o["anchor_system"] == "irs990_grant_org"
+        assert re.fullmatch(r"^irs990-org:[0-9a-f]{16}$", o["anchor_identifier"])
+
     # Corroborated Ford Foundation (EIN + exact name) -> Brookings Institution (Tier-2 irs990_grant_org)
-    ford_rel = next(r for r in rels if r["object_identifier"] == "irs990-ein:530196605")
+    ford_rel = next(r for r in rels if r["subject_system"] == "sam")
     assert ford_rel["relationship_type"] == "granted_to"
-    assert ford_rel["subject_system"] == "sam"
     assert ford_rel["subject_identifier"] == "UEIFORD00001"
+    assert ford_rel["object_system"] == "irs990_grant_org"
+    assert re.fullmatch(r"^irs990-org:[0-9a-f]{16}$", ford_rel["object_identifier"])
     assert ford_rel["observation_count"] == 2
     assert "total_cash_usd=350000" in ford_rel["role_detail"]
     assert "grant_count=2" in ford_rel["role_detail"]
-    assert "filing_id=F-2023-B" in ford_rel["role_detail"]  # entry_ordinal=1 wins deterministically
+    assert "filing_id=F-2023-B" in ford_rel["role_detail"]  # P1-8 deterministic ARG_MIN on (entry_ordinal=1, filing_id)
     assert ford_rel["valid_from"] == date(2023, 1, 1)
     assert ford_rel["valid_through"] == date(2023, 12, 31)
 
     # Shared EIN with DIFFERENT org name must NOT merge onto sam:UEIFORD00001!
-    shared_rel = next(r for r in rels if r["object_identifier"] == "irs990-ein:237394620")
-    assert shared_rel["subject_system"] == "irs990_grant_org"
-    assert shared_rel["subject_identifier"] == "irs990-ein:131684331"
+    shared_rel = next(r for r in rels if r["subject_system"] == "irs990_grant_org")
+    assert re.fullmatch(r"^irs990-org:[0-9a-f]{16}$", shared_rel["subject_identifier"])
+    assert shared_rel["object_system"] == "irs990_grant_org"
+    assert shared_rel["subject_identifier"] != shared_rel["object_identifier"]
 
-    # Every EIN id_claim must have is_primary=False (NON_MERGE_KEY_SYSTEMS)
-    for ic in out.id_claim.to_pylist():
+    # P0-2: Conflicting EIN 131684331 (already claimed by base org:ford!) MUST NOT emit an id_claim!
+    # Unclaimed EINs (530196605, 237394620) attach with is_primary=False.
+    id_claims = out.id_claim.to_pylist()
+    claimed_eins = {ic["source_identifier"] for ic in id_claims}
+    assert "131684331" not in claimed_eins
+    assert claimed_eins == {"530196605", "237394620"}
+    for ic in id_claims:
         assert ic["source_system"] == "ein"
         assert ic["is_primary"] is False
 
@@ -222,7 +240,7 @@ def test_irs990_grants_refuses_planted_personal_recipient_column(tmp_path: Path)
 # ---------------------------------------------------------------------------
 
 
-def test_lobbying_targets_deduplicates_amendments_and_maps_agencies(tmp_path: Path) -> None:
+def test_lobbying_targets_deduplicates_amendments_maps_agencies_and_dedups_convictions(tmp_path: Path) -> None:
     base = _build_base_tables(tmp_path / "base")
 
     profiles_pin = _pin(
@@ -244,7 +262,6 @@ def test_lobbying_targets_deduplicates_amendments_and_maps_agencies(tmp_path: Pa
             "amendment_count": [1, 0],
         }),
     )
-    # Include BOTH original UUID-ORIG (superseded!) and selected UUID-AMENDED to verify zero double counting.
     activities_pin = _pin(
         tmp_path / "lobbying_activities.parquet",
         pa.table({
@@ -259,14 +276,15 @@ def test_lobbying_targets_deduplicates_amendments_and_maps_agencies(tmp_path: Pa
             ],
         }),
     )
+    # P1-3: Two conviction disclosure rows on the SAME lobbyist & date collapse cleanly into 1 PK row!
     convictions_pin = _pin(
         tmp_path / "lobbying_conviction_disclosures.parquet",
         pa.table({
-            "filing_uuid": ["UUID-CONV-1"],
-            "conviction_disclosure_index": [0],
-            "lobbyist_id": ["123456"],
-            "date": [date(2021, 6, 15)],
-            "description": ["Conspiracy conviction disclosed under LD-203"],
+            "filing_uuid": ["UUID-CONV-1", "UUID-CONV-2"],
+            "conviction_disclosure_index": [0, 1],
+            "lobbyist_id": ["123456", "123456"],
+            "date": [date(2021, 6, 15), date(2021, 6, 15)],
+            "description": ["Conspiracy conviction disclosed under LD-203", "Amended disclosure same conviction"],
         }),
     )
 
@@ -285,7 +303,6 @@ def test_lobbying_targets_deduplicates_amendments_and_maps_agencies(tmp_path: Pa
     )
     rels = out.rel_claim.to_pylist()
 
-    # Check client 90001 -> us-senate: spend MUST be 120000.00 (NOT 240000.00!)
     sen_edges = [
         r for r in rels
         if r["relationship_type"] == "lobbied_agency"
@@ -297,31 +314,29 @@ def test_lobbying_targets_deduplicates_amendments_and_maps_agencies(tmp_path: Pa
     assert "dedup_spend_usd=120000.00" in sen_edges[0]["role_detail"]
     assert sen_edges[0]["object_system"] == "congressional_institution"
 
-    # Check CMS and EPA mappings
     agency_ids = {r["object_identifier"] for r in rels if r["relationship_type"] == "lobbied_agency"}
     assert "centers-for-medicare-medicaid-services" in agency_ids
     assert "environmental-protection-agency" in agency_ids
     assert "us-house-of-representatives" in agency_ids
 
-    # Colliding registrant 21596 MUST be excluded while client 90002 still emits
     reg_ids = {r["subject_identifier"] for r in rels if r["subject_system"] == "lda_registrant"}
     assert "401001" in reg_ids
     assert "21596" not in reg_ids
 
-    # Conviction record emitted cleanly on lda_lobbyist
+    # P1-3: Duplicate-date conviction rows collapsed into 1 PK row with observation_count == 2!
     conv_edges = [r for r in rels if r["relationship_type"] == "lobbyist_conviction_recorded"]
     assert len(conv_edges) == 1
     assert conv_edges[0]["subject_system"] == "lda_lobbyist"
     assert conv_edges[0]["subject_identifier"] == "123456"
+    assert conv_edges[0]["observation_count"] == 2
 
-    # Unmapped "Unknown Mystery Commission" held in review_queue (never fuzzy-guessed!)
     jq = out.judgement_or_queue.to_pylist()
     assert len(jq) == 1
     assert jq[0]["category"] == "lda-target-agency-unmapped"
 
 
 # ---------------------------------------------------------------------------
-# 3. RulemakingCommentsConnector Tests (STRICT ORG-ONLY)
+# 3. RulemakingCommentsConnector Tests (STRICT ORG-ONLY + P0-1/P0-3/P0-6)
 # ---------------------------------------------------------------------------
 
 
@@ -340,49 +355,52 @@ def test_rulemaking_comments_strict_org_only_drops_all_citizens_and_emits_law_fi
         tmp_path / "comments.parquet",
         pa.table({
             "comment_id": [
-                "C-CORP-1", "C-CORP-2", "C-CIT-1", "C-CIT-2", "C-CIT-3",
-                "C-CIT-4", "C-CIT-5", "C-CIT-6", "C-WITHDRAWN", "C-UNMAPPED",
+                "C-CORP-1", "C-CORP-2", "C-DISALLOWED-FDIC",
+                "C-CIT-1", "C-CIT-2", "C-CIT-3", "C-CIT-4", "C-CIT-5",
+                "C-CIT-6", "C-CIT-7", "C-CIT-8", "C-WITHDRAWN", "C-UNMAPPED",
             ],
             "docket_id": [
-                "EPA-HQ-OAR-2025-0001", "FDA-2025-N-0100",
+                "EPA-HQ-OAR-2025-0001", "FDA-2025-N-0100", "EPA-HQ-OAR-2025-0001",
                 "EPA-HQ-OAR-2025-0001", "EPA-HQ-OAR-2025-0001", "EPA-HQ-OAR-2025-0001",
                 "EPA-HQ-OAR-2025-0001", "EPA-HQ-OAR-2025-0001", "EPA-HQ-OAR-2025-0001",
+                "EPA-HQ-OAR-2025-0001", "EPA-HQ-OAR-2025-0001",
                 "EPA-HQ-OAR-2025-0001", "MYST-2025-0001",
             ],
-            "agency_code": ["EPA", "FDA", "EPA", "EPA", "EPA", "EPA", "EPA", "EPA", "EPA", "UNKNOWN99"],
-            "first_name": [
-                "Private", "Secret", "Alice", "Bob", "Carol",
-                "Dave", "Eve", "Frank", "Grace", "Heidi",
+            "agency_code": [
+                "EPA", "FDA", "EPA",
+                "EPA", "EPA", "EPA", "EPA", "EPA", "EPA", "EPA", "EPA",
+                "EPA", "UNKNOWN99",
             ],
-            "last_name": [
-                "Contact", "Submitter", "Citizen", "Smith", "Jones",
-                "Miller", "Brown", "Wilson", "Davis", "Clark",
-            ],
+            "first_name": ["Private"] * 13,
+            "last_name": ["Contact"] * 13,
             "organization": [
                 "American Petroleum Institute",
                 "Pfizer Inc.",
+                "First Disallowed Bank Corp.",  # Base fdic_cert not in ALLOWED_COMMENT_SPINE -> MUST emit org_mention!
                 None,
                 "Individual",
                 "Self",
                 "Private Citizen",
-                "N/A",
-                "SMITH, JOHN",
-                "Pfizer Inc.",  # Marked withdrawn in attributes -> MUST DROP
-                "Pfizer Inc.",  # Unmapped agency -> review_queue
+                "Dr. John Law",         # P0-1 bypass attempt -> MUST DROP!
+                "John & Mary Smith",    # P0-1 married couple -> MUST DROP!
+                "BANK, JOHN",           # P0-1 surname collision -> MUST DROP!
+                "Concerned Citizen for Action",  # P0-1 leading citizen -> MUST DROP!
+                "Pfizer Inc.",          # Marked withdrawn in attributes -> MUST DROP
+                "Pfizer Inc.",          # Unmapped agency -> review_queue
             ],
-            "posted_date": ["2025-05-01"] * 10,
-            "receive_date": ["2025-05-01"] * 10,
+            "posted_date": ["2025-05-01"] * 13,
+            "receive_date": ["2025-05-01"] * 13,
         }),
     )
     attrs_pin = _pin(
         tmp_path / "comment_attributes.parquet",
         pa.table({
-            "comment_id": ["C-CORP-1", "C-CORP-2", "C-CIT-2", "C-WITHDRAWN"],
-            "state_province_region": ["DC", "NY", "VA", "NY"],
-            "address1": ["123 Private St", "456 Secret Ave", "789 Home Ln", "000 Way"],
-            "submitter_rep": ["WilmerHale LLP", "Jane Doe, Esq.", "John Smith", "WilmerHale LLP"],
-            "submitter_rep_address": ["1875 Penn Ave", "Home Rd", "Main St", "1875 Penn Ave"],
-            "withdrawn": [False, False, False, True],
+            "comment_id": ["C-CORP-1", "C-CORP-2", "C-DISALLOWED-FDIC", "C-CIT-2", "C-WITHDRAWN"],
+            "state_province_region": ["DC", "NY", "NY", "VA", "NY"],
+            "address1": ["123 Private St", "456 Secret Ave", "1 Bank Plz", "789 Home Ln", "000 Way"],
+            "submitter_rep": ["WilmerHale LLP", "Jane Doe, Esq.", "Mr. & Mrs. Doe", "John Smith", "WilmerHale LLP"],
+            "submitter_rep_address": ["1875 Penn Ave", "Home Rd", "Home St", "Main St", "1875 Penn Ave"],
+            "withdrawn": [False, False, False, False, True],
         }),
     )
 
@@ -403,27 +421,29 @@ def test_rulemaking_comments_strict_org_only_drops_all_citizens_and_emits_law_fi
     comment_edges = [r for r in rels if r["relationship_type"] == "commented_on_agency"]
     rep_edges = [r for r in rels if r["relationship_type"] == "represented_commenter"]
 
-    # ONLY the 2 non-withdrawn corporate commenters survive (ZERO citizen rows!).
-    assert len(comment_edges) == 2
+    # ONLY the 3 non-withdrawn corporate commenters survive (ZERO citizen / surname / married-couple rows!).
+    assert len(comment_edges) == 3
     pfizer_edge = next(r for r in comment_edges if r["object_identifier"] == "food-and-drug-administration")
     assert pfizer_edge["subject_system"] == "sec"
     assert pfizer_edge["subject_identifier"] == "0000078003"
 
-    api_edge = next(r for r in comment_edges if r["object_identifier"] == "environmental-protection-agency")
-    assert api_edge["subject_system"] == "org_mention"
-    assert api_edge["subject_mention_text"] == "American Petroleum Institute"
+    # Base fdic_cert org MUST NOT resolve to disallowed system fdic_cert (P0-3!) — falls back to org_mention!
+    bank_edge = next(r for r in comment_edges if r["subject_mention_text"] == "First Disallowed Bank Corp.")
+    assert bank_edge["subject_system"] == "org_mention"
 
-    # ONLY WilmerHale LLP emits represented_commenter ("Jane Doe, Esq." and "John Smith" DROPPED!).
+    api_edge = next(r for r in comment_edges if r["subject_mention_text"] == "American Petroleum Institute")
+    assert api_edge["subject_system"] == "org_mention"
+
+    # ONLY WilmerHale LLP emits represented_commenter (state DC matches base sam:UEIWILMER001!).
+    # "Jane Doe, Esq.", "Mr. & Mrs. Doe", and "John Smith" ALL DROPPED!
     assert len(rep_edges) == 1
     assert rep_edges[0]["subject_system"] == "sam"
     assert rep_edges[0]["subject_identifier"] == "UEIWILMER001"
 
-    # Verify ZERO PII strings (first_name/last_name/address1) leaked anywhere in output.
     serialized = str(rels) + str(out.judgement_or_queue.to_pylist())
-    for leaked in ("Alice", "Private St", "Secret Ave", "Jane Doe", "Home Ln"):
+    for leaked in ("Private St", "Secret Ave", "Jane Doe", "Home Ln", "John Law", "Mary Smith", "BANK"):
         assert leaked not in serialized
 
-    # Unmapped agency code held in review_queue
     jq = out.judgement_or_queue.to_pylist()
     assert len(jq) == 1
     assert jq[0]["category"] == "reg-comments-agency-unmapped"
@@ -434,7 +454,7 @@ def test_rulemaking_comments_strict_org_only_drops_all_citizens_and_emits_law_fi
 # ---------------------------------------------------------------------------
 
 
-def test_cms_open_payments_excludes_all_physicians_and_emits_hospital_and_partb_edges(tmp_path: Path) -> None:
+def test_cms_open_payments_excludes_physicians_uses_dedicated_asserter_and_dedups_partb(tmp_path: Path) -> None:
     base = _build_base_tables(tmp_path / "base")
 
     summaries_pin = _pin(
@@ -456,7 +476,7 @@ def test_cms_open_payments_excludes_all_physicians_and_emits_hospital_and_partb_
                 "Covered Recipient Teaching Hospital",
                 "",
                 "Covered Recipient Physician",
-                "Covered Recipient Physician",  # Planted clinician inside hospitals level -> MUST DROP!
+                "Covered Recipient Physician",
             ],
             "npi": ["1992999999", "1881888888", "", "1234567890", "1112223334"],
             "state": ["MD", "MA", "NY", "CA", "TX"],
@@ -476,10 +496,11 @@ def test_cms_open_payments_excludes_all_physicians_and_emits_hospital_and_partb_
             "recipient_type": [
                 "Covered Recipient Teaching Hospital",
                 "Covered Recipient Teaching Hospital",
-                "Covered Recipient Non-Physician Practitioner",  # MUST DROP!
+                "Covered Recipient Non-Physician Practitioner",
             ],
-            "reporting_entity_id": ["100000000286", "100000000286", "100000000286"],
+            "reporting_entity_id": ["100000000286", "100000000999", "100000000286"],
             "reporting_entity_name": ["Pfizer Inc.", "Pfizer Inc.", "Pfizer Inc."],
+            "reporting_entity_state": ["NY", None, "NY"],  # Row 1 matches sec:0000078003; Row 2 has no state -> cms_open_payments_entity (P0-3!)
             "teaching_hospital_ccn": ["210009", "220071", "210009"],
             "teaching_hospital_name": ["Johns Hopkins Hospital", "Massachusetts General Hospital", "Jane NP"],
             "teaching_hospital_npi": ["1992999999", "1881888888", "1234567890"],
@@ -489,11 +510,12 @@ def test_cms_open_payments_excludes_all_physicians_and_emits_hospital_and_partb_
             "payment_category": ["Research", "General", "General"],
         }),
     )
+    # P1-3: Two distinct programs (Part B + Part D) for the SAME manufacturer & year collapse into 1 PK row!
     partb_pin = _pin(
         tmp_path / "cms_part_b_manufacturer_associations.parquet",
         pa.table({
             "association_id": ["PB-1", "PB-2"],
-            "program": ["Part B", "Part B"],
+            "program": ["Part B", "Part D"],
             "benefit_year": [2024, 2024],
             "hcpcs_code": ["J9035", "J9271"],
             "brand_name": ["DrugA", "DrugB"],
@@ -516,33 +538,53 @@ def test_cms_open_payments_excludes_all_physicians_and_emits_hospital_and_partb_
         )
     )
 
-    # Zero clinicians anywhere in entity_obs, id_claim, or rel_claim!
     obs = out.entity_obs.to_pylist()
     assert all(r["entity_kind"] == "organization" for r in obs)
     assert all("Clinician" not in r["canonical_name"] and "Physician" not in r["canonical_name"] for r in obs)
 
-    # cms_ccn and npi attached strictly as is_primary=False (never merge keys)
-    for ic in out.id_claim.to_pylist():
-        assert ic["source_system"] in ("cms_ccn", "npi")
+    # P0-2: Tier-2 hospital anchor is hash-keyed (`cms-hosp-op:<16hex>`), NEVER bare CCN!
+    hosp_obs = [o for o in obs if o["anchor_system"] == "cms_open_payments_hospital"]
+    assert len(hosp_obs) == 1
+    assert re.fullmatch(r"^cms-hosp-op:[0-9a-f]{16}$", hosp_obs[0]["anchor_identifier"])
+
+    # P0-2: Base hospital CCN 210009 & NPI 1992999999 do NOT emit conflicting id_claims; only unclaimed MGH CCN/NPI emit!
+    id_claims = out.id_claim.to_pylist()
+    claimed_pairs = {(ic["source_system"], ic["source_identifier"]) for ic in id_claims}
+    assert ("cms_ccn", "210009") not in claimed_pairs
+    assert ("npi", "1992999999") not in claimed_pairs
+    assert ("cms_ccn", "220071") in claimed_pairs
+    assert ("npi", "1881888888") in claimed_pairs
+    for ic in id_claims:
         assert ic["is_primary"] is False
         assert ic["source_identifier"] != "1234567890"
 
     rels = out.rel_claim.to_pylist()
     hosp_rels = [r for r in rels if r["relationship_type"] == "pharma_payment_to_hospital"]
     assert len(hosp_rels) == 2
+
+    # P0-4: Every pair_pin row uses dedicated asserter matching `cms_open_payments_hospital_payments` table!
+    for hr in hosp_rels:
+        assert hr["asserted_by"] == CMS_OPEN_PAYMENTS_ASSERTER_HOSP_PAYMENTS
+        assert hr["evidence_locator"].startswith("spicy-regs:cms_open_payments_hospital_payments@sha256:")
+
     jhh_edge = next(r for r in hosp_rels if r["object_system"] == "cms_pac_id")
     assert jhh_edge["subject_system"] == "sec"
     assert jhh_edge["subject_identifier"] == "0000078003"
     assert jhh_edge["object_identifier"] == "0012345678"
     assert "total_usd=75000.50" in jhh_edge["role_detail"]
 
+    # P0-3: Without state corroboration, row 2 stays on Tier-2 cms_open_payments_entity (NO bare-name SEC merge!)
     mgh_edge = next(r for r in hosp_rels if r["object_system"] == "cms_open_payments_hospital")
-    assert mgh_edge["object_identifier"] == "cms-hosp:220071"
+    assert mgh_edge["subject_system"] == "cms_open_payments_entity"
+    assert mgh_edge["subject_identifier"] == "cms-amgpo:100000000999"
+    assert re.fullmatch(r"^cms-hosp-op:[0-9a-f]{16}$", mgh_edge["object_identifier"])
 
+    # P0-3 + P1-3: Part B has no manufacturer state -> org_mention; Part B + Part D collapse into 1 PK row!
     drug_rels = [r for r in rels if r["relationship_type"] == "manufactures_covered_drug"]
     assert len(drug_rels) == 1
-    assert drug_rels[0]["subject_identifier"] == "0000078003"
+    assert drug_rels[0]["subject_system"] == "org_mention"
     assert drug_rels[0]["object_identifier"] == "centers-for-medicare-medicaid-services"
+    assert "programs=Part B,Part D" in drug_rels[0]["role_detail"]
     assert "hcpcs_count=2" in drug_rels[0]["role_detail"]
     assert "spending_allocation_status=not_allocated_in_source" in drug_rels[0]["role_detail"]
 

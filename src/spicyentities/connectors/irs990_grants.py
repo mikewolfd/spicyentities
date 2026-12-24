@@ -4,25 +4,23 @@ Consumes live DDK ``spicygov:irs990-grants`` (5.38M rows) plus optional
 ``irs990_filings`` (for authoritative ``tax_year`` & grantor names) and staged
 ``irs990_pf_grants`` (Form 990-PF domestic organization grant rows).
 
-Hard statutory, privacy, and identity invariants:
+Hard statutory, privacy, scale, and identity invariants:
 1. **STRICT ORG-TO-ORG ONLY:** Requires a valid non-placeholder 9-digit grantor
-   ``ein`` AND valid non-placeholder 9-digit ``recipient_ein``. Rows lacking a
-   valid 9-digit ``recipient_ein`` (including individual scholarships/grants),
-   self-grants (``ein == recipient_ein``), or natural-person recipients are
-   dropped unconditionally.
+   ``ein`` AND valid non-placeholder 9-digit ``recipient_ein``. Drops 100% of
+   individual/personal grants and quarantines self-grants into ``review_queue``.
 2. **ZERO PERSONAL RECIPIENT COLUMNS:** Refuses any input containing personal
-   recipient columns (``recipient_person_name``, ``person_name``,
-   ``recipient_address``, ``individual_recipient``) or any ``52 U.S.C. 30111(a)(4)``
-   / ``5 U.S.C. 13107`` table with ``StatutoryWallViolationError``.
-3. **NEVER MERGE ORGS ON BARE EIN ALONE:** Resolves grantor/recipient against
-   existing base organizations ONLY when ``(ein, normalized_name)`` uniquely
-   corroborates an active publishable org; otherwise emits deterministic Tier-2
-   ``irs990_grant_org`` (``mint_tier = 'tier2_ref'``) attaching ``ein`` strictly
-   as a non-primary (``is_primary = False``) ``NON_MERGE_KEY_SYSTEMS`` claim.
-4. **DETERMINISTIC AGGREGATION:** Aggregates in DuckDB by
-   ``(grantor_ein, recipient_ein, tax_year)`` computing exact ``total_cash_usd``
-   (strictly from ``cash_status = 'exact'`` / ``paid_status = 'exact'``),
-   ``grant_count``, and deterministic primary ``filing_id`` locator.
+   recipient columns or ``52 U.S.C. 30111(a)(4)`` / ``5 U.S.C. 13107`` tables
+   with ``StatutoryWallViolationError``.
+3. **NEVER MERGE OR ANCHOR ON BARE EIN ALONE (P0-2/P0-3):**
+   - Corroborates against base spine orgs strictly within ``ALLOWED_GRANT_SPINE_SYSTEMS``
+     on unique ``(ein, exact_name)``.
+   - Keys Tier-2 fallback ``irs990_grant_org`` deterministically on
+     ``irs990-org:<sha16(ein|norm_name)>`` (NEVER bare ``ein``!), and emits a
+     non-primary ``ein`` ``id_claim`` ONLY when no base org or other grant org in
+     the batch claims that EIN.
+4. **VECTORIZED DUCKDB AGGREGATION (P0-6 / P1-8):** Pushes multi-million-row
+   filing joins, EIN validation, and ``GROUP BY (grantor_ein, recipient_ein, tax_year)``
+   with deterministic ``arg_min(..., struct_pack(ord, fid))`` straight into DuckDB!
 """
 
 from __future__ import annotations
@@ -53,11 +51,11 @@ from spicyentities.connectors._wavec_common import (
     compact_json,
     is_natural_person_or_placeholder_org,
     match_corroborated_org,
-    normalize_ein,
     open_duckdb,
     parse_date,
     probe_base_orgs,
     register_parquet_literal,
+    stable_sha16,
 )
 from spicyentities.names import normalize_name
 from spicyentities.relationships import mention_identifier
@@ -68,6 +66,12 @@ IRS990_GRANTS_ASSERTER_SCH_I = "irs990:schedule-i-grants"
 IRS990_GRANTS_ASSERTER_PF = "irs990:pf-grants"
 IRS990_GRANTS_RULING_SELF_GRANT = "irs990-self-grant-held"
 
+ALLOWED_GRANT_SPINE_SYSTEMS: frozenset[str] = frozenset({
+    "sam",
+    "sec",
+    "ipeds_unitid",
+    "ror",
+})
 ALLOWED_IRS990_GRANTS_PINS: frozenset[str] = frozenset({
     "irs990_grants",
     "irs990_pf_grants",
@@ -87,12 +91,11 @@ _FORBIDDEN_PERSONAL_GRANT_COLS: frozenset[str] = frozenset({
     "recipient_address",
     "recipient_street_address",
 })
-_PERSON_XML_FIELDS: frozenset[str] = frozenset({
-    "recipientpersonnm",
-    "personnm",
-    "individualnm",
-    "personfullname",
-})
+_PLACEHOLDER_EINS_SQL = (
+    "('000000000','111111111','222222222','333333333','444444444',"
+    "'555555555','666666666','777777777','888888888','999999999','123456789','987654321')"
+)
+_PERSON_XML_FIELDS_SQL = "('recipientpersonnm','personnm','individualnm','personfullname')"
 
 
 def _collect_family_pins(
@@ -105,75 +108,6 @@ def _collect_family_pins(
         if key.startswith(prefix):
             out.append(input_pins[key])
     return out
-
-
-def _anchor_org_by_ein_and_name(
-    *,
-    ein: str,
-    raw_name: str,
-    by_ein: dict[str, list[tuple[str, str, str, str, str]]],
-    by_name_state: dict[tuple[str, str], list[tuple[str, str, str]]],
-    by_name: dict[str, list[tuple[str, str, str, str]]],
-    entity_obs_by_ein: dict[str, dict[str, Any]],
-    id_claims_seen: set[tuple[str, str, str]],
-    id_claim_rows: list[dict[str, Any]],
-    source_sha256: str,
-    evidence_locator: str,
-    role_or_kind: str,
-) -> tuple[str, str]:
-    """Resolve org via corroborated ``(ein, name)`` or emit Tier-2 ``irs990_grant_org`` (never merge on EIN)."""
-    matched = match_corroborated_org(
-        raw_name,
-        ein=ein,
-        by_ein=by_ein,
-        by_name_state=by_name_state,
-        by_name=by_name,
-    )
-    if matched is not None and matched[2] == "ein+exact_name":
-        return matched[0], matched[1]
-
-    anchor_id = f"irs990-ein:{ein}"
-    display_name = clean_text(raw_name) or f"Tax-Exempt Organization (EIN {ein})"
-    if ein not in entity_obs_by_ein:
-        entity_obs_by_ein[ein] = {
-            "obs_key": f"irs990-grant-org:{ein}",
-            "entity_kind": "organization",
-            "anchor_system": "irs990_grant_org",
-            "anchor_identifier": anchor_id,
-            "canonical_name": display_name,
-            "normalized_name": normalize_name(display_name) or f"ein {ein}",
-            "role_or_kind": role_or_kind,
-            "parent_anchor_system": None,
-            "parent_anchor_identifier": None,
-            "state": None,
-            "country": "US",
-            "birth_year": None,
-            "status": "active",
-            "audience": "publishable",
-            "mint_tier": "tier2_ref",
-            "source_sha256": source_sha256,
-            "evidence_locator": evidence_locator,
-        }
-    ckey = (anchor_id, "ein", ein)
-    if ckey not in id_claims_seen:
-        id_claims_seen.add(ckey)
-        # EIN is NON_MERGE_KEY_SYSTEMS: strictly is_primary=False!
-        id_claim_rows.append({
-            "entity_kind": "organization",
-            "anchor_system": "irs990_grant_org",
-            "anchor_identifier": anchor_id,
-            "source_system": "ein",
-            "source_identifier": ein,
-            "is_primary": False,
-            "valid_from": None,
-            "valid_through": None,
-            "audience": "publishable",
-            "evidence_grade": "E1",
-            "method_version": IRS990_GRANTS_METHOD_VERSION,
-            "source_sha256": source_sha256,
-            "evidence_locator": evidence_locator,
-        })
-    return "irs990_grant_org", anchor_id
 
 
 @dataclass(frozen=True, slots=True)
@@ -193,8 +127,8 @@ class Irs990GrantsConnector:
             private_individuals_internal=True,
             notes=(
                 "Strictly org-to-org IRS Form 990 Schedule I & 990-PF grants requiring valid 9-digit "
-                "grantor and recipient EINs; drops 100% of individual recipients; never merges orgs on "
-                "bare EIN alone (ein emitted strictly as non-primary NON_MERGE_KEY_SYSTEMS)."
+                "grantor and recipient EINs; drops 100% of individual recipients; never anchors or merges "
+                "orgs on bare EIN alone (Tier-2 keyed on sha16(ein|norm_name), ein strictly non-primary)."
             ),
         )
     )
@@ -257,50 +191,108 @@ class Irs990GrantsConnector:
             verify_input_pin(pin)
             used_pins.append(pin)
 
-        by_ein, by_name_state, by_name = probe_base_orgs(ctx.base_tables)
+        by_ein, by_name_state, _ = probe_base_orgs(ctx.base_tables)
         now_utc = datetime(ctx.as_of.year, ctx.as_of.month, ctx.as_of.day, tzinfo=UTC)
 
-        entity_obs_by_ein: dict[str, dict[str, Any]] = {}
-        id_claims_seen: set[tuple[str, str, str]] = set()
-        id_claim_rows: list[dict[str, Any]] = []
-        rel_rows: list[dict[str, Any]] = []
+        entity_obs_by_anchor: dict[str, dict[str, Any]] = {}
+        tier2_anchors_by_ein: dict[str, set[str]] = {}
+        pending_ein_claims: dict[str, tuple[str, str, str]] = {}  # anchor_id -> (ein, sha, loc)
+        rel_agg: dict[tuple[str, str, str, str, str, date], dict[str, Any]] = {}
         jq_rows: list[dict[str, Any]] = []
         seen_self_grants: set[tuple[str, int]] = set()
 
+        def _anchor_org(
+            *,
+            ein: str,
+            raw_name: str,
+            source_sha256: str,
+            evidence_locator: str,
+            role_or_kind: str,
+        ) -> tuple[str, str]:
+            matched = match_corroborated_org(
+                raw_name,
+                allowed_systems=ALLOWED_GRANT_SPINE_SYSTEMS,
+                ein=ein,
+                by_ein=by_ein,
+                by_name_state=by_name_state,
+            )
+            if matched is not None and matched[2] == "ein+exact_name":
+                return matched[0], matched[1]
+
+            display_name = clean_text(raw_name) or f"Tax-Exempt Organization (EIN {ein})"
+            norm_name = normalize_name(display_name) or f"ein {ein}"
+            # P0-2: Anchor strictly on sha16(ein|norm_name), NEVER bare EIN!
+            anchor_id = f"irs990-org:{stable_sha16(ein, norm_name)}"
+            if anchor_id not in entity_obs_by_anchor:
+                entity_obs_by_anchor[anchor_id] = {
+                    "obs_key": anchor_id,
+                    "entity_kind": "organization",
+                    "anchor_system": "irs990_grant_org",
+                    "anchor_identifier": anchor_id,
+                    "canonical_name": display_name,
+                    "normalized_name": norm_name,
+                    "role_or_kind": role_or_kind,
+                    "parent_anchor_system": None,
+                    "parent_anchor_identifier": None,
+                    "state": None,
+                    "country": "US",
+                    "birth_year": None,
+                    "status": "active",
+                    "audience": "publishable",
+                    "mint_tier": "tier2_ref",
+                    "source_sha256": source_sha256,
+                    "evidence_locator": evidence_locator,
+                }
+            tier2_anchors_by_ein.setdefault(ein, set()).add(anchor_id)
+            if anchor_id not in pending_ein_claims:
+                pending_ein_claims[anchor_id] = (ein, source_sha256, evidence_locator)
+            return "irs990_grant_org", anchor_id
+
         con = open_duckdb(ctx.scratch_dir)
         try:
-            # Load optional irs990_filings lookup for true tax_year, period bounds, and grantor org name.
-            filings_by_id: dict[str, tuple[str, int | None, date | None, date | None]] = {}
-            for idx, fpin in enumerate(filing_pins):
-                vname = f"irs990_filings_{idx}"
-                cols = register_parquet_literal(con, vname, Path(fpin.path))
-                assert_no_forbidden_columns(
-                    cols,
-                    connector_name=self.name,
-                    view_name=vname,
-                    extra_forbidden_cols=_FORBIDDEN_PERSONAL_GRANT_COLS,
-                )
-                name_expr = "organization_name" if "organization_name" in cols else "NULL"
-                ty_expr = "tax_year" if "tax_year" in cols else "NULL"
-                beg_expr = "tax_period_begin" if "tax_period_begin" in cols else "NULL"
-                end_expr = "tax_period_end" if "tax_period_end" in cols else "NULL"
-                for fid, org_nm, ty_raw, beg_raw, end_raw in con.execute(
-                    f"SELECT filing_id, {name_expr}, {ty_expr}, {beg_expr}, {end_expr} FROM {vname}"
-                ).fetchall():
-                    if not fid:
-                        continue
-                    ty_int: int | None = None
-                    ty_clean = clean_text(ty_raw)
-                    if ty_clean.isdigit() and 1980 <= int(ty_clean) <= 2100:
-                        ty_int = int(ty_clean)
-                    filings_by_id[str(fid)] = (
-                        clean_text(org_nm),
-                        ty_int,
-                        parse_date(beg_raw),
-                        parse_date(end_raw),
+            # Build unified DuckDB filings lookup table (ZERO Python dict of 2.38M filings!)
+            if filing_pins:
+                filing_unions: list[str] = []
+                for idx, fpin in enumerate(filing_pins):
+                    vname = f"irs990_filings_{idx}"
+                    fcols = register_parquet_literal(con, vname, Path(fpin.path))
+                    assert_no_forbidden_columns(
+                        fcols,
+                        connector_name=self.name,
+                        view_name=vname,
+                        extra_forbidden_cols=_FORBIDDEN_PERSONAL_GRANT_COLS,
                     )
+                    nm_e = "TRIM(CAST(organization_name AS VARCHAR))" if "organization_name" in fcols else "''"
+                    ty_e = "TRIM(CAST(tax_year AS VARCHAR))" if "tax_year" in fcols else "''"
+                    beg_e = "TRIM(CAST(tax_period_begin AS VARCHAR))" if "tax_period_begin" in fcols else "''"
+                    end_e = "TRIM(CAST(tax_period_end AS VARCHAR))" if "tax_period_end" in fcols else "''"
+                    filing_unions.append(
+                        f"SELECT TRIM(CAST(filing_id AS VARCHAR)) AS filing_id, "
+                        f"{nm_e} AS organization_name, {ty_e} AS tax_year, "
+                        f"{beg_e} AS tax_period_begin, {end_e} AS tax_period_end "
+                        f"FROM {vname} WHERE NULLIF(TRIM(CAST(filing_id AS VARCHAR)), '') IS NOT NULL"
+                    )
+                con.execute(
+                    f"""
+                    CREATE OR REPLACE TEMP VIEW all_irs990_filings AS
+                    SELECT filing_id,
+                           MAX(organization_name) AS organization_name,
+                           MAX(tax_year) AS tax_year,
+                           MIN(NULLIF(tax_period_begin, '')) AS tax_period_begin,
+                           MAX(NULLIF(tax_period_end, '')) AS tax_period_end
+                    FROM ({' UNION ALL '.join(filing_unions)})
+                    GROUP BY filing_id
+                    """
+                )
+            else:
+                con.execute(
+                    "CREATE OR REPLACE TEMP VIEW all_irs990_filings AS "
+                    "SELECT CAST(NULL AS VARCHAR) AS filing_id, CAST(NULL AS VARCHAR) AS organization_name, "
+                    "CAST(NULL AS VARCHAR) AS tax_year, CAST(NULL AS VARCHAR) AS tax_period_begin, "
+                    "CAST(NULL AS VARCHAR) AS tax_period_end WHERE FALSE"
+                )
 
-            # Aggregate grants across Schedule I and Form 990-PF pins separately so asserters stay exact.
+            # Aggregate each pin cleanly in DuckDB SQL (P0-6 + P1-8 deterministic ARG_MIN!)
             for asserter, table_name, pin_list, is_pf in (
                 (IRS990_GRANTS_ASSERTER_SCH_I, "irs990_grants", sch_i_pins, False),
                 (IRS990_GRANTS_ASSERTER_PF, "irs990_pf_grants", pf_pins, True),
@@ -314,251 +306,258 @@ class Irs990GrantsConnector:
                         view_name=vname,
                         extra_forbidden_cols=_FORBIDDEN_PERSONAL_GRANT_COLS,
                     )
-                    # Staged irs990_pf_grants without recipient_ein cannot emit org-to-org grants safely.
                     if "recipient_ein" not in cols:
                         continue
 
-                    rec_name_expr = "recipient_name" if "recipient_name" in cols else "NULL"
-                    rec_field_expr = "recipient_name_field" if "recipient_name_field" in cols else "NULL"
-                    grantor_name_expr = "grantor_name" if "grantor_name" in cols else "NULL"
-                    tax_year_expr = "tax_year" if "tax_year" in cols else "NULL"
-                    sub_year_expr = "submission_year" if "submission_year" in cols else "NULL"
-                    ord_expr = "entry_ordinal" if "entry_ordinal" in cols else "0"
+                    rec_name_e = "TRIM(COALESCE(CAST(g.recipient_name AS VARCHAR), ''))" if "recipient_name" in cols else "''"
+                    rec_field_e = "LOWER(TRIM(COALESCE(CAST(g.recipient_name_field AS VARCHAR), '')))" if "recipient_name_field" in cols else "''"
+                    gname_e = "TRIM(COALESCE(CAST(g.grantor_name AS VARCHAR), ''))" if "grantor_name" in cols else "''"
+                    rty_e = "TRIM(COALESCE(CAST(g.tax_year AS VARCHAR), ''))" if "tax_year" in cols else "''"
+                    sy_e = "TRY_CAST(g.submission_year AS INTEGER)" if "submission_year" in cols else "NULL"
+                    ord_e = "COALESCE(TRY_CAST(g.entry_ordinal AS BIGINT), 0)" if "entry_ordinal" in cols else "0"
                     if is_pf and "paid_usd" in cols:
-                        cash_expr = "paid_usd"
-                        cash_status_expr = "paid_status" if "paid_status" in cols else "'exact'"
+                        cash_e = "COALESCE(TRY_CAST(g.paid_usd AS BIGINT), 0)"
+                        cstat_e = "LOWER(TRIM(COALESCE(CAST(g.paid_status AS VARCHAR), '')))" if "paid_status" in cols else "'exact'"
                     else:
-                        cash_expr = "cash_usd" if "cash_usd" in cols else "NULL"
-                        cash_status_expr = "cash_status" if "cash_status" in cols else "'exact'"
-                    noncash_expr = "noncash_usd" if "noncash_usd" in cols else "NULL"
-                    noncash_status_expr = "noncash_status" if "noncash_status" in cols else "'absent'"
+                        cash_e = "COALESCE(TRY_CAST(g.cash_usd AS BIGINT), 0)" if "cash_usd" in cols else "0"
+                        cstat_e = "LOWER(TRIM(COALESCE(CAST(g.cash_status AS VARCHAR), '')))" if "cash_status" in cols else "'exact'"
+                    ncash_e = "COALESCE(TRY_CAST(g.noncash_usd AS BIGINT), 0)" if "noncash_usd" in cols else "0"
+                    ncstat_e = "LOWER(TRIM(COALESCE(CAST(g.noncash_status AS VARCHAR), '')))" if "noncash_status" in cols else "'absent'"
 
-                    raw_rows = con.execute(
+                    con.execute(
                         f"""
-                        SELECT filing_id, ein, recipient_ein, {rec_name_expr}, {rec_field_expr},
-                               {grantor_name_expr}, {tax_year_expr}, {sub_year_expr}, {ord_expr},
-                               {cash_expr}, {cash_status_expr}, {noncash_expr}, {noncash_status_expr}
-                        FROM {vname}
-                        WHERE NULLIF(TRIM(CAST(ein AS VARCHAR)), '') IS NOT NULL
-                          AND NULLIF(TRIM(CAST(recipient_ein AS VARCHAR)), '') IS NOT NULL
+                        CREATE OR REPLACE TEMP VIEW cleaned_grants AS
+                        SELECT
+                            TRIM(CAST(g.filing_id AS VARCHAR)) AS filing_id,
+                            regexp_replace(TRIM(CAST(g.ein AS VARCHAR)), '[-\\s]', '', 'g') AS grantor_ein,
+                            regexp_replace(TRIM(CAST(g.recipient_ein AS VARCHAR)), '[-\\s]', '', 'g') AS recipient_ein,
+                            COALESCE(NULLIF({gname_e}, ''), NULLIF(f.organization_name, ''), '') AS grantor_name,
+                            {rec_name_e} AS recipient_name,
+                            COALESCE(
+                                CASE WHEN regexp_full_match({rty_e}, '^[0-9]{{4}}$') AND TRY_CAST({rty_e} AS INTEGER) BETWEEN 1980 AND 2100 THEN TRY_CAST({rty_e} AS INTEGER) END,
+                                CASE WHEN regexp_full_match(COALESCE(f.tax_year, ''), '^[0-9]{{4}}$') AND TRY_CAST(f.tax_year AS INTEGER) BETWEEN 1980 AND 2100 THEN TRY_CAST(f.tax_year AS INTEGER) END,
+                                CASE WHEN {sy_e} BETWEEN 1980 AND 2100 THEN {sy_e} END,
+                                {ctx.as_of.year}
+                            ) AS tax_year,
+                            f.tax_period_begin,
+                            f.tax_period_end,
+                            {ord_e} AS entry_ordinal,
+                            CASE WHEN {cstat_e} IN ('exact', '') AND {cash_e} > 0 THEN {cash_e} ELSE 0 END AS cash_usd,
+                            CASE WHEN {ncstat_e} = 'exact' AND {ncash_e} > 0 THEN {ncash_e} ELSE 0 END AS noncash_usd
+                        FROM {vname} AS g
+                        LEFT JOIN all_irs990_filings AS f
+                          ON f.filing_id = TRIM(CAST(g.filing_id AS VARCHAR))
+                        WHERE NULLIF(TRIM(CAST(g.filing_id AS VARCHAR)), '') IS NOT NULL
+                          AND regexp_full_match(regexp_replace(TRIM(COALESCE(CAST(g.ein AS VARCHAR), '')), '[-\\s]', '', 'g'), '^[0-9]{{9}}$')
+                          AND regexp_full_match(regexp_replace(TRIM(COALESCE(CAST(g.recipient_ein AS VARCHAR), '')), '[-\\s]', '', 'g'), '^[0-9]{{9}}$')
+                          AND regexp_replace(TRIM(CAST(g.ein AS VARCHAR)), '[-\\s]', '', 'g') NOT IN {_PLACEHOLDER_EINS_SQL}
+                          AND regexp_replace(TRIM(CAST(g.recipient_ein AS VARCHAR)), '[-\\s]', '', 'g') NOT IN {_PLACEHOLDER_EINS_SQL}
+                          AND {rec_field_e} NOT IN {_PERSON_XML_FIELDS_SQL}
+                        """
+                    )
+
+                    # Self-grants -> review_queue (small aggregated distinct query)
+                    for gein, ty, fid in con.execute(
+                        """
+                        SELECT grantor_ein, tax_year, MIN(filing_id) AS primary_fid
+                        FROM cleaned_grants
+                        WHERE grantor_ein = recipient_ein
+                        GROUP BY grantor_ein, tax_year
+                        ORDER BY grantor_ein ASC, tax_year ASC
+                        """
+                    ).fetchall():
+                        skey = (str(gein), int(ty))
+                        if skey not in seen_self_grants:
+                            seen_self_grants.add(skey)
+                            handle = mention_identifier("irs990-self-grant", f"{gein}:{ty}")
+                            loc = (
+                                f"spicy-regs:{table_name}@sha256:{pin.sha256}"
+                                f"#{compact_json({'ein': str(gein), 'filing_id': str(fid), 'tax_year': int(ty)})}"
+                            )
+                            jq_rows.append({
+                                "record_kind": "review_queue",
+                                "entity_kind": "organization",
+                                "left_source_system": "org_mention",
+                                "left_source_identifier": handle,
+                                "right_source_system": None,
+                                "right_source_identifier": None,
+                                "verdict_or_proposed": "negative",
+                                "evidence_grade": None,
+                                "method_version": IRS990_GRANTS_METHOD_VERSION,
+                                "actor": IRS990_GRANTS_ACTOR,
+                                "created_at": now_utc,
+                                "retracted_at": None,
+                                "rationale_or_detail": f"Self-grant ein={gein} tax_year={ty} filing_id={fid}",
+                                "audience": "internal_evidence_only",
+                                "category": "irs990-self-grant",
+                                "reason": "IRS 990 grant recipient_ein equals filer ein; held out of granted_to",
+                                "locator": loc,
+                                "disposition": "held",
+                                "ruling": IRS990_GRANTS_RULING_SELF_GRANT,
+                                "source_sha256": pin.sha256,
+                            })
+
+                    # Aggregated org-to-org grants with deterministic ARG_MIN(struct_pack) (P0-6 + P1-8)
+                    # Group by (grantor_ein, grantor_name_key, recipient_ein, recipient_name_key, tax_year)
+                    # so two distinct orgs sharing an EIN stay separate and NEVER merge on bare EIN!
+                    agg_rows = con.execute(
+                        """
+                        SELECT
+                            grantor_ein,
+                            recipient_ein,
+                            tax_year,
+                            arg_min(grantor_name, struct_pack(empty := CASE WHEN grantor_name = '' THEN 1 ELSE 0 END, ord := entry_ordinal, fid := filing_id)) AS rep_grantor_name,
+                            arg_min(recipient_name, struct_pack(empty := CASE WHEN recipient_name = '' THEN 1 ELSE 0 END, ord := entry_ordinal, fid := filing_id)) AS rep_recipient_name,
+                            SUM(cash_usd) AS total_cash_usd,
+                            SUM(noncash_usd) AS total_noncash_usd,
+                            COUNT(*) AS grant_count,
+                            arg_min(filing_id, struct_pack(ord := entry_ordinal, fid := filing_id)) AS primary_filing_id,
+                            MIN(tax_period_begin) AS min_beg,
+                            MAX(tax_period_end) AS max_end
+                        FROM cleaned_grants
+                        WHERE grantor_ein <> recipient_ein
+                        GROUP BY grantor_ein, LOWER(grantor_name), recipient_ein, LOWER(recipient_name), tax_year
+                        ORDER BY grantor_ein ASC, recipient_ein ASC, tax_year ASC
                         """
                     ).fetchall()
 
-                    agg: dict[tuple[str, str, int], dict[str, Any]] = {}
                     for (
-                        fid_raw,
-                        ein_raw,
-                        rec_ein_raw,
-                        rec_name_raw,
-                        rec_field_raw,
+                        grantor_ein,
+                        recipient_ein,
+                        tax_year,
                         grantor_name_raw,
-                        row_ty_raw,
-                        sub_yr_raw,
-                        ord_raw,
-                        cash_raw,
-                        cash_stat_raw,
-                        noncash_raw,
-                        noncash_stat_raw,
-                    ) in raw_rows:
-                        grantor_ein = normalize_ein(ein_raw)
-                        recipient_ein = normalize_ein(rec_ein_raw)
-                        if not grantor_ein or not recipient_ein:
-                            continue
-
-                        rec_field_norm = clean_text(rec_field_raw).lower()
-                        if rec_field_norm in _PERSON_XML_FIELDS:
-                            continue
-
+                        rec_name_raw,
+                        total_cash_usd,
+                        total_noncash_usd,
+                        grant_count,
+                        primary_fid,
+                        min_beg_raw,
+                        max_end_raw,
+                    ) in agg_rows:
                         rec_name = clean_text(rec_name_raw)
                         if rec_name and is_natural_person_or_placeholder_org(rec_name):
                             continue
-
-                        fid = clean_text(fid_raw)
-                        if not fid:
+                        grantor_name = clean_text(grantor_name_raw)
+                        if grantor_name and is_natural_person_or_placeholder_org(grantor_name):
                             continue
+                        ty = int(tax_year)
+                        v_from = parse_date(min_beg_raw) or date(ty, 1, 1)
+                        v_through = parse_date(max_end_raw) or date(ty, 12, 31)
+                        v_from, v_through = clamp_date_range(v_from, v_through)
 
-                        filing_meta = filings_by_id.get(fid)
-                        grantor_name = clean_text(grantor_name_raw) or (filing_meta[0] if filing_meta else "")
-                        tax_year: int | None = None
-                        row_ty_str = clean_text(row_ty_raw)
-                        if row_ty_str.isdigit() and 1980 <= int(row_ty_str) <= 2100:
-                            tax_year = int(row_ty_str)
-                        elif filing_meta and filing_meta[1] is not None:
-                            tax_year = filing_meta[1]
-                        elif sub_yr_raw is not None:
-                            try:
-                                sy = int(sub_yr_raw)
-                                if 1980 <= sy <= 2100:
-                                    tax_year = sy
-                            except (TypeError, ValueError):
-                                pass
-                        if tax_year is None:
-                            tax_year = ctx.as_of.year
-
-                        if grantor_ein == recipient_ein:
-                            skey = (grantor_ein, tax_year)
-                            if skey not in seen_self_grants:
-                                seen_self_grants.add(skey)
-                                handle = mention_identifier("irs990-self-grant", f"{grantor_ein}:{tax_year}")
-                                loc = (
-                                    f"spicy-regs:{table_name}@sha256:{pin.sha256}"
-                                    f"#{compact_json({'ein': grantor_ein, 'filing_id': fid, 'tax_year': tax_year})}"
-                                )
-                                jq_rows.append({
-                                    "record_kind": "review_queue",
-                                    "entity_kind": "organization",
-                                    "left_source_system": "org_mention",
-                                    "left_source_identifier": handle,
-                                    "right_source_system": None,
-                                    "right_source_identifier": None,
-                                    "verdict_or_proposed": "negative",
-                                    "evidence_grade": None,
-                                    "method_version": IRS990_GRANTS_METHOD_VERSION,
-                                    "actor": IRS990_GRANTS_ACTOR,
-                                    "created_at": now_utc,
-                                    "retracted_at": None,
-                                    "rationale_or_detail": f"Self-grant ein={grantor_ein} tax_year={tax_year} filing_id={fid}",
-                                    "audience": "internal_evidence_only",
-                                    "category": "irs990-self-grant",
-                                    "reason": "IRS 990 grant recipient_ein equals filer ein; held out of granted_to",
-                                    "locator": loc,
-                                    "disposition": "held",
-                                    "ruling": IRS990_GRANTS_RULING_SELF_GRANT,
-                                    "source_sha256": pin.sha256,
-                                })
-                            continue
-
-                        cash_usd = 0
-                        if clean_text(cash_stat_raw).lower() in ("exact", "") and cash_raw is not None:
-                            try:
-                                val = int(cash_raw)
-                                if val > 0:
-                                    cash_usd = val
-                            except (TypeError, ValueError):
-                                pass
-                        noncash_usd = 0
-                        if clean_text(noncash_stat_raw).lower() == "exact" and noncash_raw is not None:
-                            try:
-                                val = int(noncash_raw)
-                                if val > 0:
-                                    noncash_usd = val
-                            except (TypeError, ValueError):
-                                pass
-
-                        ordinal = int(ord_raw) if ord_raw is not None else 0
-                        period_begin = filing_meta[2] if filing_meta and filing_meta[2] else date(tax_year, 1, 1)
-                        period_end = filing_meta[3] if filing_meta and filing_meta[3] else date(tax_year, 12, 31)
-                        period_begin, period_end = clamp_date_range(period_begin, period_end)
-
-                        gkey = (grantor_ein, recipient_ein, tax_year)
-                        cur = agg.get(gkey)
-                        tie_key = (ordinal, fid)
-                        if cur is None:
-                            agg[gkey] = {
-                                "grantor_name": grantor_name,
-                                "recipient_name": rec_name,
-                                "total_cash_usd": cash_usd,
-                                "total_noncash_usd": noncash_usd,
-                                "grant_count": 1,
-                                "primary_filing_id": fid,
-                                "primary_tie": tie_key,
-                                "valid_from": period_begin,
-                                "valid_through": period_end,
-                            }
-                        else:
-                            cur["total_cash_usd"] += cash_usd
-                            cur["total_noncash_usd"] += noncash_usd
-                            cur["grant_count"] += 1
-                            if tie_key < cur["primary_tie"]:
-                                cur["primary_tie"] = tie_key
-                                cur["primary_filing_id"] = fid
-                            if not cur["grantor_name"] and grantor_name:
-                                cur["grantor_name"] = grantor_name
-                            if not cur["recipient_name"] and rec_name:
-                                cur["recipient_name"] = rec_name
-                            if period_begin < cur["valid_from"]:
-                                cur["valid_from"] = period_begin
-                            if period_end > cur["valid_through"]:
-                                cur["valid_through"] = period_end
-
-                    for (grantor_ein, recipient_ein, tax_year), rec in sorted(agg.items()):
-                        ev_locator = (
+                        ev_tmp = (
                             f"spicy-regs:{table_name}@sha256:{pin.sha256}"
-                            f"#{compact_json({'filing_id': rec['primary_filing_id'], 'grant_count': rec['grant_count'], 'grantor_ein': grantor_ein, 'recipient_ein': recipient_ein, 'tax_year': tax_year, 'total_cash_usd': rec['total_cash_usd']})}"
+                            f"#{compact_json({'filing_id': str(primary_fid), 'grantor_ein': str(grantor_ein), 'recipient_ein': str(recipient_ein), 'tax_year': ty})}"
                         )
-                        subj_sys, subj_id = _anchor_org_by_ein_and_name(
-                            ein=grantor_ein,
-                            raw_name=rec["grantor_name"],
-                            by_ein=by_ein,
-                            by_name_state=by_name_state,
-                            by_name=by_name,
-                            entity_obs_by_ein=entity_obs_by_ein,
-                            id_claims_seen=id_claims_seen,
-                            id_claim_rows=id_claim_rows,
+                        subj_sys, subj_id = _anchor_org(
+                            ein=str(grantor_ein),
+                            raw_name=grantor_name,
                             source_sha256=pin.sha256,
-                            evidence_locator=ev_locator,
+                            evidence_locator=ev_tmp,
                             role_or_kind="irs990_grantor",
                         )
-                        obj_sys, obj_id = _anchor_org_by_ein_and_name(
-                            ein=recipient_ein,
-                            raw_name=rec["recipient_name"],
-                            by_ein=by_ein,
-                            by_name_state=by_name_state,
-                            by_name=by_name,
-                            entity_obs_by_ein=entity_obs_by_ein,
-                            id_claims_seen=id_claims_seen,
-                            id_claim_rows=id_claim_rows,
+                        obj_sys, obj_id = _anchor_org(
+                            ein=str(recipient_ein),
+                            raw_name=rec_name,
                             source_sha256=pin.sha256,
-                            evidence_locator=ev_locator,
+                            evidence_locator=ev_tmp,
                             role_or_kind="irs990_grant_recipient",
                         )
-                        role_parts = [
-                            f"tax_year={tax_year}",
-                            f"total_cash_usd={rec['total_cash_usd']}",
-                            f"grant_count={rec['grant_count']}",
-                            f"filing_id={rec['primary_filing_id']}",
-                        ]
-                        if rec["total_noncash_usd"] > 0:
-                            role_parts.append(f"total_noncash_usd={rec['total_noncash_usd']}")
-                        rel_rows.append({
-                            "relationship_type": "granted_to",
-                            "subject_kind": "organization",
-                            "subject_system": subj_sys,
-                            "subject_identifier": subj_id,
-                            "subject_mention_text": None,
-                            "object_kind": "organization",
-                            "object_system": obj_sys,
-                            "object_identifier": obj_id,
-                            "object_mention_text": None,
-                            "valid_from": rec["valid_from"],
-                            "valid_through": rec["valid_through"],
-                            "validity_basis": "tax_year",
-                            "first_observed_on": rec["valid_from"],
-                            "last_observed_on": rec["valid_through"],
-                            "observation_count": rec["grant_count"],
-                            "role_detail": ";".join(role_parts),
-                            "asserted_by": asserter,
-                            "method_version": IRS990_GRANTS_METHOD_VERSION,
-                            "evidence_locator": ev_locator,
-                            "assertion_basis": "publisher_stated",
-                            "audience": "publishable",
-                            "source_sha256": pin.sha256,
-                        })
+                        # P1-7: explicit self-loop guard
+                        if (subj_sys, subj_id) == (obj_sys, obj_id):
+                            continue
+
+                        # P1-3: exact entity_relationships PK deduplication across pins!
+                        pk = (subj_sys, subj_id, obj_sys, obj_id, asserter, v_from)
+                        cur = rel_agg.get(pk)
+                        if cur is None:
+                            rel_agg[pk] = {
+                                "table_name": table_name,
+                                "grantor_ein": str(grantor_ein),
+                                "recipient_ein": str(recipient_ein),
+                                "tax_year": ty,
+                                "total_cash_usd": int(total_cash_usd),
+                                "total_noncash_usd": int(total_noncash_usd),
+                                "grant_count": int(grant_count),
+                                "primary_filing_id": str(primary_fid),
+                                "valid_through": v_through,
+                                "sha256": pin.sha256,
+                            }
+                        else:
+                            cur["total_cash_usd"] += int(total_cash_usd)
+                            cur["total_noncash_usd"] += int(total_noncash_usd)
+                            cur["grant_count"] += int(grant_count)
+                            if str(primary_fid) < cur["primary_filing_id"]:
+                                cur["primary_filing_id"] = str(primary_fid)
+                                cur["sha256"] = pin.sha256
+                            if v_through > cur["valid_through"]:
+                                cur["valid_through"] = v_through
         finally:
             con.close()
 
-        entity_obs_rows = [entity_obs_by_ein[k] for k in sorted(entity_obs_by_ein)]
-        id_claim_rows.sort(key=lambda r: (r["anchor_identifier"], r["source_system"], r["source_identifier"]))
-        rel_rows.sort(
-            key=lambda r: (
-                r["subject_system"],
-                r["subject_identifier"],
-                r["object_system"],
-                r["object_identifier"],
-                r["valid_from"],
-                r["asserted_by"],
+        # P0-2: Emit non-primary EIN id_claim ONLY when neither base nor another Tier-2 org claims that EIN!
+        id_claim_rows: list[dict[str, Any]] = []
+        for anchor_id, (ein, sha, ev_loc) in sorted(pending_ein_claims.items()):
+            if ein in by_ein:
+                continue  # Base already claims this EIN; never create cross-entity EIN claim conflict!
+            if len(tier2_anchors_by_ein.get(ein, ())) > 1:
+                continue  # Multiple distinct orgs share this EIN; never link them via EIN!
+            id_claim_rows.append({
+                "entity_kind": "organization",
+                "anchor_system": "irs990_grant_org",
+                "anchor_identifier": anchor_id,
+                "source_system": "ein",
+                "source_identifier": ein,
+                "is_primary": False,
+                "valid_from": None,
+                "valid_through": None,
+                "audience": "publishable",
+                "evidence_grade": "E1",
+                "method_version": IRS990_GRANTS_METHOD_VERSION,
+                "source_sha256": sha,
+                "evidence_locator": ev_loc,
+            })
+
+        rel_rows: list[dict[str, Any]] = []
+        for (subj_sys, subj_id, obj_sys, obj_id, asserter, v_from), rec in sorted(rel_agg.items()):
+            ev_locator = (
+                f"spicy-regs:{rec['table_name']}@sha256:{rec['sha256']}"
+                f"#{compact_json({'filing_id': rec['primary_filing_id'], 'grant_count': rec['grant_count'], 'grantor_ein': rec['grantor_ein'], 'recipient_ein': rec['recipient_ein'], 'tax_year': rec['tax_year'], 'total_cash_usd': rec['total_cash_usd']})}"
             )
-        )
+            role_parts = [
+                f"tax_year={rec['tax_year']}",
+                f"total_cash_usd={rec['total_cash_usd']}",
+                f"grant_count={rec['grant_count']}",
+                f"filing_id={rec['primary_filing_id']}",
+            ]
+            if rec["total_noncash_usd"] > 0:
+                role_parts.append(f"total_noncash_usd={rec['total_noncash_usd']}")
+            rel_rows.append({
+                "relationship_type": "granted_to",
+                "subject_kind": "organization",
+                "subject_system": subj_sys,
+                "subject_identifier": subj_id,
+                "subject_mention_text": None,
+                "object_kind": "organization",
+                "object_system": obj_sys,
+                "object_identifier": obj_id,
+                "object_mention_text": None,
+                "valid_from": v_from,
+                "valid_through": rec["valid_through"],
+                "validity_basis": "tax_year",
+                "first_observed_on": v_from,
+                "last_observed_on": rec["valid_through"],
+                "observation_count": rec["grant_count"],
+                "role_detail": ";".join(role_parts),
+                "asserted_by": asserter,
+                "method_version": IRS990_GRANTS_METHOD_VERSION,
+                "evidence_locator": ev_locator,
+                "assertion_basis": "publisher_stated",
+                "audience": "publishable",
+                "source_sha256": rec["sha256"],
+            })
+
+        entity_obs_rows = [entity_obs_by_anchor[k] for k in sorted(entity_obs_by_anchor)]
         out = build_validated_output(
             connector_name=self.name,
             entity_obs_rows=entity_obs_rows,
@@ -572,6 +571,7 @@ class Irs990GrantsConnector:
 
 
 __all__ = [
+    "ALLOWED_GRANT_SPINE_SYSTEMS",
     "ALLOWED_IRS990_GRANTS_PINS",
     "IRS990_GRANTS_ACTOR",
     "IRS990_GRANTS_ASSERTER_PF",

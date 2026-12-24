@@ -8,28 +8,28 @@ Consumes:
    (``state_charter``):
    - ``state_lobbies_for`` (lobbying firm -> client organization)
    - ``state_lobbyist_at`` (registered public state lobbyist -> lobbying firm / client)
-   - ``state_lobbied_bill`` (lobbying client / firm -> state bill target)
+   - ``state_lobbied_bill`` (lobbying client / firm -> state legislature ``ocd_organization`` /
+     ``org_mention`` with bill refs in ``role_detail`` & ``evidence_locator`` — NEVER mints
+     synthetic bills as ``organizations``!, P2-1)
    - ``state_official_dual_employment`` (corroborated ``ocd_person`` state official -> corporate/lobbying org)
 2. Senate Privately Sponsored Travel (normalized ``senate_travel`` Parquet OR raw
    ``senate_travel_xml`` / ``giftruledata.zip`` archive acquired by ``spicy_docs.sources.senate_travel``):
-   - ``sponsored_official_travel`` (corporate/foundation sponsor -> corroborated Senator
+   - ``sponsored_official_travel`` (corporate/foundation sponsor -> corroborated **Senate-only**
      ``bioguide`` or ``congressional_institution:us-senate``)
 
-HARD STATUTORY & PRIVACY WALLS (FAIL-CLOSED):
-1. Refuses all ``52 U.S.C. 30111(a)(4)`` donor/receipt tables and all ``5 U.S.C. 13107``
-   financial-disclosure tables (``house_disclosures``, ``senate_disclosures``,
-   ``court_financial_disclosure*``, ``executive_disclosures``) with ``StatutoryWallViolationError``.
-2. Refuses personal/home PII columns (``home_address``, ``residential_address``,
-   ``personal_email``, ``personal_phone``, ``ssn``, ``birth_date``, ``date_of_birth``).
-3. **Daniel Anderl Act & Zero Bare-Name Dual-Employment Merges:** ``state_official_dual_employment``
-   excludes ALL judicial people and resolves ONLY via explicit ``ocd_person`` ID or unique
-   ``(normalized_name, state_code)`` corroborated against active publishable ``openstates``
-   legislators; ambiguous namesakes route strictly to ``review_queue``!
-4. **Zero Junior Staff Minting on Senate Travel:** ``Employee Reimbursed Travel`` NEVER
-   mints Senate staffers as public people; links corporate/foundation sponsor strictly to
-   the employing Senator (corroborated ``bioguide``) or ``congressional_institution:us-senate``.
-5. **Safe XML Parsing:** Rejects DOCTYPE / XXE / entity expansion fail-closed when parsing
-   raw ``GiftRule`` XML / ZIP archives.
+HARD STATUTORY, PRIVACY & DEDUP INVARIANTS:
+1. Refuses all ``52 U.S.C. 30111(a)(4)`` donor/receipt tables, ``5 U.S.C. 13107``
+   financial-disclosure tables, and personal PII columns fail-closed.
+2. **Daniel Anderl Act & Senate-Only Chamber Guard (P1-6):**
+   - Excludes ALL judicial people (``primary_role`` OR ``fjc``/``courtlistener_person``/``scdb_justice``)
+     from BOTH OpenStates dual-employment AND Senate travel matching.
+   - Restricts Senator matching strictly to Senate-confirmed legislators (``lis`` identifier OR
+     ``source/bioguide-members-ref`` ``chamber = 'senate'``) so House Representatives never
+     receive Senate Gift Rule travel edges (falling back safely to ``us-senate``).
+   - Requires ``explicit_ocd in base_ocd_by_id`` fail-closed on ``state_official_dual_employment``.
+   - Scrubs & validates ``lob_nm`` before minting ``state_lobbyist`` (rejecting placeholders,
+     emails, and corporate/org strings).
+3. **Exact PK Aggregation Across All Pins (P1-3)** & **Full-XML Case-Insensitive DOCTYPE/ENTITY Guard (P2-3)**.
 """
 
 from __future__ import annotations
@@ -55,6 +55,7 @@ from spicyentities.connector_spec import (
     verify_input_pin,
 )
 from spicyentities.connectors._wavec_common import (
+    NATURAL_PERSON_ORG_PLACEHOLDERS,
     assert_local_file_pin,
     assert_no_forbidden_columns,
     assert_no_judicial_pii_in_rows,
@@ -81,6 +82,8 @@ ASSERTER_STATE_LOBBYING = "state-lobbying:filings"
 ASSERTER_SENATE_TRAVEL = "senate:gift-rule-travel"
 RULING_DUAL_EMP_AMBIGUOUS = "state-dual-employment-ambiguous-held"
 
+ALLOWED_STATE_ORG_SPINE_SYSTEMS: frozenset[str] = frozenset({"state_charter", "sam", "sec"})
+ALLOWED_TRAVEL_SPONSOR_SPINE_SYSTEMS: frozenset[str] = frozenset({"sam", "sec", "ipeds_unitid", "ror"})
 ALLOWED_STATE_LOBBYING_TRAVEL_PINS: frozenset[str] = frozenset({
     "state_lobbying",
     "senate_travel",
@@ -93,6 +96,8 @@ _OCD_PERSON_RE = re.compile(
 )
 _BIOGUIDE_RE = re.compile(r"^[A-Z][0-9]{6}$")
 _STATE_RE = re.compile(r"^[A-Z]{2}$")
+_EMAIL_RE = re.compile(r"[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,}", re.I)
+_XML_FORBIDDEN_DECL_RE = re.compile(rb"<!(?:DOCTYPE|ENTITY)\b", re.I)
 _FORBIDDEN_PERSONAL_PII_COLS: frozenset[str] = frozenset({
     "home_address",
     "residential_address",
@@ -121,6 +126,22 @@ def _to_decimal(val: object) -> Decimal:
         return d if d > 0 else Decimal("0")
     except InvalidOperation:
         return Decimal("0")
+
+
+def _is_valid_lobbyist_person_name(raw_name: object) -> bool:
+    """Validate & scrub registered state lobbyist person names (P1-6)."""
+    cleaned = clean_text(raw_name)
+    if not cleaned or len(cleaned) < 2:
+        return False
+    if _EMAIL_RE.search(cleaned):
+        return False
+    norm = normalize_name(cleaned)
+    if not norm or norm.isdigit() or norm in NATURAL_PERSON_ORG_PLACEHOLDERS:
+        return False
+    # Never mint corporate/organization strings as a person!
+    if has_corporate_or_institutional_marker(cleaned):
+        return False
+    return True
 
 
 def _probe_base_openstates_people(
@@ -187,8 +208,60 @@ def _probe_base_openstates_people(
         con.close()
 
 
-def _probe_base_senators_by_name(base_tables: dict[str, Path]) -> dict[str, list[str]]:
-    """Return ``norm_name -> [bioguide_id, ...]`` for active publishable non-judicial federal legislators."""
+def _probe_base_state_legislatures(base_tables: dict[str, Path]) -> dict[str, str]:
+    """Return ``state_code -> ocd_organization_id`` for active publishable state legislative bodies."""
+    orgs_path = base_tables.get("linked/organizations")
+    ids_path = base_tables.get("linked/entity-identifiers")
+    redir_path = base_tables.get("linked/entity-redirects")
+    if (
+        not orgs_path
+        or not ids_path
+        or not Path(orgs_path).is_file()
+        or not Path(ids_path).is_file()
+    ):
+        return {}
+    con = open_duckdb()
+    try:
+        ocols = register_parquet_literal(con, "b_orgs", Path(orgs_path))
+        register_parquet_literal(con, "b_ids", Path(ids_path))
+        if redir_path and Path(redir_path).is_file():
+            register_parquet_literal(con, "b_redir", Path(redir_path))
+            redir_join = "LEFT JOIN b_redir AS r ON r.superseded_id = i.org_id"
+            res_oid = "COALESCE(r.current_id, i.org_id)"
+        else:
+            redir_join = ""
+            res_oid = "i.org_id"
+        kind_filter = (
+            "AND COALESCE(o.org_kind, '') = 'state_legislative_body'"
+            if "org_kind" in ocols
+            else ""
+        )
+        rows = con.execute(
+            f"""
+            SELECT UPPER(COALESCE(o.state, '')) AS st, i.source_identifier
+            FROM b_ids AS i
+            {redir_join}
+            JOIN b_orgs AS o ON o.org_id = {res_oid}
+            WHERE i.entity_kind = 'organization'
+              AND i.source_system = 'ocd_organization'
+              AND i.is_primary = TRUE
+              AND o.status IN ('active', 'inactive')
+              AND o.audience = 'publishable'
+              {kind_filter}
+            """
+        ).fetchall()
+        by_state: dict[str, list[str]] = {}
+        for st, oid in rows:
+            st_c = clean_text(st).upper()
+            if _STATE_RE.fullmatch(st_c) and oid:
+                by_state.setdefault(st_c, []).append(str(oid))
+        return {st: oids[0] for st, oids in by_state.items() if len(set(oids)) == 1}
+    finally:
+        con.close()
+
+
+def _probe_base_senators(base_tables: dict[str, Path]) -> tuple[dict[str, list[str]], set[str]]:
+    """Return ``(norm_name -> [bioguide_id, ...], verified_senator_bioguides)`` strictly for **Senate** non-judicial legislators (P1-6)."""
     people_path = base_tables.get("linked/people")
     ids_path = base_tables.get("linked/entity-identifiers")
     redir_path = base_tables.get("linked/entity-redirects")
@@ -198,10 +271,11 @@ def _probe_base_senators_by_name(base_tables: dict[str, Path]) -> dict[str, list
         or not Path(people_path).is_file()
         or not Path(ids_path).is_file()
     ):
-        return {}
+        return {}, set()
+
     con = open_duckdb()
     try:
-        register_parquet_literal(con, "b_people", Path(people_path))
+        pcols = register_parquet_literal(con, "b_people", Path(people_path))
         register_parquet_literal(con, "b_ids", Path(ids_path))
         if redir_path and Path(redir_path).is_file():
             register_parquet_literal(con, "b_redir", Path(redir_path))
@@ -211,6 +285,25 @@ def _probe_base_senators_by_name(base_tables: dict[str, Path]) -> dict[str, list
             redir_join = ""
             res_pid = "i.person_id"
 
+        # Senate chamber verification via `lis` identifier OR `source/bioguide-members-ref` chamber='senate'
+        # OR `linked/people.chamber = 'senate'` (never matching House Representatives!).
+        bio_ref_path = base_tables.get("source/bioguide-members-ref")
+        senate_bioguides_from_ref: set[str] = set()
+        if bio_ref_path and Path(bio_ref_path).is_file():
+            bcols = register_parquet_literal(con, "b_bioref", Path(bio_ref_path))
+            if "bioguide_id" in bcols and "chamber" in bcols:
+                for (bid,) in con.execute(
+                    "SELECT DISTINCT UPPER(TRIM(CAST(bioguide_id AS VARCHAR))) FROM b_bioref "
+                    "WHERE LOWER(TRIM(COALESCE(CAST(chamber AS VARCHAR), ''))) IN ('senate', 'sen')"
+                ).fetchall():
+                    if bid and _BIOGUIDE_RE.fullmatch(str(bid)):
+                        senate_bioguides_from_ref.add(str(bid))
+
+        chamber_col_sql = (
+            "LOWER(TRIM(COALESCE(CAST(p.chamber AS VARCHAR), '')))"
+            if "chamber" in pcols
+            else "''"
+        )
         rows = con.execute(
             f"""
             WITH res AS (
@@ -218,38 +311,57 @@ def _probe_base_senators_by_name(base_tables: dict[str, Path]) -> dict[str, list
                 FROM b_ids AS i
                 {redir_join}
                 WHERE i.entity_kind = 'person' AND i.person_id IS NOT NULL
+            ),
+            judicial AS (
+                SELECT person_id AS pid FROM b_people
+                WHERE primary_role IN ('judge', 'non_article_iii_judge')
+                UNION
+                SELECT pid FROM res
+                WHERE source_system IN ('fjc', 'courtlistener_person', 'scdb_justice')
+            ),
+            has_lis AS (
+                SELECT DISTINCT pid FROM res WHERE source_system = 'lis'
             )
-            SELECT r.source_identifier, p.canonical_name
+            SELECT UPPER(TRIM(r.source_identifier)) AS bioguide_id,
+                   p.canonical_name,
+                   (l.pid IS NOT NULL) AS is_lis_senator,
+                   ({chamber_col_sql} IN ('senate', 'sen')) AS is_chamber_senator
             FROM res AS r
             JOIN b_people AS p ON p.person_id = r.pid
+            LEFT JOIN has_lis AS l ON l.pid = p.person_id
             WHERE r.source_system = 'bioguide'
               AND p.status IN ('active', 'inactive')
               AND p.audience = 'publishable'
-              AND COALESCE(p.primary_role, '') NOT IN ('judge', 'non_article_iii_judge')
+              AND p.person_id NOT IN (SELECT pid FROM judicial)
             """
         ).fetchall()
-        out: dict[str, list[str]] = {}
-        for bio_raw, cname_raw in rows:
+
+        by_name: dict[str, list[str]] = {}
+        senator_bioguides: set[str] = set()
+        for bio_raw, cname_raw, is_lis, is_chamber_sen in rows:
             bio = clean_text(bio_raw).upper()
             cname = clean_text(cname_raw)
             if not _BIOGUIDE_RE.fullmatch(bio) or not cname:
                 continue
+            # P1-6: STRICT Senate-only filter — House Representatives NEVER qualify!
+            if not (bool(is_lis) or bool(is_chamber_sen) or bio in senate_bioguides_from_ref):
+                continue
+            senator_bioguides.add(bio)
             norm = normalize_name(cname)
             if norm:
-                out.setdefault(norm, []).append(bio)
+                by_name.setdefault(norm, []).append(bio)
                 toks = norm.split()
                 if len(toks) >= 2:
-                    # Also index "last first" matching Senate XML OfficeName="SMITH, JOHN"
                     rev = f"{toks[-1]} {toks[0]}"
-                    if bio not in out.setdefault(rev, []):
-                        out[rev].append(bio)
-        return out
+                    if bio not in by_name.setdefault(rev, []):
+                        by_name[rev].append(bio)
+        return by_name, senator_bioguides
     finally:
         con.close()
 
 
 def _parse_senate_travel_xml_or_zip(path: Path) -> list[dict[str, Any]]:
-    """Safely parse Senate ``GiftRule`` XML or ``giftruledata.zip`` (refusing DOCTYPE/XXE)."""
+    """Safely parse Senate ``GiftRule`` XML or ``giftruledata.zip`` (P2-3: full-XML case-insensitive DOCTYPE/ENTITY guard!)."""
     raw = path.read_bytes()
     if path.suffix.lower() == ".zip" or raw[:2] == b"PK":
         with zipfile.ZipFile(path, "r") as zf:
@@ -265,7 +377,8 @@ def _parse_senate_travel_xml_or_zip(path: Path) -> list[dict[str, Any]]:
             raise ValueError(f"Senate travel XML exceeds max size: {len(raw)}")
         xml_bytes = raw
 
-    if b"<!DOCTYPE" in xml_bytes[:8192] or b"<!ENTITY" in xml_bytes[:8192]:
+    # P2-3: Scan ENTIRE xml_bytes case-insensitively (catches late or lowercase <!doctype / <!entity)!
+    if _XML_FORBIDDEN_DECL_RE.search(xml_bytes):
         raise ValueError("Senate travel XML refuses DOCTYPE/ENTITY declarations fail-closed")
 
     text = xml_bytes.decode("utf-8-sig")
@@ -325,9 +438,9 @@ class StateLobbyingAndTravelConnector:
             private_individuals_internal=True,
             notes=(
                 "Bridges 6-state public lobbying disclosures into OpenStates (ocd_person/ocd_organization) "
-                "and state_charters without bare-name dual-employment merges; emits Senate privately "
-                "sponsored official travel without minting junior staffers; refuses all 52 U.S.C. 30111(a)(4), "
-                "5 U.S.C. 13107, and personal PII fields fail-closed."
+                "and state_charters without bare-name dual-employment merges or synthetic bill orgs; emits "
+                "Senate privately sponsored official travel strictly to Senate-only bioguides or us-senate "
+                "without minting junior staffers; refuses all 52 U.S.C., 5 U.S.C., and personal PII fields."
             ),
         )
     )
@@ -348,7 +461,6 @@ class StateLobbyingAndTravelConnector:
         "state_lobbying_firm",
         "state_lobbying_client",
         "state_lobbyist",
-        "state_bill",
         "state_charter",
         "ocd_person",
         "ocd_organization",
@@ -356,6 +468,8 @@ class StateLobbyingAndTravelConnector:
         "congressional_institution",
         "sam",
         "sec",
+        "ipeds_unitid",
+        "ror",
     )
     relationship_types: tuple[str, ...] = (
         "state_lobbies_for",
@@ -401,18 +515,26 @@ class StateLobbyingAndTravelConnector:
                 used_pins.append(pin)
 
         base_tables_dict = dict(ctx.base_tables)
-        by_ein, by_name_state, by_name = probe_base_orgs(ctx.base_tables)
+        by_ein, by_name_state, _ = probe_base_orgs(ctx.base_tables)
         base_charters = probe_base_system_ids(
             ctx.base_tables, entity_kind="organization", source_systems=("state_charter",)
         )
         base_ocd_by_id, base_ocd_by_name_state = _probe_base_openstates_people(base_tables_dict)
-        base_senators_by_name = _probe_base_senators_by_name(base_tables_dict)
+        base_state_leg = _probe_base_state_legislatures(base_tables_dict)
+        base_senators_by_name, verified_senator_bioguides = _probe_base_senators(base_tables_dict)
         now_utc = datetime(ctx.as_of.year, ctx.as_of.month, ctx.as_of.day, tzinfo=UTC)
 
         entity_obs_by_key: dict[str, dict[str, Any]] = {}
         rel_rows: list[dict[str, Any]] = []
         jq_rows: list[dict[str, Any]] = []
         seen_dual_holds: set[str] = set()
+
+        # Cross-pin exact PK accumulators (P1-3!)
+        lobbies_for_pk: dict[tuple[str, str, str, str, date], dict[str, Any]] = {}
+        lobbyist_at_pk: dict[tuple[str, str, str, date], dict[str, Any]] = {}
+        bill_pk: dict[tuple[str, str, str, str, date], dict[str, Any]] = {}
+        dual_pk: dict[tuple[str, str, str, date], dict[str, Any]] = {}
+        trav_pk: dict[tuple[str, str, str, str, date], dict[str, Any]] = {}
 
         def _anchor_state_org(
             kind_prefix: str,
@@ -425,16 +547,17 @@ class StateLobbyingAndTravelConnector:
             source_sha256: str,
             ev_locator: str,
         ) -> tuple[str, str]:
-            # Bridge straight into Wave 4A state_charters when explicit verified state_charter_id matches!
+            # P0-3: Check hit[1] in ALLOWED_STATE_ORG_SPINE_SYSTEMS!
             if charter_id and ("state_charter", charter_id) in base_charters:
                 hit = base_charters[("state_charter", charter_id)]
-                return hit[1], hit[2]
+                if hit[1] in ALLOWED_STATE_ORG_SPINE_SYSTEMS:
+                    return hit[1], hit[2]
             matched = match_corroborated_org(
                 org_name,
+                allowed_systems=ALLOWED_STATE_ORG_SPINE_SYSTEMS,
                 state=state_code,
                 by_ein=by_ein,
                 by_name_state=by_name_state,
-                by_name=by_name,
             )
             if matched is not None:
                 return matched[0], matched[1]
@@ -507,11 +630,6 @@ class StateLobbyingAndTravelConnector:
                     """
                 ).fetchall()
 
-                lobbies_for_agg: dict[tuple[str, str, str, str, int], dict[str, Any]] = {}
-                lobbyist_at_agg: dict[tuple[str, str, str, int], dict[str, Any]] = {}
-                bill_agg: dict[tuple[str, str, str, int], dict[str, Any]] = {}
-                dual_agg: dict[tuple[str, str, str, int], dict[str, Any]] = {}
-
                 for (
                     rec_id_raw,
                     st_raw,
@@ -580,34 +698,34 @@ class StateLobbyingAndTravelConnector:
 
                     comp_usd = _to_decimal(comp_raw)
 
-                    # (a) state_lobbies_for: firm -> client
+                    # (a) state_lobbies_for: firm -> client (P1-7 self-loop guard + P1-3 exact PK)
                     if firm_anchor is not None and cli_anchor is not None and firm_anchor != cli_anchor:
-                        lkey = (firm_anchor[0], firm_anchor[1], cli_anchor[0], cli_anchor[1], fy)
-                        cur = lobbies_for_agg.get(lkey)
+                        lkey = (firm_anchor[0], firm_anchor[1], cli_anchor[0], cli_anchor[1], v_from)
+                        cur = lobbies_for_pk.get(lkey)
                         if cur is None:
-                            lobbies_for_agg[lkey] = {
+                            lobbies_for_pk[lkey] = {
                                 "state": st,
-                                "v_from": v_from,
+                                "fy": fy,
                                 "v_through": v_through,
                                 "comp_usd": comp_usd,
                                 "count": 1,
                                 "primary_rec": rec_id,
+                                "sha256": spin.sha256,
                             }
                         else:
                             cur["comp_usd"] += comp_usd
                             cur["count"] += 1
-                            if v_from < cur["v_from"]:
-                                cur["v_from"] = v_from
                             if v_through > cur["v_through"]:
                                 cur["v_through"] = v_through
                             if rec_id < cur["primary_rec"]:
                                 cur["primary_rec"] = rec_id
+                                cur["sha256"] = spin.sha256
 
-                    # (b) state_lobbyist_at: registered public state_lobbyist -> firm (or client)
+                    # (b) state_lobbyist_at: P1-6 scrub & validate lob_nm before minting state_lobbyist!
                     lob_id_clean = clean_text(lob_id_raw)
                     lob_nm = clean_text(lob_nm_raw)
                     target_org = firm_anchor or cli_anchor
-                    if lob_id_clean and lob_nm and target_org is not None:
+                    if lob_id_clean and _is_valid_lobbyist_person_name(lob_nm) and target_org is not None:
                         slob_id = f"slob-person:{st.lower()}:{_slug_id(lob_id_clean)}"
                         if slob_id not in entity_obs_by_key:
                             entity_obs_by_key[slob_id] = {
@@ -629,81 +747,78 @@ class StateLobbyingAndTravelConnector:
                                 "source_sha256": spin.sha256,
                                 "evidence_locator": ev_base,
                             }
-                        lakey = (slob_id, target_org[0], target_org[1], fy)
-                        lacur = lobbyist_at_agg.get(lakey)
+                        lakey = (slob_id, target_org[0], target_org[1], v_from)
+                        lacur = lobbyist_at_pk.get(lakey)
                         if lacur is None:
-                            lobbyist_at_agg[lakey] = {
+                            lobbyist_at_pk[lakey] = {
                                 "state": st,
-                                "v_from": v_from,
+                                "fy": fy,
                                 "v_through": v_through,
                                 "count": 1,
                                 "primary_rec": rec_id,
+                                "sha256": spin.sha256,
                             }
                         else:
                             lacur["count"] += 1
-                            if v_from < lacur["v_from"]:
-                                lacur["v_from"] = v_from
                             if v_through > lacur["v_through"]:
                                 lacur["v_through"] = v_through
                             if rec_id < lacur["primary_rec"]:
                                 lacur["primary_rec"] = rec_id
+                                lacur["sha256"] = spin.sha256
 
-                    # (c) state_lobbied_bill: client (or firm) -> state_bill
+                    # (c) state_lobbied_bill: P2-1 do NOT mint bills as organizations!
+                    # Target corroborated OpenStates state legislature (`ocd_organization`) or `org_mention`
+                    # and carry exact bill_id(s) + positions in role_detail and evidence_locator!
                     bill_num = clean_text(bill_raw)
                     bill_actor = cli_anchor or firm_anchor
                     if bill_num and bill_actor is not None:
-                        bill_anchor = f"sbill:{st.lower()}:{fy}:{_slug_id(bill_num, max_len=24)}"
-                        if bill_anchor not in entity_obs_by_key:
-                            entity_obs_by_key[bill_anchor] = {
-                                "obs_key": bill_anchor,
-                                "entity_kind": "organization",
-                                "anchor_system": "state_bill",
-                                "anchor_identifier": bill_anchor,
-                                "canonical_name": f"{st} {fy} {bill_num}",
-                                "normalized_name": normalize_name(f"{st} {fy} {bill_num}"),
-                                "role_or_kind": "state_legislative_bill",
-                                "parent_anchor_system": None,
-                                "parent_anchor_identifier": None,
-                                "state": st,
-                                "country": "US",
-                                "birth_year": None,
-                                "status": "active",
-                                "audience": "publishable",
-                                "mint_tier": "tier2_ref",
-                                "source_sha256": spin.sha256,
-                                "evidence_locator": ev_base,
-                            }
-                        pos = clean_text(pos_raw).lower()
-                        bkey = (bill_actor[0], bill_actor[1], bill_anchor, fy)
-                        bcur = bill_agg.get(bkey)
-                        if bcur is None:
-                            bill_agg[bkey] = {
-                                "state": st,
-                                "bill_num": bill_num,
-                                "positions": {pos} if pos else set(),
-                                "v_from": v_from,
-                                "v_through": v_through,
-                                "count": 1,
-                                "primary_rec": rec_id,
-                            }
+                        if st in base_state_leg:
+                            leg_sys = "ocd_organization"
+                            leg_id = base_state_leg[st]
+                            leg_mention: str | None = None
+                            leg_basis = "publisher_stated"
                         else:
-                            bcur["count"] += 1
-                            if pos:
-                                bcur["positions"].add(pos)
-                            if v_from < bcur["v_from"]:
-                                bcur["v_from"] = v_from
-                            if v_through > bcur["v_through"]:
-                                bcur["v_through"] = v_through
-                            if rec_id < bcur["primary_rec"]:
-                                bcur["primary_rec"] = rec_id
+                            leg_sys = "org_mention"
+                            leg_label = f"{st} State Legislature"
+                            leg_id = mention_identifier("state-legislature", normalize_name(leg_label))
+                            leg_mention = leg_label
+                            leg_basis = "publisher_stated_name_endpoint"
+                        if bill_actor != (leg_sys, leg_id):
+                            pos = clean_text(pos_raw).lower()
+                            bkey = (bill_actor[0], bill_actor[1], leg_sys, leg_id, v_from)
+                            bcur = bill_pk.get(bkey)
+                            if bcur is None:
+                                bill_pk[bkey] = {
+                                    "state": st,
+                                    "fy": fy,
+                                    "leg_mention": leg_mention,
+                                    "leg_basis": leg_basis,
+                                    "bills": {bill_num},
+                                    "positions": {pos} if pos else set(),
+                                    "v_through": v_through,
+                                    "count": 1,
+                                    "primary_rec": rec_id,
+                                    "sha256": spin.sha256,
+                                }
+                            else:
+                                bcur["count"] += 1
+                                bcur["bills"].add(bill_num)
+                                if pos:
+                                    bcur["positions"].add(pos)
+                                if v_through > bcur["v_through"]:
+                                    bcur["v_through"] = v_through
+                                if rec_id < bcur["primary_rec"]:
+                                    bcur["primary_rec"] = rec_id
+                                    bcur["sha256"] = spin.sha256
 
-                    # (d) state_official_dual_employment: corroborated OpenStates official -> org
+                    # (d) state_official_dual_employment: P1-6 fail-closed explicit_ocd in base_ocd_by_id!
                     dual_role = clean_text(dual_role_raw)
                     explicit_ocd = clean_text(ocd_pid_raw)
                     if (dual_role or explicit_ocd) and target_org is not None:
                         resolved_ocd: str | None = None
                         if explicit_ocd and _OCD_PERSON_RE.fullmatch(explicit_ocd):
-                            if not base_ocd_by_id or explicit_ocd in base_ocd_by_id:
+                            # P1-6: STRICT fail-closed check against non-judicial OpenStates base people!
+                            if explicit_ocd in base_ocd_by_id:
                                 resolved_ocd = explicit_ocd
                         elif lob_nm:
                             norm_l = normalize_name(lob_nm)
@@ -738,150 +853,25 @@ class StateLobbyingAndTravelConnector:
                                         "source_sha256": spin.sha256,
                                     })
                         if resolved_ocd is not None:
-                            dkey = (resolved_ocd, target_org[0], target_org[1], fy)
-                            dcur = dual_agg.get(dkey)
+                            dkey = (resolved_ocd, target_org[0], target_org[1], v_from)
+                            dcur = dual_pk.get(dkey)
                             if dcur is None:
-                                dual_agg[dkey] = {
+                                dual_pk[dkey] = {
                                     "state": st,
+                                    "fy": fy,
                                     "role": dual_role or "state_official",
-                                    "v_from": v_from,
                                     "v_through": v_through,
                                     "count": 1,
                                     "primary_rec": rec_id,
+                                    "sha256": spin.sha256,
                                 }
                             else:
                                 dcur["count"] += 1
-                                if v_from < dcur["v_from"]:
-                                    dcur["v_from"] = v_from
                                 if v_through > dcur["v_through"]:
                                     dcur["v_through"] = v_through
-
-                for (fsys, fid, csys, cid, fy), rec in sorted(lobbies_for_agg.items()):
-                    ev_loc = (
-                        f"spicy-regs:state_lobbying@sha256:{spin.sha256}"
-                        f"#{compact_json({'record_id': rec['primary_rec'], 'state_code': rec['state'], 'year': fy})}"
-                    )
-                    detail = f"state={rec['state']};year={fy};filings={rec['count']}" + (
-                        f";compensation_usd={rec['comp_usd']:.2f}" if rec["comp_usd"] > 0 else ""
-                    )
-                    rel_rows.append({
-                        "relationship_type": "state_lobbies_for",
-                        "subject_kind": "organization",
-                        "subject_system": fsys,
-                        "subject_identifier": fid,
-                        "subject_mention_text": None,
-                        "object_kind": "organization",
-                        "object_system": csys,
-                        "object_identifier": cid,
-                        "object_mention_text": None,
-                        "valid_from": rec["v_from"],
-                        "valid_through": rec["v_through"],
-                        "validity_basis": "filing_period",
-                        "first_observed_on": rec["v_from"],
-                        "last_observed_on": rec["v_through"],
-                        "observation_count": rec["count"],
-                        "role_detail": detail,
-                        "asserted_by": ASSERTER_STATE_LOBBYING,
-                        "method_version": STATE_LOBBYING_TRAVEL_METHOD_VERSION,
-                        "evidence_locator": ev_loc,
-                        "assertion_basis": "publisher_stated",
-                        "audience": "publishable",
-                        "source_sha256": spin.sha256,
-                    })
-
-                for (slob_id, osys, oid, fy), rec in sorted(lobbyist_at_agg.items()):
-                    ev_loc = (
-                        f"spicy-regs:state_lobbying@sha256:{spin.sha256}"
-                        f"#{compact_json({'record_id': rec['primary_rec'], 'state_code': rec['state'], 'year': fy})}"
-                    )
-                    rel_rows.append({
-                        "relationship_type": "state_lobbyist_at",
-                        "subject_kind": "person",
-                        "subject_system": "state_lobbyist",
-                        "subject_identifier": slob_id,
-                        "subject_mention_text": None,
-                        "object_kind": "organization",
-                        "object_system": osys,
-                        "object_identifier": oid,
-                        "object_mention_text": None,
-                        "valid_from": rec["v_from"],
-                        "valid_through": rec["v_through"],
-                        "validity_basis": "filing_period",
-                        "first_observed_on": rec["v_from"],
-                        "last_observed_on": rec["v_through"],
-                        "observation_count": rec["count"],
-                        "role_detail": f"state={rec['state']};year={fy};filings={rec['count']}",
-                        "asserted_by": ASSERTER_STATE_LOBBYING,
-                        "method_version": STATE_LOBBYING_TRAVEL_METHOD_VERSION,
-                        "evidence_locator": ev_loc,
-                        "assertion_basis": "publisher_stated",
-                        "audience": "publishable",
-                        "source_sha256": spin.sha256,
-                    })
-
-                for (asys, aid, bill_anchor, fy), rec in sorted(bill_agg.items()):
-                    ev_loc = (
-                        f"spicy-regs:state_lobbying@sha256:{spin.sha256}"
-                        f"#{compact_json({'bill': rec['bill_num'], 'record_id': rec['primary_rec'], 'state_code': rec['state'], 'year': fy})}"
-                    )
-                    pos_str = ",".join(sorted(rec["positions"])[:4])
-                    detail = f"state={rec['state']};bill={rec['bill_num']};year={fy}" + (
-                        f";positions={pos_str}" if pos_str else ""
-                    )
-                    rel_rows.append({
-                        "relationship_type": "state_lobbied_bill",
-                        "subject_kind": "organization",
-                        "subject_system": asys,
-                        "subject_identifier": aid,
-                        "subject_mention_text": None,
-                        "object_kind": "organization",
-                        "object_system": "state_bill",
-                        "object_identifier": bill_anchor,
-                        "object_mention_text": None,
-                        "valid_from": rec["v_from"],
-                        "valid_through": rec["v_through"],
-                        "validity_basis": "filing_period",
-                        "first_observed_on": rec["v_from"],
-                        "last_observed_on": rec["v_through"],
-                        "observation_count": rec["count"],
-                        "role_detail": detail,
-                        "asserted_by": ASSERTER_STATE_LOBBYING,
-                        "method_version": STATE_LOBBYING_TRAVEL_METHOD_VERSION,
-                        "evidence_locator": ev_loc,
-                        "assertion_basis": "publisher_stated",
-                        "audience": "publishable",
-                        "source_sha256": spin.sha256,
-                    })
-
-                for (ocd_id, osys, oid, fy), rec in sorted(dual_agg.items()):
-                    ev_loc = (
-                        f"spicy-regs:state_lobbying@sha256:{spin.sha256}"
-                        f"#{compact_json({'ocd_person': ocd_id, 'record_id': rec['primary_rec'], 'state_code': rec['state'], 'year': fy})}"
-                    )
-                    rel_rows.append({
-                        "relationship_type": "state_official_dual_employment",
-                        "subject_kind": "person",
-                        "subject_system": "ocd_person",
-                        "subject_identifier": ocd_id,
-                        "subject_mention_text": None,
-                        "object_kind": "organization",
-                        "object_system": osys,
-                        "object_identifier": oid,
-                        "object_mention_text": None,
-                        "valid_from": rec["v_from"],
-                        "valid_through": rec["v_through"],
-                        "validity_basis": "filing_period",
-                        "first_observed_on": rec["v_from"],
-                        "last_observed_on": rec["v_through"],
-                        "observation_count": rec["count"],
-                        "role_detail": f"state={rec['state']};dual_role={rec['role'][:80]};year={fy}",
-                        "asserted_by": ASSERTER_STATE_LOBBYING,
-                        "method_version": STATE_LOBBYING_TRAVEL_METHOD_VERSION,
-                        "evidence_locator": ev_loc,
-                        "assertion_basis": "publisher_stated",
-                        "audience": "publishable",
-                        "source_sha256": spin.sha256,
-                    })
+                                if rec_id < dcur["primary_rec"]:
+                                    dcur["primary_rec"] = rec_id
+                                    dcur["sha256"] = spin.sha256
 
             # 2. Senate Privately Sponsored Travel -> sponsored_official_travel
             travel_records_by_pin: list[tuple[ConnectorInputPin, list[dict[str, Any]]]] = []
@@ -893,7 +883,7 @@ class StateLobbyingAndTravelConnector:
                     view_name="sen_travel",
                     extra_forbidden_cols=_FORBIDDEN_PERSONAL_PII_COLS,
                 )
-                # NEVER select or emit staffer filer_first_name / filer_last_name!
+
                 def _tcol(*candidates: str) -> str:
                     for c in candidates:
                         if c in tcols:
@@ -911,6 +901,7 @@ class StateLobbyingAndTravelConnector:
                            {_tcol('report_title')},
                            {_tcol('office_name')},
                            {_tcol('sponsor_name', 'sponsor')},
+                           {_tcol('sponsor_state')},
                            {_tcol('destination')},
                            {_tcol('bioguide_id')}
                     FROM sen_travel
@@ -929,8 +920,9 @@ class StateLobbyingAndTravelConnector:
                             "report_title": clean_text(r[6]),
                             "office_name": clean_text(r[7]),
                             "sponsor_name": clean_text(r[8]),
-                            "destination": clean_text(r[9]),
-                            "bioguide_id": clean_text(r[10]).upper() or None,
+                            "sponsor_state": clean_text(r[9]).upper() or None,
+                            "destination": clean_text(r[10]),
+                            "bioguide_id": clean_text(r[11]).upper() or None,
                         }
                         for r in trows
                     ],
@@ -942,13 +934,16 @@ class StateLobbyingAndTravelConnector:
                 )
 
             for tpin, trecs in travel_records_by_pin:
-                trav_agg: dict[tuple[str, str, str, str, date], dict[str, Any]] = {}
                 for rec in trecs:
                     sponsor = clean_text(rec.get("sponsor_name"))
                     if not sponsor or is_natural_person_or_placeholder_org(sponsor):
                         continue
                     matched_spon = match_corroborated_org(
-                        sponsor, by_ein=by_ein, by_name_state=by_name_state, by_name=by_name
+                        sponsor,
+                        allowed_systems=ALLOWED_TRAVEL_SPONSOR_SPINE_SYSTEMS,
+                        state=rec.get("sponsor_state"),
+                        by_ein=by_ein,
+                        by_name_state=by_name_state,
                     )
                     if matched_spon is None and not has_corporate_or_institutional_marker(sponsor):
                         continue
@@ -962,14 +957,17 @@ class StateLobbyingAndTravelConnector:
                         subj_mention = sponsor
                         basis = "publisher_stated_name_endpoint"
 
-                    # Resolve recipient strictly to corroborated Senator bioguide OR institutional us-senate!
-                    # NEVER mint junior Senate staffers from Employee Reimbursed Travel!
+                    # P1-6: Match strictly to Senate-only bioguides; NEVER match House Reps or judges!
                     bio_explicit = clean_text(rec.get("bioguide_id")).upper()
                     office_name = clean_text(rec.get("office_name"))
                     obj_kind = "organization"
                     obj_sys = "congressional_institution"
                     obj_id = "us-senate"
-                    if bio_explicit and _BIOGUIDE_RE.fullmatch(bio_explicit):
+                    if (
+                        bio_explicit
+                        and _BIOGUIDE_RE.fullmatch(bio_explicit)
+                        and bio_explicit in verified_senator_bioguides
+                    ):
                         obj_kind, obj_sys, obj_id = "person", "bioguide", bio_explicit
                     elif office_name:
                         norm_off = normalize_name(office_name)
@@ -985,12 +983,12 @@ class StateLobbyingAndTravelConnector:
                     v_through = edate or v_from
                     v_from, v_through = clamp_date_range(v_from, v_through)
 
-                    doc_ref = clean_text(rec.get("doc_url") or rec.get("document_id")) or f"{v_from.isoformat()}"
+                    doc_ref = clean_text(rec.get("doc_url") or rec.get("document_id")) or v_from.isoformat()
                     rtitle = clean_text(rec.get("report_title")) or "Reimbursed Travel"
                     tkey = (subj_sys, subj_id, obj_sys, obj_id, v_from)
-                    cur = trav_agg.get(tkey)
+                    cur = trav_pk.get(tkey)
                     if cur is None:
-                        trav_agg[tkey] = {
+                        trav_pk[tkey] = {
                             "subj_mention": subj_mention,
                             "basis": basis,
                             "obj_kind": obj_kind,
@@ -1000,6 +998,7 @@ class StateLobbyingAndTravelConnector:
                             "report_title": rtitle,
                             "office_name": office_name,
                             "destination": clean_text(rec.get("destination")),
+                            "sha256": tpin.sha256,
                         }
                     else:
                         cur["count"] += 1
@@ -1007,45 +1006,174 @@ class StateLobbyingAndTravelConnector:
                             cur["v_through"] = v_through
                         if doc_ref < cur["primary_doc"]:
                             cur["primary_doc"] = doc_ref
-
-                for (subj_sys, subj_id, obj_sys, obj_id, v_from), rec in sorted(trav_agg.items()):
-                    ev_loc = (
-                        f"spicy-regs:senate_travel@sha256:{tpin.sha256}"
-                        f"#{compact_json({'begin_travel_date': v_from.isoformat(), 'doc_ref': rec['primary_doc'], 'report_title': rec['report_title']})}"
-                    )
-                    detail_parts = [f"report_title={rec['report_title']}"]
-                    if rec["office_name"] and obj_sys == "congressional_institution":
-                        detail_parts.append(f"office={rec['office_name'][:60]}")
-                    if rec["destination"]:
-                        detail_parts.append(f"destination={rec['destination'][:60]}")
-                    rel_rows.append({
-                        "relationship_type": "sponsored_official_travel",
-                        "subject_kind": "organization",
-                        "subject_system": subj_sys,
-                        "subject_identifier": subj_id,
-                        "subject_mention_text": rec["subj_mention"],
-                        "object_kind": rec["obj_kind"],
-                        "object_system": obj_sys,
-                        "object_identifier": obj_id,
-                        "object_mention_text": None,
-                        "valid_from": v_from,
-                        "valid_through": rec["v_through"],
-                        "validity_basis": "stated",
-                        "first_observed_on": v_from,
-                        "last_observed_on": rec["v_through"],
-                        "observation_count": rec["count"],
-                        "role_detail": ";".join(detail_parts),
-                        "asserted_by": ASSERTER_SENATE_TRAVEL,
-                        "method_version": STATE_LOBBYING_TRAVEL_METHOD_VERSION,
-                        "evidence_locator": ev_loc,
-                        "assertion_basis": rec["basis"],
-                        "audience": "publishable",
-                        "source_sha256": tpin.sha256,
-                    })
+                            cur["sha256"] = tpin.sha256
         finally:
             con.close()
 
-        # Layer 2 output safety checks: ZERO person_mention on rel_claim and ZERO PII!
+        # Emit deduplicated cross-pin edges
+        for (fsys, fid, csys, cid, v_from), rec in sorted(lobbies_for_pk.items()):
+            ev_loc = (
+                f"spicy-regs:state_lobbying@sha256:{rec['sha256']}"
+                f"#{compact_json({'record_id': rec['primary_rec'], 'state_code': rec['state'], 'year': rec['fy']})}"
+            )
+            detail = f"state={rec['state']};year={rec['fy']};filings={rec['count']}" + (
+                f";compensation_usd={rec['comp_usd']:.2f}" if rec["comp_usd"] > 0 else ""
+            )
+            rel_rows.append({
+                "relationship_type": "state_lobbies_for",
+                "subject_kind": "organization",
+                "subject_system": fsys,
+                "subject_identifier": fid,
+                "subject_mention_text": None,
+                "object_kind": "organization",
+                "object_system": csys,
+                "object_identifier": cid,
+                "object_mention_text": None,
+                "valid_from": v_from,
+                "valid_through": rec["v_through"],
+                "validity_basis": "filing_period",
+                "first_observed_on": v_from,
+                "last_observed_on": rec["v_through"],
+                "observation_count": rec["count"],
+                "role_detail": detail,
+                "asserted_by": ASSERTER_STATE_LOBBYING,
+                "method_version": STATE_LOBBYING_TRAVEL_METHOD_VERSION,
+                "evidence_locator": ev_loc,
+                "assertion_basis": "publisher_stated",
+                "audience": "publishable",
+                "source_sha256": rec["sha256"],
+            })
+
+        for (slob_id, osys, oid, v_from), rec in sorted(lobbyist_at_pk.items()):
+            ev_loc = (
+                f"spicy-regs:state_lobbying@sha256:{rec['sha256']}"
+                f"#{compact_json({'record_id': rec['primary_rec'], 'state_code': rec['state'], 'year': rec['fy']})}"
+            )
+            rel_rows.append({
+                "relationship_type": "state_lobbyist_at",
+                "subject_kind": "person",
+                "subject_system": "state_lobbyist",
+                "subject_identifier": slob_id,
+                "subject_mention_text": None,
+                "object_kind": "organization",
+                "object_system": osys,
+                "object_identifier": oid,
+                "object_mention_text": None,
+                "valid_from": v_from,
+                "valid_through": rec["v_through"],
+                "validity_basis": "filing_period",
+                "first_observed_on": v_from,
+                "last_observed_on": rec["v_through"],
+                "observation_count": rec["count"],
+                "role_detail": f"state={rec['state']};year={rec['fy']};filings={rec['count']}",
+                "asserted_by": ASSERTER_STATE_LOBBYING,
+                "method_version": STATE_LOBBYING_TRAVEL_METHOD_VERSION,
+                "evidence_locator": ev_loc,
+                "assertion_basis": "publisher_stated",
+                "audience": "publishable",
+                "source_sha256": rec["sha256"],
+            })
+
+        for (asys, aid, leg_sys, leg_id, v_from), rec in sorted(bill_pk.items()):
+            bills_sorted = sorted(rec["bills"])
+            pos_str = ",".join(sorted(rec["positions"])[:4])
+            ev_loc = (
+                f"spicy-regs:state_lobbying@sha256:{rec['sha256']}"
+                f"#{compact_json({'bills': bills_sorted[:8], 'record_id': rec['primary_rec'], 'state_code': rec['state'], 'year': rec['fy']})}"
+            )
+            detail = f"state={rec['state']};bills={','.join(bills_sorted[:8])};year={rec['fy']}" + (
+                f";positions={pos_str}" if pos_str else ""
+            )
+            rel_rows.append({
+                "relationship_type": "state_lobbied_bill",
+                "subject_kind": "organization",
+                "subject_system": asys,
+                "subject_identifier": aid,
+                "subject_mention_text": None,
+                "object_kind": "organization",
+                "object_system": leg_sys,
+                "object_identifier": leg_id,
+                "object_mention_text": rec["leg_mention"],
+                "valid_from": v_from,
+                "valid_through": rec["v_through"],
+                "validity_basis": "filing_period",
+                "first_observed_on": v_from,
+                "last_observed_on": rec["v_through"],
+                "observation_count": rec["count"],
+                "role_detail": detail,
+                "asserted_by": ASSERTER_STATE_LOBBYING,
+                "method_version": STATE_LOBBYING_TRAVEL_METHOD_VERSION,
+                "evidence_locator": ev_loc,
+                "assertion_basis": rec["leg_basis"],
+                "audience": "publishable",
+                "source_sha256": rec["sha256"],
+            })
+
+        for (ocd_id, osys, oid, v_from), rec in sorted(dual_pk.items()):
+            ev_loc = (
+                f"spicy-regs:state_lobbying@sha256:{rec['sha256']}"
+                f"#{compact_json({'ocd_person': ocd_id, 'record_id': rec['primary_rec'], 'state_code': rec['state'], 'year': rec['fy']})}"
+            )
+            rel_rows.append({
+                "relationship_type": "state_official_dual_employment",
+                "subject_kind": "person",
+                "subject_system": "ocd_person",
+                "subject_identifier": ocd_id,
+                "subject_mention_text": None,
+                "object_kind": "organization",
+                "object_system": osys,
+                "object_identifier": oid,
+                "object_mention_text": None,
+                "valid_from": v_from,
+                "valid_through": rec["v_through"],
+                "validity_basis": "filing_period",
+                "first_observed_on": v_from,
+                "last_observed_on": rec["v_through"],
+                "observation_count": rec["count"],
+                "role_detail": f"state={rec['state']};dual_role={rec['role'][:80]};year={rec['fy']}",
+                "asserted_by": ASSERTER_STATE_LOBBYING,
+                "method_version": STATE_LOBBYING_TRAVEL_METHOD_VERSION,
+                "evidence_locator": ev_loc,
+                "assertion_basis": "publisher_stated",
+                "audience": "publishable",
+                "source_sha256": rec["sha256"],
+            })
+
+        for (subj_sys, subj_id, obj_sys, obj_id, v_from), rec in sorted(trav_pk.items()):
+            ev_loc = (
+                f"spicy-regs:senate_travel@sha256:{rec['sha256']}"
+                f"#{compact_json({'begin_travel_date': v_from.isoformat(), 'doc_ref': rec['primary_doc'], 'report_title': rec['report_title']})}"
+            )
+            detail_parts = [f"report_title={rec['report_title']}"]
+            if rec["office_name"] and obj_sys == "congressional_institution":
+                detail_parts.append(f"office={rec['office_name'][:60]}")
+            if rec["destination"]:
+                detail_parts.append(f"destination={rec['destination'][:60]}")
+            rel_rows.append({
+                "relationship_type": "sponsored_official_travel",
+                "subject_kind": "organization",
+                "subject_system": subj_sys,
+                "subject_identifier": subj_id,
+                "subject_mention_text": rec["subj_mention"],
+                "object_kind": rec["obj_kind"],
+                "object_system": obj_sys,
+                "object_identifier": obj_id,
+                "object_mention_text": None,
+                "valid_from": v_from,
+                "valid_through": rec["v_through"],
+                "validity_basis": "stated",
+                "first_observed_on": v_from,
+                "last_observed_on": rec["v_through"],
+                "observation_count": rec["count"],
+                "role_detail": ";".join(detail_parts),
+                "asserted_by": ASSERTER_SENATE_TRAVEL,
+                "method_version": STATE_LOBBYING_TRAVEL_METHOD_VERSION,
+                "evidence_locator": ev_loc,
+                "assertion_basis": rec["basis"],
+                "audience": "publishable",
+                "source_sha256": rec["sha256"],
+            })
+
         for row in rel_rows:
             if row["subject_system"] == "person_mention" or row["object_system"] == "person_mention":
                 raise StatutoryWallViolationError(
@@ -1062,6 +1190,7 @@ class StateLobbyingAndTravelConnector:
                 r["subject_identifier"],
                 r["object_system"],
                 r["object_identifier"],
+                r["asserted_by"],
                 r["valid_from"],
             )
         )
@@ -1076,6 +1205,8 @@ class StateLobbyingAndTravelConnector:
 
 __all__ = [
     "ALLOWED_STATE_LOBBYING_TRAVEL_PINS",
+    "ALLOWED_STATE_ORG_SPINE_SYSTEMS",
+    "ALLOWED_TRAVEL_SPONSOR_SPINE_SYSTEMS",
     "ASSERTER_SENATE_TRAVEL",
     "ASSERTER_STATE_LOBBYING",
     "STATE_LOBBYING_TRAVEL_ACTOR",

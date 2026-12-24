@@ -17,9 +17,10 @@ Enforces three non-negotiable cross-cutting walls across every Wave C connector:
 from __future__ import annotations
 
 import fnmatch
+import hashlib
 import json
 import re
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from datetime import date, datetime
 from pathlib import Path
 from typing import Any
@@ -130,7 +131,7 @@ JUDICIAL_PII_OUTPUT_RE = re.compile(
 )
 
 # ---------------------------------------------------------------------------
-# Hygiene, EIN, Corporate/Institutional & Natural-Person Detection
+# Hygiene, EIN, Corporate/Institutional & Natural-Person Detection (P0-1)
 # ---------------------------------------------------------------------------
 
 _CTRL_RE = re.compile(r"[\x00-\x1f\x7f]+")
@@ -155,7 +156,6 @@ _PLACEHOLDER_EINS: frozenset[str] = frozenset({
 
 _NO_VALUE_SET: frozenset[str] = frozenset(NO_VALUE_NAMES)
 
-# Exhaustive citizen/individual placeholder normalized labels refused on org-only feeds.
 NATURAL_PERSON_ORG_PLACEHOLDERS: frozenset[str] = _NO_VALUE_SET | frozenset({
     "individual",
     "private individual",
@@ -229,70 +229,114 @@ NATURAL_PERSON_ORG_PLACEHOLDERS: frozenset[str] = _NO_VALUE_SET | frozenset({
     "private party",
 })
 
-# Positive corporate, institutional, legal, nonprofit, trade-association, or public-sector tokens.
-CORPORATE_OR_INSTITUTIONAL_TOKENS: frozenset[str] = frozenset({
+# P0-1: STRICT legal designators & unambiguous institutional entity nouns ONLY.
+# Explicitly excludes ambiguous surname / state-abbr / generic words:
+# (no `law`, `church`, `bank`, `trust`, `power`, `press`, `freedom`, `justice`,
+# `counsel`, `watch`, `action`, `center`, `citizens`, `nurses`, `teachers`,
+# `farmers`, `co`, `pa`, `pc`, `sc`, `na`, `lab`, `club`, `media`, `data`,
+# `group`, `service`, `office`, `league`, `firm`, `legal`, `attorneys`).
+LEGAL_DESIGNATOR_TOKENS: frozenset[str] = frozenset({
     "llc", "llp", "lp", "pllc", "plc", "inc", "incorporated", "corp", "corporation",
-    "ltd", "limited", "co", "company", "companies", "pc", "pa", "sc", "na", "fsb",
+    "ltd", "limited", "company", "companies",
     "association", "assn", "assoc", "foundation", "fdn", "fndn", "institute", "inst",
     "university", "univ", "college", "school", "academy", "seminary", "conservatory",
-    "hospital", "hospitals", "health", "healthcare", "medical", "clinic", "clinics",
-    "system", "systems", "group", "groups", "partners", "partnership", "associates",
-    "counsel", "law", "laws", "firm", "firms", "attorneys", "legal", "chambers",
-    "union", "unions", "brotherhood", "federation", "coalition", "council", "society",
-    "committee", "pac", "superpac", "trust", "fund", "funds", "endowment", "bank",
-    "bancorp", "bancshares", "credit", "holdings", "holding", "ventures", "capital",
-    "investments", "advisors", "advisers", "management", "mgmt", "enterprises",
-    "enterprise", "solutions", "services", "service", "svcs", "technologies",
-    "technology", "tech", "communications", "telecom", "telecommunications", "wireless",
-    "broadband", "network", "networks", "broadcasting", "media", "press", "publishing",
-    "pharmaceutical", "pharmaceuticals", "pharma", "therapeutics", "biotech",
-    "biosciences", "laboratories", "labs", "lab", "industries", "industrial",
-    "manufacturing", "mfg", "energy", "power", "electric", "utilities", "utility",
-    "resources", "petroleum", "oil", "gas", "chemical", "chemicals", "materials",
-    "aerospace", "defense", "aviation", "airlines", "railroad", "railway", "transit",
-    "logistics", "transport", "transportation", "shipping", "automotive", "motors",
-    "construction", "engineering", "architects", "builders", "development", "properties",
-    "realty", "insurance", "assurance", "mutual", "indemnity", "cooperative", "coop",
+    "hospital", "hospitals", "healthcare", "clinic", "clinics",
+    "federation", "coalition", "council", "society", "committee", "pac", "superpac",
+    "endowment", "bancorp", "bancshares", "holdings", "ventures",
+    "enterprises", "enterprise", "solutions", "technologies", "technology",
+    "telecommunications", "telecom", "communications", "broadband", "broadcasting",
+    "publishing", "pharmaceutical", "pharmaceuticals", "pharma", "therapeutics",
+    "biotech", "biosciences", "laboratories", "industries", "manufacturing", "mfg",
+    "utilities", "aerospace", "airlines", "railroad", "railway", "logistics",
+    "transportation", "automotive", "construction", "engineering", "architects",
+    "insurance", "assurance", "indemnity", "cooperative", "coop",
     "alliance", "chamber", "board", "bureau", "department", "dept", "agency",
-    "authority", "commission", "district", "office", "ministry", "government",
-    "municipality", "borough", "township", "parish", "county", "city", "state",
-    "commonwealth", "tribe", "tribal", "nation", "band", "pueblo", "church",
-    "ministries", "diocese", "archdiocese", "center", "centre", "club", "league",
-    "project", "initiative", "action", "center", "guild", "exchange", "clearinghouse",
-    "registry", "observatory", "museum", "library", "zoo", "aquarium", "symphony",
-    "theater", "theatre", "software", "data", "analytics", "digital", "cyber",
-    "security", "consulting", "strategies", "strategic", "communications", "affairs",
-    "advocacy", "policy", "research", "watch", "freedom", "justice", "democracy",
-    "voting", "elections", "ballot", "civic", "citizens", "americans", "workers",
-    "nurses", "teachers", "physicians", "bankers", "retailers", "manufacturers",
-    "growers", "producers", "broadcasters", "publishers", "realtors", "builders",
-    "contractors", "distributors", "dealers", "wholesalers", "suppliers", "vendors",
-    "global", "international", "intl", "national", "natl", "american", "usa", "us",
-    "federal", "public", "united", "first", "pacific", "atlantic", "midwest",
-    "western", "eastern", "southern", "northern", "central", "metro", "metropolitan",
+    "administration", "organization", "organisation",
+    "authority", "commission", "district", "ministry", "government",
+    "municipality", "borough", "township", "parish", "commonwealth",
+    "tribe", "tribal", "diocese", "archdiocese", "guild", "clearinghouse",
+    "registry", "observatory", "museum", "library", "symphony",
+    "software", "analytics", "consulting", "strategies", "advocacy",
+    "partnership", "associates", "partners", "brotherhood", "union", "unions",
+    "syndicate", "consortium", "networks", "systems", "services", "svcs",
+    "management", "mgmt", "investments", "advisors", "advisers", "realty",
+    "properties", "motors", "chemicals", "petroleum",
 })
 
-# High-confidence legal/entity suffixes (stronger than generic geographic words like "american"/"united").
-STRICT_ENTITY_SUFFIX_OR_NOUN_TOKENS: frozenset[str] = CORPORATE_OR_INSTITUTIONAL_TOKENS - frozenset({
-    "global", "international", "intl", "national", "natl", "american", "usa", "us",
-    "federal", "public", "united", "first", "pacific", "atlantic", "midwest",
-    "western", "eastern", "southern", "northern", "central", "metro", "metropolitan",
-    "state", "city", "county",
-})
-
-# Law-firm specific markers for submitter_rep / FCC lawfirms / CourtListener firms.
-LAW_FIRM_TOKENS: frozenset[str] = frozenset({
-    "llp", "pllc", "pc", "pa", "lp", "llc", "law", "legal", "counsel",
-    "attorneys", "attorney", "advocates", "solicitors", "barristers",
-    "associates", "partners", "chambers", "group", "firm", "offices",
-    "esq", "esquire",
-})
-
-# Patterns catching "SMITH, JOHN" or "SMITH, JOHN A." or "John A. Doe" personal names.
-_LAST_FIRST_COMMA_RE = re.compile(
-    r"^[A-Z][A-Za-z'-]{1,28},\s+[A-Z][A-Za-z'-]{1,24}(?:\s+[A-Z]\.?(?:[A-Za-z'-]{0,20})?)?(?:\s+(?:JR|SR|II|III|IV)\.?)?$"
+# High-precision corporate/entity suffix tokens for last-first comma override ONLY.
+_STRICT_TRAILING_CORP_RE = re.compile(
+    r"(?i)(?:\b(?:llc|llp|pllc|plc|inc\.?|incorporated|corp\.?|corporation|ltd\.?|limited|"
+    r"l\.l\.c\.?|l\.l\.p\.?|l\.p\.?|p\.c\.|p\.a\.|n\.a\.|s\.c\.)\s*$|&\s+co\.?\s*$)"
 )
-_TITLE_PREFIX_RE = re.compile(r"^(?:mr|mrs|ms|miss|dr|prof|rev|hon|sen|rep)\.?\s+", re.I)
+
+# Multi-word institutional compound phrases (handles Bank/Church/Law/League/Center safely
+# without false-matching surnames like "John Church", "Mary Bank", "David Law", "John League").
+_INSTITUTIONAL_COMPOUND_RE = re.compile(
+    r"(?i)(?:"
+    r"\b(?:city|county|state|town|village|borough|township|parish|commonwealth)\s+of\s+\S+"
+    r"|\b(?:law\s+(?:firm|office|offices|group|center|clinic)|attorneys\s+at\s+law|counselors\s+at\s+law|"
+    r"legal\s+(?:aid|defense|services|center|group|foundation|clinic))\b"
+    r"|\b(?:national\s+bank|savings\s+bank|trust\s+company|credit\s+union|federal\s+credit|bank\s+of\s+\S+|"
+    r"first\s+\S+\s+bank|\S+\s+bank\s*,?\s*n\.a\.?)\b"
+    r"|\b(?:medical\s+center|health\s+(?:center|system|plan|care)|cancer\s+center|research\s+center|"
+    r"policy\s+center|civic\s+center|action\s+fund|defense\s+fund|victory\s+fund|media\s+group|"
+    r"consulting\s+group|advisory\s+group|financial\s+group|energy\s+group|health\s+group)\b"
+    r"|\b(?:league\s+of\s+\S+|urban\s+league|anti-defamation\s+league|first\s+baptist\s+church|"
+    r"catholic\s+church|methodist\s+church|lutheran\s+church|presbyterian\s+church|"
+    r"episcopal\s+church|united\s+church\s+of)\b"
+    r"|\b(?:chamber\s+of\s+commerce|board\s+of\s+\S+|department\s+of\s+\S+|office\s+of\s+\S+|"
+    r"university\s+of\s+\S+|college\s+of\s+\S+|school\s+of\s+\S+)\b"
+    r"|&\s+co\.?\s*$"
+    r"|\b(?:p\.c\.|p\.a\.|n\.a\.|s\.c\.)\s*$"
+    r")"
+)
+
+_KNOWN_INSTITUTIONAL_ACRONYMS: frozenset[str] = frozenset({
+    "AARP", "ABA", "ACC", "ACLI", "ACLU", "ACP", "AFPM", "AFSCME", "AFT",
+    "AHA", "AHIP", "AMA", "APCIA", "API", "BCBSA", "BIO", "BPI", "BSA",
+    "CTA", "CTIA", "CWA", "EEI", "EFF", "EPIC", "IBEW", "IBM", "ICBA",
+    "ICI", "NAACP", "NADA", "NAM", "NCTA", "NEA", "NEI", "NFIB", "NMA",
+    "NRA", "NRF", "PHRMA", "SEIA", "SEIU", "SIA", "SIFMA", "UAW", "USTELECOM",
+})
+
+# Explicit law-firm suffixes & multi-word phrases (P0-1: rejects solo individuals & married couples).
+_LAW_FIRM_SUFFIX_RE = re.compile(
+    r"(?i)(?:\b(?:llp|pllc|l\.l\.p\.?|p\.l\.l\.c\.?|p\.c\.|p\.a\.)\s*$|"
+    r"\b(?:law\s+(?:firm|office|offices|group|partners|llp|llc|pllc)|"
+    r"attorneys\s+at\s+law|counselors\s+at\s+law|legal\s+(?:group|services|aid|defense|clinic)|"
+    r"&\s+(?:associates|partners)\b))"
+)
+
+# Personal title prefix (NEVER overridden by any token!).
+_TITLE_PREFIX_RE = re.compile(
+    r"^(?:mr|mrs|ms|miss|mx|dr|prof|rev|fr|pastor|rabbi|hon|sen|rep|gov|amb|gen|col|capt|lt|sgt)\.?\s+",
+    re.I,
+)
+# Married couple / joint individual pattern ("Mr. & Mrs. Doe", "John & Mary Smith", "John and Mary Smith").
+_MARRIED_COUPLE_TITLE_RE = re.compile(
+    r"^(?:mr|mrs|ms|dr)\.?\s*(?:&|and)\s*(?:mr|mrs|ms|dr)\.?\s+",
+    re.I,
+)
+_JOINT_PERSONAL_NAME_RE = re.compile(
+    r"^[A-Za-z][A-Za-z'-]{1,20}\s+(?:&|and)\s+[A-Za-z][A-Za-z'-]{1,20}\s+[A-Za-z][A-Za-z'-]{1,24}$",
+    re.I,
+)
+# "SMITH, JOHN" / "BANK, JOHN" / "CHURCH, MARY A." / "SMITH, JOHN & MARY"
+_LAST_FIRST_COMMA_RE = re.compile(
+    r"^[A-Za-z][A-Za-z'-]{1,28},\s+[A-Za-z][A-Za-z'-]{1,24}"
+    r"(?:\s+(?:&|and)\s+[A-Za-z][A-Za-z'-]{1,24})?"
+    r"(?:\s+[A-Za-z]\.?(?:[A-Za-z'-]{0,20})?)?"
+    r"(?:\s+(?:jr|sr|ii|iii|iv|esq|md|phd|dds|rn|pa)\.?)?$",
+    re.I,
+)
+# Leading personal-citizen / individual descriptor phrases (NEVER overridden!).
+_LEADING_CITIZEN_PHRASE_RE = re.compile(
+    r"^(?:individual|private\s+(?:citizen|person|individual|resident|party)|"
+    r"concerned\s+(?:citizen|resident|voter|taxpayer|parent|mother|father|american)|"
+    r"retired(?:\s+|$)|self[\s-]employed(?:\s+|$)|myself(?:\s+|$)|"
+    r"member\s+of\s+the\s+public|general\s+public|anonymous(?:\s+|$))",
+    re.I,
+)
 
 # Curated federal agency & bicameral crosswalk verified against RefSpec Agency Registry View 1.9.
 CURATED_FEDERAL_AGENCY_SLUGS: Mapping[str, str] = {
@@ -468,7 +512,7 @@ CURATED_FEDERAL_AGENCY_NAMES: Mapping[str, tuple[str, str]] = {
 
 
 # ---------------------------------------------------------------------------
-# Basic Cleaning, Date, DuckDB, and Arrow Utilities
+# Basic Cleaning, Date, Sequence, DuckDB, and Arrow Utilities
 # ---------------------------------------------------------------------------
 
 
@@ -482,6 +526,24 @@ def clean_text(value: object) -> str:
 def compact_json(payload: Mapping[str, Any]) -> str:
     """Deterministic ASCII compact JSON for evidence locators."""
     return json.dumps(payload, separators=(",", ":"), sort_keys=True, ensure_ascii=True)
+
+
+def stable_sha16(*parts: str) -> str:
+    """Deterministic 16-hex SHA-256 hash over ``|``-joined parts."""
+    return hashlib.sha256("|".join(parts).encode("utf-8")).hexdigest()[:16]
+
+
+def iter_sequence(value: object) -> Iterator[Any]:
+    """Iterate list/tuple values safely without splitting bare strings into characters (P2-2)."""
+    if value is None:
+        return
+    if isinstance(value, (str, bytes)):
+        yield value
+        return
+    if isinstance(value, Sequence):
+        yield from value
+        return
+    yield value
 
 
 def parse_date(value: object) -> date | None:
@@ -522,6 +584,14 @@ def normalize_ein(value: object) -> str | None:
     if digits in _PLACEHOLDER_EINS:
         return None
     return digits
+
+
+def is_truthy_flag(value: object) -> bool:
+    """Parse mixed boolean/string refund/memo flags without treating ``False`` / ``'false'`` as truthy (P0-5)."""
+    if value is None or isinstance(value, bool):
+        return bool(value)
+    norm = clean_text(value).lower()
+    return norm not in {"", "false", "0", "n", "no", "none", "null", "f"}
 
 
 def open_duckdb(scratch_dir: Path | None = None) -> duckdb.DuckDBPyConnection:
@@ -611,8 +681,6 @@ def _pin_tokens(pin_key: str, pin: ConnectorInputPin) -> list[str]:
         p.stem,
         p.name,
     ]
-    # Inspect parent directory names (e.g., dataset family directories like `fec-receipts` or
-    # `house-disclosures`), skipping synthetic pytest temp directories (`test_*`).
     for parent_part in p.parts[-3:-1]:
         low = parent_part.lower()
         if low.startswith(("test_", "pytest-", "tmp")):
@@ -735,87 +803,67 @@ def assert_org_only_output(out: ConnectorOutput, *, connector_name: str) -> None
 
 
 def is_natural_person_or_placeholder_org(raw_name: object) -> bool:
-    """Return True if ``raw_name`` is blank, a citizen/individual placeholder, or looks like a person."""
+    """Return True if ``raw_name`` is blank, a citizen/individual placeholder, titled person, or last-first name (P0-1)."""
     cleaned = clean_text(raw_name)
     if not cleaned:
         return True
     if _EMAIL_RE.search(cleaned):
         return True
     norm = normalize_name(cleaned)
-    if not norm or len(norm) < 2:
-        return True
-    if norm.isdigit():
+    if not norm or len(norm) < 2 or norm.isdigit():
         return True
     if norm in NATURAL_PERSON_ORG_PLACEHOLDERS:
         return True
-    # Catch phrases like "individual citizen", "retired teacher", "private resident", "self-employed"
-    toks = norm.split()
-    if toks[0] in {"individual", "private", "concerned", "retired", "self"} and not (
-        set(toks) & STRICT_ENTITY_SUFFIX_OR_NOUN_TOKENS
+    # NEVER allow ambiguous words to override personal honorifics or married-couple titles!
+    if _MARRIED_COUPLE_TITLE_RE.match(cleaned) or _TITLE_PREFIX_RE.match(cleaned):
+        return True
+    # NEVER allow ambiguous words to override leading personal-citizen phrases!
+    if _LEADING_CITIZEN_PHRASE_RE.match(cleaned):
+        return True
+    # NEVER allow ambiguous surnames ("BANK, JOHN", "CHURCH, MARY", "LAW, DAVID") to bypass comma-person check!
+    if _LAST_FIRST_COMMA_RE.fullmatch(cleaned) and not _STRICT_TRAILING_CORP_RE.search(cleaned):
+        return True
+    # Reject joint individual / married-couple names ("John & Mary Smith", "John and Mary Smith")
+    # unless explicitly carrying a legal designator / institutional phrase.
+    if (
+        _JOINT_PERSONAL_NAME_RE.fullmatch(cleaned)
+        and not (set(norm.split()) & LEGAL_DESIGNATOR_TOKENS)
+        and not _STRICT_TRAILING_CORP_RE.search(cleaned)
+        and not _INSTITUTIONAL_COMPOUND_RE.search(cleaned)
     ):
-        return True
-    if _TITLE_PREFIX_RE.match(cleaned) and not (set(toks) & STRICT_ENTITY_SUFFIX_OR_NOUN_TOKENS):
-        return True
-    if _LAST_FIRST_COMMA_RE.fullmatch(cleaned) and not (set(toks) & STRICT_ENTITY_SUFFIX_OR_NOUN_TOKENS):
         return True
     return False
 
 
-_KNOWN_INSTITUTIONAL_ACRONYMS: frozenset[str] = frozenset({
-    "AARP", "ABA", "ACC", "ACLI", "ACLU", "ACP", "AFPM", "AFSCME", "AFT",
-    "AHA", "AHIP", "AMA", "APCIA", "API", "BCBSA", "BIO", "BPI", "BSA",
-    "CTA", "CTIA", "CWA", "EEI", "EFF", "EPIC", "IBEW", "IBM", "ICBA",
-    "ICI", "NAACP", "NADA", "NAM", "NCTA", "NEA", "NEI", "NFIB", "NMA",
-    "NRA", "NRF", "PHRMA", "SEIA", "SEIU", "SIA", "SIFMA", "UAW", "USTELECOM",
-})
-
-
 def has_corporate_or_institutional_marker(raw_name: object) -> bool:
-    """Return True iff ``raw_name`` carries positive corporate, institutional, legal, or public-body evidence."""
+    """Return True iff ``raw_name`` carries unambiguous corporate, institutional, legal, or public-body evidence (P0-1)."""
     cleaned = clean_text(raw_name)
     if not cleaned or is_natural_person_or_placeholder_org(cleaned):
         return False
     norm = normalize_name(cleaned)
     toks = set(norm.split())
-    if toks & STRICT_ENTITY_SUFFIX_OR_NOUN_TOKENS:
+    if toks & LEGAL_DESIGNATOR_TOKENS:
         return True
-    # Multi-word "&" partnership / law firm / corporate forms (e.g. "Skadden, Arps, Slate, Meagher & Flom")
-    if "&" in cleaned and len(norm.split()) >= 2:
+    if _INSTITUTIONAL_COMPOUND_RE.search(cleaned):
         return True
-    # Known institutional acronyms or symbol-bearing corporate acronyms (e.g. "AT&T", "AFL-CIO", "ES&S", "AARP")
     upper_clean = cleaned.upper()
     if upper_clean in _KNOWN_INSTITUTIONAL_ACRONYMS:
         return True
     if re.fullmatch(r"[A-Z0-9]{1,6}[&/-][A-Z0-9&/-]{1,8}", upper_clean):
         return True
-    # City / County / State / Village / Town of X
-    if re.match(r"^(?:city|county|state|town|village|borough|township|parish|commonwealth)\s+of\s+\S+", norm):
-        return True
     return False
 
 
 def is_likely_law_firm(raw_name: object) -> bool:
-    """Return True iff ``raw_name`` is a corporate law firm or legal organization (not a solo individual)."""
+    """Return True iff ``raw_name`` carries an explicit corporate law-firm suffix or phrase (P0-1)."""
     cleaned = clean_text(raw_name)
     if not cleaned or is_natural_person_or_placeholder_org(cleaned):
         return False
-    norm = normalize_name(cleaned)
-    toks = set(norm.split())
-    if toks & LAW_FIRM_TOKENS:
-        # Reject solo "Jane Doe, Esq." lacking partnership/firm/LLC/LLP/PC/PA/Law/Offices
-        if "esq" in toks or "esquire" in toks:
-            return bool(toks & {"llp", "pllc", "pc", "pa", "llc", "law", "firm", "offices", "partners", "associates", "group"})
-        if "attorney" in toks and len(toks) <= 3 and not (toks & {"llp", "pllc", "pc", "pa", "llc", "law", "firm", "offices", "group", "general"}):
-            return False
-        return True
-    # Multi-partner law firm names like "Cravath, Swaine & Moore" or "Davis Polk & Wardwell"
-    if ("&" in cleaned or " and " in f" {norm} ") and len(norm.split()) >= 3:
-        return True
-    return False
+    return bool(_LAW_FIRM_SUFFIX_RE.search(cleaned))
 
 
 # ---------------------------------------------------------------------------
-# Base Snapshot Probing (Redirect-Resolved, Zero Bare-EIN Auto-Merges)
+# Base Snapshot Probing (Redirect-Resolved, Zero Bare-EIN / Bare-Name Auto-Merges)
 # ---------------------------------------------------------------------------
 
 
@@ -1045,14 +1093,12 @@ def resolve_agency_target(
     upper = cleaned.upper()
     if upper in by_code:
         return by_code[upper]
-    # Parenthesized code suffix, e.g. "Environmental Protection Agency (EPA)"
     m = re.search(r"\(([A-Z][A-Z0-9-]{1,10})\)\s*$", upper)
     if m and m.group(1) in by_code:
         return by_code[m.group(1)]
     norm = normalize_name(cleaned)
     if norm in by_name:
         return by_name[norm]
-    # Try stripping trailing parenthesized acronym from name
     stripped = normalize_name(re.sub(r"\([^)]*\)\s*$", "", cleaned))
     if stripped in by_name:
         return by_name[stripped]
@@ -1062,42 +1108,44 @@ def resolve_agency_target(
 def match_corroborated_org(
     raw_name: object,
     *,
+    allowed_systems: frozenset[str],
     ein: str | None = None,
     state: str | None = None,
     by_ein: Mapping[str, Sequence[tuple[str, str, str, str, str]]] = {},
     by_name_state: Mapping[tuple[str, str], Sequence[tuple[str, str, str]]] = {},
-    by_name: Mapping[str, Sequence[tuple[str, str, str, str]]] = {},
 ) -> tuple[str, str, str] | None:
-    """Resolve an organization ONLY on unique corroborated match (NEVER bare EIN alone!).
+    """Resolve an organization ONLY on unique corroborated match within ``allowed_systems`` (P0-3).
 
+    NEVER merges on bare EIN alone and NEVER resolves on bare name without EIN or state corroboration!
+    Never overrides a disagreeing domicile state.
     Returns ``(source_system, source_identifier, corroboration_mode)`` or ``None``.
     """
     norm = normalize_name(clean_text(raw_name))
     st = clean_text(state).upper() if state else ""
+    if not norm or not allowed_systems:
+        return None
 
-    # 1. EIN + exact normalized name corroboration (never bare EIN alone!).
-    if ein and norm and ein in by_ein:
-        hits = [entry for entry in by_ein[ein] if entry[3] == norm]
+    # 1. EIN + exact normalized name corroboration (plus state agreement when both states present).
+    if ein and ein in by_ein:
+        hits = [
+            entry
+            for entry in by_ein[ein]
+            if entry[3] == norm
+            and entry[1] in allowed_systems
+            and (not st or not entry[4] or entry[4] == st)
+        ]
         distinct_orgs = {(h[0], h[1], h[2]) for h in hits}
         if len(distinct_orgs) == 1:
             _oid, psys, pid = next(iter(distinct_orgs))
             return psys, pid, "ein+exact_name"
 
-    # 2. Exact normalized name + state corroboration.
-    if norm and st and (norm, st) in by_name_state:
-        hits = by_name_state[(norm, st)]
+    # 2. Exact normalized name + domicile state corroboration (strictly filtered to allowed_systems).
+    if st and (norm, st) in by_name_state:
+        hits = [h for h in by_name_state[(norm, st)] if h[1] in allowed_systems]
         distinct_orgs = {(h[0], h[1], h[2]) for h in hits}
         if len(distinct_orgs) == 1:
             _oid, psys, pid = next(iter(distinct_orgs))
             return psys, pid, "exact_name+state"
-
-    # 3. Unique exact normalized name in base spine (strictly requiring corporate/institutional marker).
-    if norm and norm in by_name and has_corporate_or_institutional_marker(raw_name):
-        hits = by_name[norm]
-        distinct_orgs = {(h[0], h[1], h[2]) for h in hits}
-        if len(distinct_orgs) == 1:
-            _oid, psys, pid = next(iter(distinct_orgs))
-            return psys, pid, "unique_exact_corporate_name"
 
     return None
 
@@ -1139,7 +1187,6 @@ def check_wavec_org_precision_gate(
 
 
 __all__ = [
-    "CORPORATE_OR_INSTITUTIONAL_TOKENS",
     "CURATED_FEDERAL_AGENCY_NAMES",
     "CURATED_FEDERAL_AGENCY_SLUGS",
     "FORBIDDEN_52_USC_COLUMNS",
@@ -1147,7 +1194,7 @@ __all__ = [
     "FORBIDDEN_5_USC_DISCLOSURE_COLUMNS",
     "FORBIDDEN_5_USC_DISCLOSURE_TABLE_PATTERNS",
     "JUDICIAL_PII_OUTPUT_RE",
-    "LAW_FIRM_TOKENS",
+    "LEGAL_DESIGNATOR_TOKENS",
     "NATURAL_PERSON_ORG_PLACEHOLDERS",
     "assert_local_file_pin",
     "assert_no_forbidden_columns",
@@ -1162,6 +1209,8 @@ __all__ = [
     "has_corporate_or_institutional_marker",
     "is_likely_law_firm",
     "is_natural_person_or_placeholder_org",
+    "is_truthy_flag",
+    "iter_sequence",
     "match_corroborated_org",
     "normalize_ein",
     "open_duckdb",
@@ -1171,5 +1220,6 @@ __all__ = [
     "probe_base_system_ids",
     "register_parquet_literal",
     "resolve_agency_target",
+    "stable_sha16",
     "table_from_rows",
 ]

@@ -2,9 +2,10 @@
 
 Exposes all 8 new Wave C ``ConnectorSpec`` modules, every new canonical predicate,
 CSR ``RELATIONSHIP_FAMILIES`` mapping, asserter-to-table registry, RefSpec scheme
-definitions, local identifier grammars, and review-queue rulings in a single
-importable module so integrating into ``build.py``, ``guards.py``, and
-``entity_graph.py`` requires only a ~10-line merge hook with zero conflicts.
+definitions, local identifier grammars, review-queue rulings, and non-identity hold
+categories in a single importable module so integrating into ``build.py``,
+``guards.py``, ``entity_graph.py``, ``connector_engine.py``, and ``publish_public.py``
+requires only a concise merge hook with zero conflicts.
 """
 
 from __future__ import annotations
@@ -28,12 +29,12 @@ from spicyentities.connectors.civic_oversight_and_vendors import (
     ASSERTER_GAO_PROTESTS,
     ASSERTER_HOUSE_VENDORS,
     ASSERTER_IRS527_VENDORS,
-    ASSERTER_SCORECARD_PUBS,
     ASSERTER_SENATE_VENDORS,
     CivicOversightAndVendorsConnector,
 )
 from spicyentities.connectors.cms_open_payments import (
     CMS_OPEN_PAYMENTS_ASSERTER_HOSP,
+    CMS_OPEN_PAYMENTS_ASSERTER_HOSP_PAYMENTS,
     CMS_OPEN_PAYMENTS_ASSERTER_PARTB,
     CmsOpenPaymentsConnector,
 )
@@ -102,12 +103,12 @@ def get_wavec_connectors() -> tuple[ConnectorSpec, ...]:
 WAVEC_CONNECTORS: tuple[ConnectorSpec, ...] = get_wavec_connectors()
 
 # ---------------------------------------------------------------------------
-# 2. New Identifier Systems, RefSpec Schemes & Local Grammars
+# 2. New Identifier Systems, RefSpec Schemes & Local Grammars (P0-2/P1-5/P2-1)
 # ---------------------------------------------------------------------------
 
-# Maps Wave C identifier systems -> optional RefSpec definition name (None => local grammar).
 WAVEC_SYSTEM_DEFINITIONS: Mapping[str, str | None] = {
     "irs990_grant_org": None,
+    "irs527_org": None,
     "cms_open_payments_entity": "cms-open-payments-entity-id",
     "cms_open_payments_hospital": None,
     "courtlistener_school": "courtlistener-school-id",
@@ -117,15 +118,16 @@ WAVEC_SYSTEM_DEFINITIONS: Mapping[str, str | None] = {
     "state_lobbying_firm": "state-lobbying-firm-id",
     "state_lobbying_client": "state-lobbying-client-id",
     "state_lobbyist": "state-lobbyist-id",
-    "state_bill": "state-bill-id",
 }
 
+# P1-5: Non-global publisher/state-scoped org schemes carry `multiplicity: "multiple"` so cross-state
+# or multi-registration entities never trip guard:merge-gives-two-once-per-entity-values.
 WAVEC_NEW_REFSPEC_SCHEMES: Mapping[str, Mapping[str, object]] = {
     "cms-open-payments-entity-id": {
         "system": "cms_open_payments_entity",
         "entity_kind": "organization",
         "pattern": r"^cms-amgpo:[A-Za-z0-9_-]{1,32}$",
-        "multiplicity": "once_per_entity",
+        "multiplicity": "multiple",
         "non_merge_key": False,
         "concept_urn": "urn:ddk:healthcare:concept:cms-open-payments-entity-id",
     },
@@ -133,7 +135,7 @@ WAVEC_NEW_REFSPEC_SCHEMES: Mapping[str, Mapping[str, object]] = {
         "system": "courtlistener_school",
         "entity_kind": "organization",
         "pattern": r"^cl-school:[1-9][0-9]{0,11}$",
-        "multiplicity": "once_per_entity",
+        "multiplicity": "multiple",
         "non_merge_key": False,
         "concept_urn": "urn:ddk:judiciary:concept:courtlistener-school-id",
     },
@@ -141,7 +143,7 @@ WAVEC_NEW_REFSPEC_SCHEMES: Mapping[str, Mapping[str, object]] = {
         "system": "scorecard_publisher",
         "entity_kind": "organization",
         "pattern": r"^scorecard-pub:[a-z0-9][a-z0-9_-]{0,62}$",
-        "multiplicity": "once_per_entity",
+        "multiplicity": "multiple",
         "non_merge_key": False,
         "concept_urn": "urn:ddk:civic:concept:scorecard-publisher-id",
     },
@@ -157,7 +159,7 @@ WAVEC_NEW_REFSPEC_SCHEMES: Mapping[str, Mapping[str, object]] = {
         "system": "state_lobbying_firm",
         "entity_kind": "organization",
         "pattern": r"^slob-firm:[a-z]{2}:[a-z0-9_.-]{1,48}$",
-        "multiplicity": "once_per_entity",
+        "multiplicity": "multiple",
         "non_merge_key": False,
         "concept_urn": "urn:ddk:lobbying:concept:state-lobbying-firm-id",
     },
@@ -165,7 +167,7 @@ WAVEC_NEW_REFSPEC_SCHEMES: Mapping[str, Mapping[str, object]] = {
         "system": "state_lobbying_client",
         "entity_kind": "organization",
         "pattern": r"^slob-client:[a-z]{2}:[a-z0-9_.-]{1,48}$",
-        "multiplicity": "once_per_entity",
+        "multiplicity": "multiple",
         "non_merge_key": False,
         "concept_urn": "urn:ddk:lobbying:concept:state-lobbying-client-id",
     },
@@ -177,25 +179,17 @@ WAVEC_NEW_REFSPEC_SCHEMES: Mapping[str, Mapping[str, object]] = {
         "non_merge_key": False,
         "concept_urn": "urn:ddk:lobbying:concept:state-lobbyist-id",
     },
-    "state-bill-id": {
-        "system": "state_bill",
-        "entity_kind": "organization",
-        "pattern": r"^sbill:[a-z]{2}:[0-9]{4}:[a-z0-9_.-]{1,24}$",
-        "multiplicity": "once_per_entity",
-        "non_merge_key": False,
-        "concept_urn": "urn:ddk:legislative:concept:state-bill-id",
-    },
 }
 
+# P0-2: Hash-keyed Tier-2 local grammars (NEVER keyed on bare EIN or bare CMS CCN!).
 WAVEC_LOCAL_GRAMMARS: Mapping[str, str] = {
-    "irs990_grant_org": r"^irs990-ein:[0-9]{9}$",
-    "cms_open_payments_hospital": r"^cms-hosp:[0-9A-Z]{6}$",
+    "irs990_grant_org": r"^irs990-org:[0-9a-f]{16}$",
+    "irs527_org": r"^irs527-org:[0-9a-f]{16}$",
+    "cms_open_payments_hospital": r"^cms-hosp-op:[0-9a-f]{16}$",
     "election_vendor_org": r"^elec-vendor:[a-z0-9][a-z0-9_-]{0,62}$",
 }
 
 WAVEC_PERSON_SYSTEMS: tuple[str, ...] = ("state_lobbyist",)
-
-# Confirm EIN and CMS CCN stay strictly in NON_MERGE_KEY_SYSTEMS.
 WAVEC_NON_MERGE_KEY_ASSERTIONS: tuple[str, ...] = ("ein", "cms_ccn")
 
 # ---------------------------------------------------------------------------
@@ -211,7 +205,6 @@ _CORP_SPINE = (
     "lda_client",
     "lda_registrant",
     "federal_agencies",
-    "irs990_grant_org",
     "org_mention",
 )
 
@@ -270,7 +263,7 @@ WAVEC_RELATIONSHIP_TYPES: Mapping[str, tuple[tuple[str, ...], tuple[str, ...]]] 
         ("federal_agencies",),
     ),
     "paid_vendor": (
-        ("fec_committee", "congressional_institution", "irs990_grant_org", "sam", "sec"),
+        ("fec_committee", "congressional_institution", "irs527_org", "sam", "sec"),
         ("sam", "sec", "ipeds_unitid", "ror", "org_mention"),
     ),
     # 6. CourtListener Institutional (5 U.S.C. 13107 & Daniel Anderl Act Walled)
@@ -307,7 +300,7 @@ WAVEC_RELATIONSHIP_TYPES: Mapping[str, tuple[tuple[str, ...], tuple[str, ...]]] 
         ("election_vendor_org", "sam", "sec"),
         ("election_jurisdiction",),
     ),
-    # 8. State Lobbying (6-state Frontier 1) & Senate Sponsored Travel
+    # 8. State Lobbying (6-state Frontier 1) & Senate Sponsored Travel (P2-1: state_lobbied_bill targets legislature, never synthetic bill org!)
     "state_lobbies_for": (
         ("state_lobbying_firm", "state_charter", "sam", "sec"),
         ("state_lobbying_client", "state_charter", "sam", "sec"),
@@ -318,7 +311,7 @@ WAVEC_RELATIONSHIP_TYPES: Mapping[str, tuple[tuple[str, ...], tuple[str, ...]]] 
     ),
     "state_lobbied_bill": (
         ("state_lobbying_client", "state_lobbying_firm", "state_charter", "sam", "sec"),
-        ("state_bill",),
+        ("ocd_organization", "org_mention"),
     ),
     "state_official_dual_employment": (
         ("ocd_person",),
@@ -330,9 +323,7 @@ WAVEC_RELATIONSHIP_TYPES: Mapping[str, tuple[tuple[str, ...], tuple[str, ...]]] 
     ),
 }
 
-# Maps every Wave C predicate to canonical CSR RELATIONSHIP_FAMILIES buckets in entity_graph.py.
 WAVEC_RELATIONSHIP_FAMILY_MAP: Mapping[str, str] = {
-    # lobbying_fara
     "lobbied_agency": "lobbying_fara",
     "lobbyist_conviction_recorded": "lobbying_fara",
     "commented_on_agency": "lobbying_fara",
@@ -344,20 +335,16 @@ WAVEC_RELATIONSHIP_FAMILY_MAP: Mapping[str, str] = {
     "state_lobbyist_at": "lobbying_fara",
     "state_lobbied_bill": "lobbying_fara",
     "sponsored_official_travel": "lobbying_fara",
-    # ownership_control (capital, grants, commercial vendor & healthcare manufacturer flows)
     "granted_to": "ownership_control",
     "pharma_payment_to_hospital": "ownership_control",
     "manufactures_covered_drug": "ownership_control",
     "paid_vendor": "ownership_control",
     "election_vendor_paid_by": "ownership_control",
-    # boards_leadership (campaign support/opposition & institutional standing)
     "supports_candidate": "boards_leadership",
     "opposes_candidate": "boards_leadership",
     "electioneering_about_candidate": "boards_leadership",
-    # sanctions_exclusions (enforcement & procurement protests)
     "fec_enforcement_respondent": "sanctions_exclusions",
     "protested_procurement_at": "sanctions_exclusions",
-    # revolving_door_hearings (judicial education/panels, litigation & official dual employment)
     "educated_at": "revolving_door_hearings",
     "panel_colleague_of": "revolving_door_hearings",
     "litigated_in_court": "revolving_door_hearings",
@@ -365,7 +352,6 @@ WAVEC_RELATIONSHIP_FAMILY_MAP: Mapping[str, str] = {
     "state_official_dual_employment": "revolving_door_hearings",
 }
 
-# Optional dedicated Wave C sub-families for fine-grained browser shards.
 WAVEC_CANONICAL_SUBFAMILIES: Mapping[str, tuple[str, ...]] = {
     "philanthropy_grants": ("granted_to",),
     "regulatory_influence": (
@@ -407,6 +393,7 @@ WAVEC_CANONICAL_SUBFAMILIES: Mapping[str, tuple[str, ...]] = {
     ),
 }
 
+# P0-4 & P2-4: Exact 1:1 asserter-to-table mapping (includes cms:open-payments-hospital-payments; unused scorecard asserter dropped).
 WAVEC_RELATIONSHIP_ASSERTERS: Mapping[str, str] = {
     IRS990_GRANTS_ASSERTER_SCH_I: "irs990_grants",
     IRS990_GRANTS_ASSERTER_PF: "irs990_pf_grants",
@@ -414,6 +401,7 @@ WAVEC_RELATIONSHIP_ASSERTERS: Mapping[str, str] = {
     LOBBYING_CONVICTION_ASSERTER: "lobbying_conviction_disclosures",
     RULEMAKING_COMMENTS_ASSERTER: "comments",
     CMS_OPEN_PAYMENTS_ASSERTER_HOSP: "cms_open_payments_summaries",
+    CMS_OPEN_PAYMENTS_ASSERTER_HOSP_PAYMENTS: "cms_open_payments_hospital_payments",
     CMS_OPEN_PAYMENTS_ASSERTER_PARTB: "cms_part_b_manufacturer_associations",
     FEC_ASSERTER_IE: "fec_independent_expenditures",
     FEC_ASSERTER_COMM_COST: "fec_communication_costs",
@@ -426,7 +414,6 @@ WAVEC_RELATIONSHIP_ASSERTERS: Mapping[str, str] = {
     COURTLISTENER_ASSERTER_DOCKETS: "court_dockets",
     ASSERTER_FCC_ECFS: "fcc_filings",
     ASSERTER_GAO_PROTESTS: "gao_decisions",
-    ASSERTER_SCORECARD_PUBS: "scorecard_publishers",
     ASSERTER_HOUSE_VENDORS: "house_disbursements",
     ASSERTER_SENATE_VENDORS: "senate_disbursements",
     ASSERTER_IRS527_VENDORS: "irs527_expenditures",
@@ -462,17 +449,33 @@ WAVEC_RULINGS: Mapping[str, Mapping[str, object]] = {
     },
 }
 
-# Integration note for guards.py hookup (seed-v72):
-# Legacy CONTRIBUTION_TABLE_PATTERNS included 'fec_independent_expenditure%', 'comments%', and
-# 'irs527_expenditure%'. Wave C refines those strictly to institutional Schedule E (PAC -> candidate),
-# 100% org-only rulemaking comments (zero individuals), and Schedule B non-payroll corporate vendors,
-# while preserving the HARD 52 U.S.C. 30111(a)(4) wall against fec_receipts, fec_inaugural_donations,
-# irs527_contributions, fec_intercommittee_transactions, fec_bundled_contributions, itcont, and dime.
+# P1-5: Category -> ruling map & non-identity hold categories for connector_engine._NON_IDENTITY_HOLD_CATEGORIES!
+WAVEC_CATEGORY_RULINGS: Mapping[str, str] = {
+    "irs990-self-grant": "irs990-self-grant-held",
+    "lda-target-agency-unmapped": "lda-target-agency-unmapped-held",
+    "reg-comments-agency-unmapped": "reg-comments-agency-unmapped-held",
+    "state-dual-employment-ambiguous": "state-dual-employment-ambiguous-held",
+}
+
+WAVEC_NON_IDENTITY_HOLD_CATEGORIES: frozenset[str] = frozenset({
+    "irs990-self-grant",
+    "lda-target-agency-unmapped",
+    "reg-comments-agency-unmapped",
+})
+
+# P1-5: Integration notes covering guards.py, connector_engine.py, AND publish_public.py:2399 parity!
 WAVEC_GUARD_INTEGRATION_NOTES: Mapping[str, tuple[str, ...]] = {
     "scoped_institutional_tables_allowed": (
         "fec_independent_expenditures",
         "comments",
         "irs527_expenditures",
+    ),
+    "parity_files_to_update_together": (
+        "src/spicyentities/guards.py (CONTRIBUTION_TABLE_PATTERNS, SYSTEM_DEFINITIONS, LOCAL_GRAMMARS, RELATIONSHIP_TYPES, RELATIONSHIP_ASSERTERS, LOCATOR_NAMESPACES)",
+        "src/spicyentities/connector_engine.py (_NON_IDENTITY_HOLD_CATEGORIES += WAVEC_NON_IDENTITY_HOLD_CATEGORIES)",
+        "src/spicyentities/publish_public.py:2399 (check_locator reads guards.CONTRIBUTION_TABLE_PATTERNS — updating guards.py updates publish_public.py parity automatically; verify via publish_public tests)",
+        "src/spicyentities/rulings.py (RULINGS += WAVEC_RULINGS, CATEGORY_RULINGS += WAVEC_CATEGORY_RULINGS)",
+        "src/spicyentities/entity_graph.py (_FAMILY_PREDICATES += WAVEC_RELATIONSHIP_FAMILY_MAP)",
     ),
     "permanently_forbidden_52_usc_tables": (
         "fec_receipts",
@@ -554,7 +557,6 @@ def validate_wavec_connector_metadata(connector: ConnectorSpec) -> list[str]:
     if bad_ass := sorted(set(connector.asserters) - all_asserters):
         violations.append(f"Connector {name}: unregistered asserters {bad_ass}")
 
-    # Verify every Wave C relationship_type is mapped into a canonical CSR family.
     for rtype in connector.relationship_types:
         if rtype in WAVEC_RELATIONSHIP_TYPES and rtype not in WAVEC_RELATIONSHIP_FAMILY_MAP:
             violations.append(f"Connector {name}: Wave C predicate {rtype!r} missing from WAVEC_RELATIONSHIP_FAMILY_MAP")
@@ -572,12 +574,14 @@ __all__ = [
     "RulemakingCommentsConnector",
     "StateLobbyingAndTravelConnector",
     "WAVEC_CANONICAL_SUBFAMILIES",
+    "WAVEC_CATEGORY_RULINGS",
     "WAVEC_CONNECTORS",
     "WAVEC_CONNECTOR_CLASSES",
     "WAVEC_GUARD_INTEGRATION_NOTES",
     "WAVEC_LOCAL_GRAMMARS",
     "WAVEC_LOCATOR_NAMESPACES",
     "WAVEC_NEW_REFSPEC_SCHEMES",
+    "WAVEC_NON_IDENTITY_HOLD_CATEGORIES",
     "WAVEC_NON_MERGE_KEY_ASSERTIONS",
     "WAVEC_PERSON_SYSTEMS",
     "WAVEC_RELATIONSHIP_ASSERTERS",

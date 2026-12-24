@@ -6,24 +6,23 @@ Consumes live DDK tables from ``spicygov:cms-open-payments`` and
   with ``recipient_type = 'Covered Recipient Teaching Hospital'`` and
   ``aggregation_level = 'entities'`` reporting manufacturers/GPOs)
 - Optional ``cms_open_payments_hospital_payments`` (detailed manufacturer -> teaching hospital
-  payment pairs when supplied alongside summaries)
+  payment pairs using dedicated asserter ``cms:open-payments-hospital-payments``, P0-4)
 - ``cms_part_b_manufacturer_associations`` (3.5K rows — HCPCS/brand/generic to manufacturer)
 
-NON-NEGOTIABLE NATURAL-PERSON CLINICIAN PRIVACY WALL:
+NON-NEGOTIABLE NATURAL-PERSON CLINICIAN PRIVACY & IDENTITY INVARIANTS:
 1. **ZERO INDIVIDUAL PHYSICIANS / CLINICIANS:** Unconditionally drops 100% of rows
-   where ``aggregation_level = 'recipients'`` or ``recipient_type`` names physicians,
-   doctors, nurse practitioners, physician assistants, dentists, podiatrists,
-   optometrists, chiropractors, or any individual practitioner. NEVER mints private
-   physicians or emits Type-1 clinician ``nppes`` IDs.
-2. **FAIL-CLOSED CLINICIAN TABLE/COLUMN GUARD:** Raises ``StatutoryWallViolationError``
-   on any physician/clinician table pin or personal physician PII columns
-   (``physician_first_name``, ``physician_last_name``, ``covered_recipient_first_name``,
-   ``covered_recipient_last_name``, ``recipient_primary_business_street_address_line1``).
-3. **``cms_ccn`` IS NEVER A MERGE KEY:** Attaches 6-char ``cms_ccn`` and Type-2 org
-   ``npi`` strictly as non-primary ``id_claim`` rows (``is_primary = False``); matches
-   existing ``cms_pac_id`` hospital orgs ONLY on corroborated ``(cms_ccn/npi, name)``.
-4. **PART B ALLOCATION HONESTY:** Preserves ``spending_allocation_status = 'not_allocated_in_source'``
-   on ``manufactures_covered_drug`` and never allocates Part B spending across manufacturers.
+   where ``aggregation_level = 'recipients'`` or ``recipient_type`` names clinicians;
+   raises ``StatutoryWallViolationError`` on physician/clinician tables or PII columns.
+2. **``cms_ccn`` IS NEVER AN ANCHOR OR MERGE KEY (P0-2/P0-3):**
+   - Corroborates base hospitals strictly within ``ALLOWED_HOSPITAL_BASE_SYSTEMS``
+     (``{"cms_pac_id"}``) on ``(cms_ccn/npi, exact_name)``.
+   - Keys Tier-2 fallback hospitals deterministically on
+     ``cms-hosp-op:<sha16(ccn|norm_name)>`` (NEVER bare ``cms_ccn``!), and emits
+     non-primary ``cms_ccn`` / ``npi`` ``id_claim``s ONLY when no base org or
+     sibling row in the batch claims the same ID.
+3. **EXACT PK DEDUPLICATION (P1-3):** Aggregates ``manufactures_covered_drug`` by
+   ``(mfg_sys, mfg_id, benefit_year)`` across all programs so multiple programs in
+   the same year never duplicate ``entity_relationships`` PKs.
 """
 
 from __future__ import annotations
@@ -60,15 +59,19 @@ from spicyentities.connectors._wavec_common import (
     probe_base_orgs,
     probe_base_system_ids,
     register_parquet_literal,
+    stable_sha16,
 )
 from spicyentities.names import normalize_name
 from spicyentities.relationships import mention_identifier
 
 CMS_OPEN_PAYMENTS_METHOD_VERSION = "cms-open-payments-connector@1.0"
 CMS_OPEN_PAYMENTS_ASSERTER_HOSP = "cms:open-payments-hospitals"
+CMS_OPEN_PAYMENTS_ASSERTER_HOSP_PAYMENTS = "cms:open-payments-hospital-payments"
 CMS_OPEN_PAYMENTS_ASSERTER_PARTB = "cms:part-b-manufacturers"
 CMS_AGENCY_SLUG = "centers-for-medicare-medicaid-services"
 
+ALLOWED_HOSPITAL_BASE_SYSTEMS: frozenset[str] = frozenset({"cms_pac_id"})
+ALLOWED_MANUFACTURER_SPINE_SYSTEMS: frozenset[str] = frozenset({"sam", "sec"})
 ALLOWED_CMS_OPEN_PAYMENTS_PINS: frozenset[str] = frozenset({
     "cms_open_payments_summaries",
     "cms_open_payments_hospital_payments",
@@ -119,9 +122,7 @@ def _to_decimal(val: object) -> Decimal:
 
 def _is_clinician_recipient_type(recipient_type: str) -> bool:
     low = recipient_type.strip().lower()
-    if not low:
-        return False
-    if low == _TEACHING_HOSPITAL_TYPE:
+    if not low or low == _TEACHING_HOSPITAL_TYPE:
         return False
     return any(tok in low for tok in _CLINICIAN_RECIPIENT_TOKENS)
 
@@ -144,7 +145,7 @@ class CmsOpenPaymentsConnector:
             notes=(
                 "Strictly admits Teaching Hospitals (recipient_type='Covered Recipient Teaching Hospital') "
                 "and Applicable Manufacturers/GPOs only; excludes 100% of individual physicians and "
-                "non-physician practitioners; cms_ccn is never a merge key."
+                "non-physician practitioners; cms_ccn is never an anchor or merge key."
             ),
         )
     )
@@ -177,6 +178,7 @@ class CmsOpenPaymentsConnector:
     )
     asserters: tuple[str, ...] = (
         CMS_OPEN_PAYMENTS_ASSERTER_HOSP,
+        CMS_OPEN_PAYMENTS_ASSERTER_HOSP_PAYMENTS,
         CMS_OPEN_PAYMENTS_ASSERTER_PARTB,
     )
 
@@ -214,7 +216,7 @@ class CmsOpenPaymentsConnector:
                 verify_input_pin(pin)
                 used_pins.append(pin)
 
-        by_ein, by_name_state, by_name = probe_base_orgs(ctx.base_tables)
+        by_ein, by_name_state, _ = probe_base_orgs(ctx.base_tables)
         base_hosp_ids = probe_base_system_ids(
             ctx.base_tables,
             entity_kind="organization",
@@ -222,8 +224,8 @@ class CmsOpenPaymentsConnector:
         )
 
         entity_obs_by_key: dict[str, dict[str, Any]] = {}
-        id_claims_seen: set[tuple[str, str, str, str]] = set()
-        id_claim_rows: list[dict[str, Any]] = []
+        tier2_anchors_by_sec_id: dict[tuple[str, str], set[str]] = {}
+        pending_sec_claims: dict[tuple[str, str, str], tuple[str, str]] = {}  # (anchor_id, ssys, sid) -> (sha, loc)
         rel_rows: list[dict[str, Any]] = []
 
         def _resolve_or_mint_hospital(
@@ -235,16 +237,17 @@ class CmsOpenPaymentsConnector:
             ev_locator: str,
         ) -> tuple[str, str]:
             norm_h = normalize_name(hosp_name)
-            # Corroborate against base hospital via (cms_ccn/npi + exact normalized name) — NEVER bare CCN merge!
-            for sys_key, ident in (("cms_ccn", ccn), *( [("npi", npi)] if npi else [] )):
+            # P0-3: Corroborate strictly within ALLOWED_HOSPITAL_BASE_SYSTEMS (cms_pac_id)!
+            for sys_key, ident in (("cms_ccn", ccn), *([("npi", npi)] if npi else [])):
                 hit = base_hosp_ids.get((sys_key, ident))
-                if hit is not None and norm_h and hit[3] == norm_h:
+                if hit is not None and hit[1] in ALLOWED_HOSPITAL_BASE_SYSTEMS and norm_h and hit[3] == norm_h:
                     return hit[1], hit[2]
 
-            anchor_id = f"cms-hosp:{ccn}"
+            # P0-2: Key Tier-2 hospital strictly on sha16(ccn|norm_name), NEVER bare CCN!
+            anchor_id = f"cms-hosp-op:{stable_sha16(ccn, norm_h or ccn.lower())}"
             if anchor_id not in entity_obs_by_key:
                 entity_obs_by_key[anchor_id] = {
-                    "obs_key": f"cms-op-hospital:{ccn}",
+                    "obs_key": anchor_id,
                     "entity_kind": "organization",
                     "anchor_system": "cms_open_payments_hospital",
                     "anchor_identifier": anchor_id,
@@ -262,26 +265,11 @@ class CmsOpenPaymentsConnector:
                     "source_sha256": source_sha256,
                     "evidence_locator": ev_locator,
                 }
-            # Attach cms_ccn (NON_MERGE_KEY_SYSTEMS) and org Type-2 npi strictly as is_primary=False!
-            for ssys, sid in (("cms_ccn", ccn), *( [("npi", npi)] if npi else [] )):
-                ckey = ("cms_open_payments_hospital", anchor_id, ssys, sid)
-                if ckey not in id_claims_seen:
-                    id_claims_seen.add(ckey)
-                    id_claim_rows.append({
-                        "entity_kind": "organization",
-                        "anchor_system": "cms_open_payments_hospital",
-                        "anchor_identifier": anchor_id,
-                        "source_system": ssys,
-                        "source_identifier": sid,
-                        "is_primary": False,
-                        "valid_from": None,
-                        "valid_through": None,
-                        "audience": "publishable",
-                        "evidence_grade": "E1",
-                        "method_version": CMS_OPEN_PAYMENTS_METHOD_VERSION,
-                        "source_sha256": source_sha256,
-                        "evidence_locator": ev_locator,
-                    })
+            for ssys, sid in (("cms_ccn", ccn), *([("npi", npi)] if npi else [])):
+                tier2_anchors_by_sec_id.setdefault((ssys, sid), set()).add(anchor_id)
+                pkey = (anchor_id, ssys, sid)
+                if pkey not in pending_sec_claims:
+                    pending_sec_claims[pkey] = (source_sha256, ev_locator)
             return "cms_open_payments_hospital", anchor_id
 
         def _resolve_or_mint_manufacturer(
@@ -293,10 +281,10 @@ class CmsOpenPaymentsConnector:
         ) -> tuple[str, str, str | None]:
             matched = match_corroborated_org(
                 mfg_name,
+                allowed_systems=ALLOWED_MANUFACTURER_SPINE_SYSTEMS,
                 state=state,
                 by_ein=by_ein,
                 by_name_state=by_name_state,
-                by_name=by_name,
             )
             if matched is not None:
                 return matched[0], matched[1], None
@@ -305,7 +293,7 @@ class CmsOpenPaymentsConnector:
                 norm_m = normalize_name(mfg_name)
                 if anchor_id not in entity_obs_by_key:
                     entity_obs_by_key[anchor_id] = {
-                        "obs_key": f"cms-op-entity:{amgpo_id}",
+                        "obs_key": anchor_id,
                         "entity_kind": "organization",
                         "anchor_system": "cms_open_payments_entity",
                         "anchor_identifier": anchor_id,
@@ -327,9 +315,54 @@ class CmsOpenPaymentsConnector:
             norm_m = normalize_name(mfg_name)
             return "org_mention", mention_identifier("cms-manufacturer", norm_m), mfg_name
 
+        # Aggregate pharma_payment_to_hospital by exact PK: (mfg_sys, mfg_id, hosp_sys, hosp_id, asserter, year)
+        pair_agg: dict[tuple[str, str, str, str, str, int], dict[str, Any]] = {}
+
+        def _add_pair(
+            *,
+            mfg_sys: str,
+            mfg_id: str,
+            mfg_mention: str | None,
+            hosp_sys: str,
+            hosp_id: str,
+            asserter: str,
+            table_name: str,
+            sha256: str,
+            year: int,
+            total_usd: Decimal,
+            pay_cnt: int,
+            category: str,
+            rec_id: str,
+            ccn: str,
+            npi: str | None,
+        ) -> None:
+            if (mfg_sys, mfg_id) == (hosp_sys, hosp_id):
+                return
+            pkey = (mfg_sys, mfg_id, hosp_sys, hosp_id, asserter, year)
+            cur = pair_agg.get(pkey)
+            if cur is None:
+                pair_agg[pkey] = {
+                    "mfg_mention": mfg_mention,
+                    "total_usd": total_usd,
+                    "payment_count": max(pay_cnt, 1),
+                    "categories": {category} if category else set(),
+                    "primary_obs_id": rec_id,
+                    "ccn": ccn,
+                    "npi": npi,
+                    "sha256": sha256,
+                    "table": table_name,
+                }
+            else:
+                cur["total_usd"] += total_usd
+                cur["payment_count"] += max(pay_cnt, 1)
+                if category:
+                    cur["categories"].add(category)
+                if rec_id < cur["primary_obs_id"]:
+                    cur["primary_obs_id"] = rec_id
+
         con = open_duckdb(ctx.scratch_dir)
         try:
-            # 1. Process cms_open_payments_summaries (teaching hospitals & reporting entities ONLY)
+            # 1. cms_open_payments_summaries (teaching hospitals & reporting entities ONLY)
             if sum_pin is not None:
                 scols = register_parquet_literal(con, "cms_op_sum", Path(sum_pin.path))
                 assert_no_forbidden_columns(
@@ -342,26 +375,24 @@ class CmsOpenPaymentsConnector:
                     ("reporting_entity_name" in scols or "manufacturer_name" in scols)
                     and ("teaching_hospital_ccn" in scols or "native_id" in scols)
                 )
-                mfg_id_expr = "reporting_entity_id" if "reporting_entity_id" in scols else "NULL"
-                mfg_name_expr = (
+                mfg_id_e = "reporting_entity_id" if "reporting_entity_id" in scols else "NULL"
+                mfg_nm_e = (
                     "reporting_entity_name"
                     if "reporting_entity_name" in scols
                     else ("manufacturer_name" if "manufacturer_name" in scols else "NULL")
                 )
-                ccn_override_expr = "teaching_hospital_ccn" if "teaching_hospital_ccn" in scols else "native_id"
+                ccn_e = "teaching_hospital_ccn" if "teaching_hospital_ccn" in scols else "native_id"
                 rows = con.execute(
                     f"""
                     SELECT observation_id, program_year, aggregation_level, native_id, name,
                            recipient_type, npi, state, payment_category,
                            general_amount_usd, research_amount_usd, associated_research_amount_usd,
                            general_payment_count, research_payment_count,
-                           {mfg_id_expr}, {mfg_name_expr}, {ccn_override_expr}
+                           {mfg_id_e}, {mfg_nm_e}, {ccn_e}
                     FROM cms_op_sum
                     WHERE LOWER(TRIM(COALESCE(aggregation_level, ''))) IN ('hospitals', 'entities')
                     """
                 ).fetchall()
-
-                pair_agg: dict[tuple[str, str, str, str, int], dict[str, Any]] = {}
                 for (
                     obs_id_raw,
                     year_raw,
@@ -383,7 +414,6 @@ class CmsOpenPaymentsConnector:
                 ) in rows:
                     agg_lvl = clean_text(agg_lvl_raw).lower()
                     rtype = clean_text(rtype_raw)
-                    # HARD CLINICIAN EXCLUSION
                     if agg_lvl == "recipients" or _is_clinician_recipient_type(rtype):
                         continue
                     year = int(year_raw) if year_raw is not None else ctx.as_of.year
@@ -404,11 +434,11 @@ class CmsOpenPaymentsConnector:
                         _resolve_or_mint_manufacturer(amgpo, name_clean, st, sum_pin.sha256, ev_loc)
                         continue
 
-                    # Teaching Hospital row: strictly require exact Teaching Hospital recipient_type & valid 6-char CCN!
                     if agg_lvl == "hospitals":
                         if rtype.lower() != _TEACHING_HOSPITAL_TYPE:
                             continue
-                        ccn = clean_text(ccn_raw).upper().zfill(6) if clean_text(ccn_raw).isdigit() and len(clean_text(ccn_raw)) <= 6 else clean_text(ccn_raw).upper()
+                        ccn_txt = clean_text(ccn_raw).upper()
+                        ccn = ccn_txt.zfill(6) if ccn_txt.isdigit() and len(ccn_txt) <= 6 else ccn_txt
                         if not _CCN_RE.fullmatch(ccn) or not name_clean or is_natural_person_or_placeholder_org(name_clean):
                             continue
                         npi_clean = clean_text(npi_raw)
@@ -420,191 +450,52 @@ class CmsOpenPaymentsConnector:
                         hosp_sys, hosp_id = _resolve_or_mint_hospital(
                             ccn, npi_val, name_clean, st, sum_pin.sha256, ev_loc
                         )
-
                         mfg_name_clean = clean_text(mfg_name_raw)
-                        mfg_id_clean = clean_text(mfg_id_raw) or None
                         if has_mfg_pair and mfg_name_clean and not is_natural_person_or_placeholder_org(mfg_name_clean):
                             mfg_sys, mfg_id, mfg_mention = _resolve_or_mint_manufacturer(
-                                mfg_id_clean, mfg_name_clean, None, sum_pin.sha256, ev_loc
+                                clean_text(mfg_id_raw) or None, mfg_name_clean, None, sum_pin.sha256, ev_loc
                             )
-                            pkey = (mfg_sys, mfg_id, hosp_sys, hosp_id, year)
-                            cur = pair_agg.get(pkey)
-                            if cur is None:
-                                pair_agg[pkey] = {
-                                    "mfg_mention": mfg_mention,
-                                    "total_usd": total_usd,
-                                    "payment_count": max(pay_cnt, 1),
-                                    "categories": {clean_text(pcat_raw)} if clean_text(pcat_raw) else set(),
-                                    "primary_obs_id": obs_id,
-                                    "ccn": ccn,
-                                    "npi": npi_val,
-                                    "sha256": sum_pin.sha256,
-                                    "table": "cms_open_payments_summaries",
-                                }
-                            else:
-                                cur["total_usd"] += total_usd
-                                cur["payment_count"] += max(pay_cnt, 1)
-                                if clean_text(pcat_raw):
-                                    cur["categories"].add(clean_text(pcat_raw))
-                                if obs_id < cur["primary_obs_id"]:
-                                    cur["primary_obs_id"] = obs_id
+                            _add_pair(
+                                mfg_sys=mfg_sys,
+                                mfg_id=mfg_id,
+                                mfg_mention=mfg_mention,
+                                hosp_sys=hosp_sys,
+                                hosp_id=hosp_id,
+                                asserter=CMS_OPEN_PAYMENTS_ASSERTER_HOSP,
+                                table_name="cms_open_payments_summaries",
+                                sha256=sum_pin.sha256,
+                                year=year,
+                                total_usd=total_usd,
+                                pay_cnt=pay_cnt,
+                                category=clean_text(pcat_raw),
+                                rec_id=obs_id,
+                                ccn=ccn,
+                                npi=npi_val,
+                            )
 
-                # 2. Optional detailed manufacturer -> teaching hospital pairs table
-                if pair_pin is not None:
-                    pcols = register_parquet_literal(con, "cms_op_pairs", Path(pair_pin.path))
-                    assert_no_forbidden_columns(
-                        pcols,
-                        connector_name=self.name,
-                        view_name="cms_op_pairs",
-                        extra_forbidden_cols=_FORBIDDEN_CLINICIAN_COLS,
-                    )
-                    npi_col = "teaching_hospital_npi" if "teaching_hospital_npi" in pcols else ("npi" if "npi" in pcols else "NULL")
-                    st_col = "teaching_hospital_state" if "teaching_hospital_state" in pcols else ("state" if "state" in pcols else "NULL")
-                    amt_col = "total_amount_usd" if "total_amount_usd" in pcols else ("amount_usd" if "amount_usd" in pcols else "0")
-                    cnt_col = "payment_count" if "payment_count" in pcols else "1"
-                    id_col = "record_id" if "record_id" in pcols else "CAST(ROW_NUMBER() OVER () AS VARCHAR)"
-                    cat_col = "payment_category" if "payment_category" in pcols else "''"
-                    pair_rows = con.execute(
-                        f"""
-                        SELECT {id_col}, program_year, recipient_type,
-                               reporting_entity_id, reporting_entity_name,
-                               teaching_hospital_ccn, teaching_hospital_name,
-                               {npi_col}, {st_col}, {amt_col}, {cnt_col}, {cat_col}
-                        FROM cms_op_pairs
-                        """
-                    ).fetchall()
-                    for (
-                        rec_id_raw,
-                        year_raw,
-                        rtype_raw,
-                        mfg_id_raw,
-                        mfg_name_raw,
-                        ccn_raw,
-                        hosp_name_raw,
-                        npi_raw,
-                        st_raw,
-                        amt_raw,
-                        cnt_raw,
-                        cat_raw,
-                    ) in pair_rows:
-                        rtype = clean_text(rtype_raw)
-                        if _is_clinician_recipient_type(rtype) or rtype.lower() != _TEACHING_HOSPITAL_TYPE:
-                            continue
-                        ccn = clean_text(ccn_raw).upper().zfill(6) if clean_text(ccn_raw).isdigit() and len(clean_text(ccn_raw)) <= 6 else clean_text(ccn_raw).upper()
-                        hosp_name = clean_text(hosp_name_raw)
-                        mfg_name = clean_text(mfg_name_raw)
-                        if (
-                            not _CCN_RE.fullmatch(ccn)
-                            or not hosp_name
-                            or not mfg_name
-                            or is_natural_person_or_placeholder_org(hosp_name)
-                            or is_natural_person_or_placeholder_org(mfg_name)
-                        ):
-                            continue
-                        year = int(year_raw) if year_raw is not None else ctx.as_of.year
-                        npi_clean = clean_text(npi_raw)
-                        npi_val = npi_clean if _NPI_RE.fullmatch(npi_clean) and npi_clean != "0000000000" else None
-                        st = clean_text(st_raw).upper() or None
-                        rec_id = clean_text(rec_id_raw)
-                        ev_loc = (
-                            f"spicy-regs:cms_open_payments_hospital_payments@sha256:{pair_pin.sha256}"
-                            f"#{compact_json({'cms_ccn': ccn, 'program_year': year, 'record_id': rec_id})}"
-                        )
-                        hosp_sys, hosp_id = _resolve_or_mint_hospital(
-                            ccn, npi_val, hosp_name, st, pair_pin.sha256, ev_loc
-                        )
-                        mfg_sys, mfg_id, mfg_mention = _resolve_or_mint_manufacturer(
-                            clean_text(mfg_id_raw) or None, mfg_name, None, pair_pin.sha256, ev_loc
-                        )
-                        pkey = (mfg_sys, mfg_id, hosp_sys, hosp_id, year)
-                        cur = pair_agg.get(pkey)
-                        if cur is None:
-                            pair_agg[pkey] = {
-                                "mfg_mention": mfg_mention,
-                                "total_usd": _to_decimal(amt_raw),
-                                "payment_count": max(int(cnt_raw or 1), 1),
-                                "categories": {clean_text(cat_raw)} if clean_text(cat_raw) else set(),
-                                "primary_obs_id": rec_id,
-                                "ccn": ccn,
-                                "npi": npi_val,
-                                "sha256": pair_pin.sha256,
-                                "table": "cms_open_payments_hospital_payments",
-                            }
-                        else:
-                            cur["total_usd"] += _to_decimal(amt_raw)
-                            cur["payment_count"] += max(int(cnt_raw or 1), 1)
-                            if clean_text(cat_raw):
-                                cur["categories"].add(clean_text(cat_raw))
-                            if rec_id < cur["primary_obs_id"]:
-                                cur["primary_obs_id"] = rec_id
-
-                for (mfg_sys, mfg_id, hosp_sys, hosp_id, year), rec in sorted(pair_agg.items()):
-                    v_from = date(year, 1, 1)
-                    v_through = date(year, 12, 31)
-                    ev_loc = (
-                        f"spicy-regs:{rec['table']}@sha256:{rec['sha256']}"
-                        f"#{compact_json({'cms_ccn': rec['ccn'], 'payment_count': rec['payment_count'], 'primary_record_id': rec['primary_obs_id'], 'program_year': year, 'total_usd': str(rec['total_usd'].quantize(Decimal('0.01')))})}"
-                    )
-                    detail_parts = [
-                        f"program_year={year}",
-                        f"cms_ccn={rec['ccn']}",
-                        f"total_usd={rec['total_usd']:.2f}",
-                        f"payment_count={rec['payment_count']}",
-                    ]
-                    if rec["npi"]:
-                        detail_parts.append(f"npi={rec['npi']}")
-                    if rec["categories"]:
-                        detail_parts.append(f"categories={','.join(sorted(rec['categories'])[:4])}")
-                    rel_rows.append({
-                        "relationship_type": "pharma_payment_to_hospital",
-                        "subject_kind": "organization",
-                        "subject_system": mfg_sys,
-                        "subject_identifier": mfg_id,
-                        "subject_mention_text": rec["mfg_mention"],
-                        "object_kind": "organization",
-                        "object_system": hosp_sys,
-                        "object_identifier": hosp_id,
-                        "object_mention_text": None,
-                        "valid_from": v_from,
-                        "valid_through": v_through,
-                        "validity_basis": "filing_period",
-                        "first_observed_on": v_from,
-                        "last_observed_on": v_through,
-                        "observation_count": rec["payment_count"],
-                        "role_detail": ";".join(detail_parts),
-                        "asserted_by": CMS_OPEN_PAYMENTS_ASSERTER_HOSP,
-                        "method_version": CMS_OPEN_PAYMENTS_METHOD_VERSION,
-                        "evidence_locator": ev_loc,
-                        "assertion_basis": (
-                            "publisher_stated"
-                            if mfg_sys != "org_mention"
-                            else "publisher_stated_name_endpoint"
-                        ),
-                        "audience": "publishable",
-                        "source_sha256": rec["sha256"],
-                    })
-            elif pair_pin is not None:
-                # Handle standalone hospital-pairs pin cleanly when summaries are not supplied.
-                pcols = register_parquet_literal(con, "cms_op_pairs_only", Path(pair_pin.path))
+            # 2. Optional detailed manufacturer -> teaching hospital pairs table (P0-4 dedicated asserter!)
+            if pair_pin is not None:
+                pcols = register_parquet_literal(con, "cms_op_pairs", Path(pair_pin.path))
                 assert_no_forbidden_columns(
                     pcols,
                     connector_name=self.name,
-                    view_name="cms_op_pairs_only",
+                    view_name="cms_op_pairs",
                     extra_forbidden_cols=_FORBIDDEN_CLINICIAN_COLS,
                 )
                 npi_col = "teaching_hospital_npi" if "teaching_hospital_npi" in pcols else ("npi" if "npi" in pcols else "NULL")
                 st_col = "teaching_hospital_state" if "teaching_hospital_state" in pcols else ("state" if "state" in pcols else "NULL")
+                mfg_st_col = "reporting_entity_state" if "reporting_entity_state" in pcols else "NULL"
                 amt_col = "total_amount_usd" if "total_amount_usd" in pcols else ("amount_usd" if "amount_usd" in pcols else "0")
                 cnt_col = "payment_count" if "payment_count" in pcols else "1"
                 id_col = "record_id" if "record_id" in pcols else "CAST(ROW_NUMBER() OVER () AS VARCHAR)"
                 cat_col = "payment_category" if "payment_category" in pcols else "''"
-                pair_agg_only: dict[tuple[str, str, str, str, int], dict[str, Any]] = {}
                 for (
                     rec_id_raw,
                     year_raw,
                     rtype_raw,
                     mfg_id_raw,
                     mfg_name_raw,
+                    mfg_st_raw,
                     ccn_raw,
                     hosp_name_raw,
                     npi_raw,
@@ -615,16 +506,17 @@ class CmsOpenPaymentsConnector:
                 ) in con.execute(
                     f"""
                     SELECT {id_col}, program_year, recipient_type,
-                           reporting_entity_id, reporting_entity_name,
+                           reporting_entity_id, reporting_entity_name, {mfg_st_col},
                            teaching_hospital_ccn, teaching_hospital_name,
                            {npi_col}, {st_col}, {amt_col}, {cnt_col}, {cat_col}
-                    FROM cms_op_pairs_only
+                    FROM cms_op_pairs
                     """
                 ).fetchall():
                     rtype = clean_text(rtype_raw)
                     if _is_clinician_recipient_type(rtype) or rtype.lower() != _TEACHING_HOSPITAL_TYPE:
                         continue
-                    ccn = clean_text(ccn_raw).upper().zfill(6) if clean_text(ccn_raw).isdigit() and len(clean_text(ccn_raw)) <= 6 else clean_text(ccn_raw).upper()
+                    ccn_txt = clean_text(ccn_raw).upper()
+                    ccn = ccn_txt.zfill(6) if ccn_txt.isdigit() and len(ccn_txt) <= 6 else ccn_txt
                     hosp_name = clean_text(hosp_name_raw)
                     mfg_name = clean_text(mfg_name_raw)
                     if (
@@ -639,6 +531,7 @@ class CmsOpenPaymentsConnector:
                     npi_clean = clean_text(npi_raw)
                     npi_val = npi_clean if _NPI_RE.fullmatch(npi_clean) and npi_clean != "0000000000" else None
                     st = clean_text(st_raw).upper() or None
+                    mfg_st = clean_text(mfg_st_raw).upper() or None
                     rec_id = clean_text(rec_id_raw)
                     ev_loc = (
                         f"spicy-regs:cms_open_payments_hospital_payments@sha256:{pair_pin.sha256}"
@@ -648,73 +541,73 @@ class CmsOpenPaymentsConnector:
                         ccn, npi_val, hosp_name, st, pair_pin.sha256, ev_loc
                     )
                     mfg_sys, mfg_id, mfg_mention = _resolve_or_mint_manufacturer(
-                        clean_text(mfg_id_raw) or None, mfg_name, None, pair_pin.sha256, ev_loc
+                        clean_text(mfg_id_raw) or None, mfg_name, mfg_st, pair_pin.sha256, ev_loc
                     )
-                    pkey = (mfg_sys, mfg_id, hosp_sys, hosp_id, year)
-                    cur = pair_agg_only.get(pkey)
-                    if cur is None:
-                        pair_agg_only[pkey] = {
-                            "mfg_mention": mfg_mention,
-                            "total_usd": _to_decimal(amt_raw),
-                            "payment_count": max(int(cnt_raw or 1), 1),
-                            "categories": {clean_text(cat_raw)} if clean_text(cat_raw) else set(),
-                            "primary_obs_id": rec_id,
-                            "ccn": ccn,
-                            "npi": npi_val,
-                        }
-                    else:
-                        cur["total_usd"] += _to_decimal(amt_raw)
-                        cur["payment_count"] += max(int(cnt_raw or 1), 1)
-                        if clean_text(cat_raw):
-                            cur["categories"].add(clean_text(cat_raw))
-                        if rec_id < cur["primary_obs_id"]:
-                            cur["primary_obs_id"] = rec_id
-
-                for (mfg_sys, mfg_id, hosp_sys, hosp_id, year), rec in sorted(pair_agg_only.items()):
-                    v_from = date(year, 1, 1)
-                    v_through = date(year, 12, 31)
-                    ev_loc = (
-                        f"spicy-regs:cms_open_payments_hospital_payments@sha256:{pair_pin.sha256}"
-                        f"#{compact_json({'cms_ccn': rec['ccn'], 'payment_count': rec['payment_count'], 'primary_record_id': rec['primary_obs_id'], 'program_year': year, 'total_usd': str(rec['total_usd'].quantize(Decimal('0.01')))})}"
+                    _add_pair(
+                        mfg_sys=mfg_sys,
+                        mfg_id=mfg_id,
+                        mfg_mention=mfg_mention,
+                        hosp_sys=hosp_sys,
+                        hosp_id=hosp_id,
+                        asserter=CMS_OPEN_PAYMENTS_ASSERTER_HOSP_PAYMENTS,
+                        table_name="cms_open_payments_hospital_payments",
+                        sha256=pair_pin.sha256,
+                        year=year,
+                        total_usd=_to_decimal(amt_raw),
+                        pay_cnt=int(cnt_raw or 1),
+                        category=clean_text(cat_raw),
+                        rec_id=rec_id,
+                        ccn=ccn,
+                        npi=npi_val,
                     )
-                    detail_parts = [
-                        f"program_year={year}",
-                        f"cms_ccn={rec['ccn']}",
-                        f"total_usd={rec['total_usd']:.2f}",
-                        f"payment_count={rec['payment_count']}",
-                    ]
-                    if rec["npi"]:
-                        detail_parts.append(f"npi={rec['npi']}")
-                    rel_rows.append({
-                        "relationship_type": "pharma_payment_to_hospital",
-                        "subject_kind": "organization",
-                        "subject_system": mfg_sys,
-                        "subject_identifier": mfg_id,
-                        "subject_mention_text": rec["mfg_mention"],
-                        "object_kind": "organization",
-                        "object_system": hosp_sys,
-                        "object_identifier": hosp_id,
-                        "object_mention_text": None,
-                        "valid_from": v_from,
-                        "valid_through": v_through,
-                        "validity_basis": "filing_period",
-                        "first_observed_on": v_from,
-                        "last_observed_on": v_through,
-                        "observation_count": rec["payment_count"],
-                        "role_detail": ";".join(detail_parts),
-                        "asserted_by": CMS_OPEN_PAYMENTS_ASSERTER_HOSP,
-                        "method_version": CMS_OPEN_PAYMENTS_METHOD_VERSION,
-                        "evidence_locator": ev_loc,
-                        "assertion_basis": (
-                            "publisher_stated"
-                            if mfg_sys != "org_mention"
-                            else "publisher_stated_name_endpoint"
-                        ),
-                        "audience": "publishable",
-                        "source_sha256": pair_pin.sha256,
-                    })
 
-            # 3. Process cms_part_b_manufacturer_associations -> manufactures_covered_drug
+            for (mfg_sys, mfg_id, hosp_sys, hosp_id, asserter, year), rec in sorted(pair_agg.items()):
+                v_from = date(year, 1, 1)
+                v_through = date(year, 12, 31)
+                ev_loc = (
+                    f"spicy-regs:{rec['table']}@sha256:{rec['sha256']}"
+                    f"#{compact_json({'cms_ccn': rec['ccn'], 'payment_count': rec['payment_count'], 'primary_record_id': rec['primary_obs_id'], 'program_year': year, 'total_usd': str(rec['total_usd'].quantize(Decimal('0.01')))})}"
+                )
+                detail_parts = [
+                    f"program_year={year}",
+                    f"cms_ccn={rec['ccn']}",
+                    f"total_usd={rec['total_usd']:.2f}",
+                    f"payment_count={rec['payment_count']}",
+                ]
+                if rec["npi"]:
+                    detail_parts.append(f"npi={rec['npi']}")
+                if rec["categories"]:
+                    detail_parts.append(f"categories={','.join(sorted(rec['categories'])[:4])}")
+                rel_rows.append({
+                    "relationship_type": "pharma_payment_to_hospital",
+                    "subject_kind": "organization",
+                    "subject_system": mfg_sys,
+                    "subject_identifier": mfg_id,
+                    "subject_mention_text": rec["mfg_mention"],
+                    "object_kind": "organization",
+                    "object_system": hosp_sys,
+                    "object_identifier": hosp_id,
+                    "object_mention_text": None,
+                    "valid_from": v_from,
+                    "valid_through": v_through,
+                    "validity_basis": "filing_period",
+                    "first_observed_on": v_from,
+                    "last_observed_on": v_through,
+                    "observation_count": rec["payment_count"],
+                    "role_detail": ";".join(detail_parts),
+                    "asserted_by": asserter,
+                    "method_version": CMS_OPEN_PAYMENTS_METHOD_VERSION,
+                    "evidence_locator": ev_loc,
+                    "assertion_basis": (
+                        "publisher_stated"
+                        if mfg_sys != "org_mention"
+                        else "publisher_stated_name_endpoint"
+                    ),
+                    "audience": "publishable",
+                    "source_sha256": rec["sha256"],
+                })
+
+            # 3. cms_part_b_manufacturer_associations -> manufactures_covered_drug (P1-3 exact PK by year!)
             if partb_pin is not None:
                 bcols = register_parquet_literal(con, "cms_partb", Path(partb_pin.path))
                 assert_no_forbidden_columns(
@@ -723,23 +616,24 @@ class CmsOpenPaymentsConnector:
                     view_name="cms_partb",
                     extra_forbidden_cols=_FORBIDDEN_CLINICIAN_COLS,
                 )
-                alloc_expr = (
+                alloc_e = (
                     "spending_allocation_status"
                     if "spending_allocation_status" in bcols
                     else "'not_allocated_in_source'"
                 )
-                brand_expr = "brand_name" if "brand_name" in bcols else "NULL"
-                prog_expr = "program" if "program" in bcols else "'Part B'"
+                brand_e = "brand_name" if "brand_name" in bcols else "NULL"
+                prog_e = "program" if "program" in bcols else "'Part B'"
                 pb_rows = con.execute(
                     f"""
-                    SELECT association_id, {prog_expr}, benefit_year, hcpcs_code,
-                           {brand_expr}, manufacturer_name, {alloc_expr}
+                    SELECT association_id, {prog_e}, benefit_year, hcpcs_code,
+                           {brand_e}, manufacturer_name, {alloc_e}
                     FROM cms_partb
                     WHERE NULLIF(TRIM(COALESCE(manufacturer_name, '')), '') IS NOT NULL
                     """
                 ).fetchall()
 
-                pb_agg: dict[tuple[str, str, str, int], dict[str, Any]] = {}
+                # P1-3: Aggregate by (mfg_sys, mfg_id, byear) rolling multiple programs into role_detail!
+                pb_agg: dict[tuple[str, str, int], dict[str, Any]] = {}
                 for assoc_raw, prog_raw, byear_raw, hcpcs_raw, brand_raw, mfg_raw, alloc_raw in pb_rows:
                     mfg_clean = clean_text(mfg_raw)
                     if not mfg_clean or is_natural_person_or_placeholder_org(mfg_clean):
@@ -755,11 +649,12 @@ class CmsOpenPaymentsConnector:
                     mfg_sys, mfg_id, mfg_mention = _resolve_or_mint_manufacturer(
                         None, mfg_clean, None, partb_pin.sha256, ev_loc_tmp
                     )
-                    pkey = (mfg_sys, mfg_id, prog, byear)
+                    pkey = (mfg_sys, mfg_id, byear)
                     cur = pb_agg.get(pkey)
                     if cur is None:
                         pb_agg[pkey] = {
                             "mfg_mention": mfg_mention,
+                            "programs": {prog},
                             "hcpcs": {hcpcs} if hcpcs else set(),
                             "brands": {brand} if brand else set(),
                             "count": 1,
@@ -768,6 +663,7 @@ class CmsOpenPaymentsConnector:
                         }
                     else:
                         cur["count"] += 1
+                        cur["programs"].add(prog)
                         if hcpcs:
                             cur["hcpcs"].add(hcpcs)
                         if brand:
@@ -775,23 +671,24 @@ class CmsOpenPaymentsConnector:
                         if assoc_id < cur["primary_assoc_id"]:
                             cur["primary_assoc_id"] = assoc_id
 
-                for (mfg_sys, mfg_id, prog, byear), rec in sorted(pb_agg.items()):
+                for (mfg_sys, mfg_id, byear), rec in sorted(pb_agg.items()):
                     v_from = date(byear, 1, 1)
                     v_through = date(byear, 12, 31)
-                    hcpcs_sample = sorted(rec["hcpcs"])[:10]
+                    hcpcs_sample = sorted(rec["hcpcs"])[:5]
+                    progs_str = ",".join(sorted(rec["programs"])[:4])
                     ev_loc = (
                         f"spicy-regs:cms_part_b_manufacturer_associations@sha256:{partb_pin.sha256}"
-                        f"#{compact_json({'association_id': rec['primary_assoc_id'], 'benefit_year': byear, 'hcpcs_count': len(rec['hcpcs']), 'program': prog})}"
+                        f"#{compact_json({'association_id': rec['primary_assoc_id'], 'benefit_year': byear, 'hcpcs_count': len(rec['hcpcs']), 'programs': progs_str})}"
                     )
                     detail_parts = [
-                        f"program={prog}",
+                        f"programs={progs_str}",
                         f"benefit_year={byear}",
                         f"hcpcs_count={len(rec['hcpcs'])}",
                         f"brand_count={len(rec['brands'])}",
                         f"spending_allocation_status={rec['alloc_status']}",
                     ]
                     if hcpcs_sample:
-                        detail_parts.append(f"hcpcs_sample={','.join(hcpcs_sample[:5])}")
+                        detail_parts.append(f"hcpcs_sample={','.join(hcpcs_sample)}")
                     rel_rows.append({
                         "relationship_type": "manufactures_covered_drug",
                         "subject_kind": "organization",
@@ -823,7 +720,29 @@ class CmsOpenPaymentsConnector:
         finally:
             con.close()
 
-        # Layer 2 sanity check: NEVER emit Type-1 clinician nppes IDs!
+        # P0-2: Emit non-primary cms_ccn/npi id_claim ONLY when neither base nor sibling hospital claims it!
+        id_claim_rows: list[dict[str, Any]] = []
+        for (anchor_id, ssys, sid), (sha, ev_loc) in sorted(pending_sec_claims.items()):
+            if (ssys, sid) in base_hosp_ids:
+                continue
+            if len(tier2_anchors_by_sec_id.get((ssys, sid), ())) > 1:
+                continue
+            id_claim_rows.append({
+                "entity_kind": "organization",
+                "anchor_system": "cms_open_payments_hospital",
+                "anchor_identifier": anchor_id,
+                "source_system": ssys,
+                "source_identifier": sid,
+                "is_primary": False,
+                "valid_from": None,
+                "valid_through": None,
+                "audience": "publishable",
+                "evidence_grade": "E1",
+                "method_version": CMS_OPEN_PAYMENTS_METHOD_VERSION,
+                "source_sha256": sha,
+                "evidence_locator": ev_loc,
+            })
+
         for ic in id_claim_rows:
             if ic["source_system"] == "nppes":
                 raise StatutoryWallViolationError(
@@ -831,9 +750,6 @@ class CmsOpenPaymentsConnector:
                 )
 
         entity_obs_rows = [entity_obs_by_key[k] for k in sorted(entity_obs_by_key)]
-        id_claim_rows.sort(
-            key=lambda r: (r["anchor_system"], r["anchor_identifier"], r["source_system"], r["source_identifier"])
-        )
         rel_rows.sort(
             key=lambda r: (
                 r["relationship_type"],
@@ -841,6 +757,7 @@ class CmsOpenPaymentsConnector:
                 r["subject_identifier"],
                 r["object_system"],
                 r["object_identifier"],
+                r["asserted_by"],
                 r["valid_from"],
             )
         )
@@ -857,7 +774,10 @@ class CmsOpenPaymentsConnector:
 
 __all__ = [
     "ALLOWED_CMS_OPEN_PAYMENTS_PINS",
+    "ALLOWED_HOSPITAL_BASE_SYSTEMS",
+    "ALLOWED_MANUFACTURER_SPINE_SYSTEMS",
     "CMS_OPEN_PAYMENTS_ASSERTER_HOSP",
+    "CMS_OPEN_PAYMENTS_ASSERTER_HOSP_PAYMENTS",
     "CMS_OPEN_PAYMENTS_ASSERTER_PARTB",
     "CMS_OPEN_PAYMENTS_METHOD_VERSION",
     "CmsOpenPaymentsConnector",

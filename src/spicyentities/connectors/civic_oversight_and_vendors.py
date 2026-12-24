@@ -9,23 +9,22 @@ Consumes ALREADY-LIVE DDK tables across ``data.spicygov.ai`` and ``dad.spicygov.
 - ``irs527_expenditures`` (8.47M rows -> strict non-payroll corporate ``paid_vendor``)
 - ``election_vendor_checkbooks`` (live DDK ``eavs-clc:election-vendor-checkbooks`` -> ``election_vendor_paid_by``)
 
-NON-NEGOTIABLE STATUTORY & PRIVACY WALLS (FAIL-CLOSED):
+NON-NEGOTIABLE STATUTORY, SCALE & PRIVACY WALLS:
 1. **52 U.S.C. 30111(a)(4) & 5 U.S.C. 13107:** Refuses ``irs527_contributions``,
    ``fec_receipts``, ``fec_inaugural_donations``, ``house_disclosures``,
-   ``senate_disclosures``, ``executive_disclosures``, ``court_financial_disclosure*``,
-   and any contributor/disclosure columns with ``StatutoryWallViolationError``.
-2. **STRICT NON-PAYROLL CORPORATE VENDORS ONLY:**
-   - ``house_disbursements``: strictly ``row_kind = 'transaction'``; excludes ALL
-     personnel compensation / staff payroll budget object classes (``PERSONNEL COMPENSATION``,
-     ``PERSONNEL BENEFITS``, ``budget_object_code`` starting with ``11`` or ``12``,
-     payroll/salary/stipend descriptions) AND strips 100% of individual natural-person payees.
-   - ``senate_disbursements``: strictly ``row_kind = 'transaction'`` (explicitly drops
-     ``row_kind = 'payroll'``, ``'subtotal'``, ``'unassigned_amount'``) AND strips 100%
-     of individual natural-person payees.
-   - ``irs527_expenditures``: excludes payroll/salary/stipend/contribution/transfer rows
-     and rows bearing individual occupation/employer markers; NEVER reads or emits
-     recipient street addresses; strips 100% of natural-person payees.
-3. **100% ORG-ONLY OUTPUT:** Enforces ``assert_org_only_output()`` across all 5 tables!
+   ``senate_disclosures``, ``executive_disclosures``, ``court_financial_disclosure*``.
+2. **VECTORIZED DUCKDB AGGREGATION (P0-6):** Pushes 4.91M House, 1.52M Senate, and
+   8.47M IRS 527 filtering & ``GROUP BY`` directly into DuckDB SQL!
+3. **STRICT NON-PAYROLL CORPORATE VENDORS ONLY (P0-5):**
+   - Drops ``amount <= 0``, subtotals/payroll rows, OMB ``11xx``/``12xx`` & payroll/refund/
+     reimbursement descriptions across House, Senate, AND IRS 527!
+   - Drops rows with populated ``recipient_occupation`` OR ``recipient_employer`` on IRS 527!
+4. **DEDICATED ``irs527_org`` ANCHOR & ZERO BARE-NAME MERGES (P0-2/P0-3/P1-4/P2-4):**
+   - Keys IRS 527 Tier-2 payers on dedicated ``irs527-org:<sha16(ein|norm_name)>`` (zero
+     cross-connector collision with ``irs990_grant_org``; zero conflicting EIN claims!).
+   - Never emits bare-name ``E2`` ``scorecard_publisher`` ``id_claim``s; preserves ``_``
+     in scorecard slugs; enforces ``2 <= len(fips) <= 10`` and conditional ``fiscal_year``;
+     guards all ``rel_claim`` rows against self-loops and enforces ``assert_org_only_output()``.
 """
 
 from __future__ import annotations
@@ -61,16 +60,17 @@ from spicyentities.connectors._wavec_common import (
     has_corporate_or_institutional_marker,
     is_likely_law_firm,
     is_natural_person_or_placeholder_org,
+    iter_sequence,
     match_corroborated_org,
-    normalize_ein,
     open_duckdb,
     parse_date,
     probe_agency_crosswalk,
     probe_base_orgs,
     register_parquet_literal,
     resolve_agency_target,
+    stable_sha16,
 )
-from spicyentities.names import normalize_name
+from spicyentities.names import normalize_name, normalized_sql
 from spicyentities.relationships import mention_identifier
 
 CIVIC_OVERSIGHT_METHOD_VERSION = "civic-oversight-vendors-connector@1.0"
@@ -79,12 +79,13 @@ GAO_AGENCY_SLUG = "government-accountability-office"
 
 ASSERTER_FCC_ECFS = "fcc:ecfs-filings"
 ASSERTER_GAO_PROTESTS = "gao:bid-protests"
-ASSERTER_SCORECARD_PUBS = "scorecards:publishers"
 ASSERTER_HOUSE_VENDORS = "house:vendor-disbursements"
 ASSERTER_SENATE_VENDORS = "senate:vendor-disbursements"
 ASSERTER_IRS527_VENDORS = "irs527:vendor-expenditures"
 ASSERTER_ELECTION_VENDORS = "eavs-clc:election-vendor-checkbooks"
 
+ALLOWED_VENDOR_SPINE_SYSTEMS: frozenset[str] = frozenset({"sam", "sec", "ipeds_unitid", "ror"})
+ALLOWED_IRS527_PAYER_SPINE_SYSTEMS: frozenset[str] = frozenset({"fec_committee", "sam", "sec"})
 ALLOWED_CIVIC_OVERSIGHT_PINS: frozenset[str] = frozenset({
     "fcc_filings",
     "gao_decisions",
@@ -95,21 +96,27 @@ ALLOWED_CIVIC_OVERSIGHT_PINS: frozenset[str] = frozenset({
     "election_vendor_checkbooks",
 })
 
-# Payroll & personnel compensation exclusion patterns (OMB 11xx / 12xx + House/Senate payroll labels)
-_PAYROLL_CLASS_RE = re.compile(
+# P0-5: Payroll, personnel compensation, refund & reimbursement exclusion patterns (OMB 11xx/12xx + descriptions)
+_PAYROLL_CLASS_SQL_RE = (
     r"(?i)\b(personnel\s+compensation|personnel\s+benefits|payroll|salary|salaries|wages|"
     r"staff\s+compensation|employee\s+compensation|stipend|fringe\s+benefits|severance|bonus|"
     r"benefits\s+for\s+former\s+personnel|intern\s+stipend)\b"
 )
-_PAYROLL_DESC_RE = re.compile(
+_PAYROLL_DESC_SQL_RE = (
     r"(?i)\b(payroll|salary|salaries|wages|bi-?weekly\s+pay|staff\s+pay|chief\s+of\s+staff|"
     r"legislative\s+assistant|legislative\s+director|press\s+secretary|communications\s+director|"
-    r"field\s+representative|caseworker|scheduler|intern\s+stipend|employee\s+reimbursement|"
-    r"personal\s+reimbursement|per\s+diem|travel\s+reimbursement|contribution|transfer\s+to\s+committee)\b"
+    r"field\s+representative|caseworker|scheduler|intern\s+stipend|refund|reimbursement|"
+    r"per\s+diem|contribution|transfer\s+to\s+committee)\b"
 )
-_GAO_TITLE_SPLIT_RE = re.compile(r"\s*(?:--|—|–|;\s*reconsideration|,\s*reconsideration|\breconsideration\b|\bcosts\b)\s*", re.I)
+_PLACEHOLDER_EINS_SQL = (
+    "('000000000','111111111','222222222','333333333','444444444',"
+    "'555555555','666666666','777777777','888888888','999999999','123456789','987654321')"
+)
+_GAO_TITLE_SPLIT_RE = re.compile(
+    r"\s*(?:--|—|–|;\s*reconsideration|,\s*reconsideration|\breconsideration\b|\bcosts\b)\s*",
+    re.I,
+)
 
-# Canonical display names for verified eavs-clc election vendors.
 ELECTION_VENDOR_CANONICAL_NAMES: Mapping[str, str] = {
     "DOMINION": "Dominion Voting Systems",
     "ES&S": "Election Systems & Software",
@@ -134,19 +141,10 @@ def _to_decimal(val: object) -> Decimal:
         return Decimal("0")
 
 
-def _slugify(value: str) -> str:
-    slug = re.sub(r"[^a-z0-9]+", "-", value.strip().lower()).strip("-")
-    return slug[:63] or "unknown"
-
-
-def _is_house_payroll(budget_class: str, budget_code: str, cost_cat: str, desc: str) -> bool:
-    code = clean_text(budget_code)
-    if code.startswith(("11", "12")):
-        return True
-    for text in (budget_class, cost_cat):
-        if text and _PAYROLL_CLASS_RE.search(text):
-            return True
-    return bool(desc and _PAYROLL_DESC_RE.search(desc))
+def _slugify(value: str, *, preserve_underscore: bool = False) -> str:
+    pat = r"[^a-z0-9_-]+" if preserve_underscore else r"[^a-z0-9]+"
+    slug = re.sub(pat, "-", value.strip().lower()).strip("-_")
+    return slug[:62] or "unknown"
 
 
 def _extract_gao_protester(raw_title: str) -> str:
@@ -173,9 +171,10 @@ class CivicOversightAndVendorsConnector:
             ein_never_merge_key=True,
             private_individuals_internal=True,
             notes=(
-                "100% org-only oversight & corporate vendor connector: strips all staff payroll "
-                "(OMB 11xx/12xx, Senate payroll rows) and all individual natural-person payees/filers; "
-                "refuses irs527_contributions, fec_receipts, and all 5 U.S.C. 13107 disclosure tables fail-closed."
+                "100% org-only oversight & corporate vendor connector pushed down into DuckDB SQL: "
+                "strips all staff payroll (OMB 11xx/12xx, Senate payroll rows), refunds/reimbursements, "
+                "zero/negative rows, and all natural-person payees/filers; refuses irs527_contributions, "
+                "fec_receipts, and all 5 U.S.C. 13107 disclosure tables fail-closed."
             ),
         )
     )
@@ -198,10 +197,13 @@ class CivicOversightAndVendorsConnector:
         "scorecard_publisher",
         "election_vendor_org",
         "election_jurisdiction",
-        "irs990_grant_org",
+        "irs527_org",
+        "fec_committee",
         "ein",
         "sam",
         "sec",
+        "ipeds_unitid",
+        "ror",
     )
     relationship_types: tuple[str, ...] = (
         "filed_at_fcc",
@@ -213,7 +215,6 @@ class CivicOversightAndVendorsConnector:
     asserters: tuple[str, ...] = (
         ASSERTER_FCC_ECFS,
         ASSERTER_GAO_PROTESTS,
-        ASSERTER_SCORECARD_PUBS,
         ASSERTER_HOUSE_VENDORS,
         ASSERTER_SENATE_VENDORS,
         ASSERTER_IRS527_VENDORS,
@@ -241,12 +242,12 @@ class CivicOversightAndVendorsConnector:
             verify_input_pin(pin)
             used_pins.append(pin)
 
-        by_ein, by_name_state, by_name = probe_base_orgs(ctx.base_tables)
+        by_ein, by_name_state, _ = probe_base_orgs(ctx.base_tables)
         by_code, by_agency_name = probe_agency_crosswalk(ctx.base_tables)
 
         entity_obs_by_key: dict[str, dict[str, Any]] = {}
-        id_claims_seen: set[tuple[str, str, str, str]] = set()
-        id_claim_rows: list[dict[str, Any]] = []
+        tier2_527_by_ein: dict[str, set[str]] = {}
+        pending_527_eins: dict[str, tuple[str, str, str]] = {}  # anchor_id -> (ein, sha, loc)
         label_claims_seen: set[tuple[str, str, str, str]] = set()
         label_claim_rows: list[dict[str, Any]] = []
         rel_rows: list[dict[str, Any]] = []
@@ -258,18 +259,17 @@ class CivicOversightAndVendorsConnector:
             if fcc_pin is not None:
                 cols = register_parquet_literal(con, "fcc_raw", Path(fcc_pin.path))
                 assert_no_forbidden_columns(cols, connector_name=self.name, view_name="fcc_raw")
-                # NEVER read 'authors'! Drop express comments and confidential filings.
-                exp_expr = "express_comment" if "express_comment" in cols else "FALSE"
-                view_expr = "viewing_status" if "viewing_status" in cols else "'Unrestricted'"
-                drec_expr = "date_received" if "date_received" in cols else "NULL"
-                dsub_expr = "date_submission" if "date_submission" in cols else "NULL"
-                lf_expr = "lawfirms" if "lawfirms" in cols else "NULL"
+                exp_e = "express_comment" if "express_comment" in cols else "FALSE"
+                view_e = "viewing_status" if "viewing_status" in cols else "'Unrestricted'"
+                drec_e = "date_received" if "date_received" in cols else "NULL"
+                dsub_e = "date_submission" if "date_submission" in cols else "NULL"
+                lf_e = "lawfirms" if "lawfirms" in cols else "NULL"
                 rows = con.execute(
                     f"""
-                    SELECT id_submission, {drec_expr}, {dsub_expr}, filers, {lf_expr}
+                    SELECT id_submission, {drec_e}, {dsub_e}, filers, {lf_e}
                     FROM fcc_raw
-                    WHERE COALESCE({exp_expr}, FALSE) IS FALSE
-                      AND LOWER(TRIM(COALESCE({view_expr}, ''))) <> 'confidential'
+                    WHERE COALESCE({exp_e}, FALSE) IS FALSE
+                      AND LOWER(TRIM(COALESCE(CAST({view_e} AS VARCHAR), ''))) <> 'confidential'
                     """
                 ).fetchall()
 
@@ -283,22 +283,14 @@ class CivicOversightAndVendorsConnector:
                     yr = obs_date.year
 
                     admitted_filers: list[tuple[str, str, str | None, str]] = []
-                    for f_obj in (filers_list or ()):
+                    for f_obj in iter_sequence(filers_list):
                         fname = clean_text(f_obj.get("name") if isinstance(f_obj, dict) else f_obj)
-                        if not fname or is_natural_person_or_placeholder_org(fname):
+                        if not fname or not has_corporate_or_institutional_marker(fname):
                             continue
-                        matched = match_corroborated_org(
-                            fname, by_ein=by_ein, by_name_state=by_name_state, by_name=by_name
-                        )
-                        if matched is None and not has_corporate_or_institutional_marker(fname):
-                            continue
-                        if matched is not None:
-                            fsys, fid, fmention, fbasis = matched[0], matched[1], None, "publisher_stated"
-                        else:
-                            fsys = "org_mention"
-                            fid = mention_identifier("fcc-filer-org", normalize_name(fname))
-                            fmention = fname
-                            fbasis = "publisher_stated_name_endpoint"
+                        fsys = "org_mention"
+                        fid = mention_identifier("fcc-filer-org", normalize_name(fname))
+                        fmention = fname
+                        fbasis = "publisher_stated_name_endpoint"
                         admitted_filers.append((fsys, fid, fmention, fbasis))
 
                         fkey = (fsys, fid, yr)
@@ -321,22 +313,13 @@ class CivicOversightAndVendorsConnector:
                             if sub_id < cur["primary_sub_id"]:
                                 cur["primary_sub_id"] = sub_id
 
-                    for lf_obj in (lawfirms_list or ()):
+                    for lf_obj in iter_sequence(lawfirms_list):
                         lfname = clean_text(lf_obj.get("name") if isinstance(lf_obj, dict) else lf_obj)
-                        if not lfname or is_natural_person_or_placeholder_org(lfname):
+                        if not lfname or not is_likely_law_firm(lfname):
                             continue
-                        matched_lf = match_corroborated_org(
-                            lfname, by_ein=by_ein, by_name_state=by_name_state, by_name=by_name
-                        )
-                        if matched_lf is None and not is_likely_law_firm(lfname):
-                            continue
-                        if matched_lf is not None:
-                            lfsys, lfid, lfmention = matched_lf[0], matched_lf[1], None
-                        else:
-                            lfsys = "org_mention"
-                            lfid = mention_identifier("fcc-lawfirm", normalize_name(lfname))
-                            lfmention = lfname
-
+                        lfsys = "org_mention"
+                        lfid = mention_identifier("fcc-lawfirm", normalize_name(lfname))
+                        lfmention = lfname
                         for fsys, fid, fmention, _ in admitted_filers:
                             if (lfsys, lfid) == (fsys, fid):
                                 continue
@@ -346,11 +329,7 @@ class CivicOversightAndVendorsConnector:
                                 fcc_rep_agg[rkey] = {
                                     "lfmention": lfmention,
                                     "fmention": fmention,
-                                    "basis": (
-                                        "publisher_stated"
-                                        if lfsys != "org_mention" and fsys != "org_mention"
-                                        else "publisher_stated_name_endpoint"
-                                    ),
+                                    "basis": "publisher_stated_name_endpoint",
                                     "min_date": obs_date,
                                     "max_date": obs_date,
                                     "count": 1,
@@ -430,41 +409,32 @@ class CivicOversightAndVendorsConnector:
             if gao_pin is not None:
                 cols = register_parquet_literal(con, "gao_raw", Path(gao_pin.path))
                 assert_no_forbidden_columns(cols, connector_name=self.name, view_name="gao_raw")
-                topics_expr = "topics" if "topics" in cols else "NULL"
-                outcome_expr = "outcome" if "outcome" in cols else "''"
-                dec_expr = "decided_date" if "decided_date" in cols else "NULL"
-                rel_expr = "released_date" if "released_date" in cols else "NULL"
-                ag_expr = "agency" if "agency" in cols else "NULL"
+                topics_e = "topics" if "topics" in cols else "NULL"
+                outcome_e = "outcome" if "outcome" in cols else "''"
+                dec_e = "decided_date" if "decided_date" in cols else "NULL"
+                rel_e = "released_date" if "released_date" in cols else "NULL"
+                ag_e = "agency" if "agency" in cols else "NULL"
                 rows = con.execute(
                     f"""
-                    SELECT decision_number, decision_type, title, {topics_expr},
-                           {outcome_expr}, {dec_expr}, {rel_expr}, {ag_expr}
+                    SELECT decision_number, decision_type, title, {topics_e},
+                           {outcome_e}, {dec_e}, {rel_e}, {ag_e}
                     FROM gao_raw
-                    WHERE LOWER(TRIM(COALESCE(decision_type, ''))) LIKE '%bid protest%'
+                    WHERE LOWER(TRIM(COALESCE(CAST(decision_type AS VARCHAR), ''))) LIKE '%bid protest%'
                     """
                 ).fetchall()
                 gao_agg: dict[tuple[str, str, str, int], dict[str, Any]] = {}
                 for dec_num_raw, _dtype, title_raw, topics_list, outcome_raw, ddate_raw, rdate_raw, ag_raw in rows:
                     dec_num = clean_text(dec_num_raw)
                     protester = _extract_gao_protester(str(title_raw or ""))
-                    if not dec_num or not protester or is_natural_person_or_placeholder_org(protester):
+                    if not dec_num or not protester or not has_corporate_or_institutional_marker(protester):
                         continue
-                    matched = match_corroborated_org(
-                        protester, by_ein=by_ein, by_name_state=by_name_state, by_name=by_name
-                    )
-                    if matched is None and not has_corporate_or_institutional_marker(protester):
-                        continue
-                    if matched is not None:
-                        subj_sys, subj_id, subj_mention, basis = matched[0], matched[1], None, "publisher_stated"
-                    else:
-                        subj_sys = "org_mention"
-                        subj_id = mention_identifier("gao-protester-org", normalize_name(protester))
-                        subj_mention = protester
-                        basis = "publisher_stated_name_endpoint"
+                    subj_sys = "org_mention"
+                    subj_id = mention_identifier("gao-protester-org", normalize_name(protester))
+                    subj_mention = protester
+                    basis = "publisher_stated_name_endpoint"
 
-                    # Match procuring agency from explicit agency col or topics, else GAO docket authority.
                     agency_target: tuple[str, str] | None = None
-                    for cand in (ag_raw, *(topics_list or ())):
+                    for cand in (ag_raw, *iter_sequence(topics_list)):
                         resolved = resolve_agency_target(cand, by_code=by_code, by_name=by_agency_name)
                         if resolved is not None and resolved[0] == "federal_agencies":
                             agency_target = resolved
@@ -532,23 +502,23 @@ class CivicOversightAndVendorsConnector:
                         "source_sha256": gao_pin.sha256,
                     })
 
-            # 3. Advocacy Scorecard Publishers -> Tier-2 org anchoring + aliases
+            # 3. Advocacy Scorecard Publishers -> Tier-2 org anchoring + aliases (P0-3: zero bare-name E2 id_claims; P2-4: preserve `_`!)
             sc_pin = ctx.input_pins.get("scorecard_publishers")
             if sc_pin is not None:
                 cols = register_parquet_literal(con, "sc_pubs", Path(sc_pin.path))
                 assert_no_forbidden_columns(cols, connector_name=self.name, view_name="sc_pubs")
-                abbr_expr = "abbreviation" if "abbreviation" in cols else "NULL"
-                alias_expr = "aliases" if "aliases" in cols else "NULL"
+                abbr_e = "abbreviation" if "abbreviation" in cols else "NULL"
+                alias_e = "aliases" if "aliases" in cols else "NULL"
                 rows = con.execute(
                     f"""
-                    SELECT publisher_id, name, {abbr_expr}, {alias_expr}
+                    SELECT publisher_id, name, {abbr_e}, {alias_e}
                     FROM sc_pubs
-                    WHERE NULLIF(TRIM(COALESCE(publisher_id, '')), '') IS NOT NULL
+                    WHERE NULLIF(TRIM(COALESCE(CAST(publisher_id AS VARCHAR), '')), '') IS NOT NULL
                     ORDER BY publisher_id ASC
                     """
                 ).fetchall()
                 for pid_raw, nm_raw, abbr_raw, aliases_list in rows:
-                    pid = _slugify(clean_text(pid_raw))
+                    pid = _slugify(clean_text(pid_raw), preserve_underscore=True)
                     pname = clean_text(nm_raw)
                     if not pid or not pname or is_natural_person_or_placeholder_org(pname):
                         continue
@@ -557,61 +527,35 @@ class CivicOversightAndVendorsConnector:
                         f"spicy-regs:scorecard_publishers@sha256:{sc_pin.sha256}"
                         f"#{compact_json({'publisher_id': clean_text(pid_raw)})}"
                     )
-                    matched = match_corroborated_org(
-                        pname, by_ein=by_ein, by_name_state=by_name_state, by_name=by_name
-                    )
-                    if matched is not None:
-                        target_sys, target_id = matched[0], matched[1]
-                        ckey = (target_sys, target_id, "scorecard_publisher", anchor_id)
-                        if ckey not in id_claims_seen:
-                            id_claims_seen.add(ckey)
-                            id_claim_rows.append({
-                                "entity_kind": "organization",
-                                "anchor_system": target_sys,
-                                "anchor_identifier": target_id,
-                                "source_system": "scorecard_publisher",
-                                "source_identifier": anchor_id,
-                                "is_primary": False,
-                                "valid_from": None,
-                                "valid_through": None,
-                                "audience": "publishable",
-                                "evidence_grade": "E2",
-                                "method_version": CIVIC_OVERSIGHT_METHOD_VERSION,
-                                "source_sha256": sc_pin.sha256,
-                                "evidence_locator": ev_loc,
-                            })
-                    else:
-                        target_sys, target_id = "scorecard_publisher", anchor_id
-                        if anchor_id not in entity_obs_by_key:
-                            entity_obs_by_key[anchor_id] = {
-                                "obs_key": f"scorecard-publisher:{pid}",
-                                "entity_kind": "organization",
-                                "anchor_system": "scorecard_publisher",
-                                "anchor_identifier": anchor_id,
-                                "canonical_name": pname,
-                                "normalized_name": normalize_name(pname) or pid,
-                                "role_or_kind": "advocacy_scorecard_publisher",
-                                "parent_anchor_system": None,
-                                "parent_anchor_identifier": None,
-                                "state": None,
-                                "country": "US",
-                                "birth_year": None,
-                                "status": "active",
-                                "audience": "publishable",
-                                "mint_tier": "tier2_ref",
-                                "source_sha256": sc_pin.sha256,
-                                "evidence_locator": ev_loc,
-                            }
-
+                    if anchor_id not in entity_obs_by_key:
+                        entity_obs_by_key[anchor_id] = {
+                            "obs_key": anchor_id,
+                            "entity_kind": "organization",
+                            "anchor_system": "scorecard_publisher",
+                            "anchor_identifier": anchor_id,
+                            "canonical_name": pname,
+                            "normalized_name": normalize_name(pname) or pid,
+                            "role_or_kind": "advocacy_scorecard_publisher",
+                            "parent_anchor_system": None,
+                            "parent_anchor_identifier": None,
+                            "state": None,
+                            "country": "US",
+                            "birth_year": None,
+                            "status": "active",
+                            "audience": "publishable",
+                            "mint_tier": "tier2_ref",
+                            "source_sha256": sc_pin.sha256,
+                            "evidence_locator": ev_loc,
+                        }
                     abbr = clean_text(abbr_raw)
                     if abbr and normalize_name(abbr) != normalize_name(pname):
-                        lkey = (target_sys, target_id, "short", abbr)
+                        lkey = ("scorecard_publisher", anchor_id, "short", abbr)
                         if lkey not in label_claims_seen:
                             label_claims_seen.add(lkey)
                             label_claim_rows.append({
                                 "entity_kind": "organization",
-                                "anchor_system": target_sys,
-                                "anchor_identifier": target_id,
+                                "anchor_system": "scorecard_publisher",
+                                "anchor_identifier": anchor_id,
                                 "label_kind": "short",
                                 "label": abbr,
                                 "tenure": 0,
@@ -619,16 +563,16 @@ class CivicOversightAndVendorsConnector:
                                 "valid_through": None,
                                 "source_sha256": sc_pin.sha256,
                             })
-                    for alias_raw in (aliases_list or ()):
+                    for alias_raw in iter_sequence(aliases_list):
                         alias = clean_text(alias_raw)
                         if alias and normalize_name(alias) != normalize_name(pname):
-                            lkey = (target_sys, target_id, "alias", alias)
+                            lkey = ("scorecard_publisher", anchor_id, "alias", alias)
                             if lkey not in label_claims_seen:
                                 label_claims_seen.add(lkey)
                                 label_claim_rows.append({
                                     "entity_kind": "organization",
-                                    "anchor_system": target_sys,
-                                    "anchor_identifier": target_id,
+                                    "anchor_system": "scorecard_publisher",
+                                    "anchor_identifier": anchor_id,
                                     "label_kind": "alias",
                                     "label": alias,
                                     "tenure": 0,
@@ -637,78 +581,66 @@ class CivicOversightAndVendorsConnector:
                                     "source_sha256": sc_pin.sha256,
                                 })
 
-            # 4. House Non-Payroll Corporate Vendor Disbursements -> paid_vendor
+            # 4. House Non-Payroll Corporate Vendor Disbursements (4.91M DuckDB SQL pushdown, P0-5/P0-6)
             h_pin = ctx.input_pins.get("house_disbursements")
             if h_pin is not None:
                 cols = register_parquet_literal(con, "house_disb", Path(h_pin.path))
                 assert_no_forbidden_columns(cols, connector_name=self.name, view_name="house_disb")
-                rk_expr = "row_kind" if "row_kind" in cols else "'transaction'"
-                boc_expr = "budget_object_class" if "budget_object_class" in cols else "''"
-                bcode_expr = "budget_object_code" if "budget_object_code" in cols else "''"
-                ccat_expr = "cost_category" if "cost_category" in cols else "''"
-                desc_expr = "description" if "description" in cols else "''"
-                tdate_expr = "transaction_date" if "transaction_date" in cols else "NULL"
-                ryear_expr = "report_year" if "report_year" in cols else "NULL"
-                rec_expr = "source_record_number" if "source_record_number" in cols else "0"
-                rows = con.execute(
+                rk_e = "LOWER(TRIM(COALESCE(CAST(row_kind AS VARCHAR), '')))" if "row_kind" in cols else "'transaction'"
+                boc_e = "COALESCE(CAST(budget_object_class AS VARCHAR), '')" if "budget_object_class" in cols else "''"
+                bcode_e = "TRIM(COALESCE(CAST(budget_object_code AS VARCHAR), ''))" if "budget_object_code" in cols else "''"
+                ccat_e = "COALESCE(CAST(cost_category AS VARCHAR), '')" if "cost_category" in cols else "''"
+                desc_e = "COALESCE(CAST(description AS VARCHAR), '')" if "description" in cols else "''"
+                tdate_e = "TRY_CAST(transaction_date AS DATE)" if "transaction_date" in cols else "NULL"
+                ryear_e = "TRY_CAST(report_year AS INTEGER)" if "report_year" in cols else "NULL"
+                rec_e = "COALESCE(TRY_CAST(source_record_number AS BIGINT), 0)" if "source_record_number" in cols else "0"
+                vnorm_e = normalized_sql("vendor_name")
+                h_groups = con.execute(
                     f"""
-                    SELECT {rec_expr}, {ryear_expr}, {boc_expr}, {bcode_expr},
-                           {ccat_expr}, vendor_name, {desc_expr}, {tdate_expr}, amount
-                    FROM house_disb
-                    WHERE LOWER(TRIM(COALESCE({rk_expr}, ''))) = 'transaction'
-                      AND NULLIF(TRIM(COALESCE(vendor_name, '')), '') IS NOT NULL
+                    WITH clean AS (
+                        SELECT
+                            {rec_e} AS rec_no,
+                            COALESCE({ryear_e}, EXTRACT(YEAR FROM COALESCE({tdate_e}, DATE '{ctx.as_of.isoformat()}'))::INTEGER) AS yr,
+                            TRIM(CAST(vendor_name AS VARCHAR)) AS vendor_nm,
+                            {vnorm_e} AS vendor_norm,
+                            {tdate_e} AS tdate,
+                            TRY_CAST(amount AS DECIMAL(18,2)) AS amt
+                        FROM house_disb
+                        WHERE {rk_e} = 'transaction'
+                          AND COALESCE(TRY_CAST(amount AS DECIMAL(18,2)), 0) > 0
+                          AND NULLIF(TRIM(COALESCE(CAST(vendor_name AS VARCHAR), '')), '') IS NOT NULL
+                          AND NOT starts_with({bcode_e}, '11')
+                          AND NOT starts_with({bcode_e}, '12')
+                          AND NOT regexp_matches({boc_e}, '{_PAYROLL_CLASS_SQL_RE}')
+                          AND NOT regexp_matches({ccat_e}, '{_PAYROLL_CLASS_SQL_RE}')
+                          AND NOT regexp_matches({desc_e}, '{_PAYROLL_DESC_SQL_RE}')
+                    )
+                    SELECT vendor_norm, yr,
+                           arg_min(vendor_nm, rec_no) AS rep_vendor,
+                           SUM(amt) AS total_usd,
+                           COUNT(*) AS tx_count,
+                           MIN(tdate) AS min_date,
+                           MAX(tdate) AS max_date,
+                           MIN(rec_no) AS primary_rec
+                    FROM clean
+                    WHERE LENGTH(vendor_norm) >= 2
+                    GROUP BY vendor_norm, yr
+                    ORDER BY vendor_norm ASC, yr ASC
                     """
                 ).fetchall()
-                h_agg: dict[tuple[str, str, int], dict[str, Any]] = {}
-                for rec_no, ryear_raw, boc, bcode, ccat, vendor_raw, desc_raw, tdate_raw, amt_raw in rows:
-                    if _is_house_payroll(clean_text(boc), clean_text(bcode), clean_text(ccat), clean_text(desc_raw)):
+                for vnorm, yr, rep_vendor, total_usd, tx_cnt, min_d, max_d, prim_rec in h_groups:
+                    vendor = clean_text(rep_vendor)
+                    if not vendor or not has_corporate_or_institutional_marker(vendor):
                         continue
-                    vendor = clean_text(vendor_raw)
-                    if not vendor or is_natural_person_or_placeholder_org(vendor):
+                    tot_dec = _to_decimal(total_usd)
+                    if tot_dec <= 0:
                         continue
-                    matched = match_corroborated_org(
-                        vendor, by_ein=by_ein, by_name_state=by_name_state, by_name=by_name
-                    )
-                    if matched is None and not has_corporate_or_institutional_marker(vendor):
-                        continue
-                    if matched is not None:
-                        obj_sys, obj_id, obj_mention, basis = matched[0], matched[1], None, "publisher_stated"
-                    else:
-                        obj_sys = "org_mention"
-                        obj_id = mention_identifier("house-corporate-vendor", normalize_name(vendor))
-                        obj_mention = vendor
-                        basis = "publisher_stated_name_endpoint"
-                    obs_date = parse_date(tdate_raw)
-                    yr = int(ryear_raw) if ryear_raw is not None else (obs_date.year if obs_date else ctx.as_of.year)
-                    amt = _to_decimal(amt_raw)
-                    hkey = (obj_sys, obj_id, yr)
-                    cur = h_agg.get(hkey)
-                    if cur is None:
-                        h_agg[hkey] = {
-                            "obj_mention": obj_mention,
-                            "basis": basis,
-                            "total_usd": amt,
-                            "count": 1,
-                            "min_date": obs_date or date(yr, 1, 1),
-                            "max_date": obs_date or date(yr, 12, 31),
-                            "primary_rec": int(rec_no or 0),
-                        }
-                    else:
-                        cur["total_usd"] += amt
-                        cur["count"] += 1
-                        if obs_date is not None:
-                            if obs_date < cur["min_date"]:
-                                cur["min_date"] = obs_date
-                            if obs_date > cur["max_date"]:
-                                cur["max_date"] = obs_date
-                        if int(rec_no or 0) < cur["primary_rec"]:
-                            cur["primary_rec"] = int(rec_no or 0)
-
-                for (obj_sys, obj_id, yr), rec in sorted(h_agg.items()):
-                    v_from, v_through = clamp_date_range(rec["min_date"], rec["max_date"])
+                    obj_sys = "org_mention"
+                    obj_id = mention_identifier("house-corporate-vendor", str(vnorm))
+                    v_from, v_through = clamp_date_range(min_d or date(int(yr), 1, 1), max_d or date(int(yr), 12, 31))
                     ev_loc = (
                         f"spicy-regs:house_disbursements@sha256:{h_pin.sha256}"
-                        f"#{compact_json({'report_year': yr, 'source_record_number': rec['primary_rec'], 'total_usd': str(rec['total_usd'].quantize(Decimal('0.01')))})}"
+                        f"#{compact_json({'report_year': int(yr), 'source_record_number': int(prim_rec), 'total_usd': str(tot_dec.quantize(Decimal('0.01')))})}"
                     )
                     rel_rows.append({
                         "relationship_type": "paid_vendor",
@@ -719,92 +651,82 @@ class CivicOversightAndVendorsConnector:
                         "object_kind": "organization",
                         "object_system": obj_sys,
                         "object_identifier": obj_id,
-                        "object_mention_text": rec["obj_mention"],
+                        "object_mention_text": vendor,
                         "valid_from": v_from,
                         "valid_through": v_through,
                         "validity_basis": "filing_period",
                         "first_observed_on": v_from,
                         "last_observed_on": v_through,
-                        "observation_count": rec["count"],
-                        "role_detail": f"payer_domain=us_house;report_year={yr};total_usd={rec['total_usd']:.2f};tx_count={rec['count']}",
+                        "observation_count": int(tx_cnt),
+                        "role_detail": f"payer_domain=us_house;report_year={int(yr)};total_usd={tot_dec:.2f};tx_count={int(tx_cnt)}",
                         "asserted_by": ASSERTER_HOUSE_VENDORS,
                         "method_version": CIVIC_OVERSIGHT_METHOD_VERSION,
                         "evidence_locator": ev_loc,
-                        "assertion_basis": rec["basis"],
+                        "assertion_basis": "publisher_stated_name_endpoint",
                         "audience": "publishable",
                         "source_sha256": h_pin.sha256,
                     })
 
-            # 5. Senate Non-Payroll Corporate Vendor Disbursements -> paid_vendor
+            # 5. Senate Non-Payroll Corporate Vendor Disbursements (1.52M DuckDB SQL pushdown + P0-5 OMB/payroll checks!)
             s_pin = ctx.input_pins.get("senate_disbursements")
             if s_pin is not None:
                 cols = register_parquet_literal(con, "senate_disb", Path(s_pin.path))
                 assert_no_forbidden_columns(cols, connector_name=self.name, view_name="senate_disb")
-                rk_expr = "row_kind" if "row_kind" in cols else "'transaction'"
-                desc_expr = "description" if "description" in cols else "''"
-                dpost_expr = "date_posted" if "date_posted" in cols else "NULL"
-                ryear_expr = "report_year" if "report_year" in cols else "NULL"
-                doc_expr = "document" if "document" in cols else "''"
-                # EXPLICITLY exclude row_kind = 'payroll', 'subtotal', 'unassigned_amount'!
-                rows = con.execute(
+                rk_e = "LOWER(TRIM(COALESCE(CAST(row_kind AS VARCHAR), '')))" if "row_kind" in cols else "'transaction'"
+                desc_e = "COALESCE(CAST(description AS VARCHAR), '')" if "description" in cols else "''"
+                boc_e = "COALESCE(CAST(budget_object_class AS VARCHAR), '')" if "budget_object_class" in cols else "''"
+                bcode_e = "TRIM(COALESCE(CAST(budget_object_code AS VARCHAR), ''))" if "budget_object_code" in cols else "''"
+                acct_e = "COALESCE(CAST(account_label AS VARCHAR), '')" if "account_label" in cols else "''"
+                dpost_e = "TRY_CAST(date_posted AS DATE)" if "date_posted" in cols else "NULL"
+                ryear_e = "TRY_CAST(report_year AS INTEGER)" if "report_year" in cols else "NULL"
+                doc_e = "COALESCE(TRIM(CAST(document AS VARCHAR)), '')" if "document" in cols else "''"
+                pnorm_e = normalized_sql("payee")
+                s_groups = con.execute(
                     f"""
-                    SELECT {doc_expr}, {ryear_expr}, payee, {desc_expr}, {dpost_expr}, amount
-                    FROM senate_disb
-                    WHERE LOWER(TRIM(COALESCE({rk_expr}, ''))) = 'transaction'
-                      AND NULLIF(TRIM(COALESCE(payee, '')), '') IS NOT NULL
+                    WITH clean AS (
+                        SELECT
+                            {doc_e} AS doc_id,
+                            COALESCE({ryear_e}, EXTRACT(YEAR FROM COALESCE({dpost_e}, DATE '{ctx.as_of.isoformat()}'))::INTEGER) AS yr,
+                            TRIM(CAST(payee AS VARCHAR)) AS payee_nm,
+                            {pnorm_e} AS payee_norm,
+                            {dpost_e} AS dpost,
+                            TRY_CAST(amount AS DECIMAL(18,2)) AS amt
+                        FROM senate_disb
+                        WHERE {rk_e} = 'transaction'
+                          AND COALESCE(TRY_CAST(amount AS DECIMAL(18,2)), 0) > 0
+                          AND NULLIF(TRIM(COALESCE(CAST(payee AS VARCHAR), '')), '') IS NOT NULL
+                          AND NOT starts_with({bcode_e}, '11')
+                          AND NOT starts_with({bcode_e}, '12')
+                          AND NOT regexp_matches({boc_e}, '{_PAYROLL_CLASS_SQL_RE}')
+                          AND NOT regexp_matches({acct_e}, '{_PAYROLL_CLASS_SQL_RE}')
+                          AND NOT regexp_matches({desc_e}, '{_PAYROLL_DESC_SQL_RE}')
+                    )
+                    SELECT payee_norm, yr,
+                           arg_min(payee_nm, doc_id) AS rep_payee,
+                           SUM(amt) AS total_usd,
+                           COUNT(*) AS tx_count,
+                           MIN(dpost) AS min_date,
+                           MAX(dpost) AS max_date,
+                           MIN(doc_id) AS primary_doc
+                    FROM clean
+                    WHERE LENGTH(payee_norm) >= 2
+                    GROUP BY payee_norm, yr
+                    ORDER BY payee_norm ASC, yr ASC
                     """
                 ).fetchall()
-                s_agg: dict[tuple[str, str, int], dict[str, Any]] = {}
-                for doc_raw, ryear_raw, payee_raw, desc_raw, dpost_raw, amt_raw in rows:
-                    desc = clean_text(desc_raw)
-                    if desc and _PAYROLL_DESC_RE.search(desc):
+                for pnorm, yr, rep_payee, total_usd, tx_cnt, min_d, max_d, prim_doc in s_groups:
+                    payee = clean_text(rep_payee)
+                    if not payee or not has_corporate_or_institutional_marker(payee):
                         continue
-                    payee = clean_text(payee_raw)
-                    if not payee or is_natural_person_or_placeholder_org(payee):
+                    tot_dec = _to_decimal(total_usd)
+                    if tot_dec <= 0:
                         continue
-                    matched = match_corroborated_org(
-                        payee, by_ein=by_ein, by_name_state=by_name_state, by_name=by_name
-                    )
-                    if matched is None and not has_corporate_or_institutional_marker(payee):
-                        continue
-                    if matched is not None:
-                        obj_sys, obj_id, obj_mention, basis = matched[0], matched[1], None, "publisher_stated"
-                    else:
-                        obj_sys = "org_mention"
-                        obj_id = mention_identifier("senate-corporate-vendor", normalize_name(payee))
-                        obj_mention = payee
-                        basis = "publisher_stated_name_endpoint"
-                    obs_date = parse_date(dpost_raw)
-                    yr = int(ryear_raw) if ryear_raw is not None else (obs_date.year if obs_date else ctx.as_of.year)
-                    doc_id = clean_text(doc_raw) or f"{yr}"
-                    skey = (obj_sys, obj_id, yr)
-                    cur = s_agg.get(skey)
-                    if cur is None:
-                        s_agg[skey] = {
-                            "obj_mention": obj_mention,
-                            "basis": basis,
-                            "total_usd": _to_decimal(amt_raw),
-                            "count": 1,
-                            "min_date": obs_date or date(yr, 1, 1),
-                            "max_date": obs_date or date(yr, 12, 31),
-                            "primary_doc": doc_id,
-                        }
-                    else:
-                        cur["total_usd"] += _to_decimal(amt_raw)
-                        cur["count"] += 1
-                        if obs_date is not None:
-                            if obs_date < cur["min_date"]:
-                                cur["min_date"] = obs_date
-                            if obs_date > cur["max_date"]:
-                                cur["max_date"] = obs_date
-                        if doc_id < cur["primary_doc"]:
-                            cur["primary_doc"] = doc_id
-
-                for (obj_sys, obj_id, yr), rec in sorted(s_agg.items()):
-                    v_from, v_through = clamp_date_range(rec["min_date"], rec["max_date"])
+                    obj_sys = "org_mention"
+                    obj_id = mention_identifier("senate-corporate-vendor", str(pnorm))
+                    v_from, v_through = clamp_date_range(min_d or date(int(yr), 1, 1), max_d or date(int(yr), 12, 31))
                     ev_loc = (
                         f"spicy-regs:senate_disbursements@sha256:{s_pin.sha256}"
-                        f"#{compact_json({'document': rec['primary_doc'], 'report_year': yr, 'total_usd': str(rec['total_usd'].quantize(Decimal('0.01')))})}"
+                        f"#{compact_json({'document': str(prim_doc or yr), 'report_year': int(yr), 'total_usd': str(tot_dec.quantize(Decimal('0.01')))})}"
                     )
                     rel_rows.append({
                         "relationship_type": "paid_vendor",
@@ -815,88 +737,137 @@ class CivicOversightAndVendorsConnector:
                         "object_kind": "organization",
                         "object_system": obj_sys,
                         "object_identifier": obj_id,
-                        "object_mention_text": rec["obj_mention"],
+                        "object_mention_text": payee,
                         "valid_from": v_from,
                         "valid_through": v_through,
                         "validity_basis": "filing_period",
                         "first_observed_on": v_from,
                         "last_observed_on": v_through,
-                        "observation_count": rec["count"],
-                        "role_detail": f"payer_domain=us_senate;report_year={yr};total_usd={rec['total_usd']:.2f};tx_count={rec['count']}",
+                        "observation_count": int(tx_cnt),
+                        "role_detail": f"payer_domain=us_senate;report_year={int(yr)};total_usd={tot_dec:.2f};tx_count={int(tx_cnt)}",
                         "asserted_by": ASSERTER_SENATE_VENDORS,
                         "method_version": CIVIC_OVERSIGHT_METHOD_VERSION,
                         "evidence_locator": ev_loc,
-                        "assertion_basis": rec["basis"],
+                        "assertion_basis": "publisher_stated_name_endpoint",
                         "audience": "publishable",
                         "source_sha256": s_pin.sha256,
                     })
 
-            # 6. IRS 527 Corporate Vendor Expenditures -> paid_vendor (NEVER contributors, NEVER payroll/individuals!)
+            # 6. IRS 527 Corporate Vendor Expenditures (8.47M DuckDB SQL pushdown + P0-2 irs527_org + P0-5 recipient_employer!)
             e527_pin = ctx.input_pins.get("irs527_expenditures")
             if e527_pin is not None:
                 cols = register_parquet_literal(con, "irs527_exp", Path(e527_pin.path))
                 assert_no_forbidden_columns(cols, connector_name=self.name, view_name="irs527_exp")
-                # Never select street addresses or emit recipient_occupation/employer; use occupation strictly
-                # as a negative drop filter so individual recipients are stripped cleanly.
                 occ_filter = (
-                    "AND NULLIF(TRIM(COALESCE(recipient_occupation, '')), '') IS NULL"
+                    "AND NULLIF(TRIM(COALESCE(CAST(recipient_occupation AS VARCHAR), '')), '') IS NULL"
                     if "recipient_occupation" in cols
                     else ""
                 )
-                st_expr = "recipient_address_state" if "recipient_address_state" in cols else "''"
-                purp_expr = "expenditure_purpose" if "expenditure_purpose" in cols else "''"
-                edate_expr = "expenditure_date" if "expenditure_date" in cols else "NULL"
-                sched_expr = "sched_b_id" if "sched_b_id" in cols else "form_id_number"
-                rows = con.execute(
+                # P0-5: Also drop rows carrying populated recipient_employer (individual person indicator)!
+                emp_filter = (
+                    "AND NULLIF(TRIM(COALESCE(CAST(recipient_employer AS VARCHAR), '')), '') IS NULL"
+                    if "recipient_employer" in cols
+                    else ""
+                )
+                st_e = "UPPER(TRIM(COALESCE(CAST(recipient_address_state AS VARCHAR), '')))" if "recipient_address_state" in cols else "''"
+                purp_e = "COALESCE(CAST(expenditure_purpose AS VARCHAR), '')" if "expenditure_purpose" in cols else "''"
+                edate_e = "TRY_CAST(expenditure_date AS DATE)" if "expenditure_date" in cols else "NULL"
+                sched_e = "TRIM(CAST(sched_b_id AS VARCHAR))" if "sched_b_id" in cols else "TRIM(CAST(form_id_number AS VARCHAR))"
+                onorm_e = normalized_sql("org_name")
+                rnorm_e = normalized_sql("recipient_name")
+
+                e527_groups = con.execute(
                     f"""
-                    SELECT {sched_expr}, ein, org_name, recipient_name, {st_expr},
-                           {purp_expr}, {edate_expr}, expenditure_amount
-                    FROM irs527_exp
-                    WHERE NULLIF(TRIM(COALESCE(ein, '')), '') IS NOT NULL
-                      AND NULLIF(TRIM(COALESCE(recipient_name, '')), '') IS NOT NULL
-                      {occ_filter}
+                    WITH clean AS (
+                        SELECT
+                            {sched_e} AS sched_id,
+                            regexp_replace(TRIM(CAST(ein AS VARCHAR)), '[-\\s]', '', 'g') AS payer_ein,
+                            TRIM(CAST(org_name AS VARCHAR)) AS payer_name,
+                            {onorm_e} AS payer_norm,
+                            TRIM(CAST(recipient_name AS VARCHAR)) AS rec_name,
+                            {rnorm_e} AS rec_norm,
+                            CASE WHEN LENGTH({st_e}) = 2 THEN {st_e} ELSE '' END AS rstate,
+                            COALESCE({edate_e}, DATE '{ctx.as_of.isoformat()}') AS edate,
+                            EXTRACT(YEAR FROM COALESCE({edate_e}, DATE '{ctx.as_of.isoformat()}'))::INTEGER AS yr,
+                            TRY_CAST(expenditure_amount AS DECIMAL(18,2)) AS amt
+                        FROM irs527_exp
+                        WHERE regexp_full_match(regexp_replace(TRIM(COALESCE(CAST(ein AS VARCHAR), '')), '[-\\s]', '', 'g'), '^[0-9]{{9}}$')
+                          AND regexp_replace(TRIM(CAST(ein AS VARCHAR)), '[-\\s]', '', 'g') NOT IN {_PLACEHOLDER_EINS_SQL}
+                          AND NULLIF(TRIM(COALESCE(CAST(org_name AS VARCHAR), '')), '') IS NOT NULL
+                          AND NULLIF(TRIM(COALESCE(CAST(recipient_name AS VARCHAR), '')), '') IS NOT NULL
+                          AND COALESCE(TRY_CAST(expenditure_amount AS DECIMAL(18,2)), 0) > 0
+                          AND NOT regexp_matches({purp_e}, '{_PAYROLL_DESC_SQL_RE}')
+                          {occ_filter}
+                          {emp_filter}
+                    )
+                    SELECT payer_ein, payer_norm, rec_norm, rstate, yr,
+                           arg_min(payer_name, sched_id) AS rep_payer,
+                           arg_min(rec_name, sched_id) AS rep_rec,
+                           SUM(amt) AS total_usd,
+                           COUNT(*) AS tx_count,
+                           MIN(edate) AS min_date,
+                           MAX(edate) AS max_date,
+                           MIN(sched_id) AS primary_sched_id
+                    FROM clean
+                    WHERE LENGTH(payer_norm) >= 2 AND LENGTH(rec_norm) >= 2
+                    GROUP BY payer_ein, payer_norm, rec_norm, rstate, yr
                     """
                 ).fetchall()
+
                 exp_agg: dict[tuple[str, str, str, str, int], dict[str, Any]] = {}
-                for sched_id_raw, ein_raw, org_raw, rec_raw, rst_raw, purp_raw, edate_raw, amt_raw in rows:
-                    payer_ein = normalize_ein(ein_raw)
-                    payer_name = clean_text(org_raw)
-                    rec_name = clean_text(rec_raw)
-                    purp = clean_text(purp_raw)
-                    if not payer_ein or not payer_name or not rec_name:
-                        continue
-                    if purp and _PAYROLL_DESC_RE.search(purp):
-                        continue
-                    if is_natural_person_or_placeholder_org(rec_name):
+                for (
+                    payer_ein,
+                    payer_norm,
+                    rec_norm,
+                    rstate,
+                    yr,
+                    rep_payer,
+                    rep_rec,
+                    total_usd,
+                    tx_cnt,
+                    min_d,
+                    max_d,
+                    prim_sched,
+                ) in e527_groups:
+                    payer_name = clean_text(rep_payer)
+                    rec_name = clean_text(rep_rec)
+                    if not payer_name or not rec_name or is_natural_person_or_placeholder_org(rec_name):
                         continue
                     matched_vendor = match_corroborated_org(
                         rec_name,
-                        state=clean_text(rst_raw).upper(),
+                        allowed_systems=ALLOWED_VENDOR_SPINE_SYSTEMS,
+                        state=str(rstate),
                         by_ein=by_ein,
                         by_name_state=by_name_state,
-                        by_name=by_name,
                     )
                     if matched_vendor is None and not has_corporate_or_institutional_marker(rec_name):
                         continue
 
-                    # Payer 527 org: corroborate (ein, name) against base or emit Tier-2 irs990_grant_org (no bare EIN merge!)
+                    # P0-2 / P0-3: Corroborate 527 payer within ALLOWED_IRS527_PAYER_SPINE_SYSTEMS or mint dedicated `irs527_org`!
                     matched_payer = match_corroborated_org(
-                        payer_name, ein=payer_ein, by_ein=by_ein, by_name_state=by_name_state, by_name=by_name
+                        payer_name,
+                        allowed_systems=ALLOWED_IRS527_PAYER_SPINE_SYSTEMS,
+                        ein=str(payer_ein),
+                        by_ein=by_ein,
+                        by_name_state=by_name_state,
                     )
                     if matched_payer is not None and matched_payer[2] == "ein+exact_name":
                         subj_sys, subj_id = matched_payer[0], matched_payer[1]
                     else:
-                        subj_sys = "irs990_grant_org"
-                        subj_id = f"irs990-ein:{payer_ein}"
-                        ev_p = f"spicy-regs:irs527_expenditures@sha256:{e527_pin.sha256}#{compact_json({'ein': payer_ein})}"
+                        subj_sys = "irs527_org"
+                        subj_id = f"irs527-org:{stable_sha16(str(payer_ein), str(payer_norm))}"
+                        ev_p = (
+                            f"spicy-regs:irs527_expenditures@sha256:{e527_pin.sha256}"
+                            f"#{compact_json({'ein': str(payer_ein), 'sched_b_id': str(prim_sched)})}"
+                        )
                         if subj_id not in entity_obs_by_key:
                             entity_obs_by_key[subj_id] = {
-                                "obs_key": f"irs527-payer:{payer_ein}",
+                                "obs_key": subj_id,
                                 "entity_kind": "organization",
-                                "anchor_system": "irs990_grant_org",
+                                "anchor_system": "irs527_org",
                                 "anchor_identifier": subj_id,
                                 "canonical_name": payer_name,
-                                "normalized_name": normalize_name(payer_name) or f"ein {payer_ein}",
+                                "normalized_name": str(payer_norm),
                                 "role_or_kind": "political_org_527",
                                 "parent_anchor_system": None,
                                 "parent_anchor_identifier": None,
@@ -909,24 +880,9 @@ class CivicOversightAndVendorsConnector:
                                 "source_sha256": e527_pin.sha256,
                                 "evidence_locator": ev_p,
                             }
-                        ckey = ("irs990_grant_org", subj_id, "ein", payer_ein)
-                        if ckey not in id_claims_seen:
-                            id_claims_seen.add(ckey)
-                            id_claim_rows.append({
-                                "entity_kind": "organization",
-                                "anchor_system": "irs990_grant_org",
-                                "anchor_identifier": subj_id,
-                                "source_system": "ein",
-                                "source_identifier": payer_ein,
-                                "is_primary": False,
-                                "valid_from": None,
-                                "valid_through": None,
-                                "audience": "publishable",
-                                "evidence_grade": "E1",
-                                "method_version": CIVIC_OVERSIGHT_METHOD_VERSION,
-                                "source_sha256": e527_pin.sha256,
-                                "evidence_locator": ev_p,
-                            })
+                        tier2_527_by_ein.setdefault(str(payer_ein), set()).add(subj_id)
+                        if subj_id not in pending_527_eins:
+                            pending_527_eins[subj_id] = (str(payer_ein), e527_pin.sha256, ev_p)
 
                     if matched_vendor is not None:
                         obj_sys, obj_id, obj_mention, basis = (
@@ -934,34 +890,35 @@ class CivicOversightAndVendorsConnector:
                         )
                     else:
                         obj_sys = "org_mention"
-                        obj_id = mention_identifier("irs527-corporate-vendor", normalize_name(rec_name))
+                        obj_id = mention_identifier("irs527-corporate-vendor", str(rec_norm))
                         obj_mention = rec_name
                         basis = "publisher_stated_name_endpoint"
 
-                    obs_date = parse_date(edate_raw) or ctx.as_of
-                    yr = obs_date.year
-                    sched_id = clean_text(sched_id_raw) or f"{payer_ein}:{yr}"
-                    ekey = (subj_sys, subj_id, obj_sys, obj_id, yr)
+                    if (subj_sys, subj_id) == (obj_sys, obj_id):
+                        continue  # P1-7 self-loop guard
+
+                    tot_dec = _to_decimal(total_usd)
+                    ekey = (subj_sys, subj_id, obj_sys, obj_id, int(yr))
                     cur = exp_agg.get(ekey)
                     if cur is None:
                         exp_agg[ekey] = {
                             "obj_mention": obj_mention,
                             "basis": basis,
-                            "total_usd": _to_decimal(amt_raw),
-                            "count": 1,
-                            "min_date": obs_date,
-                            "max_date": obs_date,
-                            "primary_sched_b_id": sched_id,
+                            "total_usd": tot_dec,
+                            "count": int(tx_cnt),
+                            "min_date": min_d,
+                            "max_date": max_d,
+                            "primary_sched_b_id": str(prim_sched),
                         }
                     else:
-                        cur["total_usd"] += _to_decimal(amt_raw)
-                        cur["count"] += 1
-                        if obs_date < cur["min_date"]:
-                            cur["min_date"] = obs_date
-                        if obs_date > cur["max_date"]:
-                            cur["max_date"] = obs_date
-                        if sched_id < cur["primary_sched_b_id"]:
-                            cur["primary_sched_b_id"] = sched_id
+                        cur["total_usd"] += tot_dec
+                        cur["count"] += int(tx_cnt)
+                        if min_d < cur["min_date"]:
+                            cur["min_date"] = min_d
+                        if max_d > cur["max_date"]:
+                            cur["max_date"] = max_d
+                        if str(prim_sched) < cur["primary_sched_b_id"]:
+                            cur["primary_sched_b_id"] = str(prim_sched)
 
                 for (subj_sys, subj_id, obj_sys, obj_id, yr), rec in sorted(exp_agg.items()):
                     v_from, v_through = clamp_date_range(rec["min_date"], rec["max_date"])
@@ -994,26 +951,27 @@ class CivicOversightAndVendorsConnector:
                         "source_sha256": e527_pin.sha256,
                     })
 
-            # 7. Live DDK eavs-clc:election-vendor-checkbooks -> election_vendor_paid_by
+            # 7. Live DDK eavs-clc:election-vendor-checkbooks (P1-4 conditional fiscal_year & 2<=len(fips)<=10!)
             evc_pin = ctx.input_pins.get("election_vendor_checkbooks")
             if evc_pin is not None:
                 cols = register_parquet_literal(con, "evc_raw", Path(evc_pin.path))
                 assert_no_forbidden_columns(cols, connector_name=self.name, view_name="evc_raw")
-                yr_col = "year" if "year" in cols else "fiscal_year"
+                yr_col = "year" if "year" in cols else ("fiscal_year" if "fiscal_year" in cols else "NULL")
+                fy_col = "fiscal_year" if "fiscal_year" in cols else "NULL"
                 st_col = "state_abbr" if "state_abbr" in cols else "state"
-                jfips_expr = "jurisdiction_fips" if "jurisdiction_fips" in cols else "county_fips_2022"
-                cfips_expr = "county_fips_2022" if "county_fips_2022" in cols else "NULL"
-                pcat_expr = "product_category" if "product_category" in cols else "''"
-                sdate_expr = "start_date" if "start_date" in cols else "NULL"
-                edate_expr = "end_date" if "end_date" in cols else "NULL"
+                jfips_e = "jurisdiction_fips" if "jurisdiction_fips" in cols else "county_fips_2022"
+                cfips_e = "county_fips_2022" if "county_fips_2022" in cols else "NULL"
+                pcat_e = "product_category" if "product_category" in cols else "''"
+                sdate_e = "start_date" if "start_date" in cols else "NULL"
+                edate_e = "end_date" if "end_date" in cols else "NULL"
                 rows = con.execute(
                     f"""
-                    SELECT record_uid, {yr_col}, fiscal_year, {st_col}, {jfips_expr}, {cfips_expr},
-                           jurisdiction_name, vendor_canonical, {pcat_expr},
-                           award_or_paid_usd, {sdate_expr}, {edate_expr}
+                    SELECT record_uid, {yr_col}, {fy_col}, {st_col}, {jfips_e}, {cfips_e},
+                           jurisdiction_name, vendor_canonical, {pcat_e},
+                           award_or_paid_usd, {sdate_e}, {edate_e}
                     FROM evc_raw
-                    WHERE NULLIF(TRIM(COALESCE(vendor_canonical, '')), '') IS NOT NULL
-                      AND NULLIF(TRIM(COALESCE(jurisdiction_name, '')), '') IS NOT NULL
+                    WHERE NULLIF(TRIM(COALESCE(CAST(vendor_canonical AS VARCHAR), '')), '') IS NOT NULL
+                      AND NULLIF(TRIM(COALESCE(CAST(jurisdiction_name AS VARCHAR), '')), '') IS NOT NULL
                     """
                 ).fetchall()
                 evc_agg: dict[tuple[str, str, str, str, int], dict[str, Any]] = {}
@@ -1038,40 +996,35 @@ class CivicOversightAndVendorsConnector:
                     if not vname or not jname or not re.fullmatch(r"[A-Z]{2}", st):
                         continue
                     fips = re.sub(r"[^0-9]", "", clean_text(jfips_raw) or clean_text(cfips_raw))
-                    if not fips:
+                    # P1-4: Enforce exact election-jurisdiction-fips grammar (2..10 digits)!
+                    if not (2 <= len(fips) <= 10):
                         continue
                     uid = clean_text(uid_raw) or f"{vcanon_code}:{fips}"
                     yr = int(fy_raw) if fy_raw is not None else (int(yr_raw) if yr_raw is not None else ctx.as_of.year)
-
                     ev_v = f"eavs-clc:election_vendor_checkbooks@sha256:{evc_pin.sha256}#{compact_json({'record_uid': uid})}"
-                    matched_v = match_corroborated_org(
-                        vname, by_ein=by_ein, by_name_state=by_name_state, by_name=by_name
-                    )
-                    if matched_v is not None:
-                        vsys, vid = matched_v[0], matched_v[1]
-                    else:
-                        vsys = "election_vendor_org"
-                        vid = f"elec-vendor:{_slugify(vcanon_code)}"
-                        if vid not in entity_obs_by_key:
-                            entity_obs_by_key[vid] = {
-                                "obs_key": vid,
-                                "entity_kind": "organization",
-                                "anchor_system": "election_vendor_org",
-                                "anchor_identifier": vid,
-                                "canonical_name": vname,
-                                "normalized_name": normalize_name(vname),
-                                "role_or_kind": "election_technology_vendor",
-                                "parent_anchor_system": None,
-                                "parent_anchor_identifier": None,
-                                "state": None,
-                                "country": "US",
-                                "birth_year": None,
-                                "status": "active",
-                                "audience": "publishable",
-                                "mint_tier": "tier2_ref",
-                                "source_sha256": evc_pin.sha256,
-                                "evidence_locator": ev_v,
-                            }
+
+                    vsys = "election_vendor_org"
+                    vid = f"elec-vendor:{_slugify(vcanon_code)}"
+                    if vid not in entity_obs_by_key:
+                        entity_obs_by_key[vid] = {
+                            "obs_key": vid,
+                            "entity_kind": "organization",
+                            "anchor_system": "election_vendor_org",
+                            "anchor_identifier": vid,
+                            "canonical_name": vname,
+                            "normalized_name": normalize_name(vname),
+                            "role_or_kind": "election_technology_vendor",
+                            "parent_anchor_system": None,
+                            "parent_anchor_identifier": None,
+                            "state": None,
+                            "country": "US",
+                            "birth_year": None,
+                            "status": "active",
+                            "audience": "publishable",
+                            "mint_tier": "tier2_ref",
+                            "source_sha256": evc_pin.sha256,
+                            "evidence_locator": ev_v,
+                        }
 
                     gsys = "election_jurisdiction"
                     gid = f"elec-gov:{st}:{fips}"
@@ -1159,10 +1112,30 @@ class CivicOversightAndVendorsConnector:
         finally:
             con.close()
 
+        # P0-2: Emit non-primary EIN id_claim on irs527_org ONLY when non-conflicting!
+        id_claim_rows: list[dict[str, Any]] = []
+        for anchor_id, (ein, sha, ev_p) in sorted(pending_527_eins.items()):
+            if ein in by_ein:
+                continue
+            if len(tier2_527_by_ein.get(ein, ())) > 1:
+                continue
+            id_claim_rows.append({
+                "entity_kind": "organization",
+                "anchor_system": "irs527_org",
+                "anchor_identifier": anchor_id,
+                "source_system": "ein",
+                "source_identifier": ein,
+                "is_primary": False,
+                "valid_from": None,
+                "valid_through": None,
+                "audience": "publishable",
+                "evidence_grade": "E1",
+                "method_version": CIVIC_OVERSIGHT_METHOD_VERSION,
+                "source_sha256": sha,
+                "evidence_locator": ev_p,
+            })
+
         entity_obs_rows = [entity_obs_by_key[k] for k in sorted(entity_obs_by_key)]
-        id_claim_rows.sort(
-            key=lambda r: (r["anchor_system"], r["anchor_identifier"], r["source_system"], r["source_identifier"])
-        )
         label_claim_rows.sort(key=lambda r: (r["anchor_system"], r["anchor_identifier"], r["label_kind"], r["label"]))
         rel_rows.sort(
             key=lambda r: (
@@ -1171,6 +1144,7 @@ class CivicOversightAndVendorsConnector:
                 r["subject_identifier"],
                 r["object_system"],
                 r["object_identifier"],
+                r["asserted_by"],
                 r["valid_from"],
             )
         )
@@ -1188,12 +1162,13 @@ class CivicOversightAndVendorsConnector:
 
 __all__ = [
     "ALLOWED_CIVIC_OVERSIGHT_PINS",
+    "ALLOWED_IRS527_PAYER_SPINE_SYSTEMS",
+    "ALLOWED_VENDOR_SPINE_SYSTEMS",
     "ASSERTER_ELECTION_VENDORS",
     "ASSERTER_FCC_ECFS",
     "ASSERTER_GAO_PROTESTS",
     "ASSERTER_HOUSE_VENDORS",
     "ASSERTER_IRS527_VENDORS",
-    "ASSERTER_SCORECARD_PUBS",
     "ASSERTER_SENATE_VENDORS",
     "CIVIC_OVERSIGHT_METHOD_VERSION",
     "CivicOversightAndVendorsConnector",

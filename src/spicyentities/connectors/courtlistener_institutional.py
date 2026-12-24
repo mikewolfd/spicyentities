@@ -13,16 +13,13 @@ Consumes STRICTLY allowlisted CourtListener institutional tables from
 HARD STATUTORY & PRIVACY WALLS (5 U.S.C. 13107 & Daniel Anderl Act — FAIL-CLOSED):
 1. Explicitly REFUSES ALL ``court_financial_disclosure*`` tables, ``house_disclosures``,
    ``senate_disclosures``, ``executive_disclosures``, ``oge*``, AND ALL bankruptcy
-   tables (``courtlistener_bankruptcy_dockets``, ``*bankruptcy*``, ``*debtor*``) with
-   ``StatutoryWallViolationError``.
-2. NEVER ingests individual consumer Chapter 7 / Chapter 13 bankruptcy debtors, criminal
-   defendants, or individual attorneys (``attorneys`` column is NEVER read).
-3. NEVER ingests or emits judicial home/residential addresses, personal phone/email,
-   spousal/dependent data, or financial disclosure assets (Layer 1 column guard +
-   Layer 2 output scan via ``assert_no_judicial_pii_in_rows``).
-4. NEVER merges schools on bare EIN alone: corroborates ``court_people_schools``
-   against base ``ipeds_unitid`` / ``ror`` via ``(ein, normalized_name)`` or exact
-   normalized school name, else emits Tier-2 ``courtlistener_school`` with non-primary ``ein``.
+   tables (``courtlistener_bankruptcy_dockets``, ``*bankruptcy*``, ``*debtor*``).
+2. Excludes ALL 94 US Bankruptcy Court IDs (``deb``, ``nysb``, ``cacb``, ``txsb``, etc.),
+   ``bap*``, ``*bankr*``, and ``-(bk|cr|mj|po)-`` docket numbers even when ``case_type``
+   is blank (P1-2); NEVER reads ``attorneys``; drops 100% of individual litigants.
+3. Exact PK aggregation on ``educated_at`` (rolling same-year multiple degrees like
+   JD/MBA into one row, P1-3), exact RefSpec ``^[a-z0-9][a-z0-9-]{0,31}$`` court regex (P1-4),
+   strict ``allowed_systems`` corroboration (P0-3), and zero conflicting EIN claims (P0-2).
 """
 
 from __future__ import annotations
@@ -56,6 +53,7 @@ from spicyentities.connectors._wavec_common import (
     has_corporate_or_institutional_marker,
     is_likely_law_firm,
     is_natural_person_or_placeholder_org,
+    iter_sequence,
     match_corroborated_org,
     normalize_ein,
     open_duckdb,
@@ -71,6 +69,7 @@ COURTLISTENER_ASSERTER_EDUCATIONS = "courtlistener:educations"
 COURTLISTENER_ASSERTER_PANELS = "courtlistener:panels"
 COURTLISTENER_ASSERTER_DOCKETS = "courtlistener:dockets"
 
+ALLOWED_SCHOOL_SPINE_SYSTEMS: frozenset[str] = frozenset({"ipeds_unitid", "ror"})
 ALLOWED_COURTLISTENER_INST_PINS: frozenset[str] = frozenset({
     "court_people_educations",
     "court_people_schools",
@@ -80,7 +79,8 @@ ALLOWED_COURTLISTENER_INST_PINS: frozenset[str] = frozenset({
 
 _CL_PERSON_ID_RE = re.compile(r"^[1-9][0-9]{0,11}$")
 _CL_SCHOOL_ID_RE = re.compile(r"^[1-9][0-9]{0,11}$")
-_CL_COURT_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}$")
+# P1-4: Exact RefSpec courtlistener-court-id grammar (hyphens only, no underscores!).
+_CL_COURT_ID_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,31}$")
 _FORBIDDEN_BANKRUPTCY_AND_PII_COLS: frozenset[str] = frozenset({
     "debtor_name",
     "debtor_first_name",
@@ -102,8 +102,30 @@ _FORBIDDEN_BANKRUPTCY_AND_PII_COLS: frozenset[str] = frozenset({
 })
 _EXCLUDED_CASE_TYPES: frozenset[str] = frozenset({"bk", "bankruptcy", "cr", "mj", "po"})
 _BANKRUPTCY_NOS_RE = re.compile(r"\b(422|423|bankruptcy|chapter\s*7|chapter\s*13)\b", re.I)
-_BANKRUPTCY_DOCKET_RE = re.compile(r"(?i)(?:-bk-|\bch\.?\s*(?:7|13)\b)")
+# P1-2: Catch bankruptcy, criminal, magistrate, and petty-offense dockets even when case_type is blank!
+_EXCLUDED_DOCKET_RE = re.compile(r"(?i)(?:-(?:bk|cr|mj|po)-|\bch\.?\s*(?:7|13)\b)")
+_BANKRUPTCY_COURT_RE = re.compile(r"(?i)(?:bankr|^bap)")
+# Complete 94 U.S. federal bankruptcy court IDs in CourtListener (excluding state supreme court `neb`).
+US_BANKRUPTCY_COURT_IDS: frozenset[str] = frozenset({
+    "akb", "almb", "alnb", "alsb", "arb", "areb", "arwb", "azb",
+    "cacb", "caeb", "canb", "casb", "cob", "ctb", "dcb", "deb",
+    "flmb", "flnb", "flsb", "gamb", "ganb", "gasb", "gub", "hib",
+    "ianb", "iasb", "idb", "ilcb", "ilnb", "ilsb", "innb", "insb",
+    "ksb", "kyeb", "kywb", "laeb", "lamb", "lawb", "mab", "mdb",
+    "meb", "mieb", "miwb", "mnb", "moeb", "mowb", "msnb", "mssb",
+    "mtb", "nceb", "ncmb", "ncwb", "ndb", "nebraskab", "nhb", "njb",
+    "nmb", "nvb", "nyeb", "nynb", "nysb", "nywb", "ohnb", "ohsb",
+    "okeb", "oknb", "okwb", "orb", "paeb", "pamb", "pawb", "prb",
+    "rib", "scb", "sdb", "tneb", "tnmb", "tnwb", "txeb", "txnb",
+    "txsb", "txwb", "utb", "vaeb", "vawb", "vib", "vtb", "waeb",
+    "wawb", "wieb", "wiwb", "wvnb", "wvsb", "wyb",
+})
 _MAX_PANEL_SIZE = 15
+
+
+def _is_bankruptcy_court(court_id: str) -> bool:
+    cid = court_id.strip().lower()
+    return cid in US_BANKRUPTCY_COURT_IDS or bool(_BANKRUPTCY_COURT_RE.search(cid))
 
 
 def _resolve_school_alias(
@@ -143,7 +165,7 @@ class CourtListenerInstitutionalConnector:
             private_individuals_internal=True,
             notes=(
                 "Hard 5 U.S.C. 13107 & Daniel Anderl Act wall: refuses ALL court_financial_disclosure_* "
-                "tables and ALL consumer bankruptcy dockets/debtors fail-closed; excludes individual "
+                "tables and ALL consumer bankruptcy dockets/courts/debtors fail-closed; excludes individual "
                 "attorneys and personal litigants; never emits judicial residential/personal PII."
             ),
         )
@@ -189,7 +211,6 @@ class CourtListenerInstitutionalConnector:
                 "CourtListenerInstitutionalConnector requires at least one allowlisted CourtListener pin"
             )
 
-        # Hard 5 U.S.C. 13107 + Daniel Anderl Act + Consumer Bankruptcy Wall (Layer 1)
         for pin_key, pin in ctx.input_pins.items():
             assert_statutory_walls_on_pin(
                 pin_key,
@@ -225,15 +246,15 @@ class CourtListenerInstitutionalConnector:
                 verify_input_pin(pin)
                 used_pins.append(pin)
 
-        by_ein, by_name_state, by_name = probe_base_orgs(ctx.base_tables)
+        by_ein, by_name_state, _ = probe_base_orgs(ctx.base_tables)
         entity_obs_by_school: dict[str, dict[str, Any]] = {}
-        id_claims_seen: set[tuple[str, str, str]] = set()
-        id_claim_rows: list[dict[str, Any]] = []
+        school_anchors_by_ein: dict[str, set[str]] = {}
+        pending_school_eins: dict[str, tuple[str, str, str]] = {}  # obj_id -> (ein, sha, loc)
         rel_rows: list[dict[str, Any]] = []
 
         con = open_duckdb(ctx.scratch_dir)
         try:
-            # 1. Judge Education -> educated_at (courtlistener_person -> IPEDS/ROR/Tier-2 school)
+            # 1. Judge Education -> educated_at (P1-3 exact PK per (pid, obj_sys, obj_id, v_from)!)
             if edu_pin is not None and sch_pin is not None:
                 scols = register_parquet_literal(con, "cl_schools", Path(sch_pin.path))
                 ecols = register_parquet_literal(con, "cl_edus", Path(edu_pin.path))
@@ -250,11 +271,11 @@ class CourtListenerInstitutionalConnector:
                     extra_forbidden_cols=_FORBIDDEN_BANKRUPTCY_AND_PII_COLS,
                 )
 
-                ein_expr = "ein" if "ein" in scols else "NULL"
-                alias_expr = "is_alias_of_id" if "is_alias_of_id" in scols else "NULL"
+                ein_e = "ein" if "ein" in scols else "NULL"
+                alias_e = "is_alias_of_id" if "is_alias_of_id" in scols else "NULL"
                 schools: dict[str, dict[str, Any]] = {}
                 for sid_raw, nm_raw, ein_raw, alias_raw in con.execute(
-                    f"SELECT school_id, name, {ein_expr}, {alias_expr} FROM cl_schools WHERE school_id IS NOT NULL"
+                    f"SELECT school_id, name, {ein_e}, {alias_e} FROM cl_schools WHERE school_id IS NOT NULL"
                 ).fetchall():
                     sid = clean_text(sid_raw)
                     if not _CL_SCHOOL_ID_RE.fullmatch(sid):
@@ -266,22 +287,22 @@ class CourtListenerInstitutionalConnector:
                         "is_alias_of_id": clean_text(alias_raw) or None,
                     }
 
-                deg_lvl_expr = "degree_level" if "degree_level" in ecols else "NULL"
-                deg_det_expr = "degree_detail" if "degree_detail" in ecols else "NULL"
-                deg_yr_expr = "degree_year" if "degree_year" in ecols else "NULL"
-                dump_expr = "dump_date" if "dump_date" in ecols else "NULL"
+                deg_lvl_e = "degree_level" if "degree_level" in ecols else "NULL"
+                deg_det_e = "degree_detail" if "degree_detail" in ecols else "NULL"
+                deg_yr_e = "degree_year" if "degree_year" in ecols else "NULL"
+                dump_e = "dump_date" if "dump_date" in ecols else "NULL"
 
                 edu_rows = con.execute(
                     f"""
-                    SELECT education_id, person_id, school_id, {deg_lvl_expr},
-                           {deg_det_expr}, {deg_yr_expr}, {dump_expr}
+                    SELECT education_id, person_id, school_id, {deg_lvl_e},
+                           {deg_det_e}, {deg_yr_e}, {dump_e}
                     FROM cl_edus
                     WHERE person_id IS NOT NULL AND school_id IS NOT NULL
                     ORDER BY person_id ASC, school_id ASC, education_id ASC
                     """
                 ).fetchall()
 
-                edu_seen: set[tuple[str, str, str, int | None, str]] = set()
+                edu_agg: dict[tuple[str, str, str, date], dict[str, Any]] = {}
                 for eid_raw, pid_raw, sid_raw, dlvl_raw, ddet_raw, dyr_raw, ddate_raw in edu_rows:
                     pid = clean_text(pid_raw)
                     sid = clean_text(sid_raw)
@@ -298,18 +319,15 @@ class CourtListenerInstitutionalConnector:
                     if not sch_norm or is_natural_person_or_placeholder_org(sch_name):
                         continue
 
-                    # Resolve school strictly via corroborated (ein, name) or unique IPEDS/ROR name
-                    # (NEVER merge on bare EIN alone!).
-                    obj_sys: str
-                    obj_id: str
+                    # P0-3: Corroborate strictly within ALLOWED_SCHOOL_SPINE_SYSTEMS on (ein, exact_name)!
                     matched_edu = match_corroborated_org(
                         sch_name,
+                        allowed_systems=ALLOWED_SCHOOL_SPINE_SYSTEMS,
                         ein=sch_ein,
                         by_ein=by_ein,
                         by_name_state=by_name_state,
-                        by_name=by_name,
                     )
-                    if matched_edu is not None and matched_edu[0] in ("ipeds_unitid", "ror"):
+                    if matched_edu is not None:
                         obj_sys, obj_id = matched_edu[0], matched_edu[1]
                     else:
                         obj_sys = "courtlistener_school"
@@ -320,7 +338,7 @@ class CourtListenerInstitutionalConnector:
                         )
                         if sch_id not in entity_obs_by_school:
                             entity_obs_by_school[sch_id] = {
-                                "obs_key": f"cl-school:{sch_id}",
+                                "obs_key": obj_id,
                                 "entity_kind": "organization",
                                 "anchor_system": "courtlistener_school",
                                 "anchor_identifier": obj_id,
@@ -339,25 +357,9 @@ class CourtListenerInstitutionalConnector:
                                 "evidence_locator": sch_loc,
                             }
                         if sch_ein:
-                            ckey = (obj_id, "ein", sch_ein)
-                            if ckey not in id_claims_seen:
-                                id_claims_seen.add(ckey)
-                                # EIN strictly non-primary NON_MERGE_KEY_SYSTEMS!
-                                id_claim_rows.append({
-                                    "entity_kind": "organization",
-                                    "anchor_system": "courtlistener_school",
-                                    "anchor_identifier": obj_id,
-                                    "source_system": "ein",
-                                    "source_identifier": sch_ein,
-                                    "is_primary": False,
-                                    "valid_from": None,
-                                    "valid_through": None,
-                                    "audience": "publishable",
-                                    "evidence_grade": "E1",
-                                    "method_version": COURTLISTENER_INST_METHOD_VERSION,
-                                    "source_sha256": sch_pin.sha256,
-                                    "evidence_locator": sch_loc,
-                                })
+                            school_anchors_by_ein.setdefault(sch_ein, set()).add(obj_id)
+                            if obj_id not in pending_school_eins:
+                                pending_school_eins[obj_id] = (sch_ein, sch_pin.sha256, sch_loc)
 
                     dyr: int | None = None
                     if dyr_raw is not None:
@@ -367,33 +369,53 @@ class CourtListenerInstitutionalConnector:
                                 dyr = y
                         except (TypeError, ValueError):
                             pass
-                    dlvl = clean_text(dlvl_raw).lower()
-                    ddet = clean_text(ddet_raw)
-                    ekey = (pid, obj_sys, obj_id, dyr, dlvl)
-                    if ekey in edu_seen:
-                        continue
-                    edu_seen.add(ekey)
-
                     if dyr is not None:
                         v_from = date(dyr, 1, 1)
-                        v_through = date(dyr, 12, 31)
+                        v_through: date | None = date(dyr, 12, 31)
                         v_basis = "stated"
                     else:
-                        dd = parse_date(ddate_raw) or ctx.as_of
-                        v_from = dd
+                        v_from = parse_date(ddate_raw) or ctx.as_of
                         v_through = None
                         v_basis = "snapshot"
 
+                    dlvl = clean_text(dlvl_raw).lower()
+                    ddet = clean_text(ddet_raw)[:80]
+                    eid = clean_text(eid_raw) or f"{pid}:{sch_id}"
+                    ekey = (pid, obj_sys, obj_id, v_from)
+                    cur = edu_agg.get(ekey)
+                    if cur is None:
+                        edu_agg[ekey] = {
+                            "school_id": sch_id,
+                            "v_through": v_through,
+                            "v_basis": v_basis,
+                            "dyr": dyr,
+                            "levels": {dlvl} if dlvl else set(),
+                            "details": {ddet} if ddet else set(),
+                            "primary_eid": eid,
+                            "count": 1,
+                        }
+                    else:
+                        cur["count"] += 1
+                        if dlvl:
+                            cur["levels"].add(dlvl)
+                        if ddet:
+                            cur["details"].add(ddet)
+                        if eid < cur["primary_eid"]:
+                            cur["primary_eid"] = eid
+                        if v_through is not None and (cur["v_through"] is None or v_through > cur["v_through"]):
+                            cur["v_through"] = v_through
+
+                for (pid, obj_sys, obj_id, v_from), rec in sorted(edu_agg.items()):
                     detail_parts: list[str] = []
-                    if dlvl:
-                        detail_parts.append(f"degree_level={dlvl}")
-                    if ddet:
-                        detail_parts.append(f"degree_detail={ddet[:80]}")
-                    if dyr is not None:
-                        detail_parts.append(f"degree_year={dyr}")
+                    if rec["levels"]:
+                        detail_parts.append(f"degree_levels={','.join(sorted(rec['levels']))}")
+                    if rec["details"]:
+                        detail_parts.append(f"degree_details={','.join(sorted(rec['details'])[:3])}")
+                    if rec["dyr"] is not None:
+                        detail_parts.append(f"degree_year={rec['dyr']}")
                     ev_loc = (
                         f"spicy-regs:court_people_educations@sha256:{edu_pin.sha256}"
-                        f"#{compact_json({'education_id': clean_text(eid_raw), 'person_id': pid, 'school_id': sch_id})}"
+                        f"#{compact_json({'education_id': rec['primary_eid'], 'person_id': pid, 'school_id': rec['school_id']})}"
                     )
                     rel_rows.append({
                         "relationship_type": "educated_at",
@@ -406,11 +428,11 @@ class CourtListenerInstitutionalConnector:
                         "object_identifier": obj_id,
                         "object_mention_text": None,
                         "valid_from": v_from,
-                        "valid_through": v_through,
-                        "validity_basis": v_basis,
+                        "valid_through": rec["v_through"],
+                        "validity_basis": rec["v_basis"],
                         "first_observed_on": v_from,
-                        "last_observed_on": v_through or v_from,
-                        "observation_count": 1,
+                        "last_observed_on": rec["v_through"] or v_from,
+                        "observation_count": rec["count"],
                         "role_detail": ";".join(detail_parts) if detail_parts else None,
                         "asserted_by": COURTLISTENER_ASSERTER_EDUCATIONS,
                         "method_version": COURTLISTENER_INST_METHOD_VERSION,
@@ -429,13 +451,13 @@ class CourtListenerInstitutionalConnector:
                     view_name="cl_panels",
                     extra_forbidden_cols=_FORBIDDEN_BANKRUPTCY_AND_PII_COLS,
                 )
-                dump_expr = "MAX(dump_date)" if "dump_date" in pcols else "NULL"
+                dump_e = "MAX(dump_date)" if "dump_date" in pcols else "NULL"
                 pair_rows = con.execute(
                     f"""
                     WITH clean AS (
                         SELECT DISTINCT TRIM(CAST(cluster_id AS VARCHAR)) AS cluster_id,
                                TRIM(CAST(person_id AS VARCHAR)) AS person_id,
-                               {dump_expr} OVER () AS max_dump
+                               {dump_e} OVER () AS max_dump
                         FROM cl_panels
                         WHERE regexp_full_match(TRIM(CAST(COALESCE(person_id, '') AS VARCHAR)), '^[1-9][0-9]{{0,11}}$')
                           AND NULLIF(TRIM(CAST(cluster_id AS VARCHAR)), '') IS NOT NULL
@@ -466,6 +488,8 @@ class CourtListenerInstitutionalConnector:
                     """
                 ).fetchall()
                 for judge_a, judge_b, shared_cnt, sample_cid, ddate_raw in pair_rows:
+                    if str(judge_a) == str(judge_b):
+                        continue
                     obs_date = parse_date(ddate_raw) or ctx.as_of
                     ev_loc = (
                         f"spicy-regs:court_opinion_cluster_panels@sha256:{pan_pin.sha256}"
@@ -505,23 +529,23 @@ class CourtListenerInstitutionalConnector:
                     view_name="cl_dockets",
                     extra_forbidden_cols=_FORBIDDEN_BANKRUPTCY_AND_PII_COLS,
                 )
-                # NEVER select 'attorneys' (individual lawyers)!
-                ct_expr = "case_type" if "case_type" in dcols else "''"
-                blk_expr = "blocked" if "blocked" in dcols else "FALSE"
-                nos_expr = "nature_of_suit" if "nature_of_suit" in dcols else "''"
-                dnum_expr = "docket_number" if "docket_number" in dcols else "''"
-                dfiled_expr = "date_filed" if "date_filed" in dcols else "NULL"
-                dterm_expr = "date_terminated" if "date_terminated" in dcols else "NULL"
-                parties_expr = "parties" if "parties" in dcols else "NULL"
-                firms_expr = "firms" if "firms" in dcols else "NULL"
+                # NEVER select 'attorneys'!
+                ct_e = "case_type" if "case_type" in dcols else "''"
+                blk_e = "blocked" if "blocked" in dcols else "FALSE"
+                nos_e = "nature_of_suit" if "nature_of_suit" in dcols else "''"
+                dnum_e = "docket_number" if "docket_number" in dcols else "''"
+                dfiled_e = "date_filed" if "date_filed" in dcols else "NULL"
+                dterm_e = "date_terminated" if "date_terminated" in dcols else "NULL"
+                parties_e = "parties" if "parties" in dcols else "NULL"
+                firms_e = "firms" if "firms" in dcols else "NULL"
 
                 dkt_rows = con.execute(
                     f"""
-                    SELECT cl_docket_id, LOWER(TRIM(COALESCE(court_id, ''))) AS court_id,
-                           {dnum_expr}, {nos_expr}, {ct_expr}, {blk_expr},
-                           {dfiled_expr}, {dterm_expr}, {parties_expr}, {firms_expr}
+                    SELECT cl_docket_id, LOWER(TRIM(COALESCE(CAST(court_id AS VARCHAR), ''))) AS court_id,
+                           {dnum_e}, {nos_e}, {ct_e}, {blk_e},
+                           {dfiled_e}, {dterm_e}, {parties_e}, {firms_e}
                     FROM cl_dockets
-                    WHERE COALESCE({blk_expr}, FALSE) IS FALSE
+                    WHERE COALESCE({blk_e}, FALSE) IS FALSE
                     """
                 ).fetchall()
 
@@ -542,14 +566,16 @@ class CourtListenerInstitutionalConnector:
                         continue
                     if not _CL_COURT_ID_RE.fullmatch(court_id):
                         continue
+                    # P1-2: Exclude ALL 94 US Bankruptcy Courts, BAPs, and bk/cr/mj/po dockets even when case_type is blank!
+                    if _is_bankruptcy_court(court_id):
+                        continue
                     ctype = clean_text(ctype_raw).lower()
                     dnum = clean_text(dnum_raw)
                     nos = clean_text(nos_raw)
-                    # HARD EXCLUSION: consumer bankruptcy & criminal dockets
                     if (
                         ctype in _EXCLUDED_CASE_TYPES
                         or _BANKRUPTCY_NOS_RE.search(nos)
-                        or _BANKRUPTCY_DOCKET_RE.search(dnum)
+                        or _EXCLUDED_DOCKET_RE.search(dnum)
                     ):
                         continue
 
@@ -562,30 +588,26 @@ class CourtListenerInstitutionalConnector:
                     fyear = d_filed.year
 
                     for rel_type, items, require_firm in (
-                        ("litigated_in_court", parties_list or (), False),
-                        ("law_firm_appeared_in_court", firms_list or (), True),
+                        ("litigated_in_court", parties_list, False),
+                        ("law_firm_appeared_in_court", firms_list, True),
                     ):
-                        for raw_entity in items:
+                        # P2-2: safe sequence iteration (never split a bare string into characters!)
+                        for raw_entity in iter_sequence(items):
                             ent_clean = clean_text(raw_entity)
                             if not ent_clean or is_natural_person_or_placeholder_org(ent_clean):
                                 continue
-                            matched = match_corroborated_org(
-                                ent_clean, by_ein=by_ein, by_name_state=by_name_state, by_name=by_name
-                            )
                             if require_firm:
-                                if matched is None and not is_likely_law_firm(ent_clean):
+                                if not is_likely_law_firm(ent_clean):
                                     continue
-                            else:
-                                if matched is None and not has_corporate_or_institutional_marker(ent_clean):
-                                    continue
-                            if matched is not None:
-                                subj_sys, subj_id, subj_mention, basis = (
-                                    matched[0], matched[1], None, "publisher_stated"
-                                )
-                            else:
-                                prefix = "cl-law-firm" if require_firm else "cl-corp-party"
                                 subj_sys = "org_mention"
-                                subj_id = mention_identifier(prefix, normalize_name(ent_clean))
+                                subj_id = mention_identifier("cl-law-firm", normalize_name(ent_clean))
+                                subj_mention = ent_clean
+                                basis = "publisher_stated_name_endpoint"
+                            else:
+                                if not has_corporate_or_institutional_marker(ent_clean):
+                                    continue
+                                subj_sys = "org_mention"
+                                subj_id = mention_identifier("cl-corp-party", normalize_name(ent_clean))
                                 subj_mention = ent_clean
                                 basis = "publisher_stated_name_endpoint"
 
@@ -646,7 +668,29 @@ class CourtListenerInstitutionalConnector:
         finally:
             con.close()
 
-        # Daniel Anderl Act Layer 2 Output Guard: ZERO person_mention and ZERO judicial PII!
+        # P0-2: Emit non-primary EIN id_claim on courtlistener_school ONLY when non-conflicting!
+        id_claim_rows: list[dict[str, Any]] = []
+        for obj_id, (sch_ein, sha, sch_loc) in sorted(pending_school_eins.items()):
+            if sch_ein in by_ein:
+                continue
+            if len(school_anchors_by_ein.get(sch_ein, ())) > 1:
+                continue
+            id_claim_rows.append({
+                "entity_kind": "organization",
+                "anchor_system": "courtlistener_school",
+                "anchor_identifier": obj_id,
+                "source_system": "ein",
+                "source_identifier": sch_ein,
+                "is_primary": False,
+                "valid_from": None,
+                "valid_through": None,
+                "audience": "publishable",
+                "evidence_grade": "E1",
+                "method_version": COURTLISTENER_INST_METHOD_VERSION,
+                "source_sha256": sha,
+                "evidence_locator": sch_loc,
+            })
+
         for row in rel_rows:
             if row["subject_system"] == "person_mention" or row["object_system"] == "person_mention":
                 raise StatutoryWallViolationError(
@@ -656,7 +700,6 @@ class CourtListenerInstitutionalConnector:
         assert_no_judicial_pii_in_rows(entity_obs_rows, connector_name=self.name)
         assert_no_judicial_pii_in_rows(rel_rows, connector_name=self.name)
 
-        id_claim_rows.sort(key=lambda r: (r["anchor_identifier"], r["source_system"], r["source_identifier"]))
         rel_rows.sort(
             key=lambda r: (
                 r["relationship_type"],
@@ -664,6 +707,7 @@ class CourtListenerInstitutionalConnector:
                 r["subject_identifier"],
                 r["object_system"],
                 r["object_identifier"],
+                r["asserted_by"],
                 r["valid_from"],
             )
         )
@@ -678,9 +722,11 @@ class CourtListenerInstitutionalConnector:
 
 __all__ = [
     "ALLOWED_COURTLISTENER_INST_PINS",
+    "ALLOWED_SCHOOL_SPINE_SYSTEMS",
     "COURTLISTENER_ASSERTER_DOCKETS",
     "COURTLISTENER_ASSERTER_EDUCATIONS",
     "COURTLISTENER_ASSERTER_PANELS",
     "COURTLISTENER_INST_METHOD_VERSION",
+    "US_BANKRUPTCY_COURT_IDS",
     "CourtListenerInstitutionalConnector",
 ]

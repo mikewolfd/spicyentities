@@ -3,26 +3,22 @@
 Consumes live DDK tables from ``spicygov:lobbying-filings`` and
 ``spicygov:lobbying-quarterly-profiles``:
 - ``lobbying_activities`` (3.70M rows — ``government_entities`` list of ``{id, name}``)
-- ``lobbying_quarterly_profiles`` (97.5K rows — authoritative ``selection_status = 'selected'``
-  filing selection preventing amended-filing double counting!)
+- ``lobbying_quarterly_profiles`` (97.5K rows — authoritative ``selection_status = 'selected'``)
 - ``lobbying_filings`` (optional fallback when quarterly profiles are absent)
 - ``lobbying_conviction_disclosures`` (1.6K rows — statutory LD-2 lobbyist conviction filings)
 
 Hard invariants:
-1. **AMENDED-FILING DEDUPLICATION:** When ``lobbying_quarterly_profiles`` is pinned,
-   joins ``lobbying_activities`` strictly to ``selection_status = 'selected'``
-   ``selected_filing_uuid`` records and attaches reported spend ONLY when
-   ``income_status == 'reported_estimate'`` or ``expenses_status == 'reported_estimate'``.
-   Unresolved competitor amendments are NEVER double-counted.
-2. **EXACT AGENCY & CONGRESSIONAL CROSSWALK:** Maps ``government_entities[].name``
-   strictly via ``source/federal-agencies`` + curated RefSpec Agency Registry View 1.9
-   crosswalk (including ``congressional_institution:us-senate``,
-   ``us-house-of-representatives``, and ``us-congress``). Unmapped entity strings route
-   to ``review_queue`` (never fuzzy-guessed).
-3. **COLLIDING REGISTRANT HYGIENE:** Excludes the 8 confirmed House-era colliding
-   ``lda_registrant`` IDs from ``connectors/lda.py``.
-4. **STATUTORY WALL:** Refuses all ``52 U.S.C. 30111(a)(4)`` donor/receipt tables and
-   all ``5 U.S.C. 13107`` financial-disclosure tables fail-closed.
+1. **VECTORIZED DUCKDB SEMI-JOIN & UNNEST (P0-6 / P1-1):** Joins 3.70M ``lobbying_activities``
+   directly against deduplicated ``selected_filings`` and unnests ``government_entities``
+   inside DuckDB SQL, returning only compact aggregated tuples to Python.
+2. **AMENDED-FILING DEDUPLICATION:** Uses ``selection_status = 'selected'`` from
+   ``lobbying_quarterly_profiles`` to eliminate double-counting across amended quarters.
+3. **EXACT PK DEDUPLICATION (P1-3):** Aggregates ``lobbied_agency`` and
+   ``lobbyist_conviction_recorded`` on exact ``entity_relationships`` PKs so repeat
+   convictions or overlapping quarters on the same ``valid_from`` never collide.
+4. **EXACT AGENCY CROSSWALK & COLLIDING REGISTRANT EXCLUSION:** Maps agency names via
+   RefSpec View 1.9 + ``congressional_institution``; excludes the 8 colliding House-era
+   ``EXCLUDED_LDA_REGISTRANT_IDS``.
 """
 
 from __future__ import annotations
@@ -52,8 +48,8 @@ from spicyentities.connectors._wavec_common import (
     clamp_date_range,
     clean_text,
     compact_json,
+    iter_sequence,
     open_duckdb,
-    parse_date,
     probe_agency_crosswalk,
     register_parquet_literal,
     resolve_agency_target,
@@ -79,35 +75,39 @@ _LDA_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
 _LDA_LOBBYIST_ID_RE = re.compile(r"^[1-9][0-9]{0,9}$")
 
 
-def _parse_decimal_usd(raw: object, status: object) -> Decimal:
-    stat = clean_text(status).lower()
-    if stat and stat not in ("reported_estimate", "exact"):
-        return Decimal("0")
-    txt = clean_text(raw).replace(",", "").replace("$", "")
-    if not txt:
+def _to_decimal(raw: object) -> Decimal:
+    if raw is None:
         return Decimal("0")
     try:
-        val = Decimal(txt)
+        val = Decimal(str(raw))
         return val if val > 0 else Decimal("0")
     except InvalidOperation:
         return Decimal("0")
 
 
-def _quarter_bounds(filing_year: int, filing_period: str) -> tuple[date, date]:
-    fp = clean_text(filing_period).lower()
-    if "first" in fp or fp == "q1":
-        return date(filing_year, 1, 1), date(filing_year, 3, 31)
-    if "second" in fp or fp == "q2":
-        return date(filing_year, 4, 1), date(filing_year, 6, 30)
-    if "third" in fp or fp == "q3":
-        return date(filing_year, 7, 1), date(filing_year, 9, 30)
-    if "fourth" in fp or fp == "q4":
-        return date(filing_year, 10, 1), date(filing_year, 12, 31)
-    if "mid" in fp:
-        return date(filing_year, 1, 1), date(filing_year, 6, 30)
-    if "year_end" in fp or "year-end" in fp:
-        return date(filing_year, 7, 1), date(filing_year, 12, 31)
-    return date(filing_year, 1, 1), date(filing_year, 12, 31)
+def _quarter_bounds_sql(year_col: str, period_col: str) -> tuple[str, str]:
+    p = f"LOWER(COALESCE({period_col}, ''))"
+    start_sql = (
+        f"CASE "
+        f"WHEN {p} LIKE '%first%' OR {p} = 'q1' THEN make_date({year_col}, 1, 1) "
+        f"WHEN {p} LIKE '%second%' OR {p} = 'q2' THEN make_date({year_col}, 4, 1) "
+        f"WHEN {p} LIKE '%third%' OR {p} = 'q3' THEN make_date({year_col}, 7, 1) "
+        f"WHEN {p} LIKE '%fourth%' OR {p} = 'q4' THEN make_date({year_col}, 10, 1) "
+        f"WHEN {p} LIKE '%mid%' THEN make_date({year_col}, 1, 1) "
+        f"WHEN {p} LIKE '%year_end%' OR {p} LIKE '%year-end%' THEN make_date({year_col}, 7, 1) "
+        f"ELSE make_date({year_col}, 1, 1) END"
+    )
+    end_sql = (
+        f"CASE "
+        f"WHEN {p} LIKE '%first%' OR {p} = 'q1' THEN make_date({year_col}, 3, 31) "
+        f"WHEN {p} LIKE '%second%' OR {p} = 'q2' THEN make_date({year_col}, 6, 30) "
+        f"WHEN {p} LIKE '%third%' OR {p} = 'q3' THEN make_date({year_col}, 9, 30) "
+        f"WHEN {p} LIKE '%fourth%' OR {p} = 'q4' THEN make_date({year_col}, 12, 31) "
+        f"WHEN {p} LIKE '%mid%' THEN make_date({year_col}, 6, 30) "
+        f"WHEN {p} LIKE '%year_end%' OR {p} LIKE '%year-end%' THEN make_date({year_col}, 12, 31) "
+        f"ELSE make_date({year_col}, 12, 31) END"
+    )
+    return start_sql, end_sql
 
 
 @dataclass(frozen=True, slots=True)
@@ -128,8 +128,8 @@ class LobbyingTargetsConnector:
             notes=(
                 "Reads public Senate LDA lobbying_activities, lobbying_quarterly_profiles, "
                 "lobbying_filings, and lobbying_conviction_disclosures only; deduplicates amended "
-                "filings via selection_status='selected'; refuses donor/receipt and 5 U.S.C. 13107 "
-                "financial-disclosure tables fail-closed."
+                "filings via selection_status='selected' inside DuckDB; refuses donor/receipt and "
+                "5 U.S.C. 13107 financial-disclosure tables fail-closed."
             ),
         )
     )
@@ -204,236 +204,271 @@ class LobbyingTargetsConnector:
 
         con = open_duckdb(ctx.scratch_dir)
         try:
-            # 1. Build deduplicated filing_uuid -> metadata map.
-            # Prefer lobbying_quarterly_profiles (selection_status='selected') to eliminate
-            # amended-filing double counting!
-            selected_filings: dict[str, dict[str, Any]] = {}
-            profile_scope_keys_covered: set[tuple[str, str, int, str]] = set()
-
+            # 1. Build deduplicated selected_filings inside DuckDB (P0-6 / P1-1)
+            q_start_prof, q_end_prof = _quarter_bounds_sql("CAST(filing_year AS INTEGER)", "filing_period")
             if prof_pin is not None:
                 pcols = register_parquet_literal(con, "lda_prof", Path(prof_pin.path))
                 assert_no_forbidden_columns(pcols, connector_name=self.name, view_name="lda_prof")
-                prof_rows = con.execute(
-                    """
-                    SELECT selected_filing_uuid, registrant_id, client_id, filing_year,
-                           filing_period, period_start, period_end,
-                           income, income_status, expenses, expenses_status,
-                           amendment_count, selection_status
+                ps_e = "TRY_CAST(period_start AS DATE)" if "period_start" in pcols else "NULL"
+                pe_e = "TRY_CAST(period_end AS DATE)" if "period_end" in pcols else "NULL"
+                inc_sql = (
+                    "CASE WHEN LOWER(TRIM(COALESCE(CAST(income_status AS VARCHAR), ''))) IN ('reported_estimate', 'exact', '') "
+                    "THEN GREATEST(COALESCE(TRY_CAST(REPLACE(REPLACE(TRIM(CAST(income AS VARCHAR)), ',', ''), '$', '') AS DECIMAL(18,2)), 0), 0) ELSE 0 END"
+                )
+                exp_sql = (
+                    "CASE WHEN LOWER(TRIM(COALESCE(CAST(expenses_status AS VARCHAR), ''))) IN ('reported_estimate', 'exact', '') "
+                    "THEN GREATEST(COALESCE(TRY_CAST(REPLACE(REPLACE(TRIM(CAST(expenses AS VARCHAR)), ',', ''), '$', '') AS DECIMAL(18,2)), 0), 0) ELSE 0 END"
+                )
+                con.execute(
+                    f"""
+                    CREATE OR REPLACE TEMP VIEW prof_selected AS
+                    SELECT
+                        TRIM(CAST(selected_filing_uuid AS VARCHAR)) AS filing_uuid,
+                        TRIM(COALESCE(CAST(registrant_id AS VARCHAR), '')) AS registrant_id,
+                        TRIM(COALESCE(CAST(client_id AS VARCHAR), '')) AS client_id,
+                        CAST(filing_year AS INTEGER) AS filing_year,
+                        LOWER(TRIM(COALESCE(CAST(filing_period AS VARCHAR), ''))) AS filing_period_norm,
+                        COALESCE({ps_e}, {q_start_prof}) AS period_start,
+                        COALESCE({pe_e}, {q_end_prof}) AS period_end,
+                        CASE WHEN ({inc_sql}) > 0 THEN ({inc_sql}) ELSE ({exp_sql}) END AS spend_usd,
+                        'quarterly_profile_selected' AS dedup_basis
                     FROM lda_prof
-                    WHERE LOWER(TRIM(COALESCE(selection_status, ''))) = 'selected'
-                      AND NULLIF(TRIM(COALESCE(selected_filing_uuid, '')), '') IS NOT NULL
+                    WHERE LOWER(TRIM(COALESCE(CAST(selection_status AS VARCHAR), ''))) = 'selected'
+                      AND NULLIF(TRIM(COALESCE(CAST(selected_filing_uuid AS VARCHAR), '')), '') IS NOT NULL
+                      AND filing_year IS NOT NULL
                     """
-                ).fetchall()
-                for (
-                    fuuid_raw,
-                    reg_raw,
-                    cli_raw,
-                    fy_raw,
-                    fp_raw,
-                    pstart_raw,
-                    pend_raw,
-                    inc_raw,
-                    inc_stat,
-                    exp_raw,
-                    exp_stat,
-                    amend_cnt,
-                    _sel_stat,
-                ) in prof_rows:
-                    fuuid = clean_text(fuuid_raw)
-                    reg_id = clean_text(reg_raw)
-                    cli_id = clean_text(cli_raw)
-                    if not fuuid or fy_raw is None:
-                        continue
-                    fy = int(fy_raw)
-                    fp = clean_text(fp_raw)
-                    pstart = parse_date(pstart_raw)
-                    pend = parse_date(pend_raw)
-                    if pstart is None or pend is None:
-                        q_start, q_end = _quarter_bounds(fy, fp)
-                        pstart = pstart or q_start
-                        pend = pend or q_end
-                    pstart, pend = clamp_date_range(pstart, pend)
-                    inc_usd = _parse_decimal_usd(inc_raw, inc_stat)
-                    exp_usd = _parse_decimal_usd(exp_raw, exp_stat)
-                    spend_usd = inc_usd if inc_usd > 0 else exp_usd
-                    selected_filings[fuuid] = {
-                        "registrant_id": reg_id,
-                        "client_id": cli_id,
-                        "filing_year": fy,
-                        "filing_period": fp,
-                        "period_start": pstart,
-                        "period_end": pend,
-                        "spend_usd": spend_usd,
-                        "amendment_count": int(amend_cnt or 0),
-                        "dedup_basis": "quarterly_profile_selected",
-                    }
-                    profile_scope_keys_covered.add((reg_id, cli_id, fy, fp.lower()))
+                )
+            else:
+                con.execute(
+                    "CREATE OR REPLACE TEMP VIEW prof_selected AS "
+                    "SELECT CAST(NULL AS VARCHAR) AS filing_uuid, CAST(NULL AS VARCHAR) AS registrant_id, "
+                    "CAST(NULL AS VARCHAR) AS client_id, CAST(NULL AS INTEGER) AS filing_year, "
+                    "CAST(NULL AS VARCHAR) AS filing_period_norm, CAST(NULL AS DATE) AS period_start, "
+                    "CAST(NULL AS DATE) AS period_end, CAST(0 AS DECIMAL(18,2)) AS spend_usd, "
+                    "CAST('' AS VARCHAR) AS dedup_basis WHERE FALSE"
+                )
 
             if fil_pin is not None:
                 fcols = register_parquet_literal(con, "lda_fil", Path(fil_pin.path))
                 assert_no_forbidden_columns(fcols, connector_name=self.name, view_name="lda_fil")
-                dt_expr = "dt_posted" if "dt_posted" in fcols else "NULL"
-                inc_expr = "income" if "income" in fcols else "NULL"
-                exp_expr = "expenses" if "expenses" in fcols else "NULL"
-                # Deduplicate fallback filings per (registrant_id, client_id, filing_year, filing_period)
-                # choosing the latest dt_posted (and deterministic filing_uuid tie-break).
-                fil_rows = con.execute(
+                dt_e = "dt_posted" if "dt_posted" in fcols else "NULL"
+                inc_e = "GREATEST(COALESCE(TRY_CAST(income AS DECIMAL(18,2)), 0), 0)" if "income" in fcols else "CAST(0 AS DECIMAL(18,2))"
+                exp_e = "GREATEST(COALESCE(TRY_CAST(expenses AS DECIMAL(18,2)), 0), 0)" if "expenses" in fcols else "CAST(0 AS DECIMAL(18,2))"
+                con.execute(
                     f"""
+                    CREATE OR REPLACE TEMP VIEW fil_fallback AS
                     WITH ranked AS (
-                        SELECT filing_uuid, registrant_id, client_id, filing_year, filing_period,
-                               {inc_expr} AS income, {exp_expr} AS expenses,
-                               ROW_NUMBER() OVER (
-                                   PARTITION BY registrant_id, client_id, filing_year, LOWER(COALESCE(filing_period, ''))
-                                   ORDER BY {dt_expr} DESC NULLS LAST, filing_uuid DESC
-                               ) AS rn
+                        SELECT
+                            TRIM(CAST(filing_uuid AS VARCHAR)) AS filing_uuid,
+                            TRIM(COALESCE(CAST(registrant_id AS VARCHAR), '')) AS registrant_id,
+                            TRIM(COALESCE(CAST(client_id AS VARCHAR), '')) AS client_id,
+                            CAST(filing_year AS INTEGER) AS filing_year,
+                            LOWER(TRIM(COALESCE(CAST(filing_period AS VARCHAR), ''))) AS filing_period_norm,
+                            {q_start_prof} AS period_start,
+                            {q_end_prof} AS period_end,
+                            CASE WHEN ({inc_e}) > 0 THEN ({inc_e}) ELSE ({exp_e}) END AS spend_usd,
+                            'latest_filing_fallback' AS dedup_basis,
+                            ROW_NUMBER() OVER (
+                                PARTITION BY registrant_id, client_id, filing_year, LOWER(COALESCE(filing_period, ''))
+                                ORDER BY {dt_e} DESC NULLS LAST, filing_uuid DESC
+                            ) AS rn
                         FROM lda_fil
-                        WHERE NULLIF(TRIM(COALESCE(filing_uuid, '')), '') IS NOT NULL
+                        WHERE NULLIF(TRIM(COALESCE(CAST(filing_uuid AS VARCHAR), '')), '') IS NOT NULL
                           AND filing_year IS NOT NULL
                     )
-                    SELECT filing_uuid, registrant_id, client_id, filing_year, filing_period, income, expenses
-                    FROM ranked
-                    WHERE rn = 1
+                    SELECT r.filing_uuid, r.registrant_id, r.client_id, r.filing_year,
+                           r.filing_period_norm, r.period_start, r.period_end, r.spend_usd, r.dedup_basis
+                    FROM ranked AS r
+                    LEFT JOIN prof_selected AS p
+                      ON (p.filing_uuid = r.filing_uuid)
+                      OR (p.registrant_id = r.registrant_id AND p.client_id = r.client_id
+                          AND p.filing_year = r.filing_year AND p.filing_period_norm = r.filing_period_norm)
+                    WHERE r.rn = 1 AND p.filing_uuid IS NULL
                     """
-                ).fetchall()
-                for fuuid_raw, reg_raw, cli_raw, fy_raw, fp_raw, inc_raw, exp_raw in fil_rows:
-                    fuuid = clean_text(fuuid_raw)
-                    reg_id = clean_text(reg_raw)
-                    cli_id = clean_text(cli_raw)
-                    fy = int(fy_raw)
-                    fp = clean_text(fp_raw)
-                    if fuuid in selected_filings:
-                        continue
-                    if (reg_id, cli_id, fy, fp.lower()) in profile_scope_keys_covered:
-                        continue  # Already adjudicated by lobbying_quarterly_profiles!
-                    pstart, pend = _quarter_bounds(fy, fp)
-                    inc_usd = _parse_decimal_usd(inc_raw, "exact")
-                    exp_usd = _parse_decimal_usd(exp_raw, "exact")
-                    spend_usd = inc_usd if inc_usd > 0 else exp_usd
-                    selected_filings[fuuid] = {
-                        "registrant_id": reg_id,
-                        "client_id": cli_id,
-                        "filing_year": fy,
-                        "filing_period": fp,
-                        "period_start": pstart,
-                        "period_end": pend,
-                        "spend_usd": spend_usd,
-                        "amendment_count": 0,
-                        "dedup_basis": "latest_filing_fallback",
-                    }
+                )
+            else:
+                con.execute(
+                    "CREATE OR REPLACE TEMP VIEW fil_fallback AS SELECT * FROM prof_selected WHERE FALSE"
+                )
 
-            # 2. Extract lobbied_agency edges from lobbying_activities joined to deduplicated filings.
-            if act_pin is not None and selected_filings:
+            con.execute(
+                """
+                CREATE OR REPLACE TEMP VIEW selected_filings AS
+                SELECT * FROM prof_selected
+                UNION ALL
+                SELECT * FROM fil_fallback
+                """
+            )
+
+            # 2. Vectorized DuckDB JOIN + UNNEST + GROUP BY over 3.70M lobbying_activities (P0-6)
+            if act_pin is not None:
                 acols = register_parquet_literal(con, "lda_act", Path(act_pin.path))
                 assert_no_forbidden_columns(acols, connector_name=self.name, view_name="lda_act")
-                issue_expr = "general_issue_code" if "general_issue_code" in acols else "NULL"
-                act_rows = con.execute(
+                issue_e = "UPPER(TRIM(COALESCE(CAST(a.general_issue_code AS VARCHAR), '')))" if "general_issue_code" in acols else "''"
+                # Detect whether government_entities is STRUCT[] or VARCHAR[]
+                ge_type = str(
+                    con.execute(
+                        "SELECT column_type FROM (DESCRIBE lda_act) WHERE LOWER(column_name) = 'government_entities'"
+                    ).fetchone()[0]
+                ).upper()
+                ge_name_expr = "TRIM(CAST(ge.val.name AS VARCHAR))" if "STRUCT" in ge_type else "TRIM(CAST(ge.val AS VARCHAR))"
+
+                agg_rows = con.execute(
                     f"""
-                    SELECT filing_uuid, {issue_expr}, government_entities
-                    FROM lda_act
-                    WHERE government_entities IS NOT NULL
+                    WITH expanded AS (
+                        SELECT
+                            f.filing_uuid,
+                            f.registrant_id,
+                            f.client_id,
+                            f.filing_year,
+                            f.period_start,
+                            f.period_end,
+                            f.spend_usd,
+                            f.dedup_basis,
+                            {issue_e} AS issue_code,
+                            {ge_name_expr} AS ge_name
+                        FROM lda_act AS a
+                        INNER JOIN selected_filings AS f
+                          ON f.filing_uuid = TRIM(CAST(a.filing_uuid AS VARCHAR))
+                        CROSS JOIN UNNEST(a.government_entities) AS ge(val)
+                        WHERE a.government_entities IS NOT NULL
+                    )
+                    SELECT
+                        registrant_id,
+                        client_id,
+                        filing_year,
+                        ge_name,
+                        MIN(period_start) AS min_start,
+                        MAX(period_end) AS max_end,
+                        COUNT(*) AS activity_count,
+                        MIN(filing_uuid) AS primary_filing_uuid,
+                        MIN(dedup_basis) AS dedup_basis,
+                        LIST(DISTINCT NULLIF(issue_code, '')) AS issue_codes,
+                        LIST(DISTINCT struct_pack(fuuid := filing_uuid, spend := spend_usd)) AS filing_spends
+                    FROM expanded
+                    WHERE NULLIF(ge_name, '') IS NOT NULL
+                    GROUP BY registrant_id, client_id, filing_year, ge_name
                     """
                 ).fetchall()
 
-                # Aggregate by (subject_system, subject_id, object_system, object_id, filing_year).
-                # Track seen_filing_uuids per edge so spend_usd is summed ONCE per selected filing!
-                edge_agg: dict[tuple[str, str, str, str, int], dict[str, Any]] = {}
-
-                for fuuid_raw, issue_raw, gov_entities in act_rows:
-                    fuuid = clean_text(fuuid_raw)
-                    fmeta = selected_filings.get(fuuid)
-                    if fmeta is None or not gov_entities:
+                # Roll up into exact (subj_sys, subj_id, obj_sys, obj_id, filing_year) + deduplicate by PK
+                year_agg: dict[tuple[str, str, str, str, int], dict[str, Any]] = {}
+                for (
+                    reg_id,
+                    cli_id,
+                    fy_raw,
+                    ge_name_raw,
+                    min_start,
+                    max_end,
+                    act_cnt,
+                    prim_uuid,
+                    dedup_basis,
+                    issue_list,
+                    fspend_list,
+                ) in agg_rows:
+                    ge_name = clean_text(ge_name_raw)
+                    if not ge_name:
+                        continue
+                    target = resolve_agency_target(ge_name, by_code=by_code, by_name=by_name)
+                    if target is None:
+                        norm_ge = normalize_name(ge_name)
+                        if norm_ge and norm_ge not in seen_unmapped:
+                            seen_unmapped.add(norm_ge)
+                            handle = mention_identifier("lda-target-agency", norm_ge)
+                            loc = (
+                                f"spicy-regs:lobbying_activities@sha256:{act_pin.sha256}"
+                                f"#{compact_json({'filing_uuid': str(prim_uuid), 'government_entity': ge_name})}"
+                            )
+                            jq_rows.append({
+                                "record_kind": "review_queue",
+                                "entity_kind": "organization",
+                                "left_source_system": "org_mention",
+                                "left_source_identifier": handle,
+                                "right_source_system": None,
+                                "right_source_identifier": None,
+                                "verdict_or_proposed": "positive",
+                                "evidence_grade": None,
+                                "method_version": LOBBYING_TARGETS_METHOD_VERSION,
+                                "actor": LOBBYING_TARGETS_ACTOR,
+                                "created_at": now_utc,
+                                "retracted_at": None,
+                                "rationale_or_detail": f"Unmapped LDA government_entity={ge_name!r} filing_uuid={prim_uuid}",
+                                "audience": "internal_evidence_only",
+                                "category": "lda-target-agency-unmapped",
+                                "reason": "LDA government entity outside curated federal agency / congressional crosswalk",
+                                "locator": loc,
+                                "disposition": "held",
+                                "ruling": LOBBYING_TARGETS_RULING_UNMAPPED_AGENCY,
+                                "source_sha256": act_pin.sha256,
+                            })
                         continue
 
-                    issue_code = clean_text(issue_raw).upper()
-                    fy = int(fmeta["filing_year"])
-                    pstart: date = fmeta["period_start"]
-                    pend: date = fmeta["period_end"]
-                    reg_id = fmeta["registrant_id"]
-                    cli_id = fmeta["client_id"]
-                    spend_usd: Decimal = fmeta["spend_usd"]
-
+                    fy = int(fy_raw)
+                    pstart, pend = clamp_date_range(min_start, max_end)
                     subjects: list[tuple[str, str]] = []
                     if cli_id and _LDA_ID_RE.fullmatch(cli_id):
                         subjects.append(("lda_client", cli_id))
-                    if (
-                        reg_id
-                        and _LDA_ID_RE.fullmatch(reg_id)
-                        and reg_id not in EXCLUDED_LDA_REGISTRANT_IDS
-                    ):
+                    if reg_id and _LDA_ID_RE.fullmatch(reg_id) and reg_id not in EXCLUDED_LDA_REGISTRANT_IDS:
                         subjects.append(("lda_registrant", reg_id))
                     if not subjects:
                         continue
 
-                    for ge in gov_entities:
-                        ge_name = clean_text(ge.get("name") if isinstance(ge, dict) else ge)
-                        if not ge_name:
+                    issues = {clean_text(i) for i in iter_sequence(issue_list) if clean_text(i)}
+                    fspends = {
+                        str(item["fuuid"]): _to_decimal(item["spend"])
+                        for item in iter_sequence(fspend_list)
+                        if isinstance(item, dict) and item.get("fuuid")
+                    }
+                    obj_sys, obj_id = target
+                    for subj_sys, subj_id in subjects:
+                        if (subj_sys, subj_id) == (obj_sys, obj_id):
                             continue
-                        target = resolve_agency_target(ge_name, by_code=by_code, by_name=by_name)
-                        if target is None:
-                            norm_ge = normalize_name(ge_name)
-                            if norm_ge and norm_ge not in seen_unmapped:
-                                seen_unmapped.add(norm_ge)
-                                handle = mention_identifier("lda-target-agency", norm_ge)
-                                loc = (
-                                    f"spicy-regs:lobbying_activities@sha256:{act_pin.sha256}"
-                                    f"#{compact_json({'filing_uuid': fuuid, 'government_entity': ge_name})}"
-                                )
-                                jq_rows.append({
-                                    "record_kind": "review_queue",
-                                    "entity_kind": "organization",
-                                    "left_source_system": "org_mention",
-                                    "left_source_identifier": handle,
-                                    "right_source_system": None,
-                                    "right_source_identifier": None,
-                                    "verdict_or_proposed": "positive",
-                                    "evidence_grade": None,
-                                    "method_version": LOBBYING_TARGETS_METHOD_VERSION,
-                                    "actor": LOBBYING_TARGETS_ACTOR,
-                                    "created_at": now_utc,
-                                    "retracted_at": None,
-                                    "rationale_or_detail": f"Unmapped LDA government_entity={ge_name!r} filing_uuid={fuuid}",
-                                    "audience": "internal_evidence_only",
-                                    "category": "lda-target-agency-unmapped",
-                                    "reason": "LDA government entity outside curated federal agency / congressional crosswalk",
-                                    "locator": loc,
-                                    "disposition": "held",
-                                    "ruling": LOBBYING_TARGETS_RULING_UNMAPPED_AGENCY,
-                                    "source_sha256": act_pin.sha256,
-                                })
-                            continue
+                        ekey = (subj_sys, subj_id, obj_sys, obj_id, fy)
+                        cur = year_agg.get(ekey)
+                        if cur is None:
+                            year_agg[ekey] = {
+                                "valid_from": pstart,
+                                "valid_through": pend,
+                                "activity_count": int(act_cnt),
+                                "issue_codes": set(issues),
+                                "filing_spend": dict(fspends),
+                                "primary_filing_uuid": str(prim_uuid),
+                                "dedup_basis": str(dedup_basis),
+                            }
+                        else:
+                            cur["activity_count"] += int(act_cnt)
+                            cur["issue_codes"].update(issues)
+                            for fu, sp in fspends.items():
+                                if fu not in cur["filing_spend"]:
+                                    cur["filing_spend"][fu] = sp
+                            if str(prim_uuid) < cur["primary_filing_uuid"]:
+                                cur["primary_filing_uuid"] = str(prim_uuid)
+                            if pstart < cur["valid_from"]:
+                                cur["valid_from"] = pstart
+                            if pend > cur["valid_through"]:
+                                cur["valid_through"] = pend
 
-                        obj_sys, obj_id = target
-                        for subj_sys, subj_id in subjects:
-                            ekey = (subj_sys, subj_id, obj_sys, obj_id, fy)
-                            cur = edge_agg.get(ekey)
-                            if cur is None:
-                                edge_agg[ekey] = {
-                                    "valid_from": pstart,
-                                    "valid_through": pend,
-                                    "activity_count": 1,
-                                    "issue_codes": {issue_code} if issue_code else set(),
-                                    "filing_spend": {fuuid: spend_usd},
-                                    "primary_filing_uuid": fuuid,
-                                    "dedup_basis": fmeta["dedup_basis"],
-                                }
-                            else:
-                                cur["activity_count"] += 1
-                                if issue_code:
-                                    cur["issue_codes"].add(issue_code)
-                                if fuuid not in cur["filing_spend"]:
-                                    cur["filing_spend"][fuuid] = spend_usd
-                                if fuuid < cur["primary_filing_uuid"]:
-                                    cur["primary_filing_uuid"] = fuuid
-                                if pstart < cur["valid_from"]:
-                                    cur["valid_from"] = pstart
-                                if pend > cur["valid_through"]:
-                                    cur["valid_through"] = pend
+                # Collapse any cross-year valid_from PK collisions (P1-3)
+                pk_agg: dict[tuple[str, str, str, str, date], dict[str, Any]] = {}
+                for (subj_sys, subj_id, obj_sys, obj_id, fy), rec in sorted(year_agg.items()):
+                    pk = (subj_sys, subj_id, obj_sys, obj_id, rec["valid_from"])
+                    cur = pk_agg.get(pk)
+                    if cur is None:
+                        pk_agg[pk] = {**rec, "filing_year": fy}
+                    else:
+                        cur["activity_count"] += rec["activity_count"]
+                        cur["issue_codes"].update(rec["issue_codes"])
+                        cur["filing_spend"].update(rec["filing_spend"])
+                        if rec["primary_filing_uuid"] < cur["primary_filing_uuid"]:
+                            cur["primary_filing_uuid"] = rec["primary_filing_uuid"]
+                        if rec["valid_through"] > cur["valid_through"]:
+                            cur["valid_through"] = rec["valid_through"]
 
-                for (subj_sys, subj_id, obj_sys, obj_id, fy), rec in sorted(edge_agg.items()):
+                for (subj_sys, subj_id, obj_sys, obj_id, v_from), rec in sorted(pk_agg.items()):
                     total_spend = sum(rec["filing_spend"].values(), Decimal("0"))
                     issues_str = ",".join(sorted(rec["issue_codes"])[:8])
                     detail_parts = [
-                        f"filing_year={fy}",
+                        f"filing_year={rec['filing_year']}",
                         f"dedup_basis={rec['dedup_basis']}",
                         f"selected_filings={len(rec['filing_spend'])}",
                         f"activities={rec['activity_count']}",
@@ -444,7 +479,7 @@ class LobbyingTargetsConnector:
                         detail_parts.append(f"issues={issues_str}")
                     ev_locator = (
                         f"spicy-regs:lobbying_activities@sha256:{act_pin.sha256}"
-                        f"#{compact_json({'dedup_spend_usd': str(total_spend.quantize(Decimal('0.01'))), 'filing_year': fy, 'selected_filing_uuid': rec['primary_filing_uuid'], 'target': f'{obj_sys}:{obj_id}'})}"
+                        f"#{compact_json({'dedup_spend_usd': str(total_spend.quantize(Decimal('0.01'))), 'filing_year': rec['filing_year'], 'selected_filing_uuid': rec['primary_filing_uuid'], 'target': f'{obj_sys}:{obj_id}'})}"
                     )
                     rel_rows.append({
                         "relationship_type": "lobbied_agency",
@@ -456,10 +491,10 @@ class LobbyingTargetsConnector:
                         "object_system": obj_sys,
                         "object_identifier": obj_id,
                         "object_mention_text": None,
-                        "valid_from": rec["valid_from"],
+                        "valid_from": v_from,
                         "valid_through": rec["valid_through"],
                         "validity_basis": "filing_period",
-                        "first_observed_on": rec["valid_from"],
+                        "first_observed_on": v_from,
                         "last_observed_on": rec["valid_through"],
                         "observation_count": rec["activity_count"],
                         "role_detail": ";".join(detail_parts),
@@ -471,40 +506,39 @@ class LobbyingTargetsConnector:
                         "source_sha256": act_pin.sha256,
                     })
 
-            # 3. Optional statutory LDA lobbyist conviction records (registered lda_lobbyist ONLY).
+            # 3. Statutory LDA lobbyist conviction records — aggregated by exact PK (lob_id, cdate) (P1-3)
             if conv_pin is not None:
                 ccols = register_parquet_literal(con, "lda_conv", Path(conv_pin.path))
                 assert_no_forbidden_columns(ccols, connector_name=self.name, view_name="lda_conv")
-                idx_expr = "conviction_disclosure_index" if "conviction_disclosure_index" in ccols else "0"
+                idx_expr = "COALESCE(conviction_disclosure_index, 0)" if "conviction_disclosure_index" in ccols else "0"
                 conv_rows = con.execute(
                     f"""
-                    SELECT filing_uuid, {idx_expr}, lobbyist_id, date, description
+                    SELECT TRIM(CAST(lobbyist_id AS VARCHAR)) AS lob_id,
+                           COALESCE(TRY_CAST(date AS DATE), DATE '{ctx.as_of.isoformat()}') AS cdate,
+                           COUNT(*) AS cnt,
+                           arg_min(TRIM(CAST(filing_uuid AS VARCHAR)), struct_pack(idx := {idx_expr}, fid := TRIM(CAST(filing_uuid AS VARCHAR)))) AS prim_fid,
+                           arg_min({idx_expr}, struct_pack(idx := {idx_expr}, fid := TRIM(CAST(filing_uuid AS VARCHAR)))) AS prim_idx,
+                           arg_min(COALESCE(CAST(description AS VARCHAR), ''), struct_pack(idx := {idx_expr}, fid := TRIM(CAST(filing_uuid AS VARCHAR)))) AS prim_desc
                     FROM lda_conv
-                    WHERE NULLIF(TRIM(COALESCE(lobbyist_id, '')), '') IS NOT NULL
-                    ORDER BY lobbyist_id ASC, date ASC NULLS LAST, filing_uuid ASC
+                    WHERE regexp_full_match(TRIM(COALESCE(CAST(lobbyist_id AS VARCHAR), '')), '^[1-9][0-9]{{0,9}}$')
+                      AND NULLIF(TRIM(COALESCE(CAST(filing_uuid AS VARCHAR), '')), '') IS NOT NULL
+                    GROUP BY lob_id, cdate
+                    ORDER BY lob_id ASC, cdate ASC
                     """
                 ).fetchall()
-                seen_conv: set[tuple[str, date, str]] = set()
-                for fuuid_raw, cidx_raw, lob_raw, dt_raw, desc_raw in conv_rows:
-                    lob_id = clean_text(lob_raw)
-                    fuuid = clean_text(fuuid_raw)
-                    if not fuuid or not _LDA_LOBBYIST_ID_RE.fullmatch(lob_id):
+                for lob_id, cdate, cnt, prim_fid, prim_idx, prim_desc in conv_rows:
+                    if not _LDA_LOBBYIST_ID_RE.fullmatch(str(lob_id)):
                         continue
-                    cdate = parse_date(dt_raw) or ctx.as_of
-                    ckey = (lob_id, cdate, fuuid)
-                    if ckey in seen_conv:
-                        continue
-                    seen_conv.add(ckey)
-                    desc = clean_text(desc_raw)[:160]
+                    desc = clean_text(prim_desc)[:160]
                     ev_locator = (
                         f"spicy-regs:lobbying_conviction_disclosures@sha256:{conv_pin.sha256}"
-                        f"#{compact_json({'conviction_index': int(cidx_raw or 0), 'filing_uuid': fuuid, 'lobbyist_id': lob_id})}"
+                        f"#{compact_json({'conviction_index': int(prim_idx or 0), 'count': int(cnt), 'filing_uuid': str(prim_fid), 'lobbyist_id': str(lob_id)})}"
                     )
                     rel_rows.append({
                         "relationship_type": "lobbyist_conviction_recorded",
                         "subject_kind": "person",
                         "subject_system": "lda_lobbyist",
-                        "subject_identifier": lob_id,
+                        "subject_identifier": str(lob_id),
                         "subject_mention_text": None,
                         "object_kind": "organization",
                         "object_system": "congressional_institution",
@@ -515,7 +549,7 @@ class LobbyingTargetsConnector:
                         "validity_basis": "stated",
                         "first_observed_on": cdate,
                         "last_observed_on": cdate,
-                        "observation_count": 1,
+                        "observation_count": int(cnt),
                         "role_detail": f"conviction_summary={desc}" if desc else "lda_conviction_recorded",
                         "asserted_by": LOBBYING_CONVICTION_ASSERTER,
                         "method_version": LOBBYING_TARGETS_METHOD_VERSION,

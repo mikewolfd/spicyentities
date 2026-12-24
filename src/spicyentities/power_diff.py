@@ -35,6 +35,7 @@ from collections.abc import Collection, Mapping, Sequence
 from hashlib import sha256
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 import duckdb
 import pyarrow as pa
@@ -57,7 +58,10 @@ POWER_DIFF_INDEX_SCHEMA_VERSION = "spicyentities.power_diff_index.v1"
 POWER_DIFF_DIR = "power_diff"
 MAX_POWER_DIFF_HISTORY = 256
 MAX_POWER_DIFF_JSON_BYTES = 16 * 1024 * 1024
-_SAFE_RELEASE_SLUG_RE = re.compile(r"^[A-Za-z0-9._-]{1,128}$")
+MAX_RELEASE_ID_CHARS = 256
+_SAFE_FILENAME_SLUG_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,55}$")
+_SAFE_PATH_SEGMENT_RE = re.compile(r"^[A-Za-z0-9._-]{1,128}$")
+_NON_SLUG_CHARS_RE = re.compile(r"[^A-Za-z0-9_-]+")
 _HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
 
 _EMPTY_ENTITIES_SCHEMA = pa.schema(
@@ -1212,6 +1216,132 @@ def render_power_diff_markdown(diff: Mapping[str, Any]) -> str:
     return "\n".join(lines).rstrip() + "\n"
 
 
+def _validate_release_id(raw: Any, *, label: str) -> str:
+    """Validate a SpicyEntities release identifier (e.g. ``urn:spicyentities:release:...`` or slug)."""
+    if not isinstance(raw, str):
+        raise ValueError(f"Invalid {label}: expected non-empty string release_id, got {raw!r}")
+    if (
+        not raw
+        or len(raw) > MAX_RELEASE_ID_CHARS
+        or any(ord(ch) < 32 or ord(ch) == 127 or ch.isspace() for ch in raw)
+    ):
+        raise ValueError(f"Invalid {label}: release_id {raw!r} must be non-empty without whitespace or control chars")
+    return raw
+
+
+def _extract_required_release_id(
+    entry: Mapping[str, Any],
+    *,
+    camel_key: str,
+    snake_key: str,
+    label: str,
+) -> str:
+    values: list[str] = []
+    for key in (camel_key, snake_key):
+        if key in entry and entry[key] is not None:
+            values.append(_validate_release_id(entry[key], label=f"{label}.{key}"))
+    if not values:
+        raise ValueError(f"Missing {label}.{camel_key}/{snake_key}")
+    if len(values) == 2 and values[0] != values[1]:
+        raise ValueError(f"Conflicting {label}.{camel_key} ({values[0]!r}) and {label}.{snake_key} ({values[1]!r})")
+    return values[0]
+
+
+def _safe_release_filename_slug(release_id: str) -> str:
+    """Derive a deterministic, collision-resistant filename slug (<= 56 chars, ``[A-Za-z0-9._-]``).
+
+    Preserves short safe slugs verbatim while hashing colon-delimited URNs or long IDs into
+    ``<readable-prefix>-<sha256[:12]>`` so ``<prev>__to__<curr>.v1.json`` always fits <= 126 chars
+    and matches ``ddk_sidecar._SAFE_PART_RE`` and ``spicy_regs._REMOTE_PATH_RE``.
+    """
+    rid = _validate_release_id(release_id, label="release_id")
+    if _SAFE_FILENAME_SLUG_RE.fullmatch(rid) and ".." not in rid:
+        return rid
+    digest12 = sha256(rid.encode("utf-8")).hexdigest()[:12]
+    cleaned = _NON_SLUG_CHARS_RE.sub("-", rid).strip("-_")
+    prefix = cleaned[:43].rstrip("-_")
+    return f"{prefix}-{digest12}" if prefix else f"rel-{digest12}"
+
+
+def _validate_safe_rel_prefix(rel_prefix: str) -> str:
+    clean = rel_prefix.strip("/")
+    if not clean:
+        return ""
+    if "\\" in clean:
+        raise ValueError(f"Invalid rel_prefix {rel_prefix!r}: backslash refused")
+    for seg in clean.split("/"):
+        if seg in ("", ".", "..") or not _SAFE_PATH_SEGMENT_RE.fullmatch(seg):
+            raise ValueError(f"Invalid rel_prefix segment {seg!r} in {rel_prefix!r}")
+    return clean
+
+
+def _validate_base_http_url(base_url: str) -> tuple[str, tuple[str, str]]:
+    if not isinstance(base_url, str) or not base_url.strip():
+        raise ValueError("base_url must be a non-empty HTTP(S) URL")
+    clean = base_url.strip().rstrip("/")
+    parsed = urlsplit(clean)
+    if (
+        parsed.scheme not in ("https", "http")
+        or not parsed.netloc
+        or parsed.username is not None
+        or parsed.password is not None
+        or "@" in parsed.netloc
+        or parsed.query
+        or parsed.fragment
+    ):
+        raise ValueError(f"Invalid base_url for power_diff artifacts: {base_url!r}")
+    return clean, (parsed.scheme.lower(), parsed.netloc.lower())
+
+
+def _validate_history_diff_path(raw_path: Any, *, clean_prefix: str, label: str) -> str:
+    if not isinstance(raw_path, str) or not raw_path or raw_path.startswith("/") or "\\" in raw_path:
+        raise ValueError(f"Invalid {label}.path {raw_path!r}: relative POSIX path required")
+    segments = raw_path.split("/")
+    for seg in segments:
+        if seg in ("", ".", "..") or not _SAFE_PATH_SEGMENT_RE.fullmatch(seg):
+            raise ValueError(f"Invalid {label}.path {raw_path!r}: unsafe or traversal segment {seg!r}")
+    allowed_prefixes = (
+        (f"{clean_prefix}/{POWER_DIFF_DIR}/", f"{POWER_DIFF_DIR}/")
+        if clean_prefix
+        else (f"{POWER_DIFF_DIR}/",)
+    )
+    if not raw_path.startswith(allowed_prefixes):
+        raise ValueError(
+            f"Invalid {label}.path {raw_path!r}: must stay under {allowed_prefixes!r}"
+        )
+    if not raw_path.endswith(".json") or raw_path.endswith("/index.json") or raw_path == "index.json":
+        raise ValueError(f"Invalid {label}.path {raw_path!r}: diff artifact must end with '.json' (not index.json)")
+    return raw_path
+
+
+def _validate_history_diff_url(
+    raw_url: Any,
+    *,
+    clean_base: str,
+    base_origin: tuple[str, str],
+    rel_path: str,
+    label: str,
+) -> str:
+    expected_url = f"{clean_base}/{rel_path}"
+    if raw_url is None:
+        return expected_url
+    if not isinstance(raw_url, str) or not raw_url.strip() or raw_url != raw_url.strip():
+        raise ValueError(f"Invalid {label}.url: expected non-empty same-origin URL string, got {raw_url!r}")
+    parsed = urlsplit(raw_url)
+    if (
+        (parsed.scheme.lower(), parsed.netloc.lower()) != base_origin
+        or parsed.username is not None
+        or parsed.password is not None
+        or "@" in parsed.netloc
+        or parsed.query
+        or parsed.fragment
+    ):
+        raise ValueError(f"Fail-closed URL refusal: {label}.url {raw_url!r} violates same-origin invariants")
+    if raw_url != expected_url:
+        raise ValueError(f"Fail-closed URL refusal: {label}.url {raw_url!r} != expected {expected_url!r}")
+    return raw_url
+
+
 def write_power_diff_artifacts(
     prev_source: DossierSource,
     curr_source: DossierSource,
@@ -1228,6 +1358,9 @@ def write_power_diff_artifacts(
     Returns a dict with ``powerDiff`` (ready for ``publication.v2.json``), ``diff`` (the
     computed ``spicyentities.power_diff.v1`` document), and ``written_files`` (``Path -> sha256``).
     """
+    clean_prefix = _validate_safe_rel_prefix(rel_prefix)
+    clean_base, base_origin = _validate_base_http_url(base_url)
+
     diff = power_diff(
         prev_source,
         curr_source,
@@ -1244,14 +1377,20 @@ def write_power_diff_artifacts(
     ):
         raise ValueError("Fail-closed privacy refusal: power_diff artifact must be publishable with zero private individuals")
 
-    prev_rel = str((diff.get("prev_release") or {}).get("release_id") or "").strip()
-    curr_rel = str((diff.get("curr_release") or {}).get("release_id") or "").strip()
-    if not _SAFE_RELEASE_SLUG_RE.fullmatch(prev_rel) or not _SAFE_RELEASE_SLUG_RE.fullmatch(curr_rel):
-        raise ValueError(f"Unsafe release ID(s) for power_diff artifact filename: {prev_rel!r} -> {curr_rel!r}")
+    raw_prev_rel = (diff.get("prev_release") or {}).get("release_id")
+    raw_curr_rel = (diff.get("curr_release") or {}).get("release_id")
+    prev_rel = _validate_release_id(
+        raw_prev_rel.strip() if isinstance(raw_prev_rel, str) else raw_prev_rel,
+        label="prev_release.release_id",
+    )
+    curr_rel = _validate_release_id(
+        raw_curr_rel.strip() if isinstance(raw_curr_rel, str) else raw_curr_rel,
+        label="curr_release.release_id",
+    )
+    prev_slug = _safe_release_filename_slug(prev_rel)
+    curr_slug = _safe_release_filename_slug(curr_rel)
 
-    clean_prefix = rel_prefix.strip("/")
-    clean_base = base_url.rstrip("/")
-    diff_filename = f"{prev_rel}__to__{curr_rel}.v1.json"
+    diff_filename = f"{prev_slug}__to__{curr_slug}.v1.json"
     diff_rel = f"{clean_prefix}/{POWER_DIFF_DIR}/{diff_filename}" if clean_prefix else f"{POWER_DIFF_DIR}/{diff_filename}"
     index_rel = f"{clean_prefix}/{POWER_DIFF_DIR}/index.json" if clean_prefix else f"{POWER_DIFF_DIR}/index.json"
 
@@ -1288,44 +1427,59 @@ def write_power_diff_artifacts(
     history_pins: list[dict[str, Any]] = [dict(latest_pin)]
     index_entries: list[dict[str, Any]] = [latest_index_entry]
     seen_pairs: set[tuple[str, str]] = {(prev_rel, curr_rel)}
-    if existing_history:
-        for item in existing_history:
-            if len(history_pins) >= MAX_POWER_DIFF_HISTORY:
-                break
+    if existing_history is not None:
+        for idx, item in enumerate(existing_history):
+            label = f"existing_history[{idx}]"
             if not isinstance(item, Mapping):
-                continue
-            p_id = str(item.get("prevReleaseId") or item.get("prev_release_id") or "").strip()
-            c_id = str(item.get("currReleaseId") or item.get("curr_release_id") or "").strip()
-            p_path = str(item.get("path") or "").strip()
-            p_url = str(item.get("url") or "").strip()
-            p_sha = str(item.get("sha256") or "").strip()
+                raise ValueError(f"Invalid {label}: expected mapping, got {type(item).__name__}")
+            if "audience" in item and item["audience"] != "publishable":
+                raise ValueError(f"Fail-closed privacy refusal: {label}.audience != 'publishable'")
+            p_id = _extract_required_release_id(
+                item, camel_key="prevReleaseId", snake_key="prev_release_id", label=label
+            )
+            c_id = _extract_required_release_id(
+                item, camel_key="currReleaseId", snake_key="curr_release_id", label=label
+            )
+            p_path = _validate_history_diff_path(item.get("path"), clean_prefix=clean_prefix, label=label)
+            p_url = _validate_history_diff_url(
+                item.get("url"),
+                clean_base=clean_base,
+                base_origin=base_origin,
+                rel_path=p_path,
+                label=label,
+            )
+            p_sha = item.get("sha256")
+            if not isinstance(p_sha, str) or not _HEX64_RE.fullmatch(p_sha):
+                raise ValueError(f"Invalid {label}.sha256: {p_sha!r}")
             p_bytes = item.get("bytes")
             if (
-                not _SAFE_RELEASE_SLUG_RE.fullmatch(p_id)
-                or not _SAFE_RELEASE_SLUG_RE.fullmatch(c_id)
-                or (p_id, c_id) in seen_pairs
-                or not p_path.endswith(".json")
-                or not _HEX64_RE.fullmatch(p_sha)
-                or isinstance(p_bytes, bool)
+                isinstance(p_bytes, bool)
                 or not isinstance(p_bytes, int)
                 or p_bytes <= 0
+                or p_bytes > MAX_POWER_DIFF_JSON_BYTES
             ):
+                raise ValueError(
+                    f"Invalid {label}.bytes: expected int in 1..{MAX_POWER_DIFF_JSON_BYTES}, got {p_bytes!r}"
+                )
+            if (p_id, c_id) in seen_pairs or len(history_pins) >= MAX_POWER_DIFF_HISTORY:
                 continue
             seen_pairs.add((p_id, c_id))
             pin = {
                 "path": p_path,
-                "url": p_url or f"{clean_base}/{p_path}",
+                "url": p_url,
                 "sha256": p_sha,
                 "bytes": p_bytes,
                 "prevReleaseId": p_id,
                 "currReleaseId": c_id,
             }
             history_pins.append(pin)
+            hist_pub_at = item.get("published_at")
             index_entries.append(
                 {
-                    **({"diff_id": str(item["diff_id"])} if isinstance(item.get("diff_id"), str) else {}),
+                    **({"diff_id": str(item["diff_id"])} if isinstance(item.get("diff_id"), str) and item["diff_id"] else {}),
                     "prev_release_id": p_id,
                     "curr_release_id": c_id,
+                    **({"published_at": hist_pub_at} if isinstance(hist_pub_at, str) and hist_pub_at else {}),
                     **pin,
                 }
             )
@@ -1333,6 +1487,8 @@ def write_power_diff_artifacts(
     index_doc: dict[str, Any] = {
         "schema_version": POWER_DIFF_INDEX_SCHEMA_VERSION,
         "audience": "publishable",
+        "latest": latest_index_entry,
+        "diffs": index_entries,
         "entries": index_entries,
     }
     index_bytes = (json.dumps(index_doc, indent=2, sort_keys=True) + "\n").encode("utf-8")

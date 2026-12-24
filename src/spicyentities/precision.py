@@ -2586,6 +2586,7 @@ def _build_gate_recall_hold_diagnostic(
     held_strata: Mapping[str, int] | Sequence[Mapping[str, Any]] | None,
     precision_point: float,
     precision_lower: float,
+    hold_counts_fn: Callable[[Sequence[Mapping[str, Any]]], dict[str, int]] = person_merge_bearing_hold_counts,
 ) -> dict[str, Any]:
     """Assemble per-stratum hold/exclusion accounting without double-counting across sources.
 
@@ -2597,7 +2598,7 @@ def _build_gate_recall_hold_diagnostic(
        candidates appear in both sources, with per-source counts preserved in `hold_sources`.
     """
     evaluated_admitted = {name: int(s["N_h"]) for name, s in evaluated_named}
-    judgement_holds = person_merge_bearing_hold_counts(judgements) if judgements is not None else {}
+    judgement_holds = hold_counts_fn(judgements) if judgements is not None else {}
 
     caller_holds: dict[str, dict[str, Any]] = {}
     if held_strata is not None:
@@ -2854,11 +2855,28 @@ def precision_gate(
 
 def wilson_one_sided_lower(point: float, n_eff: float, *, alpha: float = ALPHA) -> float:
     """One-sided Wilson score lower bound at significance level ``alpha`` for rate ``point`` and effective size ``n_eff``."""
-    if isinstance(alpha, bool) or not isinstance(alpha, (int, float)) or not (0.0 < float(alpha) < 1.0):
-        raise ValueError(f"alpha must be in (0, 1), got {alpha!r}")
-    if isinstance(n_eff, bool) or not isinstance(n_eff, (int, float)) or n_eff <= 0.0 or not math.isfinite(float(n_eff)):
+    if (
+        isinstance(alpha, bool)
+        or not isinstance(alpha, (int, float))
+        or not math.isfinite(float(alpha))
+        or not (0.0 < float(alpha) < 1.0)
+    ):
+        raise ValueError(f"alpha must be a finite number in (0, 1), got {alpha!r}")
+    if (
+        isinstance(n_eff, bool)
+        or not isinstance(n_eff, (int, float))
+        or not math.isfinite(float(n_eff))
+        or float(n_eff) <= 0.0
+    ):
         raise ValueError(f"n_eff must be a positive finite number, got {n_eff!r}")
-    p = max(0.0, min(1.0, float(point)))
+    if (
+        isinstance(point, bool)
+        or not isinstance(point, (int, float))
+        or not math.isfinite(float(point))
+        or not (0.0 <= float(point) <= 1.0)
+    ):
+        raise ValueError(f"point must be a finite number in [0, 1], got {point!r}")
+    p = float(point)
     n = float(n_eff)
     z = NormalDist().inv_cdf(1.0 - float(alpha))
     z2 = z * z
@@ -2928,19 +2946,41 @@ def _pooled_org_lower(strata: Sequence[Mapping[str, Any]]) -> dict[str, float]:
     prevents a non-census sampled audit (e.g. ``200/200`` out of ``N_h=5000``) from falsely flipping into
     a 100% census when a canary release emits fewer than ``n`` rows.
     """
-    used = [s for s in strata if s["n"] > 0 and s["N_h"] > 0]
-    if not used:
+    validated: list[dict[str, Any]] = []
+    for idx, s in enumerate(strata):
+        n_h = _require_nonneg_int(s.get("N_h"), f"org_strata[{idx}].N_h")
+        sample_n = _require_nonneg_int(s.get("n"), f"org_strata[{idx}].n")
+        successes = _require_nonneg_int(s.get("successes"), f"org_strata[{idx}].successes")
+        census_val = s.get("census")
+        if not isinstance(census_val, bool):
+            raise TypeError(
+                f"org_strata[{idx}].census must be bool (not {type(census_val).__name__}): {census_val!r}"
+            )
+        frame_n = _require_nonneg_int(s.get("audited_N_h", n_h), f"org_strata[{idx}].audited_N_h")
+        if successes > sample_n:
+            raise ValueError(f"org_strata[{idx}]: successes={successes} > n={sample_n}")
+        if sample_n > 0 and n_h > 0:
+            validated.append(
+                {
+                    "N_h": n_h,
+                    "n": sample_n,
+                    "successes": successes,
+                    "census": census_val,
+                    "audited_N_h": frame_n,
+                }
+            )
+    if not validated:
         raise ValueError("Org precision gate: no labeled non-empty strata to bound")
-    total = sum(s["N_h"] for s in used)
-    weights = [s["N_h"] / total for s in used]
-    point = sum(w * s["successes"] / s["n"] for w, s in zip(weights, used, strict=True))
+    total = sum(s["N_h"] for s in validated)
+    weights = [s["N_h"] / total for s in validated]
+    point = sum(w * s["successes"] / s["n"] for w, s in zip(weights, validated, strict=True))
     kish = 0.0
-    for w, s in zip(weights, used, strict=True):
-        frame_n = int(s.get("audited_N_h", s["N_h"]))
+    for w, s in zip(weights, validated, strict=True):
+        frame_n = s["audited_N_h"]
         if s["census"] or s["n"] >= frame_n:
             continue
         kish += w * w * (1.0 - s["n"] / frame_n) / s["n"]
-    n = sum(s["n"] for s in used)
+    n = sum(s["n"] for s in validated)
     if kish == 0.0:
         return {"point": point, "n": n, "n_eff": float("nan"), "one_sided_lower": point}
     n_eff = min(1.0 / kish, float(n))
@@ -3005,11 +3045,39 @@ def org_precision_gate(
                         f"is not the pinned {pin_name} ({pins[pin_name].sha256[:12]})"
                     )
         for s in estimate.get("binomial_inputs", {}).get("per_stratum", ()):
+            if not isinstance(s, Mapping):
+                raise ValueError("Org precision gate: est-v3 per_stratum entry must be a mapping")
             if s.get("class") == ORG_GATE_CLASS and GATE_SCENARIO in s:
-                base_strata[s["stratum"]] = {
-                    "N_h": s["N_h"],
-                    "census": s["census"],
-                    **s[GATE_SCENARIO],
+                sname = s.get("stratum")
+                if not isinstance(sname, str) or not sname.strip():
+                    raise ValueError(f"Org precision gate: invalid est-v3 stratum name {sname!r}")
+                scenario = s[GATE_SCENARIO]
+                if not isinstance(scenario, Mapping):
+                    raise ValueError(
+                        f"Org precision gate: est-v3 stratum {sname!r} {GATE_SCENARIO!r} must be a mapping"
+                    )
+                n_h = _require_nonneg_int(s.get("N_h"), f"est-v3[{sname!r}].N_h")
+                census_val = s.get("census")
+                if not isinstance(census_val, bool):
+                    raise TypeError(
+                        f"est-v3[{sname!r}].census must be bool (not {type(census_val).__name__}): {census_val!r}"
+                    )
+                sample_n = _require_nonneg_int(scenario.get("n"), f"est-v3[{sname!r}].n")
+                successes = _require_nonneg_int(scenario.get("successes"), f"est-v3[{sname!r}].successes")
+                if sample_n > n_h:
+                    raise ValueError(
+                        f"Org precision gate: est-v3 stratum {sname!r} has n={sample_n} > N_h={n_h}"
+                    )
+                if successes > sample_n:
+                    raise ValueError(
+                        f"Org precision gate: est-v3 stratum {sname!r} has successes={successes} > n={sample_n}"
+                    )
+                base_strata[sname] = {
+                    **scenario,
+                    "N_h": n_h,
+                    "census": census_val,
+                    "n": sample_n,
+                    "successes": successes,
                 }
 
     registry = ORG_POST_ESTIMATE_AUDIT_REGISTRY if post_estimate_registry is None else post_estimate_registry
@@ -3059,11 +3127,17 @@ def org_precision_gate(
 
     # Enforce minimum non-census audit floor (n >= 200) for AI ER cascade strata even when pooled.
     for name, s in evaluated_named:
-        frame_n = int(s.get("audited_N_h", s["N_h"]))
-        is_census_effective = bool(s["census"]) or int(s["n"]) >= frame_n
-        if not is_census_effective and "@er-cascade" in name.lower() and int(s["n"]) < ORG_MIN_AUDIT_FLOOR:
+        frame_n = _require_nonneg_int(s.get("audited_N_h", s["N_h"]), f"org_strata[{name!r}].audited_N_h")
+        sample_n = _require_nonneg_int(s.get("n"), f"org_strata[{name!r}].n")
+        census_val = s.get("census")
+        if not isinstance(census_val, bool):
+            raise TypeError(
+                f"org_strata[{name!r}].census must be bool (not {type(census_val).__name__}): {census_val!r}"
+            )
+        is_census_effective = census_val or sample_n >= frame_n
+        if not is_census_effective and "@er-cascade" in name.lower() and sample_n < ORG_MIN_AUDIT_FLOOR:
             raise ValueError(
-                f"Org precision gate: non-census ER cascade stratum {name!r} has sample n={s['n']} "
+                f"Org precision gate: non-census ER cascade stratum {name!r} has sample n={sample_n} "
                 f"< minimum audit floor {ORG_MIN_AUDIT_FLOOR}"
             )
 
@@ -3097,27 +3171,15 @@ def org_precision_gate(
     cluster_diag = _evaluate_cluster_diagnostic(resolved_cluster_strata, alpha=ALPHA)
     pin_held = {name: meta["held"] for name, meta in pin_diag.items() if meta["held"] > 0}
     pin_excluded = {name: meta["excluded"] for name, meta in pin_diag.items() if meta["excluded"] > 0}
-    org_j_holds = org_merge_bearing_hold_counts(judgements) if judgements is not None else {}
-    hold_rows: list[dict[str, Any]] = []
-    caller_hold_map: dict[str, int] = (
-        {str(k): _require_nonneg_int(v, f"held_strata[{k!r}]") for k, v in held_strata.items()}
-        if isinstance(held_strata, Mapping)
-        else {}
-    )
-    evaluated_admitted = {name: int(s["N_h"]) for name, s in evaluated_named}
-    for name in sorted(set(evaluated_admitted) | set(org_j_holds) | set(caller_hold_map)):
-        hold_rows.append(
-            {
-                "stratum": name,
-                "admitted": evaluated_admitted.get(name, 0),
-                "held": caller_hold_map.get(name, max(pin_held.get(name, 0), org_j_holds.get(name, 0))),
-                "excluded": pin_excluded.get(name, 0),
-            }
-        )
-    recall_hold_diag = recall_hold_diagnostic(
-        hold_rows,
+    recall_hold_diag = _build_gate_recall_hold_diagnostic(
+        evaluated_named,
+        pin_held=pin_held,
+        pin_excluded=pin_excluded,
+        judgements=judgements,
+        held_strata=held_strata,
         precision_point=got["point"],
         precision_lower=governing_lb,
+        hold_counts_fn=org_merge_bearing_hold_counts,
     )
 
     result = {

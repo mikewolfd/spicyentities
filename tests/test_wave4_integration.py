@@ -34,12 +34,14 @@ from spicyentities import (
     entity_graph,
     guards,
     ledger,
+    power_diff as pd_mod,
     precision,
     publish_public as pp,
     rulings,
 )
 from spicyentities.base_snapshot import freeze_base_snapshot, load_base_snapshot
 from spicyentities.bundles import BundleFile, Pins
+from spicyentities.dossier import DossierSource
 from spicyentities.connector_engine import EngineOptions, run_connectors
 from spicyentities.connector_spec import (
     ConnectorInputPin,
@@ -117,6 +119,7 @@ def _df_to_duckdb(sql: str, target_table: str = "projected_relationships") -> st
 
 
 def _make_org_pins(tmp_path: Path, audit_payloads: dict[str, dict[str, Any]]) -> Pins:
+    tmp_path.mkdir(parents=True, exist_ok=True)
     pins_map: dict[str, BundleFile] = {}
     for pin_name, payload in audit_payloads.items():
         path = tmp_path / f"{pin_name}.json"
@@ -1284,3 +1287,366 @@ def test_wave4_4a_plus_4b_run_connectors_stoplist_handoff_and_snapshot_roundtrip
         if r["source_system"] == "state_charter"
     ]
     assert set(loaded_sc_ids) == {"US-CT|0007001", "US-CT|0007002", "US-CT|0007003"}
+
+
+# ---------------------------------------------------------------------------
+# 8. Round-1 Review Regressions: URN powerDiff, index.json Parity, 57/57
+#    Relationship Families, Legacy verify_export_dir(), Precision & History Hardening
+# ---------------------------------------------------------------------------
+
+
+def test_wave4_relationship_family_57_of_57_parity() -> None:
+    """Every registered guards.RELATIONSHIP_TYPES predicate maps to the exact canonical family
+    shared with spicy-regs and spicygov (57/57 exact parity, zero unmapped)."""
+    expected_families: dict[str, str] = {
+        # lobbying_fara (8)
+        "affiliated_organization": "lobbying_fara",
+        "fara_agent_at": "lobbying_fara",
+        "fara_represents_principal": "lobbying_fara",
+        "foreign_entity_interest": "lobbying_fara",
+        "lobbied_for": "lobbying_fara",
+        "lobbies_for": "lobbying_fara",
+        "lobbyist_at": "lobbying_fara",
+        "oira_meeting_with": "lobbying_fara",
+        # boards_leadership (19)
+        "affiliated_committee": "boards_leadership",
+        "authorized_committee": "boards_leadership",
+        "cms_managing_control_of": "boards_leadership",
+        "connected_organization": "boards_leadership",
+        "director_of": "boards_leadership",
+        "employed_by": "boards_leadership",
+        "fiduciary_of": "boards_leadership",
+        "former_insider_role_of": "boards_leadership",
+        "insider_other_role_of": "boards_leadership",
+        "joint_fundraising_participant": "boards_leadership",
+        "leadership_pac_sponsor": "boards_leadership",
+        "linked_candidate_committee": "boards_leadership",
+        "nonprofit_officer_or_director_of": "boards_leadership",
+        "officer_of": "boards_leadership",
+        "political_org_director_of": "boards_leadership",
+        "principal_campaign_committee": "boards_leadership",
+        "sec_13f_manager_of": "boards_leadership",
+        "sec_ncen_adviser_of": "boards_leadership",
+        "state_corporate_manager_of": "boards_leadership",
+        # ownership_control (18)
+        "affiliated_exempt_org": "ownership_control",
+        "cms_chow_successor_of": "ownership_control",
+        "cms_direct_owner_of": "ownership_control",
+        "cms_indirect_owner_of": "ownership_control",
+        "cms_ma_parent_of": "ownership_control",
+        "controlled_by_exempt_org": "ownership_control",
+        "epa_tri_parent_of": "ownership_control",
+        "fiscally_sponsored_by": "ownership_control",
+        "gleif_direct_parent": "ownership_control",
+        "gleif_ultimate_parent": "ownership_control",
+        "pudl_ex21_subsidiary_of": "ownership_control",
+        "related_taxable_org": "ownership_control",
+        "ror_parent_of": "ownership_control",
+        "ror_successor_of": "ownership_control",
+        "sec_adv_direct_owner_of": "ownership_control",
+        "sec_adv_indirect_owner_of": "ownership_control",
+        "ten_percent_owner_of": "ownership_control",
+        "ultimate_parent": "ownership_control",
+        # sanctions_exclusions (2)
+        "excluded_by_agency": "sanctions_exclusions",
+        "ofac_related_to": "sanctions_exclusions",
+        # revolving_door_hearings (10)
+        "appointed_by": "revolving_door_hearings",
+        "appointed_to": "revolving_door_hearings",
+        "committee_member": "revolving_door_hearings",
+        "former_official_of": "revolving_door_hearings",
+        "judge_of": "revolving_door_hearings",
+        "leases_facility_from": "revolving_door_hearings",
+        "listed_affiliation_at_hearing": "revolving_door_hearings",
+        "state_chamber_of": "revolving_door_hearings",
+        "state_legislator_in": "revolving_door_hearings",
+        "testified_representing": "revolving_door_hearings",
+    }
+    assert len(guards.RELATIONSHIP_TYPES) == 57
+    assert set(expected_families) == set(guards.RELATIONSHIP_TYPES)
+    for rel_type, expected_fam in sorted(expected_families.items()):
+        got = entity_graph.classify_relationship_family(rel_type)
+        assert got == expected_fam, f"{rel_type!r}: expected {expected_fam!r}, got {got!r}"
+        assert got in entity_graph.RELATIONSHIP_FAMILIES
+
+
+def test_power_diff_urn_release_ids_index_parity_and_legacy_verify_export_dir(tmp_path: Path) -> None:
+    """Real colon-delimited URN release IDs work end-to-end across write_power_diff_artifacts(),
+    _emit_publication_v2(), verify_export_dir(), and ddk_sidecar; index.json exposes latest/diffs/entries;
+    omitting familyShards and powerDiff stays backward-compatible in verify_export_dir()."""
+    public_origin = "https://data.spicygov.ai"
+    base_url = f"{public_origin}/spicyentities"
+    prev_urn = "urn:spicyentities:release:seed-v68:0123456789ab"
+    curr_urn = "urn:spicyentities:release:seed-v69:fedcba987654"
+    older_urn = "urn:spicyentities:release:seed-v67:112233445566"
+
+    prev_dir, _ = _build_realistic_v68_16_table_export(
+        tmp_path / "urn_prev",
+        public_base_url=public_origin,
+        release_id=prev_urn,
+        emit_v2=True,
+        emit_graph_artifacts=True,
+        multi_part_relationships=True,
+    )
+    curr_dir, v1_curr = _build_realistic_v68_16_table_export(
+        tmp_path / "urn_curr",
+        public_base_url=public_origin,
+        release_id=curr_urn,
+        emit_v2=True,
+        emit_graph_artifacts=True,
+        multi_part_relationships=True,
+    )
+
+    rel_prefix = v1_curr["prefix"]
+    release_dir = curr_dir / rel_prefix
+    written: dict[Path, str] = {}
+    v2_manifest = pp._emit_publication_v2(
+        v1_manifest=v1_curr,
+        out_root=curr_dir,
+        release_dir=release_dir,
+        rel_prefix=rel_prefix,
+        clean_base=base_url,
+        shard_max_bytes=None,
+        emit_graph_artifacts=True,
+        emit_derived_tables=True,
+        power_diff_prev_dir=prev_dir,
+        written_hashes=written,
+    )
+
+    pd_block = v2_manifest["powerDiff"]
+    latest_pin = pd_block["latest"]
+    # Verbatim colon-delimited URN preserved in metadata
+    assert latest_pin["prevReleaseId"] == prev_urn
+    assert latest_pin["currReleaseId"] == curr_urn
+    # Filename is sanitized (no colons, <= 128 chars, matches ddk_sidecar._SAFE_PART_RE)
+    latest_filename = Path(latest_pin["path"]).name
+    assert ":" not in latest_filename
+    assert len(latest_filename) <= 128
+    assert ds._SAFE_PART_RE.fullmatch(latest_filename)
+    assert latest_filename.endswith(".v1.json")
+
+    # Collision resistance: two long URNs sharing their first 43 chars yield distinct slugs
+    slug_a = pd_mod._safe_release_filename_slug("urn:spicyentities:release:seed-v68:0123456789ab")
+    slug_b = pd_mod._safe_release_filename_slug("urn:spicyentities:release:seed-v68:999999999999")
+    assert slug_a != slug_b
+    assert len(slug_a) <= 56 and len(slug_b) <= 56
+
+    # index.json exposes latest, diffs, AND entries for both spicy-regs & spicygov parity
+    index_doc = json.loads((curr_dir / pd_block["index"]["path"]).read_text(encoding="utf-8"))
+    assert index_doc["schema_version"] == pd_mod.POWER_DIFF_INDEX_SCHEMA_VERSION
+    assert index_doc["audience"] == "publishable"
+    assert isinstance(index_doc["latest"], dict)
+    assert index_doc["latest"]["prev_release_id"] == prev_urn
+    assert index_doc["latest"]["curr_release_id"] == curr_urn
+    assert index_doc["latest"]["prevReleaseId"] == prev_urn
+    assert index_doc["latest"]["currReleaseId"] == curr_urn
+    assert isinstance(index_doc["diffs"], list) and len(index_doc["diffs"]) == 1
+    assert isinstance(index_doc["entries"], list) and index_doc["entries"] == index_doc["diffs"]
+    assert index_doc["diffs"][0] == index_doc["latest"]
+
+    # Both verify_export_dir() AND ddk_sidecar.validate_publication_manifest() PASS on URN release IDs
+    assert pp.verify_export_dir(curr_dir)["audit"]["passed"] is True
+    validated = ds.validate_publication_manifest(
+        v2_manifest,
+        public_base_url=public_origin,
+        public_dir=curr_dir,
+    )
+    assert validated.release_id == curr_urn
+
+    # Carry forward valid URN existing_history cleanly (both prefix/power_diff/ and power_diff/)
+    valid_hist_path = f"{rel_prefix}/power_diff/older__to__prev.v1.json"
+    hist_res = pd_mod.write_power_diff_artifacts(
+        DossierSource(public_dir=prev_dir),
+        DossierSource(public_dir=curr_dir),
+        tmp_path / "hist_out",
+        rel_prefix=rel_prefix,
+        base_url=base_url,
+        existing_history=[
+            {
+                "diff_id": "diff-older-to-prev",
+                "prevReleaseId": older_urn,
+                "currReleaseId": prev_urn,
+                "path": valid_hist_path,
+                "url": f"{base_url}/{valid_hist_path}",
+                "sha256": "a" * 64,
+                "bytes": 1024,
+            }
+        ],
+    )
+    assert len(hist_res["powerDiff"]["history"]) == 2
+    assert hist_res["powerDiff"]["history"][1]["prevReleaseId"] == older_urn
+    assert hist_res["powerDiff"]["history"][1]["currReleaseId"] == prev_urn
+    hist_idx = json.loads((tmp_path / "hist_out" / "power_diff" / "index.json").read_text(encoding="utf-8"))
+    assert len(hist_idx["diffs"]) == 2
+    assert hist_idx["entries"] == hist_idx["diffs"]
+    assert hist_idx["latest"]["curr_release_id"] == curr_urn
+
+    # Backward compatibility: verify_export_dir() PASSES when BOTH familyShards AND powerDiff are omitted
+    legacy_dir, v1_legacy = _build_realistic_v68_16_table_export(
+        tmp_path / "legacy_v2_no_w4",
+        public_base_url=public_origin,
+        release_id=curr_urn,
+        emit_v2=True,
+        emit_graph_artifacts=True,
+        multi_part_relationships=True,
+    )
+    v2_leg_path = legacy_dir / "publication.v2.json"
+    v2_leg = json.loads(v2_leg_path.read_text(encoding="utf-8"))
+    for fam_pin in v2_leg["graphArtifacts"].pop("familyShards", {}).values():
+        (legacy_dir / fam_pin["path"]).unlink(missing_ok=True)
+    v2_leg.pop("powerDiff", None)
+    v2_leg_path.write_text(json.dumps(v2_leg, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    assert "familyShards" not in v2_leg["graphArtifacts"]
+    assert "powerDiff" not in v2_leg
+    assert pp.verify_export_dir(legacy_dir)["audit"]["passed"] is True
+    ds.validate_publication_manifest(v2_leg, public_base_url=public_origin, public_dir=legacy_dir)
+
+    # existing_history fail-closed rejections (traversal, disallowed prefix, cross-origin URL, bool bytes, bad sha, bad release_id)
+    base_good_hist = {
+        "prevReleaseId": older_urn,
+        "currReleaseId": prev_urn,
+        "path": valid_hist_path,
+        "url": f"{base_url}/{valid_hist_path}",
+        "sha256": "b" * 64,
+        "bytes": 512,
+    }
+    bad_hist_cases: list[tuple[str, dict[str, Any], str]] = [
+        ("traversal_dotdot", {**base_good_hist, "path": f"{rel_prefix}/power_diff/../escape.json", "url": None}, "traversal"),
+        ("leading_slash", {**base_good_hist, "path": "/power_diff/a.json", "url": None}, "relative POSIX"),
+        ("backslash", {**base_good_hist, "path": f"{rel_prefix}\\power_diff\\a.json", "url": None}, "relative POSIX"),
+        ("wrong_prefix", {**base_good_hist, "path": "releases/other-rel/power_diff/a.json", "url": None}, "must stay under"),
+        ("index_in_history", {**base_good_hist, "path": f"{rel_prefix}/power_diff/index.json", "url": None}, "not index.json"),
+        ("cross_origin_url", {**base_good_hist, "url": f"https://evil.example/spicyentities/{valid_hist_path}"}, "same-origin"),
+        ("mismatched_url", {**base_good_hist, "url": f"{base_url}/power_diff/different.json"}, "expected"),
+        ("bool_bytes", {**base_good_hist, "bytes": True}, "bytes"),
+        ("zero_bytes", {**base_good_hist, "bytes": 0}, "bytes"),
+        ("bad_sha", {**base_good_hist, "sha256": "deadbeef"}, "sha256"),
+        ("bad_audience", {**base_good_hist, "audience": "internal_evidence_only"}, "publishable"),
+        ("whitespace_release_id", {**base_good_hist, "prevReleaseId": "urn:bad release"}, "whitespace"),
+        ("conflicting_release_id", {**base_good_hist, "prev_release_id": "urn:other:release"}, "Conflicting"),
+    ]
+    for cname, bad_item, err_match in bad_hist_cases:
+        with pytest.raises(ValueError, match=err_match):
+            pd_mod.write_power_diff_artifacts(
+                DossierSource(public_dir=prev_dir),
+                DossierSource(public_dir=curr_dir),
+                tmp_path / f"bad_hist_{cname}",
+                rel_prefix=rel_prefix,
+                base_url=base_url,
+                existing_history=[bad_item],
+            )
+
+
+def test_wave4_precision_hardening_wilson_sequence_holds_and_est_v3_bools(tmp_path: Path) -> None:
+    """wilson_one_sided_lower fails closed on NaN/inf/bool/out-of-range; org_precision_gate handles
+    Sequence-typed held_strata and strictly validates est-v3 base_strata types."""
+    # 1. wilson_one_sided_lower fail-closed validation
+    for bad_point in (float("nan"), float("inf"), float("-inf"), True, False, -0.001, 1.001):
+        with pytest.raises(ValueError, match="point"):
+            precision.wilson_one_sided_lower(bad_point, 300.0)
+    for bad_neff in (float("nan"), float("inf"), float("-inf"), True, False, 0.0, -5.0):
+        with pytest.raises(ValueError, match="n_eff"):
+            precision.wilson_one_sided_lower(1.0, bad_neff)
+    for bad_alpha in (float("nan"), float("inf"), True, False, 0.0, 1.0, -0.05):
+        with pytest.raises(ValueError, match="alpha"):
+            precision.wilson_one_sided_lower(1.0, 300.0, alpha=bad_alpha)
+
+    # 2. Sequence-typed held_strata handled identically to precision_gate()
+    stratum = "organization:sam~sec@er-cascade-stage4@1"
+    pins_299 = _make_org_pins(tmp_path / "seq_pins", {"org-audit-seq": {"n": 299, "successes": 299}})
+    audit_sha = pins_299["org-audit-seq"].sha256
+    entry_299 = precision.PostEstimateAuditEntry(
+        stratum=stratum,
+        evidence_pin="org-audit-seq",
+        N_h=5000,
+        n=299,
+        successes=299,
+        census=False,
+        expected_sha256=audit_sha,
+    )
+    j_rows = [
+        {
+            "entity_kind": "organization",
+            "left_source_system": "sam",
+            "right_source_system": "sec",
+            "method_version": "er-cascade-stage4@1",
+            "judgement": "positive",
+            "actor": "er-cascade",
+            "retracted_at": None,
+        }
+        for _ in range(12)
+    ]
+    res = precision.org_precision_gate(
+        pins_299,
+        judgements=j_rows,
+        post_estimate_registry=(entry_299,),
+        held_strata=[
+            {
+                "stratum": stratum,
+                "admitted": 12,
+                "held": 5,
+                "excluded": 2,
+                "total_population": 19,
+            }
+        ],
+    )
+    rhd = res["recall_hold_diagnostic"]
+    assert rhd["report_only"] is True
+    assert rhd["per_stratum"][stratum]["held"] == 5
+    assert rhd["per_stratum"][stratum]["excluded"] == 2
+    assert rhd["per_stratum"][stratum]["admitted"] == 12
+    assert rhd["per_stratum"][stratum]["hold_sources"]["resolved_by"] == "caller_override"
+
+    # Conflicting admitted count in Sequence held_strata is refused
+    with pytest.raises(ValueError, match="admitted=99 disagrees"):
+        precision.org_precision_gate(
+            pins_299,
+            judgements=j_rows,
+            post_estimate_registry=(entry_299,),
+            held_strata=[{"stratum": stratum, "admitted": 99, "held": 1}],
+        )
+
+    # Duplicate stratum in Sequence held_strata is refused
+    with pytest.raises(ValueError, match="Duplicate stratum"):
+        precision.org_precision_gate(
+            pins_299,
+            judgements=j_rows,
+            post_estimate_registry=(entry_299,),
+            held_strata=[
+                {"stratum": stratum, "held": 1},
+                {"stratum": stratum, "held": 2},
+            ],
+        )
+
+    # 3. Strict non-bool int and strict bool validation on est-v3 base_strata
+    def _make_est_pins(stratum_entry: dict[str, Any], tag: str) -> Pins:
+        return _make_org_pins(
+            tmp_path / f"est_{tag}",
+            {
+                precision.ESTIMATE_PIN: {
+                    "inputs": {},
+                    "binomial_inputs": {"per_stratum": [stratum_entry]},
+                }
+            },
+        )
+
+    base_entry = {
+        "stratum": "organization:lei~sam@deterministic@1",
+        "class": precision.ORG_GATE_CLASS,
+        "N_h": 500,
+        "census": False,
+        precision.GATE_SCENARIO: {"n": 300, "successes": 300},
+    }
+    # Clean est-v3 org stratum passes
+    clean_est = precision.org_precision_gate(_make_est_pins(base_entry, "clean"), post_estimate_registry=())
+    assert clean_est["one_sided_lower"] >= precision.THRESHOLD
+
+    # Bool in N_h, n, successes, or non-bool in census is strictly rejected (TypeError)
+    for tag, bad_entry in (
+        ("bool_nh", {**base_entry, "N_h": True}),
+        ("int_census", {**base_entry, "census": 1}),
+        ("bool_n", {**base_entry, precision.GATE_SCENARIO: {"n": True, "successes": 1}}),
+        ("bool_succ", {**base_entry, precision.GATE_SCENARIO: {"n": 300, "successes": True}}),
+    ):
+        with pytest.raises(TypeError):
+            precision.org_precision_gate(_make_est_pins(bad_entry, tag), post_estimate_registry=())

@@ -5386,6 +5386,22 @@ def verify_export_dir(export_dir: Path) -> dict[str, Any]:
                     raise ValueError(
                         f"publication.v2.json {label}.url {item.get('url')!r} != {expected_purl!r}"
                     )
+                for camel_k, snake_k in (("prevReleaseId", "prev_release_id"), ("currReleaseId", "curr_release_id")):
+                    rvals: list[str] = []
+                    for rk in (camel_k, snake_k):
+                        if rk in item:
+                            rv = item[rk]
+                            if (
+                                not isinstance(rv, str)
+                                or not rv.strip()
+                                or any(ord(ch) < 32 or ord(ch) == 127 or ch.isspace() for ch in rv)
+                            ):
+                                raise ValueError(f"publication.v2.json {label}.{rk} is invalid: {rv!r}")
+                            rvals.append(rv.strip())
+                    if len(rvals) == 2 and rvals[0] != rvals[1]:
+                        raise ValueError(
+                            f"publication.v2.json {label} conflicting {camel_k} and {snake_k}"
+                        )
                 cur_ppath = root
                 for seg in p_rel.split("/"):
                     cur_ppath = cur_ppath / seg

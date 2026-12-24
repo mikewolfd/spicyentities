@@ -64,12 +64,13 @@ _FAMILY_PREDICATES: Mapping[str, frozenset[str]] = {
             "lobbied_for",
             "affiliated_organization",
             "foreign_entity_interest",
-            "fara_agent_for",
+            "fara_represents_principal",
             "fara_agent_at",
+            "fara_agent_for",
             "fara_foreign_principal",
             "fara_registered_for",
-            "fara_represents_principal",
             "represents_foreign_principal",
+            "oira_meeting_with",
         }
     ),
     "boards_leadership": frozenset(
@@ -78,56 +79,63 @@ _FAMILY_PREDICATES: Mapping[str, frozenset[str]] = {
             "officer_of",
             "insider_other_role_of",
             "former_insider_role_of",
+            "nonprofit_officer_or_director_of",
+            "political_org_director_of",
+            "fiduciary_of",
+            "employed_by",
             "executive_of",
             "board_member_of",
             "trustee_of",
             "chair_of",
             "member_of",
-            "nonprofit_officer_or_director_of",
-            "political_org_director_of",
             "state_corporate_manager_of",
             "cms_managing_control_of",
-            "fiduciary_of",
-            "employed_by",
+            "sec_13f_manager_of",
+            "sec_ncen_adviser_of",
+            "principal_campaign_committee",
+            "authorized_committee",
+            "joint_fundraising_participant",
+            "leadership_pac_sponsor",
+            "linked_candidate_committee",
+            "connected_organization",
+            "affiliated_committee",
         }
     ),
     "ownership_control": frozenset(
         {
             "ultimate_parent",
+            "gleif_direct_parent",
+            "gleif_ultimate_parent",
+            "pudl_ex21_subsidiary_of",
+            "ror_parent_of",
+            "ror_successor_of",
             "subsidiary_of",
             "owned_by",
             "majority_owned_by",
             "parent_of",
             "ten_percent_owner_of",
             "beneficial_owner_of",
-            "gleif_direct_parent",
-            "gleif_ultimate_parent",
-            "ror_parent_of",
-            "ror_successor_of",
-            "pudl_ex21_subsidiary_of",
+            "controlled_by_exempt_org",
+            "affiliated_exempt_org",
+            "fiscally_sponsored_by",
+            "related_taxable_org",
             "cms_direct_owner_of",
             "cms_indirect_owner_of",
             "cms_chow_successor_of",
             "cms_ma_parent_of",
             "sec_adv_direct_owner_of",
             "sec_adv_indirect_owner_of",
-            "sec_13f_manager_of",
-            "sec_ncen_adviser_of",
-            "controlled_by_exempt_org",
-            "affiliated_exempt_org",
-            "fiscally_sponsored_by",
-            "related_taxable_org",
             "epa_tri_parent_of",
         }
     ),
     "sanctions_exclusions": frozenset(
         {
+            "ofac_related_to",
+            "excluded_by_agency",
             "sanctioned_by",
             "excluded_by",
-            "excluded_by_agency",
             "debarred_by",
             "ofac_sdn",
-            "ofac_related_to",
             "sam_exclusion",
             "blocked_by",
             "designated_by",
@@ -136,26 +144,14 @@ _FAMILY_PREDICATES: Mapping[str, frozenset[str]] = {
     "revolving_door_hearings": frozenset(
         {
             "former_official_of",
-            "appointed_by",
             "appointed_to",
-            "committee_member",
+            "appointed_by",
             "judge_of",
-            "testified_before",
+            "committee_member",
             "testified_representing",
-            "witness_at",
-            "represented_at_hearing",
             "listed_affiliation_at_hearing",
-            "employed_by_government_unit",
-            "oira_meeting_with",
             "state_legislator_in",
             "state_chamber_of",
-            "principal_campaign_committee",
-            "authorized_committee",
-            "joint_fundraising_participant",
-            "leadership_pac_sponsor",
-            "linked_candidate_committee",
-            "connected_organization",
-            "affiliated_committee",
             "leases_facility_from",
         }
     ),
@@ -163,20 +159,21 @@ _FAMILY_PREDICATES: Mapping[str, frozenset[str]] = {
 
 
 def classify_relationship_family(rel_type: str) -> str | None:
-    """Classify a standing ``relationship_type`` into one of the 5 canonical CSR families (or ``None``)."""
+    """Classify a standing ``relationship_type`` into one of the 5 canonical CSR families (or ``None``).
+
+    Aligned 57/57 with ``spicy_regs.spicyentities_power_tools.RELATIONSHIP_FAMILY_PREDICATES``.
+    """
     norm = rel_type.strip().lower()
     for family in RELATIONSHIP_FAMILIES:
         if norm in _FAMILY_PREDICATES[family]:
             return family
-    if norm.startswith("fara_") or "lobb" in norm:
+    if norm.startswith(("fara_", "lobby")):
         return "lobbying_fara"
-    if any(tok in norm for tok in ("sanction", "exclu", "debar", "ofac")):
+    if any(tok in norm for tok in ("sanction", "exclusion", "excluded", "debar", "ofac")):
         return "sanctions_exclusions"
-    if any(tok in norm for tok in ("owner", "parent", "subsidiary", "control")):
+    if any(tok in norm for tok in ("owner", "parent", "subsidiary", "chow")):
         return "ownership_control"
-    if any(tok in norm for tok in ("official", "appoint", "committee", "judge", "witness", "hearing")):
-        return "revolving_door_hearings"
-    if any(tok in norm for tok in ("director", "officer", "board", "trustee", "executive", "manager")):
+    if any(tok in norm for tok in ("director", "officer", "manager", "fiduciary", "trustee", "chair")):
         return "boards_leadership"
     return None
 

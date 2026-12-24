@@ -1,0 +1,927 @@
+"""Declarative Wave 3B connector for Catalyst PUDL SEC 10-K Exhibit 21 subsidiaries.
+
+Hard structural, hygiene, and anti-bleed invariants:
+1. **Strict Column Allowlist (`guard:pudl-no-eia-bleed`):** Projects ONLY primary SEC 10-K
+   Exhibit 21 columns (`filename_sec10k`, `report_date`, `parent_company_cik`,
+   `parent_company_name`, `subsidiary_company_name`, `subsidiary_company_location`,
+   `fraction_owned`, optional `subsidiary_cik`). Hard-quarantines ALL EIA/FERC derived
+   linkage columns (`company_id_eia`, `utility_id_eia`, `plant_id_eia`, `eia_*`, `ferc_*`)
+   at Parquet projection time so upstream utility linker bleed (such as
+   ``meta group inc <-> Cubico USA``) is never read or emitted.
+2. **Deterministic HTML/OCR Garbage Filter:** Rejects blank strings, unbalanced parentheses
+   (``'bermuda) ltd'``), raw HTML tags/entities, `< 3` ASCII letters (``'mg'``), boilerplate
+   headers/footnotes (``'continued'``, ``'see note 1'``, ``'exhibit 21'``), and pure legal
+   suffix or pure jurisdiction strings (``'LLC'``, ``'Delaware'``, ``'Cayman Islands'``),
+   logging exact rejection counts by reason to ``ctx.scratch_dir / 'pudl_ex21_filter_stats.json'``.
+3. **Bounded Filing-Period Dating (Coverage Ends 2023):** Every edge carries
+   ``validity_basis='filing_period'``, ``valid_from=date(island_min_year, 1, 1)``, and
+   ``valid_through=island_max_report_date`` — NEVER open-ended!
+4. **Two-Tier Identity + Gaps-and-Islands Multi-Year Collapse:**
+   - Verified non-self ``subsidiary_cik`` resolving to an active ``sec`` org ->
+     ``pudl_ex21_subsidiary_of`` (``sec -> sec``, ``assertion_basis='publisher_stated'``).
+   - Clean unlinked subsidiary strings (~98%) -> deterministic parent-CIK-scoped Tier-2
+     ``ref_org`` keyed by ``pudl-ex21-sub:<sha16(parent_cik|norm_name|norm_jurisdiction)>``
+     (``anchor_system='pudl_ex21_sub'``, ``mint_tier='tier2_ref'``,
+     ``role_or_kind='sec_exhibit21_subsidiary'``) so unrelated parents' ``Holdings LLC``
+     never collide or merge; falls back to ``org_mention`` when ``allow_tier2_mint=False``.
+   - Multi-year contiguous filing spans (gap <= 1 calendar year) collapse via gaps-and-islands
+     into one dated episode per ``(child, parent, island)``.
+"""
+
+from __future__ import annotations
+
+import csv
+import json
+import math
+import re
+from collections import Counter, defaultdict
+from collections.abc import Iterable, Mapping
+from dataclasses import dataclass, field
+from datetime import date, datetime
+from hashlib import sha256
+from pathlib import Path
+from typing import Any
+
+import duckdb
+import pyarrow as pa
+import pyarrow.dataset as ds
+import pyarrow.parquet as pq
+
+from spicyentities.connector_spec import (
+    ENTITY_OBS_SCHEMA,
+    ID_CLAIM_SCHEMA,
+    JUDGEMENT_OR_QUEUE_SCHEMA,
+    LABEL_CLAIM_SCHEMA,
+    REL_CLAIM_SCHEMA,
+    ConnectorContext,
+    ConnectorOutput,
+    ExportTier,
+    MintTier,
+    RawVisualReviewRef,
+    StatutoryWallAttestation,
+    validate_arrow_table_schema,
+    verify_input_pin,
+)
+from spicyentities.names import normalize_name
+
+PUDL_EX21_METHOD_VERSION = "pudl-ex21-connector@1.0"
+PUDL_EX21_SUB_SYSTEM = "pudl_ex21_sub"
+PUDL_EX21_SUB_KEY_RE = re.compile(r"^pudl-ex21-sub:[0-9a-f]{16}$")
+
+ALLOWED_EX21_COLUMNS: tuple[str, ...] = (
+    "filename_sec10k",
+    "report_date",
+    "parent_company_cik",
+    "parent_company_name",
+    "subsidiary_company_name",
+    "subsidiary_company_location",
+    "fraction_owned",
+    "subsidiary_cik",
+)
+COLUMN_ALIASES: Mapping[str, str] = {
+    "central_index_key": "parent_company_cik",
+    "cik": "parent_company_cik",
+    "company_name": "parent_company_name",
+    "subsidiary_name": "subsidiary_company_name",
+    "subsidiary_location": "subsidiary_company_location",
+    "ownership_percentage": "fraction_owned",
+}
+_FORBIDDEN_COL_RE = re.compile(
+    r"(?i)(?:^|_)eia(?:_|$)|(?:^|_)ferc[0-9]*(?:_|$)|^company_id_eia$|^utility_id_eia$|^plant_id_eia$"
+)
+
+_HTML_OR_ENTITY_RE = re.compile(
+    r"(?i)<\s*/?\s*(?:tr|td|th|table|tbody|thead|p|br|div|span|font|b|i|u|a|sup|sub|li|ul|ol|xml|ix:[a-z0-9_-]+)\b"
+    r"|&(?:nbsp|amp|lt|gt|quot|apos|mdash|ndash|#\d{1,6}|#x[0-9a-f]{1,6});"
+)
+_BOILERPLATE_PREFIX_RE = re.compile(
+    r"(?i)^(?:"
+    r"exhibit\s*21(?:\.[0-9]+)?\b"
+    r"|subsidiaries\s+of\b"
+    r"|list\s+of\s+subsidiaries\b"
+    r"|name\s+of\s+subsidiar(?:y|ies)\b"
+    r"|jurisdiction(?:\s+of)?\b"
+    r"|state\s+or\s+(?:other\s+)?jurisdiction\b"
+    r"|state\s+of\s+(?:incorporation|organization|formation)\b"
+    r"|country\s+of\s+(?:incorporation|organization|formation)\b"
+    r"|place\s+of\s+(?:incorporation|organization)\b"
+    r"|page\s+[0-9]+\b"
+    r"|continued\b"
+    r"|see\s+note\b"
+    r"|note\s+[0-9]+\b"
+    r"|footnote\s+[0-9]+\b"
+    r"|none(?:\s*$|\s*[\(\[\-\:\;\,\.])"
+    r"|n/a(?:\s*$|\s*[\(\[\-\:\;\,\.])"
+    r"|not\s+applicable\b"
+    r"|total\s*$"
+    r"|percentage\s+of\s+(?:voting|ownership)\b"
+    r"|https?://"
+    r"|www\."
+    r")"
+)
+_ASCII_LETTER_RE = re.compile(r"[A-Za-z]")
+_TOKEN_RE = re.compile(r"[a-z]+")
+_CIK_DIGITS_RE = re.compile(r"^[0-9]{1,10}$")
+_CTRL_RE = re.compile(r"[\x00-\x1f\x7f]+")
+_WS_RE = re.compile(r"\s+")
+
+_PURE_LEGAL_SUFFIX_TOKENS: frozenset[str] = frozenset(
+    {
+        "llc",
+        "l",
+        "lc",
+        "inc",
+        "incorporated",
+        "corp",
+        "corporation",
+        "ltd",
+        "limited",
+        "lp",
+        "llp",
+        "lllp",
+        "plc",
+        "co",
+        "company",
+        "sa",
+        "nv",
+        "bv",
+        "ag",
+        "gmbh",
+        "sarl",
+        "sas",
+        "srl",
+        "pty",
+        "pte",
+        "spa",
+        "ab",
+        "as",
+        "oy",
+        "kk",
+        "pc",
+        "pa",
+        "na",
+        "fsb",
+        "the",
+        "of",
+        "and",
+        "in",
+        "a",
+        "de",
+        "cv",
+    }
+)
+_PURE_JURISDICTION_TOKENS: frozenset[str] = frozenset(
+    {
+        "alabama",
+        "alaska",
+        "arizona",
+        "arkansas",
+        "california",
+        "colorado",
+        "connecticut",
+        "delaware",
+        "florida",
+        "georgia",
+        "hawaii",
+        "idaho",
+        "illinois",
+        "indiana",
+        "iowa",
+        "kansas",
+        "kentucky",
+        "louisiana",
+        "maine",
+        "maryland",
+        "massachusetts",
+        "michigan",
+        "minnesota",
+        "mississippi",
+        "missouri",
+        "montana",
+        "nebraska",
+        "nevada",
+        "hampshire",
+        "jersey",
+        "mexico",
+        "york",
+        "north",
+        "south",
+        "new",
+        "west",
+        "carolina",
+        "dakota",
+        "ohio",
+        "oklahoma",
+        "oregon",
+        "pennsylvania",
+        "rhode",
+        "island",
+        "tennessee",
+        "texas",
+        "utah",
+        "vermont",
+        "virginia",
+        "washington",
+        "wisconsin",
+        "wyoming",
+        "district",
+        "columbia",
+        "puerto",
+        "rico",
+        "usa",
+        "us",
+        "uk",
+        "united",
+        "states",
+        "kingdom",
+        "america",
+        "bermuda",
+        "cayman",
+        "islands",
+        "british",
+        "virgin",
+        "luxembourg",
+        "ireland",
+        "netherlands",
+        "singapore",
+        "hong",
+        "kong",
+        "canada",
+        "ontario",
+        "quebec",
+        "alberta",
+        "england",
+        "wales",
+        "scotland",
+        "germany",
+        "france",
+        "switzerland",
+        "japan",
+        "china",
+        "australia",
+        "india",
+        "brazil",
+        "guernsey",
+        "barbados",
+        "bahamas",
+        "panama",
+        "mauritius",
+        "cyprus",
+        "malta",
+        "belgium",
+        "spain",
+        "italy",
+        "sweden",
+        "norway",
+        "denmark",
+        "finland",
+        "poland",
+        "austria",
+        "korea",
+        "taiwan",
+    }
+)
+
+
+def _clean_text(value: object) -> str:
+    if value is None:
+        return ""
+    return _WS_RE.sub(" ", _CTRL_RE.sub(" ", str(value).replace("\xa0", " "))).strip()
+
+
+def _compact_json(payload: Mapping[str, Any]) -> str:
+    return json.dumps(payload, separators=(",", ":"), sort_keys=True, ensure_ascii=True)
+
+
+def is_forbidden_eia_ferc_column(name: str) -> bool:
+    """Return True if column belongs to quarantined PUDL EIA/FERC fuzzy linkage columns."""
+    return bool(_FORBIDDEN_COL_RE.search(name.strip()))
+
+
+def filter_allowed_ex21_columns(
+    columns: Iterable[str],
+) -> tuple[dict[str, str], list[str]]:
+    """Return ``(canonical_to_source_col, quarantined_columns)`` enforcing strict allowlist."""
+    allowed = set(ALLOWED_EX21_COLUMNS)
+    selected: dict[str, str] = {}
+    quarantined: list[str] = []
+    for raw_col in columns:
+        if is_forbidden_eia_ferc_column(raw_col):
+            quarantined.append(raw_col)
+            continue
+        low = raw_col.strip().lower()
+        canonical = low if low in allowed else COLUMN_ALIASES.get(low)
+        if canonical is not None and canonical not in selected:
+            selected[canonical] = raw_col
+    return selected, sorted(quarantined)
+
+
+def normalize_sec_cik(raw: object) -> str | None:
+    if raw is None or isinstance(raw, bool):
+        return None
+    if isinstance(raw, int):
+        text = str(raw)
+    elif isinstance(raw, float):
+        if not math.isfinite(raw) or not raw.is_integer():
+            return None
+        text = str(int(raw))
+    else:
+        text = _clean_text(raw)
+        if text.endswith(".0") and text[:-2].isdigit():
+            text = text[:-2]
+    if not _CIK_DIGITS_RE.fullmatch(text) or int(text) <= 0:
+        return None
+    return text.zfill(10)
+
+
+def _parse_date(raw: object) -> date | None:
+    if raw is None:
+        return None
+    if isinstance(raw, datetime):
+        return raw.date()
+    if isinstance(raw, date):
+        return raw
+    text = _clean_text(raw)
+    if not text:
+        return None
+    if len(text) == 8 and text.isdigit():
+        try:
+            return date(int(text[:4]), int(text[4:6]), int(text[6:8]))
+        except ValueError:
+            return None
+    try:
+        return date.fromisoformat(text[:10])
+    except ValueError:
+        return None
+
+
+def _parse_fraction(raw: object) -> float | None:
+    if raw is None or isinstance(raw, bool):
+        return None
+    pct = False
+    if isinstance(raw, (int, float)):
+        val = float(raw)
+    else:
+        text = _clean_text(raw)
+        if not text:
+            return None
+        pct = text.endswith("%")
+        if pct:
+            text = text[:-1].strip()
+        try:
+            val = float(text)
+        except ValueError:
+            return None
+        if pct:
+            val /= 100.0
+    if not math.isfinite(val) or val <= 0.0:
+        return None
+    if not pct and 1.0 < val <= 100.0:
+        val /= 100.0
+    if val > 1.0:
+        return None
+    return round(val, 6)
+
+
+def _has_unbalanced_parens(text: str) -> bool:
+    depth = 0
+    for ch in text:
+        if ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth -= 1
+            if depth < 0:
+                return True
+    return depth != 0
+
+
+def classify_ex21_subsidiary_name(raw_name: object) -> tuple[bool, str | None]:
+    """Deterministic HTML/OCR garbage filter matching ``spicy_docs.sources.pudl_ex21``."""
+    text = _clean_text(raw_name)
+    if not text:
+        return False, "empty_or_blank"
+    if _HTML_OR_ENTITY_RE.search(text):
+        return False, "html_or_entity_markup"
+    if _has_unbalanced_parens(text):
+        return False, "unbalanced_parentheses"
+    if _BOILERPLATE_PREFIX_RE.search(text):
+        return False, "header_or_footnote_boilerplate"
+    if len(text) <= 2 or len(_ASCII_LETTER_RE.findall(text)) < 3:
+        return False, "too_short_or_few_letters"
+    tokens = _TOKEN_RE.findall(text.lower())
+    if not tokens:
+        return False, "too_short_or_few_letters"
+    if not any(
+        tok not in _PURE_LEGAL_SUFFIX_TOKENS and tok not in _PURE_JURISDICTION_TOKENS
+        for tok in tokens
+    ):
+        return False, "pure_legal_suffix_or_jurisdiction"
+    return True, None
+
+
+def make_parent_scoped_sub_key(
+    parent_cik: str, norm_sub_name: str, norm_jurisdiction: str
+) -> str:
+    """Deterministic parent-CIK-scoped key ``pudl-ex21-sub:<sha16>`` preventing cross-parent collisions."""
+    digest = sha256(
+        f"{parent_cik}|{norm_sub_name}|{norm_jurisdiction}".encode()
+    ).hexdigest()[:16]
+    return f"pudl-ex21-sub:{digest}"
+
+
+def _open_duckdb() -> duckdb.DuckDBPyConnection:
+    con = duckdb.connect(":memory:")
+    con.execute("SET memory_limit = '2GB'")
+    con.execute("SET threads = 3")
+    con.execute("SET preserve_insertion_order = false")
+    con.execute("SET TimeZone = 'UTC'")
+    return con
+
+
+def _register_parquet_literal(
+    con: duckdb.DuckDBPyConnection, view_name: str, parquet_path: Path
+) -> None:
+    raw = str(parquet_path)
+    if any(ch in raw for ch in "*?[]"):
+        con.register(view_name, ds.dataset(parquet_path, format="parquet"))
+    else:
+        con.register(view_name, con.read_parquet(raw))
+
+
+def _load_base_sec_ciks(
+    base_tables: Mapping[str, Path], *, as_of: date
+) -> set[str] | None:
+    """Return active, publishable, in-period base SEC CIKs, or None when base_tables lacks identifiers."""
+    ids_path = base_tables.get("linked/entity-identifiers")
+    if ids_path is None or not Path(ids_path).is_file():
+        return None
+    orgs_path = base_tables.get("linked/organizations")
+    con = _open_duckdb()
+    try:
+        _register_parquet_literal(con, "base_ids", Path(ids_path))
+        if orgs_path is not None and Path(orgs_path).is_file():
+            _register_parquet_literal(con, "base_orgs", Path(orgs_path))
+            rows = con.execute(
+                """
+                SELECT DISTINCT TRIM(i.source_identifier)
+                FROM base_ids AS i
+                JOIN base_orgs AS o ON o.org_id = i.org_id
+                WHERE i.entity_kind = 'organization'
+                  AND i.source_system = 'sec'
+                  AND i.audience = 'publishable'
+                  AND (i.valid_from IS NULL OR i.valid_from <= ?)
+                  AND (i.valid_through IS NULL OR i.valid_through >= ?)
+                  AND o.status = 'active'
+                  AND o.audience = 'publishable'
+                """,
+                [as_of, as_of],
+            ).fetchall()
+        else:
+            rows = con.execute(
+                """
+                SELECT DISTINCT TRIM(source_identifier)
+                FROM base_ids
+                WHERE entity_kind = 'organization'
+                  AND source_system = 'sec'
+                  AND audience = 'publishable'
+                  AND (valid_from IS NULL OR valid_from <= ?)
+                  AND (valid_through IS NULL OR valid_through >= ?)
+                """,
+                [as_of, as_of],
+            ).fetchall()
+    finally:
+        con.close()
+    return {cik for (raw,) in rows if (cik := normalize_sec_cik(raw)) is not None}
+
+
+def _iter_allowlisted_rows(path: Path) -> tuple[Iterable[dict[str, Any]], list[str]]:
+    """Read ONLY allowlisted Exhibit 21 columns from Parquet or CSV (hard-quarantining EIA/FERC)."""
+    path = Path(path)
+    required = {"parent_company_cik", "report_date", "subsidiary_company_name"}
+
+    if path.suffix.lower() == ".parquet":
+        pf = pq.ParquetFile(path)
+        canonical_to_source, quarantined = filter_allowed_ex21_columns(
+            pf.schema_arrow.names
+        )
+        missing = sorted(required - set(canonical_to_source))
+        if missing:
+            raise ValueError(
+                f"PUDL Ex-21 Parquet {path.name} missing required column(s): {missing}"
+            )
+        projected = list(canonical_to_source.values())
+        assert not any(is_forbidden_eia_ferc_column(c) for c in projected)
+
+        def _gen_pq() -> Iterable[dict[str, Any]]:
+            for batch in pf.iter_batches(batch_size=16_384, columns=projected):
+                cols = batch.to_pydict()
+                for idx in range(batch.num_rows):
+                    yield {
+                        can: cols[src][idx] for can, src in canonical_to_source.items()
+                    }
+
+        return _gen_pq(), quarantined
+
+    with path.open("r", encoding="utf-8-sig", newline="") as handle:
+        reader = csv.DictReader(handle)
+        if not reader.fieldnames:
+            raise ValueError(f"PUDL Ex-21 CSV {path.name} has empty header")
+        canonical_to_source, quarantined = filter_allowed_ex21_columns(
+            reader.fieldnames
+        )
+        missing = sorted(required - set(canonical_to_source))
+        if missing:
+            raise ValueError(
+                f"PUDL Ex-21 CSV {path.name} missing required column(s): {missing}"
+            )
+
+    def _gen_csv() -> Iterable[dict[str, Any]]:
+        with path.open("r", encoding="utf-8-sig", newline="") as handle:
+            reader = csv.DictReader(handle)
+            for row in reader:
+                yield {can: row.get(src) for can, src in canonical_to_source.items()}
+
+    return _gen_csv(), quarantined
+
+
+def _collapse_gaps_and_islands(
+    observations: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Collapse multi-year filings with gap <= 1 calendar year into contiguous bounded episodes."""
+    by_year: dict[int, list[dict[str, Any]]] = defaultdict(list)
+    for obs in observations:
+        by_year[obs["report_date"].year].append(obs)
+
+    sorted_years = sorted(by_year)
+    islands: list[list[int]] = []
+    for yr in sorted_years:
+        if not islands or yr - islands[-1][-1] > 1:
+            islands.append([yr])
+        else:
+            islands[-1].append(yr)
+
+    episodes: list[dict[str, Any]] = []
+    for yr_span in islands:
+        span_obs = [obs for yr in yr_span for obs in by_year[yr]]
+        dates = [obs["report_date"] for obs in span_obs]
+        min_dt = min(dates)
+        max_dt = max(dates)
+        # Prefer latest stated non-null fraction_owned within the island.
+        frac = None
+        for obs in sorted(
+            span_obs,
+            key=lambda r: (r["report_date"], r["filename_sec10k"] or ""),
+            reverse=True,
+        ):
+            if obs["fraction_owned"] is not None:
+                frac = obs["fraction_owned"]
+                break
+        filings = sorted(
+            {obs["filename_sec10k"] for obs in span_obs if obs["filename_sec10k"]}
+        )
+        episodes.append(
+            {
+                "valid_from": date(yr_span[0], 1, 1),
+                "valid_through": max_dt,  # Bounded filing_period — NEVER None / open-ended!
+                "first_observed_on": min_dt,
+                "last_observed_on": max_dt,
+                "observation_count": len(span_obs),
+                "fraction_owned": frac,
+                "sample_filing": filings[-1] if filings else None,
+                "years": [yr_span[0], yr_span[-1]],
+            }
+        )
+    return episodes
+
+
+def _table_from_rows(rows: list[dict[str, Any]], schema: pa.Schema) -> pa.Table:
+    if not rows:
+        return schema.empty_table()
+    return pa.Table.from_pylist(rows, schema=schema)
+
+
+@dataclass(frozen=True, slots=True)
+class PudlEx21Connector:
+    """Declarative Wave 3B connector for Catalyst PUDL SEC 10-K Exhibit 21 subsidiaries."""
+
+    name: str = "pudl_ex21"
+    version: str = "3b.1.0"
+    export_tier: ExportTier = "public_clean"
+    mint_tier: MintTier = "hybrid"
+    statutory_wall_attestation: StatutoryWallAttestation = field(
+        default_factory=lambda: StatutoryWallAttestation(
+            excludes_52_usc_30111_a_4=True,
+            excludes_5_usc_13107=True,
+            excludes_daniel_anderl_pii=True,
+            ein_never_merge_key=True,
+            private_individuals_internal=True,
+            notes=(
+                "Reads strictly allowlisted SEC 10-K Exhibit 21 corporate subsidiary columns; "
+                "hard-quarantines all PUDL EIA/FERC fuzzy linkage columns (zero meta group inc <-> "
+                "Cubico USA bleed); filters HTML/OCR garbage; emits bounded filing_period episodes only."
+            ),
+        )
+    )
+    raw_visual_review_ref: RawVisualReviewRef = field(
+        default_factory=lambda: RawVisualReviewRef(
+            ticket_id="ss-3b-pudl-ex21",
+            review_doc_path="evaluation/visual-reviews/pudl-ex21-visual-review.md",
+            original_path="raw/pudl/core_sec10k__assn_exhibit_21_subsidiaries_and_filings.parquet",
+            original_sha256="0" * 64,
+            locator_or_page="core_sec10k__assn_exhibit_21_subsidiaries_and_filings.parquet#sample:2023",
+            viewed_image_path="evaluation/visual-reviews/pudl-ex21-sample.png",
+            sample_limits=(
+                "Pending live Catalyst PUDL 2023 raw-artifact visual review prior to 3-INT Step 5 admission; "
+                "EIA/FERC bleed and HTML/OCR garbage rules verified against documented defects."
+            ),
+            disposition="unresolved_gap",
+        )
+    )
+    lineage_entry_ref: str = "evaluation/lineage.md#pudl-sec-ex21"
+    identifier_systems: tuple[str, ...] = ("sec", PUDL_EX21_SUB_SYSTEM)
+    relationship_types: tuple[str, ...] = ("pudl_ex21_subsidiary_of",)
+    asserters: tuple[str, ...] = ("sec:pudl-exhibit21",)
+
+    def extract(self, ctx: ConnectorContext) -> ConnectorOutput:
+        """Extract gaps-and-islands Exhibit 21 subsidiary episodes with EIA quarantine & garbage filtering."""
+        if "pudl_ex21" not in ctx.input_pins:
+            raise ValueError(
+                "PudlEx21Connector requires pinned input 'pudl_ex21' in ctx.input_pins"
+            )
+
+        pin = ctx.input_pins["pudl_ex21"]
+        pin_sha, _ = verify_input_pin(pin)
+        base_sec_ciks = _load_base_sec_ciks(ctx.base_tables, as_of=ctx.as_of)
+
+        row_iter, quarantined_cols = _iter_allowlisted_rows(Path(pin.path))
+        rejection_counts: Counter[str] = Counter()
+        total_rows = 0
+        clean_rows = 0
+
+        # Group observations by (parent_cik, child_system, child_id)
+        grouped_obs: dict[tuple[str, str, str], list[dict[str, Any]]] = defaultdict(
+            list
+        )
+        # Track canonical display name & jurisdiction for Tier-2 ref_org / org_mention endpoints
+        sub_meta: dict[str, dict[str, Any]] = {}
+
+        for raw in row_iter:
+            total_rows += 1
+            parent_cik = normalize_sec_cik(raw.get("parent_company_cik"))
+            if parent_cik is None:
+                rejection_counts["invalid_parent_cik"] += 1
+                continue
+            if base_sec_ciks is not None and parent_cik not in base_sec_ciks:
+                rejection_counts["parent_cik_not_in_base"] += 1
+                continue
+
+            report_dt = _parse_date(raw.get("report_date"))
+            if report_dt is None:
+                rejection_counts["invalid_report_date"] += 1
+                continue
+
+            sub_name_raw = raw.get("subsidiary_company_name")
+            is_clean, reject_reason = classify_ex21_subsidiary_name(sub_name_raw)
+            if not is_clean:
+                rejection_counts[reject_reason or "invalid_subsidiary_name"] += 1
+                continue
+
+            sub_name = _clean_text(sub_name_raw)
+            norm_sub = normalize_name(sub_name)
+            if not norm_sub:
+                rejection_counts["empty_normalized_name"] += 1
+                continue
+
+            sub_loc = _clean_text(raw.get("subsidiary_company_location"))
+            norm_jur = normalize_name(sub_loc) if sub_loc else ""
+            frac = _parse_fraction(raw.get("fraction_owned"))
+            filename_sec10k = _clean_text(raw.get("filename_sec10k")) or None
+            sub_cik = normalize_sec_cik(raw.get("subsidiary_cik"))
+
+            # P1-8: Reject self-CIK rows fail-closed (never fall through to mint fake Tier-2 child ref_org!).
+            if sub_cik is not None and sub_cik == parent_cik:
+                rejection_counts["self_cik_link"] += 1
+                continue
+
+            # Case A: verified non-self subsidiary_cik resolving to active base SEC org (or standalone).
+            case_a_ok = sub_cik is not None and (
+                base_sec_ciks is None or sub_cik in base_sec_ciks
+            )
+            if case_a_ok and sub_cik is not None:
+                child_system = "sec"
+                child_id = sub_cik
+                mention_text = None
+                assertion_basis = "publisher_stated"
+            else:
+                # Case B: parent-CIK-scoped deterministic key preventing cross-parent name collisions!
+                child_id = make_parent_scoped_sub_key(parent_cik, norm_sub, norm_jur)
+                if ctx.allow_tier2_mint:
+                    child_system = PUDL_EX21_SUB_SYSTEM
+                    mention_text = None
+                else:
+                    child_system = "org_mention"
+                    mention_text = sub_name
+                assertion_basis = "publisher_stated_name_endpoint"
+                existing = sub_meta.get(child_id)
+                if existing is None or report_dt > existing["latest_report_date"]:
+                    sub_meta[child_id] = {
+                        "canonical_name": sub_name,
+                        "normalized_name": norm_sub,
+                        "jurisdiction": sub_loc or None,
+                        "parent_cik": parent_cik,
+                        "latest_report_date": report_dt,
+                        "sample_filing": filename_sec10k,
+                    }
+
+            clean_rows += 1
+            grouped_obs[(parent_cik, child_system, child_id)].append(
+                {
+                    "report_date": report_dt,
+                    "fraction_owned": frac,
+                    "filename_sec10k": filename_sec10k,
+                    "jurisdiction": sub_loc or None,
+                    "mention_text": mention_text,
+                    "assertion_basis": assertion_basis,
+                }
+            )
+
+        # Write auditable filter stats receipt into ctx.scratch_dir.
+        ctx.scratch_dir.mkdir(parents=True, exist_ok=True)
+        stats_payload = {
+            "total_rows_read": total_rows,
+            "clean_rows_emitted": clean_rows,
+            "rejected_rows": sum(rejection_counts.values()),
+            "rejected_by_reason": dict(sorted(rejection_counts.items())),
+            "quarantined_columns": quarantined_cols,
+            "distinct_parent_child_pairs": len(grouped_obs),
+        }
+        (ctx.scratch_dir / "pudl_ex21_filter_stats.json").write_text(
+            json.dumps(stats_payload, indent=2, sort_keys=True) + "\n",
+            encoding="utf-8",
+        )
+
+        entity_obs_rows: list[dict[str, Any]] = []
+        label_rows: list[dict[str, Any]] = []
+        rel_rows: list[dict[str, Any]] = []
+        emitted_tier2_keys: set[str] = set()
+
+        for (parent_cik, child_system, child_id), obs_list in sorted(
+            grouped_obs.items()
+        ):
+            assertion_basis = obs_list[0]["assertion_basis"]
+            # P2-2: deterministic canonical_name from latest report_date (not arbitrary input row order).
+            mention_text = (
+                sub_meta[child_id]["canonical_name"]
+                if child_system == "org_mention"
+                else None
+            )
+            episodes = _collapse_gaps_and_islands(obs_list)
+
+            if (
+                child_system == PUDL_EX21_SUB_SYSTEM
+                and child_id not in emitted_tier2_keys
+            ):
+                emitted_tier2_keys.add(child_id)
+                meta = sub_meta[child_id]
+                obs_loc = (
+                    f"spicy-regs:pudl_ex21_subsidiaries@sha256:{pin_sha}"
+                    f"#{_compact_json({'parent_cik': parent_cik, 'sub_key': child_id, 'filing': meta['sample_filing']})}"
+                )
+                entity_obs_rows.append(
+                    {
+                        "obs_key": f"pudl_ex21:sub:{child_id}",
+                        "entity_kind": "organization",
+                        "anchor_system": PUDL_EX21_SUB_SYSTEM,
+                        "anchor_identifier": child_id,
+                        "canonical_name": meta["canonical_name"],
+                        "normalized_name": meta["normalized_name"],
+                        "role_or_kind": "sec_exhibit21_subsidiary",
+                        "parent_anchor_system": None,
+                        "parent_anchor_identifier": None,
+                        "state": None,
+                        "country": None,
+                        "birth_year": None,
+                        "status": "active",
+                        "audience": "publishable",
+                        "mint_tier": "tier2_ref",
+                        "source_sha256": pin_sha,
+                        "evidence_locator": obs_loc,
+                    }
+                )
+                label_rows.append(
+                    {
+                        "entity_kind": "organization",
+                        "anchor_system": PUDL_EX21_SUB_SYSTEM,
+                        "anchor_identifier": child_id,
+                        "label_kind": "canonical",
+                        "label": meta["canonical_name"],
+                        "tenure": 0,
+                        "valid_from": None,
+                        "valid_through": None,
+                        "source_sha256": pin_sha,
+                    }
+                )
+
+            for ep in episodes:
+                ev_locator = (
+                    f"spicy-regs:pudl_ex21_subsidiaries@sha256:{pin_sha}"
+                    f"#{_compact_json({'child': child_id, 'filing': ep['sample_filing'], 'parent_cik': parent_cik, 'years': ep['years']})}"
+                )
+                role_payload: dict[str, Any] = {}
+                if ep["fraction_owned"] is not None:
+                    role_payload["fraction_owned"] = ep["fraction_owned"]
+                jur_val = (sub_meta.get(child_id) or {}).get("jurisdiction")
+                if jur_val:
+                    role_payload["jurisdiction"] = jur_val
+                role_detail = _compact_json(role_payload) if role_payload else None
+                rel_audience = (
+                    "internal_evidence_only"
+                    if child_system == "org_mention"
+                    else "publishable"
+                )
+
+                rel_rows.append(
+                    {
+                        "relationship_type": "pudl_ex21_subsidiary_of",
+                        "subject_kind": "organization",
+                        "subject_system": child_system,
+                        "subject_identifier": child_id,
+                        "subject_mention_text": mention_text,
+                        "object_kind": "organization",
+                        "object_system": "sec",
+                        "object_identifier": parent_cik,
+                        "object_mention_text": None,
+                        "valid_from": ep["valid_from"],
+                        "valid_through": ep["valid_through"],
+                        "validity_basis": "filing_period",
+                        "first_observed_on": ep["first_observed_on"],
+                        "last_observed_on": ep["last_observed_on"],
+                        "observation_count": ep["observation_count"],
+                        "role_detail": role_detail,
+                        "asserted_by": "sec:pudl-exhibit21",
+                        "method_version": PUDL_EX21_METHOD_VERSION,
+                        "evidence_locator": ev_locator,
+                        "assertion_basis": assertion_basis,
+                        "audience": rel_audience,
+                        "source_sha256": pin_sha,
+                    }
+                )
+
+        entity_obs_rows.sort(key=lambda r: r["obs_key"])
+        label_rows.sort(
+            key=lambda r: (
+                r["anchor_identifier"],
+                r["label_kind"],
+                r["label"],
+                r["tenure"],
+            )
+        )
+        rel_rows.sort(
+            key=lambda r: (
+                r["subject_system"],
+                r["subject_identifier"],
+                r["object_identifier"],
+                r["valid_from"],
+            )
+        )
+
+        out = ConnectorOutput(
+            entity_obs=_table_from_rows(entity_obs_rows, ENTITY_OBS_SCHEMA),
+            id_claim=ID_CLAIM_SCHEMA.empty_table(),
+            rel_claim=_table_from_rows(rel_rows, REL_CLAIM_SCHEMA),
+            label_claim=_table_from_rows(label_rows, LABEL_CLAIM_SCHEMA),
+            judgement_or_queue=JUDGEMENT_OR_QUEUE_SCHEMA.empty_table(),
+            source_pins=(pin,),
+        )
+        validate_arrow_table_schema(
+            out.entity_obs, ENTITY_OBS_SCHEMA, label="pudl_ex21.entity_obs"
+        )
+        validate_arrow_table_schema(
+            out.id_claim, ID_CLAIM_SCHEMA, label="pudl_ex21.id_claim"
+        )
+        validate_arrow_table_schema(
+            out.rel_claim, REL_CLAIM_SCHEMA, label="pudl_ex21.rel_claim"
+        )
+        validate_arrow_table_schema(
+            out.label_claim, LABEL_CLAIM_SCHEMA, label="pudl_ex21.label_claim"
+        )
+        validate_arrow_table_schema(
+            out.judgement_or_queue,
+            JUDGEMENT_OR_QUEUE_SCHEMA,
+            label="pudl_ex21.judgement_or_queue",
+        )
+        return out
+
+
+__all__ = [
+    "ALLOWED_EX21_COLUMNS",
+    "PUDL_EX21_METHOD_VERSION",
+    "PUDL_EX21_SUB_KEY_RE",
+    "PUDL_EX21_SUB_SYSTEM",
+    "PudlEx21Connector",
+    "classify_ex21_subsidiary_name",
+    "filter_allowed_ex21_columns",
+    "is_forbidden_eia_ferc_column",
+    "make_parent_scoped_sub_key",
+    "normalize_sec_cik",
+]

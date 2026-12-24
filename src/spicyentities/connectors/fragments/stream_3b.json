@@ -1,0 +1,189 @@
+{
+  "stream": "3B",
+  "schema_version": "spicyentities.connector_fragment.v1",
+  "description": "Wave 3B declarative integration manifest for GLEIF Golden Copy RR-CDF + 5 crosswalks, Catalyst PUDL SEC Exhibit 21, and cycle-safe derived alpha-ICON ultimate controllers.",
+  "connectors": [
+    {
+      "name": "gleif_rr",
+      "module": "spicyentities.connectors.gleif_rr",
+      "class": "GleifRrConnector",
+      "export_tier": "public_clean",
+      "mint_tier": "hybrid"
+    },
+    {
+      "name": "pudl_ex21",
+      "module": "spicyentities.connectors.pudl_ex21",
+      "class": "PudlEx21Connector",
+      "export_tier": "public_clean",
+      "mint_tier": "hybrid"
+    }
+  ],
+  "derived_tables": {
+    "ultimate_controllers": {
+      "module": "spicyentities.derived.alpha_icon",
+      "entrypoint": "compute_alpha_icon",
+      "output_filename": "derived_ultimate_controllers.parquet",
+      "publication_v2_section": "derivedTables.ultimate_controllers",
+      "assertion_basis_constant": "derived",
+      "method_version": "alpha-icon@v1",
+      "isolated_from_entity_graph_cycle_edges": true,
+      "notes": "Read-only over projected_relationships.parquet (is_current=TRUE AND NOT conflict AND NOT cycle_quarantined). NEVER inserted into linked/entity-relationships or answers/projected_relationships."
+    }
+  },
+  "refspec": {
+    "expected_definition_names_add": [
+      "gleif-ra-entity-id",
+      "iso-bic",
+      "iso-mic"
+    ],
+    "definitions": {
+      "gleif-ra-entity-id": {
+        "system": "gleif_ra_entity",
+        "entity_kind": "organization",
+        "pattern": "^RA[0-9]{6}\\|[A-Z]{2}(?:-[A-Z0-9]{1,3})?\\|[^ \\t\\n\\r\\f\\v\\|]{1,64}$",
+        "multiplicity": "multiple",
+        "concept_urn": "urn:ddk:corporate:concept:gleif-ra-entity-id",
+        "fixture": "tests/spicyentities/fixtures/gleif-ra-entity-ids-sample.json"
+      },
+      "iso-bic": {
+        "system": "bic",
+        "entity_kind": "organization",
+        "pattern": "^[A-Z]{4}[A-Z]{2}[A-Z0-9]{2}(?:[A-Z0-9]{3})?$",
+        "multiplicity": "multiple",
+        "concept_urn": "urn:ddk:corporate:concept:iso-bic",
+        "fixture": "tests/spicyentities/fixtures/iso-bics-sample.json"
+      },
+      "iso-mic": {
+        "system": "mic",
+        "entity_kind": "organization",
+        "pattern": "^[A-Z0-9]{4}$",
+        "multiplicity": "multiple",
+        "concept_urn": "urn:ddk:corporate:concept:iso-mic",
+        "fixture": "tests/spicyentities/fixtures/iso-mics-sample.json"
+      }
+    }
+  },
+  "guards": {
+    "system_definitions": {
+      "gleif_ra_entity": "gleif-ra-entity-id",
+      "bic": "iso-bic",
+      "mic": "iso-mic",
+      "pudl_ex21_sub": null
+    },
+    "local_grammars": {
+      "pudl_ex21_sub": "^pudl-ex21-sub:[0-9a-f]{16}$"
+    },
+    "relationship_types": {
+      "gleif_direct_parent": [
+        ["lei"],
+        ["lei"]
+      ],
+      "gleif_ultimate_parent": [
+        ["lei"],
+        ["lei"]
+      ],
+      "pudl_ex21_subsidiary_of": [
+        ["sec", "pudl_ex21_sub", "org_mention"],
+        ["sec"]
+      ]
+    },
+    "relationship_asserters": {
+      "gleif:rr-cdf": "gleif_relationships",
+      "sec:pudl-exhibit21": "pudl_ex21_subsidiaries"
+    },
+    "locator_namespaces": {
+      "gleif:rr-cdf": "gleif"
+    },
+    "relationship_audience_rules": {
+      "gleif_direct_parent": "PUBLIC_FEDERAL_RECORDS",
+      "gleif_ultimate_parent": "PUBLIC_FEDERAL_RECORDS",
+      "pudl_ex21_subsidiary_of": "PUBLIC_FEDERAL_RECORDS"
+    },
+    "entity_graph_parent_predicates_add": [
+      "gleif_direct_parent",
+      "gleif_ultimate_parent",
+      "pudl_ex21_subsidiary_of"
+    ],
+    "sql_guards": [
+      {
+        "name": "guard:gleif-ra-namespaced",
+        "target": "answers/entity-resolution",
+        "mustBe": 0,
+        "description": "Every gleif_ra_entity identifier must be non-null, match mandatory composite '<ra_code>|<jurisdiction>|<native_id>' format, and exclude sentinel codes RA888888 and RA999999.",
+        "query": "SELECT COUNT(*) AS violations FROM entity_identifiers WHERE source_system = 'gleif_ra_entity' AND (source_identifier IS NULL OR NOT regexp_like(source_identifier, '^RA[0-9]{6}\\|[A-Z]{2}(?:-[A-Z0-9]{1,3})?\\|[^ \\t\\n\\r\\f\\v\\|]{1,64}$') OR starts_with(source_identifier, 'RA888888|') OR starts_with(source_identifier, 'RA999999|'))"
+      },
+      {
+        "name": "guard:gleif-no-repex-edges",
+        "target": "answers/projected-relationships",
+        "mustBe": 0,
+        "description": "Reporting exceptions (repex) are strictly audit-only and must never emit corporate parent edges in entity_relationships or projected_relationships.",
+        "query": "SELECT (SELECT COUNT(*) FROM entity_relationships WHERE lower(COALESCE(evidence_locator, '')) LIKE '%repex%' OR lower(COALESCE(asserted_by, '')) LIKE '%repex%') + (SELECT COUNT(*) FROM ${object} WHERE lower(COALESCE(asserted_by, '')) LIKE '%repex%') AS violations"
+      },
+      {
+        "name": "guard:pudl-no-eia-bleed",
+        "target": "answers/projected-relationships",
+        "mustBe": 0,
+        "description": "Catalyst PUDL SEC Exhibit 21 must never import quarantined EIA/FERC fuzzy utility linkages or link meta group inc with Cubico USA across entity_relationships or projected_relationships (without false-positiving on legitimate names like Seia).",
+        "query": "SELECT (SELECT COUNT(*) FROM entity_relationships AS e LEFT JOIN entity_identifiers AS si ON si.entity_kind = 'organization' AND si.source_system = e.subject_system AND si.source_identifier = e.subject_identifier LEFT JOIN organizations AS so ON so.org_id = si.org_id LEFT JOIN relationship_mentions AS sm ON sm.mention_system = e.subject_system AND sm.mention_identifier = e.subject_identifier LEFT JOIN entity_identifiers AS oi ON oi.entity_kind = 'organization' AND oi.source_system = e.object_system AND oi.source_identifier = e.object_identifier LEFT JOIN organizations AS oo ON oo.org_id = oi.org_id LEFT JOIN relationship_mentions AS om ON om.mention_system = e.object_system AND om.mention_identifier = e.object_identifier WHERE e.asserted_by = 'sec:pudl-exhibit21' AND (lower(COALESCE(e.subject_system, '')) LIKE '%eia%' OR lower(COALESCE(e.subject_system, '')) LIKE '%ferc%' OR lower(COALESCE(e.object_system, '')) LIKE '%eia%' OR lower(COALESCE(e.object_system, '')) LIKE '%ferc%' OR lower(COALESCE(e.evidence_locator, '')) LIKE '%_eia%' OR lower(COALESCE(e.evidence_locator, '')) LIKE '%eia_%' OR lower(COALESCE(e.evidence_locator, '')) LIKE '%_ferc%' OR lower(COALESCE(e.evidence_locator, '')) LIKE '%ferc_%' OR (lower(COALESCE(so.canonical_name, sm.mention_text, '')) LIKE '%meta group%' AND lower(COALESCE(oo.canonical_name, om.mention_text, '')) LIKE '%cubico usa%') OR (lower(COALESCE(so.canonical_name, sm.mention_text, '')) LIKE '%cubico usa%' AND lower(COALESCE(oo.canonical_name, om.mention_text, '')) LIKE '%meta group%'))) + (SELECT COUNT(*) FROM ${object} AS p LEFT JOIN organizations AS so ON so.org_id = p.subject_entity_id LEFT JOIN relationship_mentions AS sm ON sm.mention_system = p.subject_system AND sm.mention_identifier = p.subject_identifier LEFT JOIN organizations AS oo ON oo.org_id = p.object_entity_id LEFT JOIN relationship_mentions AS om ON om.mention_system = p.object_system AND om.mention_identifier = p.object_identifier WHERE lower(COALESCE(p.asserted_by, '')) LIKE '%sec:pudl-exhibit21%' AND (lower(COALESCE(p.subject_system, '')) LIKE '%eia%' OR lower(COALESCE(p.subject_system, '')) LIKE '%ferc%' OR lower(COALESCE(p.object_system, '')) LIKE '%eia%' OR lower(COALESCE(p.object_system, '')) LIKE '%ferc%' OR (lower(COALESCE(so.canonical_name, sm.mention_text, '')) LIKE '%meta group%' AND lower(COALESCE(oo.canonical_name, om.mention_text, '')) LIKE '%cubico usa%') OR (lower(COALESCE(so.canonical_name, sm.mention_text, '')) LIKE '%cubico usa%' AND lower(COALESCE(oo.canonical_name, om.mention_text, '')) LIKE '%meta group%'))) AS violations"
+      },
+      {
+        "name": "guard:alpha-icon-derived-isolated",
+        "target": "answers/projected-relationships",
+        "mustBe": 0,
+        "description": "Derived alpha-ICON ultimate_controller rows and derived ownership assertions must live strictly in derived_ultimate_controllers.parquet and never enter entity_relationships or projected_relationships (preserving existing non-ownership derived civic edges).",
+        "query": "SELECT (SELECT COUNT(*) FROM entity_relationships WHERE relationship_type = 'ultimate_controller' OR lower(COALESCE(method_version, '')) LIKE 'alpha-icon%' OR lower(COALESCE(asserted_by, '')) LIKE '%alpha-icon%' OR lower(COALESCE(evidence_locator, '')) LIKE '%alpha_icon%' OR lower(COALESCE(evidence_locator, '')) LIKE '%ultimate_controllers%' OR (assertion_basis = 'derived' AND relationship_type IN ('ultimate_parent', 'gleif_direct_parent', 'gleif_ultimate_parent', 'pudl_ex21_subsidiary_of', 'cms_direct_owner_of', 'sec_adv_direct_owner_of', 'controlled_by_exempt_org'))) + (SELECT COUNT(*) FROM ${object} WHERE relationship_type = 'ultimate_controller' OR lower(COALESCE(asserted_by, '')) LIKE '%alpha-icon%') AS violations"
+      }
+    ]
+  },
+  "rulings": {
+    "gleif-status-held": {
+      "section": 0,
+      "disposition": "held",
+      "text": "GLEIF Condition 1 hold: LEI carries RETIRED, MERGED, DUPLICATE, ANNULLED, or TRANSFERRED registration status and is held for review without minting"
+    },
+    "gleif-uncorroborated-parent-held": {
+      "section": 0,
+      "disposition": "held",
+      "text": "GLEIF Condition 2 hold: RR-CDF consolidation lacks FULLY_CORROBORATED ACCOUNTS_FILING or active PUBLISHED endpoints and stays internal_evidence_only"
+    },
+    "gleif-parent-cycle-held": {
+      "section": 0,
+      "disposition": "held",
+      "text": "GLEIF Condition 3 hold: RR-CDF parent relationship participates in a self-loop or directed Tarjan SCC cycle and is quarantined from public parent links"
+    },
+    "pudl-ex21-html-garbage-filtered": {
+      "section": 0,
+      "disposition": "closed",
+      "text": "Catalyst PUDL SEC Exhibit 21 row rejected by deterministic HTML/OCR garbage filter (unbalanced parens, markup, <3 ASCII letters, boilerplate, or pure suffix/jurisdiction)"
+    }
+  },
+  "empirical_correction_notes": {
+    "gleif_fdic_vs_sec_ra_codes": "Empirically verified directly against local retained 2026-12-04 GLEIF Golden Copy lei2 (sha256 d5046b42...) and existing spicyentities/connectors/banks.py:57 + bundles.py:75-77 + landing.py:1085: RA000744 is FDIC (fdic_cert), RA000665 is SEC EDGAR (CIK/series), RA000599 is Colorado SOS (US-CO), RA000608 is Illinois SOS (US-IL), and RA000602 is Delaware DOC (US-DE). Stream 3B enforces RA000744 for FDIC crosswalks and refuses RA000665/state RAs."
+  },
+  "lineage_entries": [
+    {
+      "anchor": "gleif-goldencopy-rr",
+      "pair": "GLEIF L1/L2 Golden Copy + 5 Crosswalks vs SEC / FDIC / SAM",
+      "asserting_source": "GLEIF 08:00 UTC Golden Copy CSV triplet (lei2, rr, repex) and official bic/isin/mic/oc/gem crosswalks",
+      "copies_from": "GLEIF L1 RegistrationAuthorityEntityID copies national registries (RA000744 FDIC, RA000665 SEC, state SOS) and is not independent corroboration of those registries; GLEIF L2 ACCOUNTS_FILING cites audited financial statements independently of SAM ultimate_parent assertions.",
+      "evidence": "2026-12-04 08:00 UTC Golden Copy triplet (lei2 d5046b42..., rr 7d5b4583..., repex a1d27b4b...); evaluation/gleif-profile.md",
+      "reading": "Enforce all 3 GLEIF L2 conditions, keep gleif_direct_parent and gleif_ultimate_parent distinct from SAM ultimate_parent, never emit parents from repex, keep ISIN security-only in spicy-regs, and keep ODbL OpenCorporates out of public_clean exports."
+    },
+    {
+      "anchor": "pudl-sec-ex21",
+      "pair": "Catalyst PUDL SEC 10-K Exhibit 21 vs SEC EDGAR / SAM / GLEIF",
+      "asserting_source": "Catalyst Cooperative PUDL SEC Form 10-K Exhibit 21 extraction (primary columns only)",
+      "copies_from": "Derivative extraction of primary SEC EDGAR Form 10-K Exhibit 21 filings (same SEC issuer stream as sec_edgar; independent of SAM and GLEIF). All PUDL EIA/FERC fuzzy linkage columns are hard-quarantined.",
+      "evidence": "core_sec10k__assn_exhibit_21_subsidiaries_and_filings.parquet (coverage ends 2023; pending raw visual review before 3-INT Step 5)",
+      "reading": "Count as same SEC statutory stream as sec_edgar; never open-ended beyond 2023 filing_period; scope unlinked subsidiary Tier-2 ref_orgs by parent CIK to prevent cross-parent collisions."
+    },
+    {
+      "anchor": "derived-alpha-icon",
+      "pair": "derived_ultimate_controllers.parquet (alpha-ICON, arXiv:2109.07181v2)",
+      "asserting_source": "Derived transitive ownership closure computed read-only over current undisputed projected_relationships",
+      "copies_from": "Derived analytical table (assertion_basis='derived'); carries zero new primary-source evidence and cites supporting_relationship_keys[] back to primary filings.",
+      "evidence": "spicyentities/derived/alpha_icon.py (method_version='alpha-icon@v1')",
+      "reading": "Strictly isolated in derived_ultimate_controllers.parquet under publication.v2.json derivedTables.ultimate_controllers; never mixed into entity_relationships or entity_graph._cycle_edges."
+    }
+  ]
+}

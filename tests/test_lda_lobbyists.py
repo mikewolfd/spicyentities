@@ -1313,3 +1313,58 @@ def test_live_lda_lobbyists_bundle_audits_and_lean_memory() -> None:
     assert peak_mib < 50.0, f"build_lda_lobbyists_landing tracemalloc peak {peak_mib:.2f} MiB exceeded 50 MiB!"
     assert landing.people_landing.entities.num_rows == bundle.people.num_rows
     assert landing.claims_bulk.num_rows == bundle.memberships.num_rows
+
+
+def test_j0_8_resolve_covered_position_direct_congressional_institution_and_catchalls() -> None:
+    """J0-8: Direct congressional_institution binding for Senate & Congress when valid anchors are
+    supplied, preserving org_mention fallback by default and keeping catch-all committees unpromoted."""
+    valid_agencies = frozenset({"u-s-house-of-representatives", "energy-department"})
+    valid_committees = frozenset({"hswm00"})
+    valid_insts = frozenset({"us-senate", "us-congress"})
+
+    # 1) Direct binding when valid_congressional_institutions includes us-senate / us-congress
+    assert mod.resolve_covered_position_target(
+        "U.S. Senator (1997-2015)",
+        "former_moc",
+        valid_agencies=valid_agencies,
+        valid_committees=valid_committees,
+        valid_congressional_institutions=valid_insts,
+    ) == ("congressional_institution", "us-senate", None)
+    assert mod.resolve_covered_position_target(
+        "Former Member of Congress",
+        "former_moc",
+        valid_agencies=valid_agencies,
+        valid_committees=valid_committees,
+        valid_congressional_institutions=valid_insts,
+    ) == ("congressional_institution", "us-congress", None)
+
+    # 2) Backward compatibility: omitting valid_congressional_institutions keeps org_mention!
+    sys_n, obj_id, mtext = mod.resolve_covered_position_target(
+        "U.S. Senator (1997-2015)",
+        "former_moc",
+        valid_agencies=valid_agencies,
+        valid_committees=valid_committees,
+    )
+    assert sys_n == "org_mention"
+    assert obj_id.startswith(f"{mod.MENTION_FAMILY_COVERED_OFFICE}:")
+    assert mtext == "United States Senate"
+
+    # 3) Planted negative: catch-all committee wording NEVER binds to congressional_institution!
+    for catchall_text in (
+        "Staff Director, Senate Committee",
+        "Counsel, House Committee",
+        "Clerk, Congressional Committee",
+    ):
+        csys, _cid, cmtext = mod.resolve_covered_position_target(
+            catchall_text,
+            "congressional_committee",
+            valid_agencies=valid_agencies,
+            valid_committees=valid_committees,
+            valid_congressional_institutions=valid_insts,
+        )
+        assert csys == "org_mention"
+        assert cmtext in {
+            "United States Senate Committee",
+            "United States House Committee",
+            "United States Congressional Committee",
+        }

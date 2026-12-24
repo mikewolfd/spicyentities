@@ -306,9 +306,19 @@ class CongressAnchorsConnector:
         "federal_agencies",
         "lcnaf",
         "courtlistener_court",
+        "house_committee",
+        "bioguide",
+        "lda_lobbyist",
+        "fec_committee",
     )
-    relationship_types: tuple[str, ...] = ()
-    asserters: tuple[str, ...] = ()
+    relationship_types: tuple[str, ...] = (
+        "former_official_of",
+        "committee_member",
+    )
+    asserters: tuple[str, ...] = (
+        "lda:covered-position",
+        "congress:committee-assignments",
+    )
 
     def extract(self, ctx: ConnectorContext) -> ConnectorOutput:
         merged_pins = {**self.input_pins, **ctx.input_pins}
@@ -648,9 +658,269 @@ class CongressAnchorsConnector:
                 "source_sha256": actual_sha,
             })
 
+        # 5. J0-8 Re-binding & Promotion from Base Relationships:
+        #    (a) Promote the 4,493 (+1 SCOTUS) internal_evidence_only `lda:covered-position`
+        #        `former_official_of` rows targeting ADMITTED_MENTION_RESOLUTIONS in-place to
+        #        `publishable` (NEVER touching the 5 permanently excluded catch-all buckets!).
+        #    (b) Re-bind `congress:committee-assignments` `org_mention:house-committee-code:*`
+        #        edges directly onto active publishable `house_committee` anchors so all 11,935
+        #        publishable `committee_member` keys survive L3 -> L4 on `house_committee`!
+        rel_claim_rows: list[dict[str, Any]] = []
+        base_rels_path = ctx.base_tables.get("linked/entity-relationships")
+        if base_rels_path is not None and Path(base_rels_path).is_file():
+            con = duckdb.connect(":memory:", config={"threads": 3})
+            try:
+                con.execute(DUCKDB_LIMITS_SQL)
+                _register_parquet_safe(con, "base_rels", Path(base_rels_path))
+
+                # 5a) Promote admitted Senate / Congress / SCOTUS covered-position edges in-place.
+                admitted_ids = [
+                    mid
+                    for mid, (tsys, tid, _lbl) in ADMITTED_MENTION_RESOLUTIONS.items()
+                    if not (
+                        mid == SCOTUS_MENTION_ID
+                        and has_base
+                        and (tsys, tid) not in present_in_base
+                    )
+                ]
+                if admitted_ids:
+                    adm_in_sql = ", ".join(f"'{m}'" for m in admitted_ids)
+                    for row in (
+                        con.execute(
+                            f"""
+                            SELECT
+                                relationship_type, subject_kind, subject_system, subject_identifier,
+                                object_kind, object_system, object_identifier,
+                                valid_from, valid_through, validity_basis,
+                                first_observed_on, last_observed_on, observation_count,
+                                role_detail, asserted_by, method_version, evidence_locator,
+                                assertion_basis
+                            FROM base_rels
+                            WHERE asserted_by = 'lda:covered-position'
+                              AND relationship_type = 'former_official_of'
+                              AND object_system = 'org_mention'
+                              AND object_identifier IN ({adm_in_sql})
+                              AND audience = 'internal_evidence_only'
+                            ORDER BY subject_system, subject_identifier, object_identifier, valid_from
+                            """
+                        )
+                        .to_arrow_table()
+                        .to_pylist()
+                    ):
+                        obj_id = str(row["object_identifier"])
+                        rel_claim_rows.append(
+                            {
+                                "relationship_type": str(row["relationship_type"]),
+                                "subject_kind": str(row["subject_kind"]),
+                                "subject_system": str(row["subject_system"]),
+                                "subject_identifier": str(row["subject_identifier"]),
+                                "subject_mention_text": None,
+                                "object_kind": str(row["object_kind"]),
+                                "object_system": "org_mention",
+                                "object_identifier": obj_id,
+                                "object_mention_text": ADMITTED_MENTION_RESOLUTIONS[obj_id][2],
+                                "valid_from": row["valid_from"],
+                                "valid_through": row["valid_through"],
+                                "validity_basis": str(row["validity_basis"]),
+                                "first_observed_on": row["first_observed_on"],
+                                "last_observed_on": row["last_observed_on"],
+                                "observation_count": int(row["observation_count"] or 1),
+                                "role_detail": row["role_detail"],
+                                "asserted_by": "lda:covered-position",
+                                "method_version": str(
+                                    row["method_version"]
+                                    or CONGRESS_ANCHORS_METHOD_VERSION
+                                ),
+                                "evidence_locator": str(row["evidence_locator"]),
+                                "assertion_basis": str(
+                                    row["assertion_basis"] or "publisher_stated"
+                                ),
+                                "audience": "publishable",
+                                "source_sha256": actual_sha,
+                            }
+                        )
+
+                # 5b) Crosswalk `congress:committee-assignments` house-committee-code mentions directly
+                # onto active publishable `house_committee` orgs (plus any missing E4 mention judgement).
+                rm_path = ctx.base_tables.get("source/relationship-mentions")
+                ids_path = ctx.base_tables.get("linked/entity-identifiers")
+                orgs_path = ctx.base_tables.get("linked/organizations")
+                jdg_path = ctx.base_tables.get("linked/entity-judgements")
+                if (
+                    rm_path is not None
+                    and Path(rm_path).is_file()
+                    and ids_path is not None
+                    and Path(ids_path).is_file()
+                ):
+                    _register_parquet_safe(con, "base_rm", Path(rm_path))
+                    _register_parquet_safe(con, "base_ids", Path(ids_path))
+                    if orgs_path is not None and Path(orgs_path).is_file():
+                        _register_parquet_safe(con, "base_orgs", Path(orgs_path))
+                        hc_cte = """
+                            active_hc AS (
+                                SELECT DISTINCT LOWER(TRIM(i.source_identifier)) AS hc_code,
+                                       i.source_identifier AS hc_id
+                                FROM base_ids AS i
+                                JOIN base_orgs AS o ON o.org_id = i.org_id
+                                WHERE i.entity_kind = 'organization'
+                                  AND i.source_system = 'house_committee'
+                                  AND o.status IN ('active', 'inactive')
+                                  AND o.audience = 'publishable'
+                            )
+                        """
+                    else:
+                        hc_cte = """
+                            active_hc AS (
+                                SELECT DISTINCT LOWER(TRIM(i.source_identifier)) AS hc_code,
+                                       i.source_identifier AS hc_id
+                                FROM base_ids AS i
+                                WHERE i.entity_kind = 'organization'
+                                  AND i.source_system = 'house_committee'
+                            )
+                        """
+                    existing_hc_mentions: set[tuple[str, str]] = set()
+                    if jdg_path is not None and Path(jdg_path).is_file():
+                        _register_parquet_safe(con, "base_jdg", Path(jdg_path))
+                        for ls, li, rs, ri in con.execute(
+                            """
+                            SELECT left_source_system, left_source_identifier,
+                                   right_source_system, right_source_identifier
+                            FROM base_jdg
+                            WHERE retracted_at IS NULL AND judgement = 'positive'
+                              AND (left_source_system = 'house_committee' OR right_source_system = 'house_committee')
+                              AND (left_source_system = 'org_mention' OR right_source_system = 'org_mention')
+                            """
+                        ).fetchall():
+                            existing_hc_mentions.add((str(ls), str(li)))
+                            existing_hc_mentions.add((str(rs), str(ri)))
+
+                    seen_new_hc_judgements: set[tuple[str, str]] = set()
+                    for row in (
+                        con.execute(
+                            f"""
+                            WITH {hc_cte},
+                            existing_direct AS (
+                                SELECT DISTINCT subject_system, subject_identifier, object_identifier, valid_from
+                                FROM base_rels
+                                WHERE asserted_by = 'congress:committee-assignments'
+                                  AND relationship_type = 'committee_member'
+                                  AND object_system = 'house_committee'
+                            )
+                            SELECT
+                                r.subject_kind, r.subject_system, r.subject_identifier,
+                                r.object_identifier AS mention_id,
+                                hc.hc_id,
+                                r.valid_from, r.valid_through, r.validity_basis,
+                                r.first_observed_on, r.last_observed_on, r.observation_count,
+                                r.role_detail, r.method_version, r.evidence_locator,
+                                r.audience
+                            FROM base_rels AS r
+                            JOIN base_rm AS m
+                              ON m.mention_system = r.object_system
+                             AND m.mention_identifier = r.object_identifier
+                            JOIN active_hc AS hc
+                              ON hc.hc_code = LOWER(TRIM(m.mention_text))
+                            LEFT JOIN existing_direct AS ed
+                              ON ed.subject_system = r.subject_system
+                             AND ed.subject_identifier = r.subject_identifier
+                             AND ed.object_identifier = hc.hc_id
+                             AND ed.valid_from = r.valid_from
+                            WHERE r.asserted_by = 'congress:committee-assignments'
+                              AND r.relationship_type = 'committee_member'
+                              AND r.object_system = 'org_mention'
+                              AND starts_with(r.object_identifier, 'house-committee-code:')
+                              AND ed.object_identifier IS NULL
+                            ORDER BY r.subject_system, r.subject_identifier, hc.hc_id, r.valid_from
+                            """
+                        )
+                        .to_arrow_table()
+                        .to_pylist()
+                    ):
+                        hc_id = str(row["hc_id"])
+                        mention_id = str(row["mention_id"])
+                        rel_claim_rows.append(
+                            {
+                                "relationship_type": "committee_member",
+                                "subject_kind": str(row["subject_kind"]),
+                                "subject_system": str(row["subject_system"]),
+                                "subject_identifier": str(row["subject_identifier"]),
+                                "subject_mention_text": None,
+                                "object_kind": "organization",
+                                "object_system": "house_committee",
+                                "object_identifier": hc_id,
+                                "object_mention_text": None,
+                                "valid_from": row["valid_from"],
+                                "valid_through": row["valid_through"],
+                                "validity_basis": str(row["validity_basis"]),
+                                "first_observed_on": row["first_observed_on"],
+                                "last_observed_on": row["last_observed_on"],
+                                "observation_count": int(row["observation_count"] or 1),
+                                "role_detail": row["role_detail"],
+                                "asserted_by": "congress:committee-assignments",
+                                "method_version": CONGRESS_ANCHORS_METHOD_VERSION,
+                                "evidence_locator": str(row["evidence_locator"]),
+                                "assertion_basis": "publisher_stated",
+                                "audience": "publishable",
+                                "source_sha256": actual_sha,
+                            }
+                        )
+                        j_pair = (hc_id, mention_id)
+                        if (
+                            ("org_mention", mention_id) not in existing_hc_mentions
+                            and j_pair not in seen_new_hc_judgements
+                        ):
+                            seen_new_hc_judgements.add(j_pair)
+                            ls, li, rs, ri = _canonical_pair(
+                                ("house_committee", hc_id),
+                                ("org_mention", mention_id),
+                            )
+                            jq_rows.append(
+                                {
+                                    "record_kind": "judgement",
+                                    "entity_kind": "organization",
+                                    "left_source_system": ls,
+                                    "left_source_identifier": li,
+                                    "right_source_system": rs,
+                                    "right_source_identifier": ri,
+                                    "verdict_or_proposed": "positive",
+                                    "evidence_grade": "E4",
+                                    "method_version": CONGRESS_ANCHORS_METHOD_VERSION,
+                                    "actor": CONGRESS_ANCHORS_ACTOR,
+                                    "created_at": created_at,
+                                    "retracted_at": None,
+                                    "rationale_or_detail": (
+                                        f"Exact crosswalk of house-committee-code mention {mention_id} "
+                                        f"to active house_committee:{hc_id}."
+                                    ),
+                                    "audience": "internal_evidence_only",
+                                    "category": None,
+                                    "reason": None,
+                                    "locator": (
+                                        f"spicy-regs:former_official_mentions@sha256:{actual_sha}#"
+                                        + json.dumps(
+                                            {
+                                                "house_committee": hc_id,
+                                                "mention_identifier": mention_id,
+                                            },
+                                            separators=(",", ":"),
+                                            sort_keys=True,
+                                        )
+                                    ),
+                                    "disposition": None,
+                                    "ruling": None,
+                                    "source_sha256": actual_sha,
+                                }
+                            )
+            finally:
+                con.close()
+
         entity_obs = pa.Table.from_pylist(entity_obs_rows, schema=ENTITY_OBS_SCHEMA)
         id_claim = pa.Table.from_pylist(id_claim_rows, schema=ID_CLAIM_SCHEMA)
-        rel_claim = REL_CLAIM_SCHEMA.empty_table()
+        rel_claim = (
+            pa.Table.from_pylist(rel_claim_rows, schema=REL_CLAIM_SCHEMA)
+            if rel_claim_rows
+            else REL_CLAIM_SCHEMA.empty_table()
+        )
         label_claim = pa.Table.from_pylist(label_claim_rows, schema=LABEL_CLAIM_SCHEMA)
         judgement_or_queue = pa.Table.from_pylist(jq_rows, schema=JUDGEMENT_OR_QUEUE_SCHEMA)
 

@@ -46,6 +46,11 @@ from spicyentities.connector_spec import (
     validate_arrow_table_schema,
     verify_input_pin,
 )
+from spicyentities.connectors._federal_agencies import (
+    OIRA_EXTENDED_AGENCY_SLUGS,
+    OIRA_RIN_PREFIX_DISAMBIG,
+    clean_agency_text,
+)
 from spicyentities.names import normalize_name
 from spicyentities.relationships import NO_VALUE_NAMES, mention_identifier
 
@@ -131,20 +136,15 @@ CURATED_OIRA_AGENCY_SLUGS: Mapping[str, str] = {
     "USDA": "agriculture-department",
     "VA": "veterans-affairs-department",
     "WHD": "wage-and-hour-division",
+    **OIRA_EXTENDED_AGENCY_SLUGS,
 }
 
-# Disambiguate shared office acronyms (e.g., OCR) strictly by authoritative 2-digit RIN agency prefix.
-RIN_PREFIX_OCR_DISAMBIG: Mapping[str, str] = {
-    "09": "health-and-human-services-department",
-    "18": "education-department",
-    "11": "justice-department",
-}
+# Disambiguate shared office acronyms (e.g., OCR, OS, ADMIN) strictly by authoritative 2-digit RIN agency prefix.
+RIN_PREFIX_OCR_DISAMBIG: Mapping[str, str] = OIRA_RIN_PREFIX_DISAMBIG["OCR"]
 
 
 def _clean_text(value: object) -> str:
-    if value is None:
-        return ""
-    return _WS_RE.sub(" ", _CTRL_RE.sub(" ", str(value).replace("\xa0", " "))).strip()
+    return clean_agency_text(value)
 
 
 def _compact_json(payload: Mapping[str, Any]) -> str:
@@ -192,19 +192,33 @@ def _load_agency_map(con: duckdb.DuckDBPyConnection, base_tables: Mapping[str, P
     if ag_path is None or not Path(ag_path).is_file():
         return mapping
     _register_parquet_literal(con, "base_agencies", Path(ag_path))
+    fa_cols = {
+        str(r[0]).lower(): str(r[0])
+        for r in con.execute("DESCRIBE base_agencies").fetchall()
+    }
+    status_clause = (
+        f"AND ({fa_cols['status']} IS NULL OR UPPER(TRIM(CAST({fa_cols['status']} AS VARCHAR))) <> 'INACTIVE')"
+        if "status" in fa_cols
+        else ""
+    )
     rows = con.execute(
-        """
+        f"""
         SELECT UPPER(TRIM(short_name)), TRIM(agency_id)
         FROM base_agencies
         WHERE NULLIF(TRIM(short_name), '') IS NOT NULL
           AND NULLIF(TRIM(agency_id), '') IS NOT NULL
+          {status_clause}
         """
     ).fetchall()
     counts: dict[str, set[str]] = {}
     for code, slug in rows:
         counts.setdefault(str(code), set()).add(str(slug))
     for code, slugs in counts.items():
-        if len(slugs) == 1 and code not in mapping and code != "OCR":
+        if (
+            len(slugs) == 1
+            and code not in mapping
+            and code not in OIRA_RIN_PREFIX_DISAMBIG
+        ):
             mapping[code] = next(iter(slugs))
     return mapping
 
@@ -264,10 +278,10 @@ def resolve_oira_agency_slug(
     code = _clean_text(agency_code).upper()
     if not code:
         return None
-    if code == "OCR":
+    if code in OIRA_RIN_PREFIX_DISAMBIG:
         rin_clean = _clean_text(rin)
         if len(rin_clean) >= 2:
-            return RIN_PREFIX_OCR_DISAMBIG.get(rin_clean[:2])
+            return OIRA_RIN_PREFIX_DISAMBIG[code].get(rin_clean[:2])
         return None
     return agency_map.get(code)
 

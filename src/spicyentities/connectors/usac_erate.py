@@ -43,10 +43,15 @@ from spicyentities.connector_spec import (
     validate_arrow_table_schema,
     verify_input_pin,
 )
+from spicyentities.connectors._federal_agencies import (
+    corp_match_key,
+    is_safe_corporate_match_name,
+)
 from spicyentities.names import normalize_name
 from spicyentities.relationships import mention_identifier
 
 USAC_ERATE_METHOD_VERSION = "usac-erate-connector@1.0"
+USAC_ERATE_1TO1_METHOD_VERSION = "usac-erate-name-state-1to1@1.0"
 USAC_ERATE_ACTOR = "connector:usac-erate"
 USAC_RULING_CORROBORATION = "usac-frn-corroboration-review"
 USAC_RULING_INVALID_FRN = "usac-frn-invalid-held"
@@ -162,15 +167,19 @@ def _probe_base_orgs(
             """
         ).fetchall()
         by_name_state: dict[tuple[str, str], list[tuple[str, str, str]]] = {}
+        seen_name_state: set[tuple[str, str, str]] = set()
         anchor_to_org: dict[tuple[str, str], str] = {}
         for oid, cname, st, ssys, sid in rows:
-            anchor_to_org[(str(ssys), str(sid))] = str(oid)
-            nname = normalize_name(str(cname or ""))
-            if not nname or not st:
+            oid_s, ssys_s, sid_s, st_s = str(oid), str(ssys), str(sid), str(st)
+            anchor_to_org[(ssys_s, sid_s)] = oid_s
+            nname = corp_match_key(str(cname or ""))
+            if not nname or not st_s:
                 continue
-            by_name_state.setdefault((nname, str(st)), []).append(
-                (str(oid), str(ssys), str(sid))
-            )
+            if (nname, st_s, oid_s) not in seen_name_state:
+                seen_name_state.add((nname, st_s, oid_s))
+                by_name_state.setdefault((nname, st_s), []).append(
+                    (oid_s, ssys_s, sid_s)
+                )
 
         # Probe verified base source address tables when present (sam-entities-ref / ipeds-institutions-ref).
         org_locations: dict[str, tuple[set[str], set[str]]] = {}
@@ -411,7 +420,8 @@ class UsacErateConnector:
         jq_rows: list[dict[str, Any]] = []
         seen_frns: set[str] = set()
 
-        # Pre-pass: detect conflicting normalized organization names sharing one 10-digit FRN!
+        # Pre-pass: detect conflicting normalized organization names sharing one 10-digit FRN
+        # AND count distinct non-conflicting FRNs per (corp_match_key, state) to enforce strict 1:1!
         frn_distinct_names: dict[str, set[str]] = {}
         for rec in raw_records:
             name = rec["name"]
@@ -425,6 +435,17 @@ class UsacErateConnector:
         conflicting_frns = {
             fn for fn, names in frn_distinct_names.items() if len(names) > 1
         }
+        usac_frns_per_name_state: dict[tuple[str, str], set[str]] = {}
+        for rec in raw_records:
+            name = rec["name"]
+            st_pre = rec["state"]
+            if not name or not st_pre:
+                continue
+            fn, _, _ = normalize_frn_text(rec["frn"])
+            if fn is not None and fn not in conflicting_frns:
+                ck = corp_match_key(name)
+                if ck:
+                    usac_frns_per_name_state.setdefault((ck, st_pre), set()).add(fn)
         queued_conflicts: set[str] = set()
 
         for rec in raw_records:
@@ -525,30 +546,47 @@ class UsacErateConnector:
             seen_frns.add(frn_norm)
 
             norm_name = normalize_name(name)
+            ckey_name = corp_match_key(name)
             st = rec["state"]
             base_candidates = (
-                base_by_name_state.get((norm_name, st), [])
-                if (norm_name and st)
+                base_by_name_state.get((ckey_name, st), [])
+                if (ckey_name and st)
                 else []
             )
             existing_oid = existing_frn_to_org.get(frn_norm)
 
-            # Verify city/zip5 against ACTUAL base source address data (NEVER auto-merge on unverified name+state!).
-            address_corroborated = False
+            # J0-8 1:1 SAM/IPEDS promotion with fail-closed address contradiction & generic-name guards:
+            # 1) When base source address metadata exists for the candidate org, require zip5 or city
+            #    agreement (contradicting address ALWAYS holds!).
+            # 2) When base has NO address metadata for the candidate org (e.g. minimal sam-entities-ref),
+            #    promote ONLY strict 1:1 (name, state) SAM/IPEDS matches passing is_safe_corporate_match_name
+            #    with a single non-conflicting USAC FRN!
+            corroboration_mode = ""
+            corrob_method = USAC_ERATE_METHOD_VERSION
             if len(base_candidates) == 1:
-                cand_oid, _tsys, _tid = base_candidates[0]
-                if existing_oid is None or existing_oid == cand_oid:
+                cand_oid, cand_sys, _tid = base_candidates[0]
+                is_1to1_usac = (
+                    len(usac_frns_per_name_state.get((ckey_name, st or ""), set())) == 1
+                )
+                if is_1to1_usac and (existing_oid is None or existing_oid == cand_oid):
                     base_cities, base_zips = base_org_locations.get(
                         cand_oid, (set(), set())
                     )
                     norm_city = normalize_name(rec["city"] or "")
                     zip5 = rec["zip5"]
-                    if (zip5 and zip5 in base_zips) or (
-                        norm_city and norm_city in base_cities
+                    if base_cities or base_zips:
+                        if (zip5 and zip5 in base_zips) or (
+                            norm_city and norm_city in base_cities
+                        ):
+                            corroboration_mode = "address_verified"
+                    elif (
+                        cand_sys in {"sam", "ipeds_unitid"}
+                        and is_safe_corporate_match_name(name)
                     ):
-                        address_corroborated = True
+                        corroboration_mode = "strict_1to1_name_state"
+                        corrob_method = USAC_ERATE_1TO1_METHOD_VERSION
 
-            if len(base_candidates) == 1 and address_corroborated:
+            if len(base_candidates) == 1 and corroboration_mode:
                 cand_oid, tsys, tid = base_candidates[0]
                 if existing_oid is None:
                     id_claim_rows.append(
@@ -563,11 +601,20 @@ class UsacErateConnector:
                             "valid_through": None,
                             "audience": "publishable",
                             "evidence_grade": "E3",
-                            "method_version": USAC_ERATE_METHOD_VERSION,
+                            "method_version": corrob_method,
                             "source_sha256": rec["pin_sha"],
                             "evidence_locator": locator,
                         }
                     )
+                rationale_detail = (
+                    f"USAC {rec['kind']}={rec['native_id']} exact normalized name + state={st} + "
+                    f"base-verified city/zip5 ({rec['city']}/{rec['zip5']}) corroborated against {tsys}:{tid}"
+                    if corroboration_mode == "address_verified"
+                    else (
+                        f"USAC {rec['kind']}={rec['native_id']} strict 1:1 non-generic "
+                        f"(corp_name, state={st}) match corroborated against {tsys}:{tid}"
+                    )
+                )
                 jq_rows.append(
                     {
                         "record_kind": "judgement",
@@ -578,14 +625,11 @@ class UsacErateConnector:
                         "right_source_identifier": tid,
                         "verdict_or_proposed": "positive",
                         "evidence_grade": "E3",
-                        "method_version": USAC_ERATE_METHOD_VERSION,
+                        "method_version": corrob_method,
                         "actor": USAC_ERATE_ACTOR,
                         "created_at": now_utc,
                         "retracted_at": None,
-                        "rationale_or_detail": (
-                            f"USAC {rec['kind']}={rec['native_id']} exact normalized name + state={st} + "
-                            f"base-verified city/zip5 ({rec['city']}/{rec['zip5']}) corroborated against {tsys}:{tid}"
-                        ),
+                        "rationale_or_detail": rationale_detail,
                         "audience": "publishable",
                         "category": None,
                         "reason": None,

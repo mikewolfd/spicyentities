@@ -592,3 +592,247 @@ def test_congress_anchors_local_mentions_smoke(tmp_path: Path) -> None:
             detail = json.loads(row["rationale_or_detail"])
             excluded_total += int(detail["edge_count"])
     assert excluded_total == 580 + 545 + 155 + 114 + 4
+
+
+def test_j0_8_congress_anchors_promotes_lda_covered_office_and_rebinds_house_committees(
+    tmp_path: Path,
+) -> None:
+    """J0-8: Promote admitted LDA covered-office edges (`us-senate`, `us-congress`) in-place to
+    publishable and re-bind `house-committee-code:*` edges onto active publishable `house_committee`
+    orgs while keeping all 5 catch-all buckets, C00084749, and unmatched committees strictly excluded."""
+    pin = _write_mentions_pin(tmp_path / "pins_j08", _full_8_mention_rows())
+    base_dir = tmp_path / "base_j08"
+    base_dir.mkdir(parents=True, exist_ok=True)
+
+    orgs_p = base_dir / "organizations.parquet"
+    ids_p = base_dir / "entity-identifiers.parquet"
+    rels_p = base_dir / "entity-relationships.parquet"
+    rm_p = base_dir / "relationship-mentions.parquet"
+
+    pq.write_table(
+        pa.Table.from_pylist(
+            [
+                {"org_id": "org:house00000000001", "canonical_name": "U.S. House of Representatives", "org_kind": "federal_agency", "status": "active", "audience": "publishable"},
+                {"org_id": "org:hsag150000000001", "canonical_name": "House Agriculture Subcommittee", "org_kind": "congressional_committee", "status": "active", "audience": "publishable"},
+                {"org_id": "org:pac0000000000001", "canonical_name": "United States Congressional Committee PAC", "org_kind": "political_committee", "status": "active", "audience": "publishable"},
+            ]
+        ),
+        orgs_p,
+    )
+    pq.write_table(
+        pa.Table.from_pylist(
+            [
+                {"entity_kind": "organization", "source_system": "federal_agencies", "source_identifier": HOUSE_FEDERAL_AGENCY_SLUG, "person_id": None, "org_id": "org:house00000000001", "is_primary": True, "valid_from": None, "valid_through": None, "audience": "publishable"},
+                {"entity_kind": "organization", "source_system": "house_committee", "source_identifier": "HSAG15", "person_id": None, "org_id": "org:hsag150000000001", "is_primary": True, "valid_from": None, "valid_through": None, "audience": "publishable"},
+                {"entity_kind": "organization", "source_system": "fec_committee", "source_identifier": CATCHALL_PAC_COLLISION_COMMITTEE_ID, "person_id": None, "org_id": "org:pac0000000000001", "is_primary": True, "valid_from": None, "valid_through": None, "audience": "publishable"},
+            ],
+            schema=pa.schema([
+                ("entity_kind", pa.string()),
+                ("source_system", pa.string()),
+                ("source_identifier", pa.string()),
+                ("person_id", pa.string()),
+                ("org_id", pa.string()),
+                ("is_primary", pa.bool_()),
+                ("valid_from", pa.date32()),
+                ("valid_through", pa.date32()),
+                ("audience", pa.string()),
+            ]),
+        ),
+        ids_p,
+    )
+    pq.write_table(
+        pa.Table.from_pylist(
+            [
+                {"mention_system": "org_mention", "mention_identifier": "house-committee-code:aaa1111111111111", "mention_text": "hsag15"},
+                {"mention_system": "org_mention", "mention_identifier": "house-committee-code:bbb2222222222222", "mention_text": "hsec00"},
+            ]
+        ),
+        rm_p,
+    )
+    pq.write_table(
+        pa.Table.from_pylist(
+            [
+                # 1) Admitted Senate covered-position edge (internal -> promote to publishable!)
+                {
+                    "relationship_type": "former_official_of",
+                    "subject_kind": "person",
+                    "subject_system": "lda_lobbyist",
+                    "subject_identifier": "12345",
+                    "object_kind": "organization",
+                    "object_system": "org_mention",
+                    "object_identifier": SENATE_MENTION_ID,
+                    "valid_from": date(2023, 1, 1),
+                    "valid_through": date(2024, 12, 31),
+                    "validity_basis": "observed_span",
+                    "first_observed_on": date(2023, 1, 1),
+                    "last_observed_on": date(2024, 12, 31),
+                    "observation_count": 3,
+                    "role_detail": "Legislative Director",
+                    "asserted_by": "lda:covered-position",
+                    "method_version": "lda-covered-position@1",
+                    "evidence_locator": "spicy-regs:lda@sha256:0#1",
+                    "assertion_basis": "publisher_stated",
+                    "audience": "internal_evidence_only",
+                },
+                # 2) Admitted Congress covered-position edge (internal -> promote to publishable!)
+                {
+                    "relationship_type": "former_official_of",
+                    "subject_kind": "person",
+                    "subject_system": "lda_lobbyist",
+                    "subject_identifier": "12346",
+                    "object_kind": "organization",
+                    "object_system": "org_mention",
+                    "object_identifier": CONGRESS_MENTION_ID,
+                    "valid_from": date(2022, 1, 1),
+                    "valid_through": None,
+                    "validity_basis": "observed_span",
+                    "first_observed_on": date(2022, 1, 1),
+                    "last_observed_on": date(2024, 1, 1),
+                    "observation_count": 1,
+                    "role_detail": "Counsel",
+                    "asserted_by": "lda:covered-position",
+                    "method_version": "lda-covered-position@1",
+                    "evidence_locator": "spicy-regs:lda@sha256:0#2",
+                    "assertion_basis": "publisher_stated",
+                    "audience": "internal_evidence_only",
+                },
+                # 3) Planted negative: catch-all bucket in base_rels -> MUST NEVER BE PROMOTED!
+                {
+                    "relationship_type": "former_official_of",
+                    "subject_kind": "person",
+                    "subject_system": "lda_lobbyist",
+                    "subject_identifier": "12347",
+                    "object_kind": "organization",
+                    "object_system": "org_mention",
+                    "object_identifier": CATCHALL_PAC_COLLISION_MENTION_ID,
+                    "valid_from": date(2022, 1, 1),
+                    "valid_through": None,
+                    "validity_basis": "observed_span",
+                    "first_observed_on": date(2022, 1, 1),
+                    "last_observed_on": date(2024, 1, 1),
+                    "observation_count": 1,
+                    "role_detail": "Staff",
+                    "asserted_by": "lda:covered-position",
+                    "method_version": "lda-covered-position@1",
+                    "evidence_locator": "spicy-regs:lda@sha256:0#3",
+                    "assertion_basis": "publisher_stated_name_endpoint",
+                    "audience": "internal_evidence_only",
+                },
+                # 4) Matching house-committee-code mention -> re-bind directly to house_committee:HSAG15!
+                {
+                    "relationship_type": "committee_member",
+                    "subject_kind": "person",
+                    "subject_system": "bioguide",
+                    "subject_identifier": "A000055",
+                    "object_kind": "organization",
+                    "object_system": "org_mention",
+                    "object_identifier": "house-committee-code:aaa1111111111111",
+                    "valid_from": date(2025, 1, 3),
+                    "valid_through": None,
+                    "validity_basis": "stated",
+                    "first_observed_on": date(2025, 1, 3),
+                    "last_observed_on": date(2025, 1, 3),
+                    "observation_count": 1,
+                    "role_detail": "member",
+                    "asserted_by": "congress:committee-assignments",
+                    "method_version": "congress-committees@1",
+                    "evidence_locator": "spicy-regs:congress@sha256:0#4",
+                    "assertion_basis": "publisher_stated_name_endpoint",
+                    "audience": "publishable",
+                },
+                # 5) Planted negative: unmatched house-committee-code (hsec00 absent from active_hc) -> NOT re-bound!
+                {
+                    "relationship_type": "committee_member",
+                    "subject_kind": "person",
+                    "subject_system": "bioguide",
+                    "subject_identifier": "A000055",
+                    "object_kind": "organization",
+                    "object_system": "org_mention",
+                    "object_identifier": "house-committee-code:bbb2222222222222",
+                    "valid_from": date(2025, 1, 3),
+                    "valid_through": None,
+                    "validity_basis": "stated",
+                    "first_observed_on": date(2025, 1, 3),
+                    "last_observed_on": date(2025, 1, 3),
+                    "observation_count": 1,
+                    "role_detail": "member",
+                    "asserted_by": "congress:committee-assignments",
+                    "method_version": "congress-committees@1",
+                    "evidence_locator": "spicy-regs:congress@sha256:0#5",
+                    "assertion_basis": "publisher_stated_name_endpoint",
+                    "audience": "publishable",
+                },
+            ],
+            schema=pa.schema([
+                ("relationship_type", pa.string()),
+                ("subject_kind", pa.string()),
+                ("subject_system", pa.string()),
+                ("subject_identifier", pa.string()),
+                ("object_kind", pa.string()),
+                ("object_system", pa.string()),
+                ("object_identifier", pa.string()),
+                ("valid_from", pa.date32()),
+                ("valid_through", pa.date32()),
+                ("validity_basis", pa.string()),
+                ("first_observed_on", pa.date32()),
+                ("last_observed_on", pa.date32()),
+                ("observation_count", pa.int64()),
+                ("role_detail", pa.string()),
+                ("asserted_by", pa.string()),
+                ("method_version", pa.string()),
+                ("evidence_locator", pa.string()),
+                ("assertion_basis", pa.string()),
+                ("audience", pa.string()),
+            ]),
+        ),
+        rels_p,
+    )
+
+    out = CongressAnchorsConnector().extract(
+        ConnectorContext(
+            as_of=AS_OF,
+            base_tables={
+                "linked/organizations": orgs_p,
+                "linked/entity-identifiers": ids_p,
+                "linked/entity-relationships": rels_p,
+                "source/relationship-mentions": rm_p,
+            },
+            scratch_dir=tmp_path / "scratch_j08",
+            input_pins={"former_official_mentions": pin},
+        )
+    )
+    assert_no_catchall_congress_links(out.entity_obs, out.id_claim, out.rel_claim, out.judgement_or_queue)
+
+    rels = out.rel_claim.to_pylist()
+    assert len(rels) == 3
+    promoted = {
+        (r["subject_identifier"], r["object_system"], r["object_identifier"], r["audience"])
+        for r in rels
+        if r["relationship_type"] == "former_official_of"
+    }
+    assert promoted == {
+        ("12345", "org_mention", SENATE_MENTION_ID, "publishable"),
+        ("12346", "org_mention", CONGRESS_MENTION_ID, "publishable"),
+    }
+    # Catch-all bucket NEVER promoted!
+    assert all(r["object_identifier"] != CATCHALL_PAC_COLLISION_MENTION_ID for r in rels)
+
+    rebound = [r for r in rels if r["relationship_type"] == "committee_member"]
+    assert len(rebound) == 1
+    assert rebound[0]["subject_system"] == "bioguide"
+    assert rebound[0]["subject_identifier"] == "A000055"
+    assert rebound[0]["object_system"] == "house_committee"
+    assert rebound[0]["object_identifier"] == "HSAG15"
+    assert rebound[0]["audience"] == "publishable"
+
+    # Missing E4 positive judgement emitted for matched house-committee-code mention, NOT unmatched hsec00!
+    hc_judgements = {
+        (r["left_source_system"], r["left_source_identifier"], r["right_source_system"], r["right_source_identifier"])
+        for r in out.judgement_or_queue.to_pylist()
+        if r["record_kind"] == "judgement"
+        and r["verdict_or_proposed"] == "positive"
+        and "house_committee" in {r["left_source_system"], r["right_source_system"]}
+    }
+    assert hc_judgements == {
+        ("house_committee", "HSAG15", "org_mention", "house-committee-code:aaa1111111111111")
+    }

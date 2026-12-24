@@ -1173,3 +1173,302 @@ def test_plum_historical_vacate_date_sets_valid_through_never_open_ended(
         allow_tier2_mint=True,
     )
     _assert_no_open_held_collision(out)
+
+
+def test_j0_8_plum_secretary_of_war_eop_oig_html_entities_and_negative_controls(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """J0-8: Resolve 2026 Secretary of War, EOP sub-offices, military depts, OIG fallback,
+    independent agencies, and HTML-escaped entities while keeping SC privacy wall & CISA lock intact."""
+    _patch_stream_3d_registries(monkeypatch)
+    conn = OpmPlumConnector()
+
+    base_dir = tmp_path / "base_j08_plum"
+    base_dir.mkdir(parents=True, exist_ok=True)
+    orgs_p = base_dir / "organizations.parquet"
+    people_p = base_dir / "people.parquet"
+    ids_p = base_dir / "entity-identifiers.parquet"
+    fa_p = base_dir / "federal-agencies.parquet"
+
+    agencies = [
+        ("org:dod0000000000001", "Department of Defense", "federal_agencies", "defense-department"),
+        ("org:omb0000000000001", "Office of Management and Budget", "federal_agencies", "management-and-budget-office"),
+        ("org:nvy0000000000001", "Department of the Navy", "federal_agencies", "navy-department"),
+        ("org:dol0000000000001", "Department of Labor", "federal_agencies", "labor-department"),
+        ("org:cftc000000000001", "Commodity Futures Trading Commission", "federal_agencies", "commodity-futures-trading-commission"),
+        ("org:hhs0000000000001", "Department of Health and Human Services", "federal_agencies", "health-and-human-services-department"),
+        ("org:her0000000000001", "Commission for the Preservation of America's Heritage Abroad", "federal_agencies", "commission-for-the-preservation-of-americas-heritage-abroad"),
+        ("org:dhs0000000000001", "Department of Homeland Security", "federal_agencies", "homeland-security-department"),
+        ("org:fed4a8fb97e99821", "Cybersecurity and Infrastructure Security Agency", "federal_hierarchy_org", "500044551"),
+    ]
+    pq.write_table(
+        pa.Table.from_pylist(
+            [
+                {
+                    "org_id": oid,
+                    "canonical_name": cname,
+                    "org_kind": "federal_agency",
+                    "parent_org_id": None,
+                    "state": "DC",
+                    "country": "US",
+                    "status": "active",
+                    "audience": "publishable",
+                }
+                for oid, cname, _, _ in agencies
+            ]
+        ),
+        orgs_p,
+    )
+    pq.write_table(
+        pa.Table.from_pylist(
+            [
+                {
+                    "entity_kind": "organization",
+                    "source_system": sys_n,
+                    "source_identifier": slug,
+                    "person_id": None,
+                    "org_id": oid,
+                    "is_primary": True,
+                    "valid_from": None,
+                    "valid_through": None,
+                    "audience": "publishable",
+                }
+                for oid, _, sys_n, slug in agencies
+            ]
+        ),
+        ids_p,
+    )
+    pq.write_table(
+        pa.Table.from_pylist(
+            [
+                {
+                    "person_id": "person:empty00000000001",
+                    "canonical_name": "Unused Placeholder",
+                    "normalized_name": "unused placeholder",
+                    "birth_year": 1970,
+                    "primary_role": "legislator",
+                    "status": "active",
+                    "audience": "publishable",
+                }
+            ]
+        ),
+        people_p,
+    )
+    pq.write_table(
+        pa.Table.from_pylist(
+            [
+                {
+                    "agency_id": "commission-for-the-preservation-of-americas-heritage-abroad",
+                    "canonical_name": "Commission for the Preservation of America's Heritage Abroad",
+                    "short_name": None,
+                    "parent_agency_id": None,
+                    "status": None,
+                },
+                {
+                    "agency_id": "inactive-board-slug",
+                    "canonical_name": "Defunct Historical Advisory Board",
+                    "short_name": "DHAB",
+                    "parent_agency_id": None,
+                    "status": "INACTIVE",
+                },
+            ]
+        ),
+        fa_p,
+    )
+
+    plum_pin = _write_pin(
+        tmp_path / "plum_j08.parquet",
+        pa.Table.from_pylist(
+            [
+                # 1) 2026 live alias: OFFICE OF THE SECRETARY OF WAR -> defense-department
+                {
+                    "position_record_id": "j08-1",
+                    "agency_name": "OFFICE OF THE SECRETARY OF WAR",
+                    "organization_name": "Office of the Secretary",
+                    "position_title": "Deputy Secretary of War",
+                    "incumbent_name": "Alex Warsec",
+                    "appointment_type": "PAS",
+                    "incumbent_start_date": "2025-03-01",
+                    "expiration_date": None,
+                    "publication_date": "2026-12-23",
+                    "source_locator_json": "{}",
+                },
+                # 2) EOP sub-office strip: OMB -> management-and-budget-office
+                {
+                    "position_record_id": "j08-2",
+                    "agency_name": "EXECUTIVE OFFICE OF THE PRESIDENT - OFFICE OF MANAGEMENT AND BUDGET",
+                    "organization_name": "Office of the Director",
+                    "position_title": "Deputy Director for Management",
+                    "incumbent_name": "Morgan Budget",
+                    "appointment_type": "PAS",
+                    "incumbent_start_date": "2025-03-01",
+                    "expiration_date": None,
+                    "publication_date": "2026-12-23",
+                    "source_locator_json": "{}",
+                },
+                # 3) Military department: DEPARTMENT OF THE NAVY -> navy-department
+                {
+                    "position_record_id": "j08-3",
+                    "agency_name": "DEPARTMENT OF THE NAVY",
+                    "organization_name": "Office of the Secretary",
+                    "position_title": "Secretary of the Navy",
+                    "incumbent_name": "Jordan Maritime",
+                    "appointment_type": "PAS",
+                    "incumbent_start_date": "2025-03-01",
+                    "expiration_date": None,
+                    "publication_date": "2026-12-23",
+                    "source_locator_json": "{}",
+                },
+                # 4) OIG parent fallback: DEPARTMENT OF LABOR OFFICE OF INSPECTOR GENERAL -> labor-department
+                {
+                    "position_record_id": "j08-4",
+                    "agency_name": "DEPARTMENT OF LABOR OFFICE OF INSPECTOR GENERAL",
+                    "organization_name": "Inspector General",
+                    "position_title": "Inspector General",
+                    "incumbent_name": "Casey Auditor",
+                    "appointment_type": "PAS",
+                    "incumbent_start_date": "2025-03-01",
+                    "expiration_date": None,
+                    "publication_date": "2026-12-23",
+                    "source_locator_json": "{}",
+                },
+                # 5) Independent agency: CFTC
+                {
+                    "position_record_id": "j08-5",
+                    "agency_name": "COMMODITY FUTURES TRADING COMMISSION",
+                    "organization_name": "Commission",
+                    "position_title": "Chair",
+                    "incumbent_name": "Taylor Futures",
+                    "appointment_type": "PAS",
+                    "incumbent_start_date": "2025-03-01",
+                    "expiration_date": None,
+                    "publication_date": "2026-12-23",
+                    "source_locator_json": "{}",
+                },
+                # 6) HTML entity unescaping (&amp;) before normalization -> HHS
+                {
+                    "position_record_id": "j08-6",
+                    "agency_name": "DEPARTMENT OF HEALTH &amp; HUMAN SERVICES",
+                    "organization_name": "Immediate Office",
+                    "position_title": "Deputy Secretary",
+                    "incumbent_name": "Riley Health",
+                    "appointment_type": "PAS",
+                    "incumbent_start_date": "2025-03-01",
+                    "expiration_date": None,
+                    "publication_date": "2026-12-23",
+                    "source_locator_json": "{}",
+                },
+                # 7) HTML entity unescaping (&#039; containing ';') -> live source/federal-agencies lookup!
+                {
+                    "position_record_id": "j08-7",
+                    "agency_name": "COMMISSION FOR THE PRESERVATION OF AMERICA&#039;S HERITAGE ABROAD",
+                    "organization_name": "Commission",
+                    "position_title": "Commissioner",
+                    "incumbent_name": "Avery Heritage",
+                    "appointment_type": "PA",
+                    "incumbent_start_date": "2025-03-01",
+                    "expiration_date": None,
+                    "publication_date": "2026-12-23",
+                    "source_locator_json": "{}",
+                },
+                # 8) ss-dr3d lock: CISA inside DHS must STILL target federal_hierarchy_org:500044551, NEVER DHS!
+                {
+                    "position_record_id": "j08-8",
+                    "agency_name": "DEPARTMENT OF HOMELAND SECURITY",
+                    "organization_name": "Cybersecurity &amp; Infrastructure Security Agency",
+                    "position_title": "Deputy Director",
+                    "incumbent_name": "Quinn Cyber",
+                    "appointment_type": "NA",
+                    "incumbent_start_date": "2025-03-01",
+                    "expiration_date": None,
+                    "publication_date": "2026-12-23",
+                    "source_locator_json": "{}",
+                },
+                # 9) Planted negative: truly unmapped / INACTIVE agency -> HELD (opm-plum-agency-unmapped-held)!
+                {
+                    "position_record_id": "j08-9",
+                    "agency_name": "Defunct Historical Advisory Board",
+                    "organization_name": "Board",
+                    "position_title": "Chair",
+                    "incumbent_name": "Pat Unmapped",
+                    "appointment_type": "PAS",
+                    "incumbent_start_date": "2025-03-01",
+                    "expiration_date": None,
+                    "publication_date": "2026-12-23",
+                    "source_locator_json": "{}",
+                },
+                # 10) Planted negative: uncorroborated SC staffer at Secretary of War -> strictly HELD (privacy wall)!
+                {
+                    "position_record_id": "j08-10",
+                    "agency_name": "OFFICE OF THE SECRETARY OF WAR",
+                    "organization_name": "Public Affairs",
+                    "position_title": "Confidential Assistant",
+                    "incumbent_name": "Private Schedc Staffer",
+                    "appointment_type": "SC",
+                    "incumbent_start_date": "2025-03-01",
+                    "expiration_date": None,
+                    "publication_date": "2026-12-23",
+                    "source_locator_json": "{}",
+                },
+            ]
+        ),
+        "opm_plum_appointee",
+    )
+
+    out = conn.extract(
+        ConnectorContext(
+            as_of=AS_OF,
+            base_tables={
+                "linked/organizations": orgs_p,
+                "linked/people": people_p,
+                "linked/entity-identifiers": ids_p,
+                "source/federal-agencies": fa_p,
+            },
+            scratch_dir=tmp_path / "scratch_j08_plum",
+            input_pins={"opm_plum_positions": plum_pin},
+        )
+    )
+    connector_engine._validate_connector_output_duckdb(
+        conn,
+        out,
+        allowed_source_shas=frozenset(p.sha256 for p in out.source_pins),
+        allow_tier2_mint=True,
+    )
+    _assert_no_open_held_collision(out)
+
+    # All 8 senior appointments resolve cleanly; unmapped board and SC staffer never minted!
+    obs_names = {r["canonical_name"] for r in out.entity_obs.to_pylist()}
+    assert obs_names == {
+        "Alex Warsec",
+        "Morgan Budget",
+        "Jordan Maritime",
+        "Casey Auditor",
+        "Taylor Futures",
+        "Riley Health",
+        "Avery Heritage",
+        "Quinn Cyber",
+    }
+    assert "Private Schedc Staffer" not in obs_names
+    assert "Pat Unmapped" not in obs_names
+
+    rel_targets = {
+        r["role_detail"]: (r["object_system"], r["object_identifier"])
+        for r in out.rel_claim.to_pylist()
+    }
+    assert rel_targets == {
+        "Deputy Secretary of War [PAS]": ("federal_agencies", "defense-department"),
+        "Deputy Director for Management [PAS]": ("federal_agencies", "management-and-budget-office"),
+        "Secretary of the Navy [PAS]": ("federal_agencies", "navy-department"),
+        "Inspector General [PAS]": ("federal_agencies", "labor-department"),
+        "Chair [PAS]": ("federal_agencies", "commodity-futures-trading-commission"),
+        "Deputy Secretary [PAS]": ("federal_agencies", "health-and-human-services-department"),
+        "Commissioner [PA]": ("federal_agencies", "commission-for-the-preservation-of-americas-heritage-abroad"),
+        "Deputy Director [NA]": ("federal_hierarchy_org", "500044551"),
+    }
+
+    q_by_ruling = {r["ruling"]: r for r in out.judgement_or_queue.to_pylist()}
+    assert set(q_by_ruling) == {
+        "opm-plum-agency-unmapped-held",
+        "opm-plum-schedule-c-held",
+    }
+    assert q_by_ruling["opm-plum-schedule-c-held"]["audience"] == "internal_evidence_only"

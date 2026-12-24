@@ -1317,3 +1317,369 @@ def test_p0_3_p0_4_p1_1_p2_3_trust_unknown_dates_span_collapse_ncen_dedup_and_du
         ncen_rels[0]["role_detail"]
         == "role=adviser;series=S000002839|role=sub_adviser;series=S000002840"
     )
+
+
+def test_j0_3_adv_owners_ciks_leis_13f_ncen_formd_multi_file_and_negative_controls(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """J0-3: Full unlock verification for ADV corporate owners, firm CIKs/LEIs, multi-valued sec_adv_file,
+    13F managers, N-CEN live GLEIF LEIs, and Form D institutional issuers + planted privacy/precision traps."""
+    _apply_stream_3c_fragment(monkeypatch)
+    ext_sys = {**guards.SYSTEM_DEFINITIONS, "sec_adv_owner": None}
+    ext_kinds = {**guards.SYSTEM_KINDS, "sec_adv_owner": "organization"}
+    ext_grammars = {
+        **guards.LOCAL_GRAMMARS,
+        "sec_adv_owner": r"^sec-adv-owner:[0-9a-f]{16}$",
+    }
+    ext_rels = dict(guards.RELATIONSHIP_TYPES)
+    for rt in ("sec_adv_direct_owner_of", "sec_adv_indirect_owner_of"):
+        subjs, objs = ext_rels[rt]
+        ext_rels[rt] = ((*subjs, "sec_adv_owner"), objs)
+    ext_mult = {**guards.MULTIPLICITY_OVERRIDES, "sec_adv_file": "multiple"}
+
+    for mod in (guards, connector_spec, connector_engine):
+        if hasattr(mod, "SYSTEM_DEFINITIONS"):
+            monkeypatch.setattr(mod, "SYSTEM_DEFINITIONS", ext_sys)
+        if hasattr(mod, "SYSTEM_KINDS"):
+            monkeypatch.setattr(mod, "SYSTEM_KINDS", ext_kinds)
+        if hasattr(mod, "LOCAL_GRAMMARS"):
+            monkeypatch.setattr(mod, "LOCAL_GRAMMARS", ext_grammars)
+        if hasattr(mod, "RELATIONSHIP_TYPES"):
+            monkeypatch.setattr(mod, "RELATIONSHIP_TYPES", ext_rels)
+    monkeypatch.setattr(guards, "MULTIPLICITY_OVERRIDES", ext_mult)
+
+    conn = SecCapitalConnector()
+    assert conn.mint_tier == "hybrid"
+    assert "sec_adv_owner" in conn.identifier_systems
+    assert validate_connector_registration(conn, allow_tier2_mint=True) == []
+
+    base_tables = _write_base_tables(tmp_path / "base")
+    # Valid ISO-17442 MOD-97-10 LEIs:
+    lei_adv_ok = "5493001KJTIIGC8Y1R12"
+    lei_ncen_cust = "2549000VZA9BKX17VB15"
+    lei_rr_shared = "2549003IXQM06TTWQV75"
+    lei_rr_parent = "254900ACGDT107SC5E82"
+    lei_bad_checksum = "5493001KJTIIGC8Y1R99"
+
+    gleif_lei2_pin = _pin_parquet(
+        tmp_path / "gleif_lei_entities.parquet",
+        pa.Table.from_pylist(
+            [
+                {
+                    "lei": lei_adv_ok,
+                    "legal_name": "Meridian Capital Advisors LLC",
+                    "hq_country": "US",
+                    "entity_status": "ACTIVE",
+                    "registration_status": "ISSUED",
+                },
+                {
+                    "lei": lei_ncen_cust,
+                    "legal_name": "Independence Custodian Bank NA",
+                    "hq_country": "US",
+                    "entity_status": "ACTIVE",
+                    "registration_status": "ISSUED",
+                },
+                {
+                    "lei": lei_rr_shared,
+                    "legal_name": "Andover Asset Management Inc",
+                    "hq_country": "US",
+                    "entity_status": "ACTIVE",
+                    "registration_status": "ISSUED",
+                },
+                {
+                    "lei": lei_rr_parent,
+                    "legal_name": "Bay Parent Holdings Corp",
+                    "hq_country": "US",
+                    "entity_status": "ACTIVE",
+                    "registration_status": "ISSUED",
+                },
+            ]
+        ),
+        system="lei",
+    )
+    gleif_rr_pin = _pin_parquet(
+        tmp_path / "gleif_relationships.parquet",
+        pa.Table.from_pylist(
+            [{"child_lei": lei_rr_shared, "parent_lei": lei_rr_parent}]
+        ),
+        system="lei",
+    )
+
+    firms_pin = _pin_parquet(
+        tmp_path / "firms_j03.parquet",
+        pa.Table.from_pylist(
+            [
+                # Dual RIA/ERA firm (801- AND 802-) + net-new unique CIK + valid GLEIF-verified LEI!
+                {
+                    "crd_number": "301001",
+                    "adv_file_number": "801-11111",
+                    "adviser_type": "RIA",
+                    "legal_name": "Meridian Capital Advisors LLC",
+                    "dba_name": None,
+                    "cik": "0007770001",
+                    "lei": lei_adv_ok,
+                    "state": "NY",
+                    "country": "US",
+                },
+                {
+                    "crd_number": "301001",
+                    "adv_file_number": "802-22222",
+                    "adviser_type": "ERA",
+                    "legal_name": "Meridian Capital Advisors LLC",
+                    "dba_name": None,
+                    "cik": "0007770001",
+                    "lei": lei_adv_ok,
+                    "state": "NY",
+                    "country": "US",
+                },
+                # Planted negatives: shared CIK across 2 CRDs (301002 & 301003), bad MOD-97 LEI, & gleif_rr LEI!
+                {
+                    "crd_number": "301002",
+                    "adv_file_number": "801-33333",
+                    "adviser_type": "RIA",
+                    "legal_name": "Andover Asset Management Inc",
+                    "dba_name": None,
+                    "cik": "0007779999",
+                    "lei": lei_rr_shared,
+                    "state": "KS",
+                    "country": "US",
+                },
+                {
+                    "crd_number": "301003",
+                    "adv_file_number": "801-44444",
+                    "adviser_type": "RIA",
+                    "legal_name": "Sister Conflict Adviser LLC",
+                    "dba_name": None,
+                    "cik": "0007779999",
+                    "lei": lei_bad_checksum,
+                    "state": "KS",
+                    "country": "US",
+                },
+            ]
+        ),
+        system="sec_crd",
+    )
+
+    sched_a_pin = _pin_parquet(
+        tmp_path / "sched_a_j03.parquet",
+        pa.Table.from_pylist(
+            [
+                # 1) Corporate DE owner resolved by exact corp_match_key onto base sec:0000100001 ("Acme Public Corp")!
+                {
+                    "crd_number": "301001",
+                    "owner_type_code": "DE",
+                    "owner_org_name": "Acme Public Corporation",
+                    "owner_crd_number": None,
+                    "owner_record_sha256": "1" * 64,
+                    "ownership_code_raw": "D",
+                    "ownership_range": "50%-75%",
+                    "control_person": True,
+                    "is_natural_person": False,
+                    "observed_at": "2026-06-01T00:00:00Z",
+                },
+                # 2) Unresolved corporate FE owner -> mints Tier-2 sec_adv_owner (publishable)!
+                {
+                    "crd_number": "301001",
+                    "owner_type_code": "FE",
+                    "owner_org_name": "Nordic Sovereign Holdings Ltd",
+                    "owner_crd_number": None,
+                    "owner_record_sha256": "2" * 64,
+                    "ownership_code_raw": "C",
+                    "ownership_range": "25%-50%",
+                    "control_person": True,
+                    "is_natural_person": False,
+                    "observed_at": "2026-06-01T00:00:00Z",
+                },
+                # 3) Planted negative: DE trust/family office -> sec_reporting_trust + internal_evidence_only!
+                {
+                    "crd_number": "301001",
+                    "owner_type_code": "DE",
+                    "owner_org_name": "Smith Family Office LLC",
+                    "owner_crd_number": None,
+                    "owner_record_sha256": "3" * 64,
+                    "ownership_code_raw": "B",
+                    "ownership_range": "10%-25%",
+                    "control_person": False,
+                    "is_natural_person": False,
+                    "observed_at": "2026-06-01T00:00:00Z",
+                },
+                # 4) Planted negative: natural-person DE/FE/I='I' -> 100% locked in review_queue!
+                {
+                    "crd_number": "301001",
+                    "owner_type_code": "I",
+                    "owner_org_name": None,
+                    "owner_crd_number": None,
+                    "owner_record_sha256": "4" * 64,
+                    "ownership_code_raw": "E",
+                    "ownership_range": ">=75%",
+                    "control_person": True,
+                    "is_natural_person": True,
+                    "observed_at": "2026-06-01T00:00:00Z",
+                },
+            ]
+        ),
+        system="sec_crd",
+    )
+
+    f13_pin = _pin_parquet(
+        tmp_path / "f13_j03.parquet",
+        pa.Table.from_pylist(
+            [
+                # Net-new 13F institutional managers -> minted Tier-2 sec orgs -> publishable edge!
+                {
+                    "quarter": "2026q2",
+                    "accession_number": "0000950123-26-000999",
+                    "filing_date": "2026-05-15",
+                    "report_period": "2026-03-31",
+                    "submission_type": "13F-HR",
+                    "filing_manager_cik": "0007771301",
+                    "filing_manager_name": "Horizon Quantitative Advisors LP",
+                    "filing_manager_crd": None,
+                    "other_manager_source": "OTHERMANAGER",
+                    "other_manager_cik": "0007771302",
+                    "other_manager_name": "Horizon Institutional Partners LLC",
+                    "other_manager_crd": None,
+                    "sequence_number": "1",
+                },
+                # Planted negative: family office 13F manager -> stays sec_reporting_trust + internal!
+                {
+                    "quarter": "2026q2",
+                    "accession_number": "0000950123-26-000998",
+                    "filing_date": "2026-05-15",
+                    "report_period": "2026-03-31",
+                    "submission_type": "13F-HR",
+                    "filing_manager_cik": "0007771303",
+                    "filing_manager_name": "Miller Family Office LP",
+                    "filing_manager_crd": None,
+                    "other_manager_source": "OTHERMANAGER",
+                    "other_manager_cik": "0007771302",
+                    "other_manager_name": "Horizon Institutional Partners LLC",
+                    "other_manager_crd": None,
+                    "sequence_number": "2",
+                },
+            ]
+        ),
+        system="sec",
+    )
+
+    ncen_pin = _pin_parquet(
+        tmp_path / "ncen_j03.parquet",
+        pa.Table.from_pylist(
+            [
+                # Net-new N-CEN registered mutual fund + live GLEIF LEI custodian -> publishable!
+                {
+                    "quarter": "2026q2",
+                    "accession_number": "0001145549-26-000200",
+                    "filing_date": "2026-05-01",
+                    "registrant_cik": "0007772001",
+                    "registrant_name": "Cascade Index ETF Trust",
+                    "series_id": "S000009999",
+                    "series_name": "Cascade US Core ETF",
+                    "service_provider_role": "custodian",
+                    "provider_name": "Independence Custodian Bank NA",
+                    "provider_crd": None,
+                    "provider_cik": None,
+                    "provider_lei": lei_ncen_cust,
+                }
+            ]
+        ),
+        system="sec",
+    )
+
+    formd_pin = _pin_parquet(
+        tmp_path / "formd_j03.parquet",
+        pa.Table.from_pylist(
+            [
+                # Net-new corporate Form D issuer -> publishable Tier-2 sec + former name!
+                {
+                    "quarter": "2026q2",
+                    "accession_number": "0001999999-26-000101",
+                    "filing_date": "2026-04-20",
+                    "issuer_cik": "0007773001",
+                    "entity_name": "Aurora Photonics Inc",
+                    "entity_type": "Corporation",
+                    "state_or_country": "DE",
+                    "previous_names_json": '["Aurora Optics LLC"]',
+                },
+                # Planted negative: Form D Business Trust -> strictly sec_reporting_trust + internal!
+                {
+                    "quarter": "2026q2",
+                    "accession_number": "0001999999-26-000102",
+                    "filing_date": "2026-04-20",
+                    "issuer_cik": "0007773002",
+                    "entity_name": "Private Grantor Vehicle",
+                    "entity_type": "Business Trust",
+                    "state_or_country": "DE",
+                    "previous_names_json": None,
+                },
+            ]
+        ),
+        system="sec",
+    )
+
+    out = conn.extract(
+        ConnectorContext(
+            as_of=AS_OF,
+            base_tables=base_tables,
+            scratch_dir=tmp_path / "scratch_j03",
+            allow_tier2_mint=True,
+            input_pins={
+                "gleif_lei2": gleif_lei2_pin,
+                "gleif_rr": gleif_rr_pin,
+                "sec_adv_firms": firms_pin,
+                "sec_adv_schedule_a": sched_a_pin,
+                "sec_dera_13f_managers": f13_pin,
+                "sec_dera_ncen_funds": ncen_pin,
+                "sec_dera_formd_issuers": formd_pin,
+            },
+        )
+    )
+    _validate_connector_output_duckdb(
+        conn,
+        out,
+        allowed_source_shas=frozenset(p.sha256 for p in out.source_pins),
+        allow_tier2_mint=True,
+    )
+    _assert_zero_open_held_keys_collision(out)
+
+    # 1) Multi-valued sec_adv_file + unique ADV CIK + GLEIF-valid LEI attached to CRD 301001;
+    #    shared CIK 0007779999, bad-checksum LEI, and gleif_rr-contested LEI strictly omitted!
+    claims = {
+        (r["anchor_identifier"], r["source_system"], r["source_identifier"])
+        for r in out.id_claim.to_pylist()
+    }
+    assert ("301001", "sec_adv_file", "801-11111") in claims
+    assert ("301001", "sec_adv_file", "802-22222") in claims
+    assert ("301001", "sec", "0007770001") in claims
+    assert ("301001", "lei", lei_adv_ok) in claims
+    assert not any(s == "0007779999" for _, _, s in claims)
+    assert not any(s == lei_bad_checksum for _, _, s in claims)
+    assert not any(s == lei_rr_shared for _, _, s in claims)
+
+    # 2) Verify Tier-2 entity_obs privacy & minting across ADV owners, 13F, N-CEN, Form D!
+    obs_by_key = {(r["anchor_system"], r["anchor_identifier"]): r for r in out.entity_obs.to_pylist()}
+    assert obs_by_key[("sec", "0007771301")]["audience"] == "publishable"
+    assert obs_by_key[("sec", "0007771303")]["role_or_kind"] == "sec_reporting_trust"
+    assert obs_by_key[("sec", "0007771303")]["audience"] == "internal_evidence_only"
+    assert obs_by_key[("sec", "0007772001")]["role_or_kind"] == "investment_company"
+    assert obs_by_key[("lei", lei_ncen_cust)]["role_or_kind"] == "gleif_legal_entity"
+    assert obs_by_key[("sec", "0007773001")]["role_or_kind"] == "sec_formd_issuer"
+    assert obs_by_key[("sec", "0007773001")]["audience"] == "publishable"
+    assert obs_by_key[("sec", "0007773002")]["role_or_kind"] == "sec_reporting_trust"
+    assert obs_by_key[("sec", "0007773002")]["audience"] == "internal_evidence_only"
+
+    # 3) ADV corporate edges: Acme -> base sec:0000100001 (publishable), Nordic -> Tier-2 sec_adv_owner (publishable),
+    #    Smith Family Office -> internal_evidence_only, DE/FE/I='I' -> review_queue ONLY!
+    rels = out.rel_claim.to_pylist()
+    adv_rels = [r for r in rels if r["relationship_type"] == "sec_adv_direct_owner_of"]
+    assert any(r["subject_system"] == "sec" and r["subject_identifier"] == "0000100001" and r["audience"] == "publishable" for r in adv_rels)
+    assert any(r["subject_system"] == "sec_adv_owner" and r["audience"] == "publishable" for r in adv_rels)
+    assert any(r["subject_system"] == "sec_adv_owner" and r["audience"] == "internal_evidence_only" for r in adv_rels)
+    assert not any(r["subject_kind"] == "person" for r in adv_rels)
+
+    # 4) 13F corporate publishable + family-office internal + N-CEN LEI publishable + Form D former label!
+    assert any(r["relationship_type"] == "sec_13f_manager_of" and r["subject_identifier"] == "0007771301" and r["audience"] == "publishable" for r in rels)
+    assert any(r["relationship_type"] == "sec_13f_manager_of" and r["subject_identifier"] == "0007771303" and r["audience"] == "internal_evidence_only" for r in rels)
+    assert any(r["relationship_type"] == "sec_ncen_adviser_of" and r["subject_identifier"] == "0007772001" and r["object_system"] == "lei" and r["object_identifier"] == lei_ncen_cust and r["audience"] == "publishable" for r in rels)
+    assert any(r["anchor_identifier"] == "0007773001" and r["label"] == "Aurora Optics LLC" for r in out.label_claim.to_pylist())
+    assert [r["ruling"] for r in out.judgement_or_queue.to_pylist()] == [RULING_ADV_INDIVIDUAL_HELD]

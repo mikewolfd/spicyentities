@@ -27,6 +27,7 @@ import duckdb
 import pyarrow as pa
 import pyarrow.dataset as ds
 
+from spicyentities import guards
 from spicyentities.connector_spec import (
     ENTITY_OBS_SCHEMA,
     ID_CLAIM_SCHEMA,
@@ -42,12 +43,31 @@ from spicyentities.connector_spec import (
     validate_arrow_table_schema,
     verify_input_pin,
 )
+from spicyentities.connectors._federal_agencies import (
+    corp_match_key,
+    corp_stem_key,
+    is_safe_corporate_match_name,
+    load_federal_agency_index,
+    resolve_federal_agency_anchor,
+)
 from spicyentities.names import normalize_name
 from spicyentities.relationships import mention_identifier
 
 EPA_TRI_METHOD_VERSION = "epa-tri-connector@1.0"
 EPA_TRI_ACTOR = "connector:epa-tri"
 EPA_TRI_RULING_UNCORROBORATED = "epa-tri-parent-uncorroborated-held"
+_EPA_TRI_BASE_ID_SYSTEMS: tuple[str, ...] = (
+    "epa_tri_org",
+    "epa_tri_facility",
+    "epa_frs",
+    "sam",
+    "sec",
+)
+_EPA_TRI_EXTENDED_PARENT_SYSTEMS: tuple[str, ...] = (
+    "lei",
+    "pudl_ex21_sub",
+    "federal_agencies",
+)
 
 EPA_TRI_FACILITY_RE = re.compile(r"^[0-9]{4}[0-9A-Z][A-Z0-9]{10}$")
 EPA_FRS_RE = re.compile(r"^1100[0-9]{8}$")
@@ -86,19 +106,38 @@ def _compact_json(payload: Mapping[str, Any]) -> str:
     return json.dumps(payload, separators=(",", ":"), sort_keys=True, ensure_ascii=True)
 
 
+def _allowed_epa_parent_systems() -> tuple[str, ...]:
+    rel_sig = guards.RELATIONSHIP_TYPES.get("epa_tri_parent_of")
+    sig_objs = set(rel_sig[1]) if rel_sig is not None else {"sam", "sec"}
+    allowed = ["sam", "sec"]
+    for sys_name in _EPA_TRI_EXTENDED_PARENT_SYSTEMS:
+        if sys_name in guards.SYSTEM_DEFINITIONS and sys_name in sig_objs:
+            allowed.append(sys_name)
+    return tuple(allowed)
+
+
 def _probe_base_spine_parents(
     base_tables: Mapping[str, Path],
     *,
+    allowed_systems: tuple[str, ...],
     duns_crosswalk_path: Path | None = None,
 ) -> tuple[
-    dict[str, list[tuple[str, str, str, str]]],
+    dict[str, list[tuple[str, str, str, str, bool]]],
+    dict[str, list[tuple[str, str, str, str, bool]]],
     dict[tuple[str, str], list[tuple[str, str, str]]],
     dict[str, set[str]],
+    dict[str, set[str]],
+    set[tuple[str, str]],
 ]:
-    """Index redirect-resolved active publishable ``sam`` / ``sec`` spine orgs by normalized name, ``(norm_name, state)``,
-    and verified 9-digit DUNS crosswalk (NEVER trusting raw unverified DUNS presence alone!)."""
+    """Index redirect-resolved active publishable parent orgs across allowed systems by
+    ``corp_match_key``, ``corp_stem_key``, ``(corp_match_key, state)``, and verified 9-digit DUNS crosswalk.
+
+    Also returns ``org_verified_duns`` (org_id -> verified DUNS set) so cross-state corporate
+    matches fail closed when TRI reports a DUNS that contradicts the candidate org's verified SAM DUNS!
+    """
     orgs_path = base_tables.get("linked/organizations")
     ids_path = base_tables.get("linked/entity-identifiers")
+    labels_path = base_tables.get("linked/entity-labels")
     redir_path = base_tables.get("linked/entity-redirects")
     if (
         not orgs_path
@@ -106,7 +145,7 @@ def _probe_base_spine_parents(
         or not Path(orgs_path).is_file()
         or not Path(ids_path).is_file()
     ):
-        return {}, {}, {}
+        return {}, {}, {}, {}, {}, set()
     con = _open_duckdb()
     try:
         _register_parquet_literal(con, "b_orgs", Path(orgs_path))
@@ -119,6 +158,7 @@ def _probe_base_spine_parents(
             redir_join = ""
             resolved_org = "i.org_id"
 
+        sys_in_sql = ", ".join(f"'{s}'" for s in allowed_systems)
         rows = con.execute(
             f"""
             SELECT o.org_id, o.canonical_name, UPPER(COALESCE(o.state, '')) AS st,
@@ -129,27 +169,70 @@ def _probe_base_spine_parents(
             WHERE i.is_primary = TRUE
               AND o.status IN ('active', 'inactive')
               AND o.audience = 'publishable'
-              AND i.source_system IN ('sam', 'sec')
+              AND i.source_system IN ({sys_in_sql})
             """
         ).fetchall()
-        by_name: dict[str, list[tuple[str, str, str, str]]] = {}
-        by_name_state: dict[tuple[str, str], list[tuple[str, str, str]]] = {}
-        anchor_to_org: dict[tuple[str, str], str] = {}
-        for oid, cname, st, ssys, sid in rows:
-            anchor_to_org[(str(ssys), str(sid))] = str(oid)
-            norm = normalize_name(str(cname or ""))
-            if not norm:
-                continue
-            by_name.setdefault(norm, []).append(
-                (str(oid), str(ssys), str(sid), str(st))
-            )
-            if st:
-                by_name_state.setdefault((norm, str(st)), []).append(
-                    (str(oid), str(ssys), str(sid))
-                )
 
-        # Build verified 9-digit DUNS -> set[org_id] map ONLY from verified SAM source ref or explicit DUNS crosswalk pin!
+        org_meta: dict[str, tuple[str, str, str, bool]] = {}
+        anchor_to_org: dict[tuple[str, str], str] = {}
+        base_fa_anchors: set[tuple[str, str]] = set()
+        by_ckey: dict[str, list[tuple[str, str, str, str, bool]]] = {}
+        by_stem: dict[str, list[tuple[str, str, str, str, bool]]] = {}
+        by_ckey_state: dict[tuple[str, str], list[tuple[str, str, str]]] = {}
+
+        seen_ckey: set[tuple[str, str, str]] = set()
+        seen_stem: set[tuple[str, str, str]] = set()
+        seen_ckey_state: set[tuple[str, str, str]] = set()
+
+        def _index_name(
+            raw_name: str, oid: str, ssys: str, sid: str, st: str, is_t1: bool
+        ) -> None:
+            ckey = corp_match_key(raw_name)
+            if not ckey:
+                return
+            if (ckey, ssys, oid) not in seen_ckey:
+                seen_ckey.add((ckey, ssys, oid))
+                by_ckey.setdefault(ckey, []).append((oid, ssys, sid, st, is_t1))
+            if st and (ckey, st, oid) not in seen_ckey_state:
+                seen_ckey_state.add((ckey, st, oid))
+                by_ckey_state.setdefault((ckey, st), []).append((oid, ssys, sid))
+            stem = corp_stem_key(raw_name)
+            if stem and (stem, ssys, oid) not in seen_stem:
+                seen_stem.add((stem, ssys, oid))
+                by_stem.setdefault(stem, []).append((oid, ssys, sid, st, is_t1))
+
+        for oid_raw, cname, st_raw, ssys_raw, sid_raw in rows:
+            oid = str(oid_raw)
+            ssys = str(ssys_raw)
+            sid = str(sid_raw)
+            st = str(st_raw or "")
+            is_t1 = not oid.startswith("ref_org:")
+            anchor_to_org[(ssys, sid)] = oid
+            org_meta.setdefault(oid, (ssys, sid, st, is_t1))
+            if ssys == "federal_agencies":
+                base_fa_anchors.add((ssys, sid))
+            _index_name(str(cname or ""), oid, ssys, sid, st, is_t1)
+
+        if labels_path and Path(labels_path).is_file():
+            _register_parquet_literal(con, "b_labels", Path(labels_path))
+            for ent_id, lbl in con.execute(
+                """
+                SELECT entity_id, label
+                FROM b_labels
+                WHERE entity_kind = 'organization'
+                  AND label_kind IN ('canonical', 'dba', 'alias', 'former', 'short')
+                """
+            ).fetchall():
+                oid = str(ent_id or "")
+                meta = org_meta.get(oid)
+                if meta is not None and lbl:
+                    ssys, sid, st, is_t1 = meta
+                    _index_name(str(lbl), oid, ssys, sid, st, is_t1)
+
+        # Build verified 9-digit DUNS -> set[org_id] AND reverse org_id -> set[duns] maps
+        # strictly from verified SAM source ref or explicit DUNS crosswalk pin!
         verified_duns_orgs: dict[str, set[str]] = {}
+        org_verified_duns: dict[str, set[str]] = {}
         sam_ref_path = base_tables.get("source/sam-entities-ref")
         for candidate_path in (sam_ref_path, duns_crosswalk_path):
             if not candidate_path or not Path(candidate_path).is_file():
@@ -173,6 +256,7 @@ def _probe_base_spine_parents(
                     oid = anchor_to_org.get(("sam", str(uei_val or "").strip()))
                     if oid and _DUNS_RE.fullmatch(digits) and int(digits) > 0:
                         verified_duns_orgs.setdefault(digits, set()).add(oid)
+                        org_verified_duns.setdefault(oid, set()).add(digits)
             elif "source_system" in cols and "source_identifier" in cols:
                 for ssys, sid, raw_duns in con.execute(
                     f"SELECT CAST({cols['source_system']} AS VARCHAR), CAST({cols['source_identifier']} AS VARCHAR), "
@@ -184,10 +268,98 @@ def _probe_base_spine_parents(
                     )
                     if oid and _DUNS_RE.fullmatch(digits) and int(digits) > 0:
                         verified_duns_orgs.setdefault(digits, set()).add(oid)
+                        org_verified_duns.setdefault(oid, set()).add(digits)
 
-        return by_name, by_name_state, verified_duns_orgs
+        return (
+            by_ckey,
+            by_stem,
+            by_ckey_state,
+            verified_duns_orgs,
+            org_verified_duns,
+            base_fa_anchors,
+        )
     finally:
         con.close()
+
+
+def _resolve_cross_state_parent(
+    std_parent: str,
+    *,
+    duns: str | None,
+    by_ckey: Mapping[str, list[tuple[str, str, str, str, bool]]],
+    by_stem: Mapping[str, list[tuple[str, str, str, str, bool]]],
+    org_verified_duns: Mapping[str, set[str]],
+    allowed_systems: tuple[str, ...],
+) -> tuple[tuple[str, str], str] | None:
+    """Resolve an unambiguous Fortune 500 / multi-state corporate parent across tiered authoritative registries.
+
+    Enforces:
+    1. ``is_safe_corporate_match_name(std_parent)`` (blocks generic tokens & family offices/trusts).
+    2. Strict tier priority (``sec`` -> Tier-1 ``sam`` -> all-tier ``sam`` -> ``lei`` -> ``pudl_ex21_sub``);
+       multi-org ambiguity within ANY authoritative tier fails closed (never falls through!).
+    3. DUNS non-contradiction: if TRI reports a 9-digit DUNS and the candidate org carries verified
+       SAM DUNS record(s) that exclude it, reject fail-closed (preserving conflicting-DUNS holds!).
+    """
+    if not is_safe_corporate_match_name(std_parent):
+        return None
+    ckey = corp_match_key(std_parent)
+    stem = corp_stem_key(std_parent)
+    if not ckey:
+        return None
+
+    def _check_duns_ok(oid: str) -> bool:
+        if duns is None:
+            return True
+        known = org_verified_duns.get(oid)
+        if not known:
+            return True
+        return duns in known
+
+    ckey_hits = by_ckey.get(ckey, [])
+    stem_hits = by_stem.get(stem, []) if stem else []
+    stem_distinctive = bool(stem) and (len(stem.split()) >= 2 or len(stem) >= 6)
+
+    tiers: list[tuple[str, str, bool | None, bool]] = [
+        ("sec", "cross_state_unique_sec", None, True),
+        ("sam", "cross_state_unique_sam_t1", True, True),
+        ("sam", "cross_state_unique_sam", None, False),
+    ]
+    if "lei" in allowed_systems:
+        tiers.append(("lei", "cross_state_unique_lei", None, True))
+    if "pudl_ex21_sub" in allowed_systems:
+        tiers.append(("pudl_ex21_sub", "cross_state_unique_pudl", None, False))
+
+    for sys_name, mode_label, require_t1, allow_stem in tiers:
+        exact_tier = [
+            h
+            for h in ckey_hits
+            if h[1] == sys_name and (require_t1 is None or h[4] is require_t1)
+        ]
+        exact_oids = {h[0] for h in exact_tier}
+        if len(exact_oids) == 1:
+            oid, tsys, tid, _hq_st, _t1 = exact_tier[0]
+            if _check_duns_ok(oid):
+                return (tsys, tid), mode_label
+            return None
+        if len(exact_oids) > 1:
+            return None  # Ambiguous within authoritative tier -> hold fail-closed!
+
+        if allow_stem and stem_distinctive:
+            stem_tier = [
+                h
+                for h in stem_hits
+                if h[1] == sys_name and (require_t1 is None or h[4] is require_t1)
+            ]
+            stem_oids = {h[0] for h in stem_tier}
+            if len(stem_oids) == 1:
+                oid, tsys, tid, _hq_st, _t1 = stem_tier[0]
+                if _check_duns_ok(oid):
+                    return (tsys, tid), f"{mode_label}_stem"
+                return None
+            if len(stem_oids) > 1:
+                return None
+
+    return None
 
 
 @dataclass(frozen=True, slots=True)
@@ -226,15 +398,15 @@ class EpaTriConnector:
         )
     )
     lineage_entry_ref: str = "evaluation/lineage.md#epa-tri"
-    identifier_systems: tuple[str, ...] = (
-        "epa_tri_org",
-        "epa_tri_facility",
-        "epa_frs",
-        "sam",
-        "sec",
-    )
     relationship_types: tuple[str, ...] = ("epa_tri_parent_of",)
     asserters: tuple[str, ...] = ("epa:tri-basic",)
+
+    @property
+    def identifier_systems(self) -> tuple[str, ...]:
+        extra = tuple(
+            s for s in _allowed_epa_parent_systems() if s not in _EPA_TRI_BASE_ID_SYSTEMS
+        )
+        return (*_EPA_TRI_BASE_ID_SYSTEMS, *extra)
 
     def extract(self, ctx: ConnectorContext) -> ConnectorOutput:
         if "epa_tri_releases" in ctx.input_pins:
@@ -259,9 +431,23 @@ class EpaTriConnector:
             verify_input_pin(duns_pin)
             used_pins.append(duns_pin)
 
-        by_name, by_name_state, verified_duns_orgs = _probe_base_spine_parents(
+        allowed_systems = _allowed_epa_parent_systems()
+        (
+            by_ckey,
+            by_stem,
+            by_ckey_state,
+            verified_duns_orgs,
+            org_verified_duns,
+            base_fa_anchors,
+        ) = _probe_base_spine_parents(
             ctx.base_tables,
+            allowed_systems=allowed_systems,
             duns_crosswalk_path=Path(duns_pin.path) if duns_pin is not None else None,
+        )
+        fa_index = (
+            load_federal_agency_index(ctx.base_tables)
+            if "federal_agencies" in allowed_systems
+            else None
         )
         now_utc = datetime(ctx.as_of.year, ctx.as_of.month, ctx.as_of.day, tzinfo=UTC)
 
@@ -326,28 +512,62 @@ class EpaTriConnector:
                 continue
 
             norm_parent = normalize_name(std_parent)
-            if not norm_parent:
+            ckey_parent = corp_match_key(std_parent)
+            if not norm_parent or not ckey_parent:
                 continue
 
-            # Strict corroboration: exact normalized standardized parent name + (state match OR verified DUNS crosswalk match).
-            # NEVER treat mere presence of an unverified 9-digit DUNS as corroboration! Zero bare fuzzy merges!
+            # J0-5 Tiered Parent Resolution:
+            # 0) Authoritative federal agency match (e.g. US DEPARTMENT OF DEFENSE -> defense-department).
+            # 1) Exact normalized corporate name + facility state match.
+            # 2) Exact normalized corporate name + verified DUNS crosswalk match.
+            # 3) Unambiguous cross-state Fortune 500 / multi-state corporate parent across
+            #    SEC -> Tier-1 SAM -> all-tier SAM -> LEI -> PUDL (guarded by generic-token
+            #    rejection + DUNS non-contradiction so conflicting DUNS still hold!).
             matched_target: tuple[str, str] | None = None
             corroboration_mode = ""
 
-            state_hits = by_name_state.get((norm_parent, st), []) if st else []
-            if len(state_hits) == 1:
-                _oid, tsys, tid = state_hits[0]
-                matched_target = (tsys, tid)
-                corroboration_mode = "exact_standardized_parent+state"
-            elif duns is not None and duns in verified_duns_orgs:
+            if "federal_agencies" in allowed_systems and base_fa_anchors:
+                fa_hit = resolve_federal_agency_anchor(
+                    [std_parent],
+                    index=fa_index,
+                    base_anchors=base_fa_anchors,
+                    has_base=True,
+                    allow_oig_parent=False,
+                    allow_eop_suboffice_strip=False,
+                    allow_legislative_judicial=False,
+                )
+                if fa_hit is not None and fa_hit[0] == "federal_agencies":
+                    matched_target = fa_hit
+                    corroboration_mode = "exact_federal_agency_parent"
+
+            if matched_target is None:
+                state_hits = by_ckey_state.get((ckey_parent, st), []) if st else []
+                if len(state_hits) == 1:
+                    _oid, tsys, tid = state_hits[0]
+                    matched_target = (tsys, tid)
+                    corroboration_mode = "exact_standardized_parent+state"
+
+            if matched_target is None and duns is not None and duns in verified_duns_orgs:
                 duns_orgs = verified_duns_orgs[duns]
                 duns_confirmed = [
-                    h for h in by_name.get(norm_parent, []) if h[0] in duns_orgs
+                    h for h in by_ckey.get(ckey_parent, []) if h[0] in duns_orgs
                 ]
-                if len(duns_confirmed) == 1:
-                    _oid, tsys, tid, _hq_st = duns_confirmed[0]
+                if len({h[0] for h in duns_confirmed}) == 1:
+                    _oid, tsys, tid, _hq_st, _t1 = duns_confirmed[0]
                     matched_target = (tsys, tid)
                     corroboration_mode = "exact_standardized_parent+verified_duns"
+
+            if matched_target is None:
+                cross_hit = _resolve_cross_state_parent(
+                    std_parent,
+                    duns=duns,
+                    by_ckey=by_ckey,
+                    by_stem=by_stem,
+                    org_verified_duns=org_verified_duns,
+                    allowed_systems=allowed_systems,
+                )
+                if cross_hit is not None:
+                    matched_target, corroboration_mode = cross_hit
 
             if matched_target is None:
                 qkey = f"{tri_id}|{norm_parent}"

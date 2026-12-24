@@ -1471,11 +1471,13 @@ def resolve_covered_position_target(
     *,
     valid_agencies: frozenset[str],
     valid_committees: frozenset[str],
+    valid_congressional_institutions: frozenset[str] = frozenset(),
 ) -> tuple[str, str, str | None]:
     """Resolve a federal ``covered_position`` to ``(object_system, object_identifier, mention_text_or_None)``.
 
-    Prefers verified ``house_committee`` / ``federal_agencies`` identifiers when unambiguous,
-    falling back cleanly to deterministic ``org_mention`` (``lda-covered-office:<sha16>``).
+    Prefers verified ``house_committee`` / ``federal_agencies`` / ``congressional_institution``
+    identifiers when unambiguous, falling back cleanly to deterministic ``org_mention``
+    (``lda-covered-office:<sha16>``).
     """
     s = _clean_str(raw)
 
@@ -1490,10 +1492,17 @@ def resolve_covered_position_target(
         has_house = bool(
             re.search(r"(?i)\b(?:house\b|rep(?:\.|resentative\b|\b)|congress(?:man|woman|person)\b|cong(?:\.|\b)|delegate\b)", s)
         )
-        if has_house and not has_senate and "u-s-house-of-representatives" in valid_agencies:
-            return "federal_agencies", "u-s-house-of-representatives", None
+        if has_house and not has_senate:
+            if "u-s-house-of-representatives" in valid_agencies:
+                return "federal_agencies", "u-s-house-of-representatives", None
+            if "us-house-of-representatives" in valid_congressional_institutions:
+                return "congressional_institution", "us-house-of-representatives", None
         if has_senate and not has_house:
+            if "us-senate" in valid_congressional_institutions:
+                return "congressional_institution", "us-senate", None
             return _mention("United States Senate")
+        if "us-congress" in valid_congressional_institutions:
+            return "congressional_institution", "us-congress", None
         return _mention("United States Congress")
 
     if bucket == "congressional_committee":
@@ -1527,10 +1536,17 @@ def resolve_covered_position_target(
                 s,
             )
         )
-        if has_house and not has_senate and "u-s-house-of-representatives" in valid_agencies:
-            return "federal_agencies", "u-s-house-of-representatives", None
+        if has_house and not has_senate:
+            if "u-s-house-of-representatives" in valid_agencies:
+                return "federal_agencies", "u-s-house-of-representatives", None
+            if "us-house-of-representatives" in valid_congressional_institutions:
+                return "congressional_institution", "us-house-of-representatives", None
         if has_senate and not has_house:
+            if "us-senate" in valid_congressional_institutions:
+                return "congressional_institution", "us-senate", None
             return _mention("United States Senate")
+        if "us-congress" in valid_congressional_institutions:
+            return "congressional_institution", "us-congress", None
         return _mention("United States Congress")
 
     if bucket == "federal_judiciary":
@@ -1803,6 +1819,7 @@ def build_lda_lobbyists_bundle(
     bioguide_people: Sequence[Mapping[str, Any]] = (),
     valid_agencies: Iterable[str] = (),
     valid_committees: Iterable[str] = (),
+    valid_congressional_institutions: Iterable[str] = (),
     known_negatives: Iterable[tuple[tuple[str, str], tuple[str, str]]] = (),
     receipts_path: Path | None = None,
     raw_receipts: Sequence[Mapping[str, Any]] | None = None,
@@ -2806,6 +2823,7 @@ GROUP BY 1, 2
     # Stage 4: High-Precision Revolving-Door `former_official_of` Edges & Mentions.
     agencies_set = frozenset(valid_agencies)
     comms_set = frozenset(valid_committees)
+    cong_inst_set = frozenset(valid_congressional_institutions)
     edge_agg: dict[tuple[str, str, str], dict[str, Any]] = {}
     bucket_counts: Counter[str] = Counter()
     excluded_cov_counts: Counter[str] = Counter()
@@ -2853,6 +2871,7 @@ GROUP BY 1, 2
                 bucket,
                 valid_agencies=agencies_set,
                 valid_committees=comms_set,
+                valid_congressional_institutions=cong_inst_set,
             )
             ekey = (lid, obj_sys, obj_id)
             obs_n = entry["obs_count"]

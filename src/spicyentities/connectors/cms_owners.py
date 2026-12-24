@@ -53,6 +53,7 @@ import duckdb
 import pyarrow as pa
 import pyarrow.dataset as ds
 
+from spicyentities import guards
 from spicyentities.connector_spec import (
     ENTITY_OBS_SCHEMA,
     ID_CLAIM_SCHEMA,
@@ -69,6 +70,11 @@ from spicyentities.connector_spec import (
     validate_arrow_table_schema,
     verify_input_pin,
 )
+from spicyentities.connectors._federal_agencies import (
+    corp_match_key,
+    corp_stem_key,
+    is_safe_corporate_match_name,
+)
 from spicyentities.names import normalize_name
 from spicyentities.relationships import mention_identifier
 
@@ -81,6 +87,14 @@ CMS_ASSERTER_MA_PARENTS = "cms:ma-plan-parents"
 
 CMS_RULING_NPI_MULTI_PAC = "cms-npi-multi-pac-held"
 CMS_RULING_CCN_MULTI_HOLDER = "cms-ccn-multi-holder-held"
+CMS_MA_PLAN_SYSTEM = "cms_ma_plan"
+_CMS_BASE_ID_SYSTEMS: tuple[str, ...] = (
+    "cms_pac_id",
+    "cms_ccn",
+    "npi",
+    "sam",
+    "sec",
+)
 
 _PAC_DIGITS_RE = re.compile(r"^[0-9]{1,10}$")
 _CCN_RE = re.compile(r"^[0-9A-Z]{6}$")
@@ -376,13 +390,6 @@ class CmsOwnersConnector:
         default_factory=lambda: CMS_OWNERS_VISUAL_REVIEW_REF
     )
     lineage_entry_ref: str = "evaluation/lineage.md#cms-pecos-ownership"
-    identifier_systems: tuple[str, ...] = (
-        "cms_pac_id",
-        "cms_ccn",
-        "npi",
-        "sam",
-        "sec",
-    )
     relationship_types: tuple[str, ...] = (
         "cms_direct_owner_of",
         "cms_indirect_owner_of",
@@ -395,6 +402,19 @@ class CmsOwnersConnector:
         CMS_ASSERTER_CHOW,
         CMS_ASSERTER_MA_PARENTS,
     )
+
+    @property
+    def identifier_systems(self) -> tuple[str, ...]:
+        ma_sig = guards.RELATIONSHIP_TYPES.get("cms_ma_parent_of")
+        sig_subjs = set(ma_sig[0]) if ma_sig else set()
+        sig_objs = set(ma_sig[1]) if ma_sig else set()
+        extra: list[str] = []
+        if CMS_MA_PLAN_SYSTEM in guards.SYSTEM_DEFINITIONS and CMS_MA_PLAN_SYSTEM in sig_subjs:
+            extra.append(CMS_MA_PLAN_SYSTEM)
+        for sys_name in ("lei", "pudl_ex21_sub"):
+            if sys_name in guards.SYSTEM_DEFINITIONS and sys_name in sig_objs:
+                extra.append(sys_name)
+        return (*_CMS_BASE_ID_SYSTEMS, *extra)
 
     def _resolve_pins(self, ctx: ConnectorContext) -> dict[str, ConnectorInputPin]:
         candidates = {
@@ -432,7 +452,7 @@ class CmsOwnersConnector:
             ctx.as_of.year, ctx.as_of.month, ctx.as_of.day, tzinfo=UTC
         )
 
-        # Load redirect-resolved base identifiers & open held review_queue keys via DuckDB.
+        # Load redirect-resolved base identifiers, active publishable MA parent orgs & open held keys.
         base_pac_ids: dict[str, str] = {}
         base_org_npis: dict[str, str] = {}
         base_org_to_npis: dict[str, set[str]] = {}
@@ -441,6 +461,27 @@ class CmsOwnersConnector:
         base_sec_ids: set[str] = set()
         base_sam_ids: set[str] = set()
         base_held_org_keys: set[tuple[str, str]] = set()
+        base_ma_parents_by_ckey: dict[str, list[tuple[str, str, str, bool]]] = {}
+        base_ma_parents_by_stem: dict[str, list[tuple[str, str, str, bool]]] = {}
+        base_pac_by_ckey: dict[str, set[str]] = {}
+
+        ma_sig = guards.RELATIONSHIP_TYPES.get("cms_ma_parent_of")
+        ma_allowed_obj_systems = tuple(
+            s
+            for s in ("sec", "sam", "lei", "pudl_ex21_sub")
+            if s in guards.SYSTEM_DEFINITIONS and (ma_sig is None or s in ma_sig[1])
+        )
+        ma_plan_t2_enabled = (
+            ctx.allow_tier2_mint
+            and CMS_MA_PLAN_SYSTEM in guards.SYSTEM_DEFINITIONS
+            and ma_sig is not None
+            and CMS_MA_PLAN_SYSTEM in ma_sig[0]
+        )
+        allow_multi_npi = (
+            guards.system_multiplicity("npi") == "multiple"
+            if "npi" in guards.SYSTEM_DEFINITIONS
+            else False
+        )
 
         enr_rows: list[dict[str, Any]] = []
         owner_rows: list[dict[str, Any]] = []
@@ -451,6 +492,8 @@ class CmsOwnersConnector:
         con = _connect_duckdb(ctx.scratch_dir / "duckdb-tmp")
         try:
             ids_path = ctx.base_tables.get("linked/entity-identifiers")
+            orgs_path = ctx.base_tables.get("linked/organizations")
+            labels_path = ctx.base_tables.get("linked/entity-labels")
             redirects_path = ctx.base_tables.get("linked/entity-redirects")
             review_q_path = ctx.base_tables.get("linked/review-queue")
 
@@ -503,6 +546,75 @@ class CmsOwnersConnector:
                         base_sec_ids.add(ident_s)
                     elif kind == "organization" and sys_name == "sam":
                         base_sam_ids.add(ident_s)
+
+                # Index active publishable base parent orgs (sec/sam/lei/pudl_ex21_sub) + base cms_pac_id names
+                # when linked/organizations is available for J0-8 MA parent resolution!
+                if orgs_path is not None and orgs_path.exists():
+                    _register_parquet_glob_safe(con, "base_orgs", orgs_path)
+                    obj_sys_sql = ", ".join(
+                        f"'{s}'" for s in (*ma_allowed_obj_systems, "cms_pac_id")
+                    )
+                    parent_org_meta: dict[str, tuple[str, str, bool]] = {}
+                    seen_p_ckey: set[tuple[str, str, str]] = set()
+                    seen_p_stem: set[tuple[str, str, str]] = set()
+
+                    def _index_ma_parent_name(
+                        raw_n: str, oid_s: str, ssys_s: str, sid_s: str, is_t1: bool
+                    ) -> None:
+                        ck = corp_match_key(raw_n)
+                        if not ck:
+                            return
+                        if ssys_s == "cms_pac_id":
+                            base_pac_by_ckey.setdefault(ck, set()).add(sid_s)
+                            return
+                        if (ck, ssys_s, oid_s) not in seen_p_ckey:
+                            seen_p_ckey.add((ck, ssys_s, oid_s))
+                            base_ma_parents_by_ckey.setdefault(ck, []).append(
+                                (oid_s, ssys_s, sid_s, is_t1)
+                            )
+                        st_k = corp_stem_key(raw_n)
+                        if st_k and (st_k, ssys_s, oid_s) not in seen_p_stem:
+                            seen_p_stem.add((st_k, ssys_s, oid_s))
+                            base_ma_parents_by_stem.setdefault(st_k, []).append(
+                                (oid_s, ssys_s, sid_s, is_t1)
+                            )
+
+                    for oid_v, cname, ssys_v, sid_v in con.execute(
+                        f"""
+                        SELECT o.org_id, o.canonical_name, i.source_system, i.source_identifier
+                        FROM base_ids AS i
+                        LEFT JOIN base_redirects AS r ON r.superseded_id = i.org_id
+                        JOIN base_orgs AS o ON o.org_id = COALESCE(r.current_id, i.org_id)
+                        WHERE i.entity_kind = 'organization'
+                          AND i.is_primary = TRUE
+                          AND o.status IN ('active', 'inactive')
+                          AND o.audience = 'publishable'
+                          AND i.source_system IN ({obj_sys_sql})
+                        """
+                    ).fetchall():
+                        oid_s = str(oid_v)
+                        ssys_s = str(ssys_v)
+                        sid_s = str(sid_v)
+                        is_t1 = not oid_s.startswith("ref_org:")
+                        if ssys_s != "cms_pac_id":
+                            parent_org_meta.setdefault(oid_s, (ssys_s, sid_s, is_t1))
+                        _index_ma_parent_name(str(cname or ""), oid_s, ssys_s, sid_s, is_t1)
+
+                    if labels_path is not None and labels_path.exists():
+                        _register_parquet_glob_safe(con, "base_labels", labels_path)
+                        for ent_id, lbl in con.execute(
+                            """
+                            SELECT entity_id, label
+                            FROM base_labels
+                            WHERE entity_kind = 'organization'
+                              AND label_kind IN ('canonical', 'dba', 'alias', 'former', 'short')
+                            """
+                        ).fetchall():
+                            meta = parent_org_meta.get(str(ent_id or ""))
+                            if meta is not None and lbl:
+                                _index_ma_parent_name(
+                                    str(lbl), str(ent_id), meta[0], meta[1], meta[2]
+                                )
 
             if review_q_path is not None and review_q_path.exists():
                 _register_parquet_glob_safe(con, "base_review_queue", review_q_path)
@@ -1109,8 +1221,10 @@ class CmsOwnersConnector:
                 continue
 
             pac_id = sorted_pacs[0]
-            # Guard B (Finding 2): Multi-NPI PAC (e.g. hospital with MULTIPLE NPI FLAG='Y' subparts)
-            # or base org already holding a different once_per_entity NPI!
+            # Guard B (Finding 2 / J0-8): Multi-NPI hospital subparts under ONE legal operator PAC.
+            # When guards.system_multiplicity("npi") == "multiple" (Type-2 org subparts allowed
+            # while clinician `nppes` remains once_per_entity), emit clean multi-NPI claims onto
+            # that single PAC! When `npi` is still once_per_entity, keep holding without collision.
             pac_npis = sorted(pac_to_npis.get(pac_id, set()))
             existing_base_org = base_pac_ids.get(pac_id)
             existing_base_org_npis = (
@@ -1118,7 +1232,9 @@ class CmsOwnersConnector:
                 if existing_base_org
                 else set()
             )
-            if len(pac_npis) > 1 or bool(existing_base_org_npis - {npi}):
+            if (not allow_multi_npi) and (
+                len(pac_npis) > 1 or bool(existing_base_org_npis - {npi})
+            ):
                 all_competing_npis = sorted(set(pac_npis) | existing_base_org_npis)
                 _hold_npi(
                     npi,
@@ -1481,8 +1597,61 @@ class CmsOwnersConnector:
         # ------------------------------------------------------------------
         # 7. Process Medicare Advantage / Part D Parent Organizations -> cms_ma_parent_of
         # ------------------------------------------------------------------
+        # Index current-run Tier-1 enrolled PAC names alongside base PAC names for MA legal-entity lookup.
+        pac_by_ckey: dict[str, set[str]] = {
+            k: set(v) for k, v in base_pac_by_ckey.items()
+        }
+        for pac_id, pinfo in tier1_pac_info.items():
+            ck = corp_match_key(pinfo["canonical_name"])
+            if ck:
+                pac_by_ckey.setdefault(ck, set()).add(pac_id)
+
+        def _resolve_ma_parent_org(raw_parent: str) -> tuple[str, str] | None:
+            if not is_safe_corporate_match_name(raw_parent):
+                return None
+            ck = corp_match_key(raw_parent)
+            st_k = corp_stem_key(raw_parent)
+            if not ck:
+                return None
+            ck_hits = base_ma_parents_by_ckey.get(ck, [])
+            st_hits = base_ma_parents_by_stem.get(st_k, []) if st_k else []
+            stem_distinctive = bool(st_k) and (len(st_k.split()) >= 2 or len(st_k) >= 6)
+            tier_plan: list[tuple[str, bool | None, bool]] = [
+                ("sec", None, True),
+                ("sam", True, True),
+                ("sam", None, False),
+                ("lei", None, True),
+                ("pudl_ex21_sub", None, False),
+            ]
+            for sys_n, req_t1, allow_stem in tier_plan:
+                if sys_n not in ma_allowed_obj_systems:
+                    continue
+                exact = [
+                    h
+                    for h in ck_hits
+                    if h[1] == sys_n and (req_t1 is None or h[3] is req_t1)
+                ]
+                e_oids = {h[0] for h in exact}
+                if len(e_oids) == 1:
+                    return exact[0][1], exact[0][2]
+                if len(e_oids) > 1:
+                    return None
+                if allow_stem and stem_distinctive:
+                    st_m = [
+                        h
+                        for h in st_hits
+                        if h[1] == sys_n and (req_t1 is None or h[3] is req_t1)
+                    ]
+                    s_oids = {h[0] for h in st_m}
+                    if len(s_oids) == 1:
+                        return st_m[0][1], st_m[0][2]
+                    if len(s_oids) > 1:
+                        return None
+            return None
+
         ma_rel_rows: list[dict[str, Any]] = []
         seen_ma_edges: set[tuple[str, str, str, str, date]] = set()
+        seen_ma_plan_obs: set[str] = set()
 
         for row in ma_rows:
             cid = _norm_text(row.get("contract_id")).upper()
@@ -1505,29 +1674,87 @@ class CmsOwnersConnector:
             valid_through = date(plan_year, 12, 31)
             rel_date = _parse_date(row.get("release_date")) or valid_from
 
-            # Optional explicit external anchors if pre-corroborated (NEVER bare name merges!).
-            subj_pac = _norm_pac_id(row.get("legal_entity_pac_id"))
-            if (
-                subj_pac
-                and not _pac_is_held(subj_pac)
-                and (subj_pac in tier1_pac_info or subj_pac in base_pac_ids)
-            ):
-                subj_sys, subj_id, subj_mention = "cms_pac_id", subj_pac, None
-            else:
-                subj_sys = "org_mention"
-                subj_id = mention_identifier("cms-ma-entity", legal_norm)
-                subj_mention = legal_name
-
+            # Resolve parent organization (explicit CIK/UEI first, then J0-8 tiered SEC/SAM/LEI/PUDL lookup;
+            # strictly rejects generic strings and family offices like "Mitchell Family Office"!).
             parent_cik = _norm_text(row.get("parent_cik"))
             parent_uei = _norm_text(row.get("parent_uei")).upper()
             if parent_cik and parent_cik in base_sec_ids:
                 obj_sys, obj_id, obj_mention = "sec", parent_cik, None
             elif parent_uei and parent_uei in base_sam_ids:
                 obj_sys, obj_id, obj_mention = "sam", parent_uei, None
+            elif resolved_parent := _resolve_ma_parent_org(parent_name):
+                obj_sys, obj_id = resolved_parent
+                obj_mention = None
             else:
                 obj_sys = "org_mention"
                 obj_id = mention_identifier("cms-ma-parent", parent_norm)
                 obj_mention = parent_name
+
+            # Resolve MA plan legal entity (explicit PAC ID -> unique non-generic PAC name ->
+            # Tier-2 cms_ma_plan when registered and parent resolved -> org_mention fallback).
+            subj_pac = _norm_pac_id(row.get("legal_entity_pac_id"))
+            legal_ckey = corp_match_key(legal_name)
+            if (
+                subj_pac
+                and not _pac_is_held(subj_pac)
+                and (subj_pac in tier1_pac_info or subj_pac in base_pac_ids)
+            ):
+                subj_sys, subj_id, subj_mention = "cms_pac_id", subj_pac, None
+            elif (
+                legal_ckey
+                and is_safe_corporate_match_name(legal_name)
+                and len(pac_by_ckey.get(legal_ckey, set())) == 1
+            ):
+                matched_pac = next(iter(pac_by_ckey[legal_ckey]))
+                if not _pac_is_held(matched_pac):
+                    subj_sys, subj_id, subj_mention = "cms_pac_id", matched_pac, None
+                else:
+                    subj_sys = "org_mention"
+                    subj_id = mention_identifier("cms-ma-entity", legal_norm)
+                    subj_mention = legal_name
+            elif (
+                ma_plan_t2_enabled
+                and obj_sys != "org_mention"
+                and is_safe_corporate_match_name(legal_name)
+            ):
+                plan_anchor_id = mention_identifier("cms-ma-entity", legal_ckey or legal_norm)
+                subj_sys, subj_id, subj_mention = (
+                    CMS_MA_PLAN_SYSTEM,
+                    plan_anchor_id,
+                    None,
+                )
+                if plan_anchor_id not in seen_ma_plan_obs:
+                    seen_ma_plan_obs.add(plan_anchor_id)
+                    obs_rows.append(
+                        {
+                            "obs_key": f"cms-ma-plan:{plan_anchor_id}",
+                            "entity_kind": "organization",
+                            "anchor_system": CMS_MA_PLAN_SYSTEM,
+                            "anchor_identifier": plan_anchor_id,
+                            "canonical_name": legal_name,
+                            "normalized_name": legal_norm,
+                            "role_or_kind": "medicare_advantage_plan",
+                            "parent_anchor_system": None,
+                            "parent_anchor_identifier": None,
+                            "state": None,
+                            "country": "US",
+                            "birth_year": None,
+                            "status": "active",
+                            "audience": "publishable",
+                            "mint_tier": "tier2_ref",
+                            "source_sha256": ma_sha,
+                            "evidence_locator": (
+                                f"spicy-regs:cms_ma_plan_parents@sha256:{ma_sha}#"
+                                + _json_compact(
+                                    {"contract_id": cid, "plan_year": plan_year}
+                                )
+                            ),
+                        }
+                    )
+            else:
+                subj_sys = "org_mention"
+                subj_id = mention_identifier("cms-ma-entity", legal_norm)
+                subj_mention = legal_name
 
             if subj_sys == obj_sys and subj_id == obj_id:
                 continue

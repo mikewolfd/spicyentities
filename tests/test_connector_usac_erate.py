@@ -441,3 +441,101 @@ def test_usac_erate_refuses_int64_frn_column_and_fcc_cores_url(tmp_path: Path) -
                 input_pins={"usac_erate_service_providers": cores_pin},
             )
         )
+
+
+def test_j0_8_usac_erate_1to1_promotion_and_negative_controls(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """J0-8: Promote unambiguous 1:1 non-generic SAM/IPEDS matches when base lacks address tables,
+    while holding generic tokens, duplicate USAC FRNs, and contradicting base addresses."""
+    _patch_stream_3d_registries(monkeypatch)
+    base_dir = tmp_path / "base_j08"
+    base_dir.mkdir(parents=True, exist_ok=True)
+    orgs_p = base_dir / "organizations.parquet"
+    ids_p = base_dir / "entity-identifiers.parquet"
+    pq.write_table(
+        pa.Table.from_pylist(
+            [
+                {"org_id": "org:sam_wa1", "canonical_name": "Cascade Broadband Corporation", "org_kind": "sam_entity", "parent_org_id": None, "state": "WA", "country": "US", "status": "active", "audience": "publishable"},
+                {"org_id": "org:ipeds_or1", "canonical_name": "Willamette Technical Institute", "org_kind": "ipeds_institution", "parent_org_id": None, "state": "OR", "country": "US", "status": "active", "audience": "publishable"},
+                # Planted negative: generic token name -> MUST HOLD!
+                {"org_id": "org:sam_gen1", "canonical_name": "National Telecom Services LLC", "org_kind": "sam_entity", "parent_org_id": None, "state": "WA", "country": "US", "status": "active", "audience": "publishable"},
+                # Planted negative: 2 distinct USAC FRNs share same (name, state) -> MUST HOLD!
+                {"org_id": "org:sam_dup1", "canonical_name": "Twin Peak Fiber LLC", "org_kind": "sam_entity", "parent_org_id": None, "state": "WA", "country": "US", "status": "active", "audience": "publishable"},
+            ]
+        ),
+        orgs_p,
+    )
+    pq.write_table(
+        pa.Table.from_pylist(
+            [
+                {"entity_kind": "organization", "source_system": "sam", "source_identifier": "CAS111111111", "person_id": None, "org_id": "org:sam_wa1", "is_primary": True, "valid_from": None, "valid_through": None, "audience": "publishable"},
+                {"entity_kind": "organization", "source_system": "ipeds_unitid", "source_identifier": "209999", "person_id": None, "org_id": "org:ipeds_or1", "is_primary": True, "valid_from": None, "valid_through": None, "audience": "publishable"},
+                {"entity_kind": "organization", "source_system": "sam", "source_identifier": "GEN222222222", "person_id": None, "org_id": "org:sam_gen1", "is_primary": True, "valid_from": None, "valid_through": None, "audience": "publishable"},
+                {"entity_kind": "organization", "source_system": "sam", "source_identifier": "DUP333333333", "person_id": None, "org_id": "org:sam_dup1", "is_primary": True, "valid_from": None, "valid_through": None, "audience": "publishable"},
+            ]
+        ),
+        ids_p,
+    )
+
+    prov_pin = _write_pin(
+        tmp_path / "prov_j08.parquet",
+        pa.Table.from_pylist(
+            [
+                # 1) Unambiguous 1:1 SAM corp (Corporation <-> Corp) -> PROMOTED!
+                {"spin": "143010001", "service_provider_name": "Cascade Broadband Corp", "dba_name": None, "fcc_frn": "0011111111", "frn_status": "exact_10_digit", "city": "Seattle", "state": "WA", "zip5": "98101", "source_locator_json": "{}"},
+                # 2) Planted negative: generic token name -> HELD!
+                {"spin": "143010002", "service_provider_name": "National Telecom Services LLC", "dba_name": None, "fcc_frn": "0022222222", "frn_status": "exact_10_digit", "city": "Seattle", "state": "WA", "zip5": "98101", "source_locator_json": "{}"},
+                # 3) Planted negative: 2 distinct USAC FRNs targeting same SAM org -> BOTH HELD!
+                {"spin": "143010003", "service_provider_name": "Twin Peak Fiber LLC", "dba_name": None, "fcc_frn": "0033333331", "frn_status": "exact_10_digit", "city": "Tacoma", "state": "WA", "zip5": "98402", "source_locator_json": "{}"},
+                {"spin": "143010004", "service_provider_name": "Twin Peak Fiber LLC", "dba_name": None, "fcc_frn": "0033333332", "frn_status": "exact_10_digit", "city": "Tacoma", "state": "WA", "zip5": "98402", "source_locator_json": "{}"},
+            ]
+        ),
+        "fcc_frn",
+    )
+    ben_pin = _write_pin(
+        tmp_path / "ben_j08.parquet",
+        pa.Table.from_pylist(
+            [
+                # 4) Unambiguous 1:1 IPEDS institution -> PROMOTED!
+                {"ben": "150001", "billed_entity_name": "Willamette Technical Institute", "entity_type": "School", "fcc_frn": "0044444444", "frn_status": "exact_10_digit", "city": "Salem", "state": "OR", "zip5": "97301", "source_locator_json": "{}"},
+            ]
+        ),
+        "fcc_frn",
+    )
+
+    conn = UsacErateConnector()
+    out = conn.extract(
+        ConnectorContext(
+            as_of=AS_OF,
+            base_tables={"linked/organizations": orgs_p, "linked/entity-identifiers": ids_p},
+            scratch_dir=tmp_path / "scratch_j08",
+            input_pins={"usac_erate_service_providers": prov_pin, "usac_erate_billed_entities": ben_pin},
+        )
+    )
+    connector_engine._validate_connector_output_duckdb(
+        conn,
+        out,
+        allowed_source_shas=frozenset(p.sha256 for p in out.source_pins),
+        allow_tier2_mint=True,
+    )
+    _assert_no_open_held_collision(out)
+
+    promoted = {
+        (r["left_source_identifier"], r["right_source_system"], r["right_source_identifier"])
+        for r in out.judgement_or_queue.to_pylist()
+        if r["record_kind"] == "judgement"
+    }
+    assert promoted == {
+        ("0011111111", "sam", "CAS111111111"),
+        ("0044444444", "ipeds_unitid", "209999"),
+    }
+    held = [
+        r["rationale_or_detail"]
+        for r in out.judgement_or_queue.to_pylist()
+        if r["record_kind"] == "review_queue"
+    ]
+    assert len(held) == 3
+    assert any("0022222222" in d for d in held)
+    assert any("0033333331" in d for d in held)
+    assert any("0033333332" in d for d in held)

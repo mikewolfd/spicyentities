@@ -46,6 +46,7 @@ import duckdb
 import pyarrow as pa
 import pyarrow.dataset as ds
 
+from spicyentities import guards
 from spicyentities.connector_engine import ConnectorEngineError, StatutoryWallViolationError
 from spicyentities.connector_spec import (
     ENTITY_OBS_SCHEMA,
@@ -65,6 +66,7 @@ from spicyentities.connector_spec import (
 )
 from spicyentities.guards import CONTRIBUTION_TABLE_PATTERNS, DISCLOSURE_TABLE_PATTERNS
 from spicyentities.names import normalize_name, normalized_sql, registered_sql
+from spicyentities.nonprofit_review import _BRIDGE_MACROS
 from spicyentities.relationships import mention_identifier
 
 # ---------------------------------------------------------------------------
@@ -113,6 +115,41 @@ _ALLOWED_ORG_SYSTEMS: frozenset[str] = frozenset({
     "fec_committee",
     "federal_agencies",
 })
+BMF_ANCHOR_SYSTEM = "irs_eo_bmf"
+_SYNTHETIC_EINS: tuple[str, ...] = (
+    "000000000",
+    "999999999",
+    "111111111",
+    "222222222",
+    "333333333",
+    "444444444",
+    "555555555",
+    "666666666",
+    "777777777",
+    "888888888",
+    "123456789",
+    "987654321",
+    "012345678",
+    "999999901",
+    "999999902",
+)
+_PART7_BASE_ID_SYSTEMS: tuple[str, ...] = (
+    "bioguide",
+    "lda_lobbyist",
+    "ct_witness_appearance",
+    "fec_candidate",
+    "senate_nomination",
+    "sec_person",
+    "ein",
+    "sam",
+    "sec",
+    "ipeds_unitid",
+    "ipeds_system",
+    "fdic_cert",
+    "ror",
+    "fec_committee",
+    "federal_agencies",
+)
 _CORROBORATING_ORG_REL_TYPES: tuple[str, ...] = (
     "testified_representing",
     "lobbied_for",
@@ -488,34 +525,33 @@ class Irs990Part7Connector:
     name: str = "irs990_part7"
     version: str = "1.0.0"
     export_tier: ExportTier = "public_clean"
-    mint_tier: MintTier = "tier1_minted"
+    mint_tier: MintTier = "hybrid"
     statutory_wall_attestation: StatutoryWallAttestation = field(
         default_factory=_default_irs990_attestation
     )
     raw_visual_review_ref: RawVisualReviewRef = field(default_factory=_default_irs990_visual_ref)
     lineage_entry_ref: str = "evaluation/lineage.md#irs-form990-part7"
-    identifier_systems: tuple[str, ...] = (
-        "bioguide",
-        "lda_lobbyist",
-        "ct_witness_appearance",
-        "fec_candidate",
-        "senate_nomination",
-        "sec_person",
-        "sam",
-        "sec",
-        "ipeds_unitid",
-        "ipeds_system",
-        "fdic_cert",
-        "ror",
-        "fec_committee",
-        "federal_agencies",
-    )
     relationship_types: tuple[str, ...] = (IRS990_PART7_REL_TYPE,)
     asserters: tuple[str, ...] = (IRS990_PART7_ASSERTER,)
     officers_pin_key: str = "irs990-officers"
     filings_pin_key: str = "irs990-filings"
     max_episodes: int = MAX_IRS990_PART7_EPISODES
     input_pins: Mapping[str, ConnectorInputPin] = field(default_factory=dict)
+
+    @property
+    def identifier_systems(self) -> tuple[str, ...]:
+        if BMF_ANCHOR_SYSTEM in guards.SYSTEM_DEFINITIONS:
+            return (*_PART7_BASE_ID_SYSTEMS, BMF_ANCHOR_SYSTEM)
+        return _PART7_BASE_ID_SYSTEMS
+
+    def _bmf_tier2_enabled(self, ctx: ConnectorContext) -> bool:
+        bmf_path = ctx.base_tables.get("source/irs-exempt-organizations-ref")
+        if not ctx.allow_tier2_mint or bmf_path is None or not Path(bmf_path).is_file():
+            return False
+        if BMF_ANCHOR_SYSTEM not in guards.SYSTEM_DEFINITIONS:
+            return False
+        rel_sig = guards.RELATIONSHIP_TYPES.get(IRS990_PART7_REL_TYPE)
+        return rel_sig is not None and BMF_ANCHOR_SYSTEM in rel_sig[1]
 
     def extract(self, ctx: ConnectorContext) -> ConnectorOutput:
         effective_pins: dict[str, ConnectorInputPin] = {**self.input_pins, **ctx.input_pins}
@@ -535,8 +571,12 @@ class Irs990Part7Connector:
             if alias not in ctx.base_tables:
                 raise ConnectorEngineError(f"Connector {self.name!r} requires base table {alias!r}")
 
+        bmf_enabled = self._bmf_tier2_enabled(ctx)
+        bmf_path = ctx.base_tables.get("source/irs-exempt-organizations-ref") if bmf_enabled else None
+
         con = _connect_bounded_duckdb()
         try:
+            con.execute(_BRIDGE_MACROS)
             # Register frozen base tables.
             _register_parquet_safe(con, "b_orgs", ctx.base_tables["linked/organizations"])
             _register_parquet_safe(con, "b_people", ctx.base_tables["linked/people"])
@@ -567,11 +607,17 @@ class Irs990Part7Connector:
 
             # ------------------------------------------------------------------
             # Build-Side Allowlist A: Unique-EIN Publishable Corroborated Orgs
+            # (Base Tier-1/Tier-2 EINs + optional IRS EO BMF Tier-2 nonprofit pool)
             # ------------------------------------------------------------------
-            allowed_org_sys_sql = ", ".join(f"'{s}'" for s in sorted(_ALLOWED_ORG_SYSTEMS))
+            allowed_org_sys_set = (
+                _ALLOWED_ORG_SYSTEMS | {BMF_ANCHOR_SYSTEM}
+                if bmf_enabled
+                else _ALLOWED_ORG_SYSTEMS
+            )
+            allowed_org_sys_sql = ", ".join(f"'{s}'" for s in sorted(allowed_org_sys_set))
             con.execute(
                 f"""
-                CREATE TEMP TABLE pub_ein_orgs AS
+                CREATE TEMP TABLE pub_ein_orgs_base AS
                 WITH active_ein_map AS (
                     SELECT
                         i.source_identifier AS ein,
@@ -609,12 +655,14 @@ class Irs990Part7Connector:
                 ),
                 org_labels AS (
                     SELECT org_id, {normalized_sql('canonical_name')} AS norm_label,
-                           {registered_sql(normalized_sql('canonical_name'))} AS reg_label
+                           {registered_sql(normalized_sql('canonical_name'))} AS reg_label,
+                           bridge_key(canonical_name) AS bkey
                     FROM b_orgs
                     WHERE status IN ('active', 'inactive') AND audience = 'publishable'
                     UNION ALL
                     SELECT entity_id AS org_id, {normalized_sql('label')} AS norm_label,
-                           {registered_sql(normalized_sql('label'))} AS reg_label
+                           {registered_sql(normalized_sql('label'))} AS reg_label,
+                           bridge_key(label) AS bkey
                     FROM b_labels
                     WHERE entity_kind = 'organization'
                       AND label_kind IN ('canonical', 'dba', 'alias', 'former', 'short')
@@ -628,7 +676,9 @@ class Irs990Part7Connector:
                     pa.anchor_identifier,
                     UPPER(TRIM(COALESCE(o.state, ''))) AS org_state,
                     list(DISTINCT ol.norm_label) FILTER (WHERE ol.norm_label <> '') AS norm_labels,
-                    list(DISTINCT ol.reg_label) FILTER (WHERE ol.reg_label <> '') AS reg_labels
+                    list(DISTINCT ol.reg_label) FILTER (WHERE ol.reg_label <> '') AS reg_labels,
+                    list(DISTINCT ol.bkey) FILTER (WHERE ol.bkey <> '') AS bridge_keys,
+                    FALSE AS is_bmf_new
                 FROM unique_eins AS u
                 JOIN b_orgs AS o ON o.org_id = u.org_id
                 JOIN pub_anchors AS pa ON pa.org_id = u.org_id
@@ -639,6 +689,71 @@ class Irs990Part7Connector:
                 """,
                 [as_of_iso, as_of_iso, as_of_iso, as_of_iso, as_of_iso, as_of_iso],
             )
+
+            bmf_meta_by_ein: dict[str, tuple[str, str]] = {}
+            if bmf_enabled and bmf_path is not None:
+                _register_parquet_safe(con, "raw_bmf", Path(bmf_path))
+                bmf_cols = {
+                    str(r[0]).lower()
+                    for r in con.execute("DESCRIBE raw_bmf").fetchall()
+                }
+                bmf_state_expr = (
+                    "UPPER(TRIM(COALESCE(CAST(state AS VARCHAR), '')))"
+                    if "state" in bmf_cols
+                    else "''"
+                )
+                synthetic_ein_sql = ", ".join(f"'{e}'" for e in _SYNTHETIC_EINS)
+                con.execute(
+                    f"""
+                    CREATE TEMP TABLE bmf_candidates AS
+                    WITH base_any_eins AS (
+                        SELECT DISTINCT regexp_replace(COALESCE(CAST(source_identifier AS VARCHAR), ''), '[^0-9]', '', 'g') AS ein
+                        FROM b_ids
+                        WHERE entity_kind = 'organization'
+                          AND source_system IN ('ein', '{BMF_ANCHOR_SYSTEM}')
+                    )
+                    SELECT
+                        regexp_replace(COALESCE(CAST(ein AS VARCHAR), ''), '[^0-9]', '', 'g') AS ein,
+                        TRIM(COALESCE(CAST(organization_name AS VARCHAR), '')) AS canonical_name,
+                        {bmf_state_expr} AS org_state,
+                        {normalized_sql('organization_name')} AS norm_label,
+                        {registered_sql(normalized_sql('organization_name'))} AS reg_label,
+                        bridge_key(organization_name) AS bkey
+                    FROM raw_bmf
+                    WHERE regexp_full_match(
+                            regexp_replace(COALESCE(CAST(ein AS VARCHAR), ''), '[^0-9]', '', 'g'),
+                            '^[0-9]{{9}}$'
+                          )
+                      AND regexp_replace(COALESCE(CAST(ein AS VARCHAR), ''), '[^0-9]', '', 'g') NOT IN ({synthetic_ein_sql})
+                      AND NOT regexp_matches(
+                            regexp_replace(COALESCE(CAST(ein AS VARCHAR), ''), '[^0-9]', '', 'g'),
+                            '^[0-9]00000000$'
+                          )
+                      AND bridge_key(organization_name) <> ''
+                      AND regexp_replace(COALESCE(CAST(ein AS VARCHAR), ''), '[^0-9]', '', 'g')
+                          NOT IN (SELECT ein FROM base_any_eins)
+                    QUALIFY COUNT(*) OVER (
+                        PARTITION BY regexp_replace(COALESCE(CAST(ein AS VARCHAR), ''), '[^0-9]', '', 'g')
+                    ) = 1;
+
+                    CREATE TEMP TABLE pub_ein_orgs AS
+                    SELECT * FROM pub_ein_orgs_base
+                    UNION ALL
+                    SELECT
+                        ein,
+                        'bmf:' || ein AS org_id,
+                        '{BMF_ANCHOR_SYSTEM}' AS anchor_system,
+                        ein AS anchor_identifier,
+                        org_state,
+                        [norm_label] AS norm_labels,
+                        [reg_label] AS reg_labels,
+                        [bkey] AS bridge_keys,
+                        TRUE AS is_bmf_new
+                    FROM bmf_candidates;
+                    """
+                )
+            else:
+                con.execute("CREATE TEMP TABLE pub_ein_orgs AS SELECT * FROM pub_ein_orgs_base")
 
             # ------------------------------------------------------------------
             # Build-Side Allowlist B: Already-Publishable Non-Judicial Civic People
@@ -854,6 +969,14 @@ class Irs990Part7Connector:
                      AND (
                          list_contains(o.norm_labels, {normalized_sql('f.organization_name')})
                          OR list_contains(o.reg_labels, {registered_sql(normalized_sql('f.organization_name'))})
+                         OR list_contains(o.bridge_keys, bridge_key(f.organization_name))
+                         OR (
+                             o.is_bmf_new
+                             AND (
+                                 (length(o.bridge_keys[1]) >= 20 AND starts_with(bridge_key(f.organization_name), o.bridge_keys[1]))
+                                 OR (length(bridge_key(f.organization_name)) >= 20 AND starts_with(o.bridge_keys[1], bridge_key(f.organization_name)))
+                             )
+                         )
                      )
                     WHERE NULLIF(TRIM(COALESCE(r.person_name, '')), '') IS NOT NULL
                       AND {bname_expr}
@@ -1167,6 +1290,27 @@ class Irs990Part7Connector:
                 ).fetchall()
             else:
                 collapsed = []
+
+            if bmf_enabled and collapsed:
+                emitted_bmf_eins = sorted({
+                    obj_id
+                    for _ss, _si, obj_sys, obj_id, *_rest in collapsed
+                    if obj_sys == BMF_ANCHOR_SYSTEM
+                })
+                if emitted_bmf_eins:
+                    con.register(
+                        "emitted_bmf_ein_list",
+                        pa.table({"ein": pa.array(emitted_bmf_eins, type=pa.string())}),
+                    )
+                    for b_ein, b_name, b_state in con.execute(
+                        """
+                        SELECT c.ein, c.canonical_name, c.org_state
+                        FROM bmf_candidates AS c
+                        SEMI JOIN emitted_bmf_ein_list AS e ON e.ein = c.ein
+                        ORDER BY c.ein
+                        """
+                    ).fetchall():
+                        bmf_meta_by_ein[str(b_ein)] = (str(b_name), str(b_state or ""))
         finally:
             con.close()
 
@@ -1231,8 +1375,71 @@ class Irs990Part7Connector:
 
         jq_rows = [ambiguous_queue_seen[k] for k in sorted(ambiguous_queue_seen)]
 
-        entity_obs_tbl = ENTITY_OBS_SCHEMA.empty_table()
-        id_claim_tbl = ID_CLAIM_SCHEMA.empty_table()
+        # Selective Tier-2 organization minting ONLY for IRS EO BMF nonprofits participating in
+        # >= 1 emitted Part VII relationship (ZERO person minting; Form 990 filing SHA-256 provenance!).
+        bmf_sha_by_ein: dict[str, str] = {}
+        for row in rel_claim_rows:
+            if row["object_system"] == BMF_ANCHOR_SYSTEM and row["object_identifier"] in bmf_meta_by_ein:
+                bmf_sha_by_ein.setdefault(row["object_identifier"], row["source_sha256"])
+
+        entity_obs_rows: list[dict[str, Any]] = []
+        id_claim_rows: list[dict[str, Any]] = []
+        for b_ein in sorted(bmf_sha_by_ein):
+            b_name, b_state = bmf_meta_by_ein[b_ein]
+            b_sha = bmf_sha_by_ein[b_ein]
+            b_loc = (
+                f"spicy-regs:irs990_officers@sha256:{b_sha}#"
+                + json.dumps(
+                    {"bmf_corroborated": True, "ein": b_ein},
+                    separators=(",", ":"),
+                    sort_keys=True,
+                )
+            )
+            entity_obs_rows.append({
+                "obs_key": f"irs-eo-bmf:{b_ein}",
+                "entity_kind": "organization",
+                "anchor_system": BMF_ANCHOR_SYSTEM,
+                "anchor_identifier": b_ein,
+                "canonical_name": b_name,
+                "normalized_name": normalize_name(b_name) or b_name.lower(),
+                "role_or_kind": "irs_exempt_organization",
+                "parent_anchor_system": None,
+                "parent_anchor_identifier": None,
+                "state": b_state if (len(b_state) == 2 and b_state.isalpha()) else None,
+                "country": "US",
+                "birth_year": None,
+                "status": "active",
+                "audience": "publishable",
+                "mint_tier": "tier2_ref",
+                "source_sha256": b_sha,
+                "evidence_locator": b_loc,
+            })
+            id_claim_rows.append({
+                "entity_kind": "organization",
+                "anchor_system": BMF_ANCHOR_SYSTEM,
+                "anchor_identifier": b_ein,
+                "source_system": "ein",
+                "source_identifier": b_ein,
+                "is_primary": False,
+                "valid_from": None,
+                "valid_through": None,
+                "audience": "publishable",
+                "evidence_grade": "E2",
+                "method_version": IRS990_PART7_METHOD,
+                "source_sha256": b_sha,
+                "evidence_locator": b_loc,
+            })
+
+        entity_obs_tbl = (
+            pa.Table.from_pylist(entity_obs_rows, schema=ENTITY_OBS_SCHEMA)
+            if entity_obs_rows
+            else ENTITY_OBS_SCHEMA.empty_table()
+        )
+        id_claim_tbl = (
+            pa.Table.from_pylist(id_claim_rows, schema=ID_CLAIM_SCHEMA)
+            if id_claim_rows
+            else ID_CLAIM_SCHEMA.empty_table()
+        )
         rel_claim_tbl = (
             pa.Table.from_pylist(rel_claim_rows, schema=REL_CLAIM_SCHEMA)
             if rel_claim_rows
@@ -1245,10 +1452,14 @@ class Irs990Part7Connector:
             else JUDGEMENT_OR_QUEUE_SCHEMA.empty_table()
         )
 
-        # Fail-closed post-build verification: zero entity minting, zero judicial edges, exact Arrow schemas.
-        if entity_obs_tbl.num_rows != 0:
+        # Fail-closed post-build verification: zero PERSON minting, zero judicial edges, exact Arrow schemas.
+        if any(r["entity_kind"] == "person" for r in entity_obs_rows):
             raise StatutoryWallViolationError(
-                f"Connector {self.name!r}: Form 990 Part VII must NEVER mint entities"
+                f"Connector {self.name!r}: Form 990 Part VII must NEVER mint person entities"
+            )
+        if not bmf_enabled and entity_obs_tbl.num_rows != 0:
+            raise StatutoryWallViolationError(
+                f"Connector {self.name!r}: unexpected entity_obs without BMF Tier-2 unlock"
             )
         for row in rel_claim_rows:
             if row["subject_system"] in _JUDICIAL_SYSTEMS:

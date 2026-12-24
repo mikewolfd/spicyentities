@@ -52,6 +52,7 @@ from pathlib import Path
 import duckdb
 import pyarrow.dataset as ds
 
+from spicyentities import guards
 from spicyentities.connector_engine import StatutoryWallViolationError
 from spicyentities.connector_spec import (
     ENTITY_OBS_SCHEMA,
@@ -77,6 +78,33 @@ CANARY_ARCHIVE_SHA256 = (
 )
 
 ALLOWED_SCHEDULE_R_ANCHOR_SYSTEMS: tuple[str, ...] = (
+    "sam",
+    "sec",
+    "ipeds_unitid",
+    "ipeds_system",
+    "ror",
+    "fec_committee",
+)
+BMF_ANCHOR_SYSTEM = "irs_eo_bmf"
+_SYNTHETIC_EIN_LIST: tuple[str, ...] = (
+    "000000000",
+    "999999999",
+    "111111111",
+    "222222222",
+    "333333333",
+    "444444444",
+    "555555555",
+    "666666666",
+    "777777777",
+    "888888888",
+    "123456789",
+    "987654321",
+    "012345678",
+    "999999901",
+    "999999902",
+)
+_SCHEDULE_R_BASE_ID_SYSTEMS: tuple[str, ...] = (
+    "ein",
     "sam",
     "sec",
     "ipeds_unitid",
@@ -227,7 +255,7 @@ class ScheduleRConnector:
     name: str = "irs990-schedule-r"
     version: str = "2.0.0"
     export_tier: ExportTier = "public_clean"
-    mint_tier: MintTier = "tier1_minted"
+    mint_tier: MintTier = "hybrid"
     statutory_wall_attestation: StatutoryWallAttestation = field(
         default_factory=lambda: StatutoryWallAttestation(
             excludes_52_usc_30111_a_4=True,
@@ -239,8 +267,9 @@ class ScheduleRConnector:
                 "All-year IRS Form 990 Schedule R Parts II-IV org relationships only; excludes Part V "
                 "dollar transactions, collapses contiguous tax years via gaps-and-islands with "
                 "deterministic arg_min tie-breakers, supports multi-partition concrete file pins, "
-                "strips unusable/placeholder EINs, never merges organizations on EIN, and uses "
-                "org_mention audit handles to guarantee zero open_held_keys collisions."
+                "mints corroborated IRS EO BMF Tier-2 irs_exempt_organization anchors using Form 990 "
+                "filing provenance (never BMF digest), strips unusable/placeholder EINs, never merges "
+                "organizations on EIN, and uses org_mention audit handles for zero open_held_keys collisions."
             ),
         )
     )
@@ -248,15 +277,6 @@ class ScheduleRConnector:
         default_factory=lambda: SCHEDULE_R_VISUAL_REVIEW_REF
     )
     lineage_entry_ref: str = "evaluation/lineage.md#irs-form990-schedule-r-all-year"
-    identifier_systems: tuple[str, ...] = (
-        "ein",
-        "sam",
-        "sec",
-        "ipeds_unitid",
-        "ipeds_system",
-        "ror",
-        "fec_committee",
-    )
     relationship_types: tuple[str, ...] = (
         "affiliated_exempt_org",
         "controlled_by_exempt_org",
@@ -264,6 +284,25 @@ class ScheduleRConnector:
         "related_taxable_org",
     )
     asserters: tuple[str, ...] = (SCHEDULE_R_ASSERTER,)
+
+    @property
+    def identifier_systems(self) -> tuple[str, ...]:
+        if BMF_ANCHOR_SYSTEM in guards.SYSTEM_DEFINITIONS:
+            return (*_SCHEDULE_R_BASE_ID_SYSTEMS, BMF_ANCHOR_SYSTEM)
+        return _SCHEDULE_R_BASE_ID_SYSTEMS
+
+    def _bmf_tier2_enabled(self, ctx: ConnectorContext) -> bool:
+        bmf_path = ctx.base_tables.get("source/irs-exempt-organizations-ref")
+        if not ctx.allow_tier2_mint or bmf_path is None or not Path(bmf_path).is_file():
+            return False
+        if BMF_ANCHOR_SYSTEM not in guards.SYSTEM_DEFINITIONS:
+            return False
+        return all(
+            rt in guards.RELATIONSHIP_TYPES
+            and BMF_ANCHOR_SYSTEM in guards.RELATIONSHIP_TYPES[rt][0]
+            and BMF_ANCHOR_SYSTEM in guards.RELATIONSHIP_TYPES[rt][1]
+            for rt in self.relationship_types
+        )
 
     def extract(self, ctx: ConnectorContext) -> ConnectorOutput:
         sr_verified = _collect_verified_pins(
@@ -281,6 +320,8 @@ class ScheduleRConnector:
                 "and base_tables['linked/entity-identifiers']"
             )
         labels_path = ctx.base_tables.get("linked/entity-labels")
+        bmf_enabled = self._bmf_tier2_enabled(ctx)
+        bmf_path = ctx.base_tables.get("source/irs-exempt-organizations-ref") if bmf_enabled else None
         created_at = datetime(
             ctx.as_of.year, ctx.as_of.month, ctx.as_of.day, tzinfo=UTC
         )
@@ -331,9 +372,13 @@ class ScheduleRConnector:
             parts_sql = ", ".join(f"'{p}'" for p in ALLOWED_SCHEDULE_R_PARTS)
             elems_sql = ", ".join(f"'{e}'" for e in ALLOWED_SOURCE_ELEMENTS)
             stripped_sql = ", ".join(f"'{s}'" for s in STRIPPED_EIN_STATUSES)
-            allowed_anchor_sql = ", ".join(
-                f"'{s}'" for s in ALLOWED_SCHEDULE_R_ANCHOR_SYSTEMS
+            active_anchor_systems = (
+                (*ALLOWED_SCHEDULE_R_ANCHOR_SYSTEMS, BMF_ANCHOR_SYSTEM)
+                if bmf_enabled
+                else ALLOWED_SCHEDULE_R_ANCHOR_SYSTEMS
             )
+            allowed_anchor_sql = ", ".join(f"'{s}'" for s in active_anchor_systems)
+            synthetic_ein_sql = ", ".join(f"'{e}'" for e in _SYNTHETIC_EIN_LIST)
             norm_rel_name = normalized_sql("trim(r.organization_name)")
 
             domicile_expr = (
@@ -458,6 +503,55 @@ class ScheduleRConnector:
                 """,
                 {"as_of": ctx.as_of},
             )
+            if bmf_enabled and bmf_path is not None:
+                _register_parquet_glob_safe(con, "raw_bmf", Path(bmf_path))
+                bmf_cols = {
+                    str(r[0]).lower()
+                    for r in con.execute("DESCRIBE raw_bmf").fetchall()
+                }
+                bmf_state_expr = (
+                    "upper(trim(coalesce(state::VARCHAR, '')))"
+                    if "state" in bmf_cols
+                    else "''"
+                )
+                con.execute(
+                    f"""
+                    CREATE TEMP TABLE base_any_eins AS
+                    SELECT DISTINCT regexp_replace(coalesce(source_identifier::VARCHAR, ''), '[^0-9]', '', 'g') AS ein
+                    FROM base_ids
+                    WHERE entity_kind = 'organization'
+                      AND source_system IN ('ein', '{BMF_ANCHOR_SYSTEM}');
+
+                    CREATE TEMP TABLE bmf_ein_pool AS
+                    SELECT
+                        regexp_replace(coalesce(ein::VARCHAR, ''), '[^0-9]', '', 'g') AS ein,
+                        trim(coalesce(organization_name::VARCHAR, '')) AS canonical_name,
+                        bridge_key(coalesce(organization_name::VARCHAR, '')) AS name_key,
+                        {bmf_state_expr} AS org_state
+                    FROM raw_bmf
+                    WHERE regexp_full_match(
+                            regexp_replace(coalesce(ein::VARCHAR, ''), '[^0-9]', '', 'g'),
+                            '^[0-9]{{9}}$'
+                          )
+                      AND regexp_replace(coalesce(ein::VARCHAR, ''), '[^0-9]', '', 'g') NOT IN ({synthetic_ein_sql})
+                      AND NOT regexp_matches(
+                            regexp_replace(coalesce(ein::VARCHAR, ''), '[^0-9]', '', 'g'),
+                            '^[0-9]00000000$'
+                          )
+                      AND bridge_key(coalesce(organization_name::VARCHAR, '')) <> ''
+                      AND regexp_replace(coalesce(ein::VARCHAR, ''), '[^0-9]', '', 'g')
+                          NOT IN (SELECT ein FROM base_any_eins)
+                    QUALIFY COUNT(*) OVER (
+                        PARTITION BY regexp_replace(coalesce(ein::VARCHAR, ''), '[^0-9]', '', 'g')
+                    ) = 1;
+                    """
+                )
+            else:
+                con.execute(
+                    "CREATE TEMP TABLE bmf_ein_pool ("
+                    "ein VARCHAR, canonical_name VARCHAR, name_key VARCHAR, org_state VARCHAR)"
+                )
+
             con.execute(
                 f"""
                 CREATE TEMP TABLE org_name_keys AS
@@ -477,25 +571,23 @@ class ScheduleRConnector:
                 SELECT
                     r.filing_id,
                     r._pin_sha256 AS pin_sha256,
-                    trim(coalesce(r.ein::VARCHAR, '')) AS filer_ein,
+                    regexp_replace(trim(coalesce(r.ein::VARCHAR, '')), '[^0-9]', '', 'g') AS filer_ein,
                     r.part,
                     r.source_element,
                     trim(coalesce(r.organization_name::VARCHAR, '')) AS related_name,
                     {norm_rel_name} AS related_norm_name,
                     trim(coalesce(r.related_ein_raw::VARCHAR, '')) AS related_ein_raw,
+                    regexp_replace(trim(coalesce(r.related_ein_raw::VARCHAR, '')), '[^0-9]', '', 'g') AS related_ein_clean,
                     CASE
                         WHEN lower(trim(coalesce(r.related_ein_status::VARCHAR, ''))) IN ({stripped_sql})
                             THEN lower(trim(r.related_ein_status::VARCHAR))
                         WHEN trim(coalesce(r.related_ein_raw::VARCHAR, '')) = '' THEN 'absent'
                         WHEN trim(r.related_ein_raw::VARCHAR) = '000000000' THEN 'all_zero'
                         WHEN trim(r.related_ein_raw::VARCHAR) = '999999999' THEN 'all_nines'
-                        WHEN trim(r.related_ein_raw::VARCHAR) = trim(coalesce(r.ein::VARCHAR, '')) THEN 'same_as_filer'
+                        WHEN regexp_replace(trim(r.related_ein_raw::VARCHAR), '[^0-9]', '', 'g')
+                             = regexp_replace(trim(coalesce(r.ein::VARCHAR, '')), '[^0-9]', '', 'g') THEN 'same_as_filer'
                         WHEN NOT regexp_full_match(trim(r.related_ein_raw::VARCHAR), '^[0-9]{{9}}$')
-                            OR trim(r.related_ein_raw::VARCHAR) IN (
-                                '111111111', '222222222', '333333333', '444444444',
-                                '555555555', '666666666', '777777777', '888888888',
-                                '123456789', '987654321', '012345678', '999999901', '999999902'
-                            )
+                            OR trim(r.related_ein_raw::VARCHAR) IN ({synthetic_ein_sql})
                             OR regexp_matches(trim(r.related_ein_raw::VARCHAR), '^[0-9]00000000$')
                             THEN 'invalid_format'
                         ELSE 'reported'
@@ -520,21 +612,80 @@ class ScheduleRConnector:
                     ) AS period_end
                 FROM raw_schedule_r AS r
                 JOIN raw_filings AS f
-                  ON f.filing_id = r.filing_id AND trim(coalesce(f.ein::VARCHAR, '')) = trim(coalesce(r.ein::VARCHAR, ''))
+                  ON f.filing_id = r.filing_id
+                 AND regexp_replace(trim(coalesce(f.ein::VARCHAR, '')), '[^0-9]', '', 'g')
+                     = regexp_replace(trim(coalesce(r.ein::VARCHAR, '')), '[^0-9]', '', 'g')
                 WHERE r.part IN ({parts_sql})
                   AND r.source_element IN ({elems_sql});
 
+                -- Resolve both endpoints: Priority 1 = corroborated active publishable base org;
+                -- Priority 2 = corroborated IRS EO BMF Tier-2 anchor (NEVER bare EIN alone!).
                 CREATE TEMP TABLE resolved_rows AS
+                WITH filer_matched AS (
+                    SELECT
+                        s.*,
+                        CASE
+                            WHEN fo.org_id IS NOT NULL AND fo.anchor_system IS NOT NULL
+                                AND EXISTS (
+                                    SELECT 1 FROM org_name_keys AS fk
+                                    WHERE fk.org_id = fo.org_id
+                                      AND fk.name_key = bridge_key(s.filer_name)
+                                )
+                            THEN fo.org_id
+                            WHEN fo.org_id IS NULL AND fb.ein IS NOT NULL
+                                AND (
+                                    fb.name_key = bridge_key(s.filer_name)
+                                    OR (length(fb.name_key) >= 20 AND starts_with(bridge_key(s.filer_name), fb.name_key))
+                                    OR (length(bridge_key(s.filer_name)) >= 20 AND starts_with(fb.name_key, bridge_key(s.filer_name)))
+                                )
+                            THEN 'bmf:' || fb.ein
+                            ELSE NULL
+                        END AS filer_org_id,
+                        CASE
+                            WHEN fo.org_id IS NOT NULL AND fo.anchor_system IS NOT NULL
+                                AND EXISTS (
+                                    SELECT 1 FROM org_name_keys AS fk
+                                    WHERE fk.org_id = fo.org_id
+                                      AND fk.name_key = bridge_key(s.filer_name)
+                                )
+                            THEN fo.anchor_system
+                            WHEN fo.org_id IS NULL AND fb.ein IS NOT NULL
+                                AND (
+                                    fb.name_key = bridge_key(s.filer_name)
+                                    OR (length(fb.name_key) >= 20 AND starts_with(bridge_key(s.filer_name), fb.name_key))
+                                    OR (length(bridge_key(s.filer_name)) >= 20 AND starts_with(fb.name_key, bridge_key(s.filer_name)))
+                                )
+                            THEN '{BMF_ANCHOR_SYSTEM}'
+                            ELSE NULL
+                        END AS filer_system,
+                        CASE
+                            WHEN fo.org_id IS NOT NULL AND fo.anchor_system IS NOT NULL
+                                AND EXISTS (
+                                    SELECT 1 FROM org_name_keys AS fk
+                                    WHERE fk.org_id = fo.org_id
+                                      AND fk.name_key = bridge_key(s.filer_name)
+                                )
+                            THEN fo.anchor_identifier
+                            WHEN fo.org_id IS NULL AND fb.ein IS NOT NULL
+                                AND (
+                                    fb.name_key = bridge_key(s.filer_name)
+                                    OR (length(fb.name_key) >= 20 AND starts_with(bridge_key(s.filer_name), fb.name_key))
+                                    OR (length(bridge_key(s.filer_name)) >= 20 AND starts_with(fb.name_key, bridge_key(s.filer_name)))
+                                )
+                            THEN fb.ein
+                            ELSE NULL
+                        END AS filer_identifier
+                    FROM scoped_rows AS s
+                    LEFT JOIN pub_ein_unique AS fo ON fo.ein = s.filer_ein
+                    LEFT JOIN bmf_ein_pool AS fb ON fb.ein = s.filer_ein
+                )
                 SELECT
                     s.*,
-                    fo.org_id AS filer_org_id,
-                    fo.anchor_system AS filer_system,
-                    fo.anchor_identifier AS filer_identifier,
                     CASE
                         WHEN s.effective_ein_status = 'reported'
                          AND ro.org_id IS NOT NULL
                          AND ro.anchor_system IS NOT NULL
-                         AND ro.org_id <> fo.org_id
+                         AND ro.org_id <> s.filer_org_id
                          AND EXISTS (
                              SELECT 1 FROM org_name_keys AS rk
                              WHERE rk.org_id = ro.org_id
@@ -546,13 +697,28 @@ class ScheduleRConnector:
                              OR s.domicile_state = ro.org_state
                          )
                         THEN ro.anchor_system
+                        WHEN s.effective_ein_status = 'reported'
+                         AND ro.org_id IS NULL
+                         AND rb.ein IS NOT NULL
+                         AND ('bmf:' || rb.ein) <> s.filer_org_id
+                         AND (
+                             rb.name_key = bridge_key(s.related_name)
+                             OR (length(rb.name_key) >= 20 AND starts_with(bridge_key(s.related_name), rb.name_key))
+                             OR (length(bridge_key(s.related_name)) >= 20 AND starts_with(rb.name_key, bridge_key(s.related_name)))
+                         )
+                         AND (
+                             s.domicile_state = ''
+                             OR rb.org_state = ''
+                             OR s.domicile_state = rb.org_state
+                         )
+                        THEN '{BMF_ANCHOR_SYSTEM}'
                         ELSE 'org_mention'
                     END AS related_system,
                     CASE
                         WHEN s.effective_ein_status = 'reported'
                          AND ro.org_id IS NOT NULL
                          AND ro.anchor_system IS NOT NULL
-                         AND ro.org_id <> fo.org_id
+                         AND ro.org_id <> s.filer_org_id
                          AND EXISTS (
                              SELECT 1 FROM org_name_keys AS rk
                              WHERE rk.org_id = ro.org_id
@@ -564,21 +730,32 @@ class ScheduleRConnector:
                              OR s.domicile_state = ro.org_state
                          )
                         THEN ro.anchor_identifier
+                        WHEN s.effective_ein_status = 'reported'
+                         AND ro.org_id IS NULL
+                         AND rb.ein IS NOT NULL
+                         AND ('bmf:' || rb.ein) <> s.filer_org_id
+                         AND (
+                             rb.name_key = bridge_key(s.related_name)
+                             OR (length(rb.name_key) >= 20 AND starts_with(bridge_key(s.related_name), rb.name_key))
+                             OR (length(bridge_key(s.related_name)) >= 20 AND starts_with(rb.name_key, bridge_key(s.related_name)))
+                         )
+                         AND (
+                             s.domicile_state = ''
+                             OR rb.org_state = ''
+                             OR s.domicile_state = rb.org_state
+                         )
+                        THEN rb.ein
                         ELSE 'irs990-sched-r-org:' || substr(sha256(s.related_norm_name), 1, 16)
                     END AS related_identifier
-                FROM scoped_rows AS s
-                JOIN pub_ein_unique AS fo
-                  ON fo.ein = s.filer_ein
-                 AND fo.anchor_system IS NOT NULL
-                 AND EXISTS (
-                     SELECT 1 FROM org_name_keys AS fk
-                     WHERE fk.org_id = fo.org_id
-                       AND fk.name_key = bridge_key(s.filer_name)
-                 )
+                FROM filer_matched AS s
                 LEFT JOIN pub_ein_unique AS ro
                   ON s.effective_ein_status = 'reported'
-                 AND ro.ein = s.related_ein_raw
-                WHERE s.related_norm_name <> ''
+                 AND ro.ein = s.related_ein_clean
+                LEFT JOIN bmf_ein_pool AS rb
+                  ON s.effective_ein_status = 'reported'
+                 AND rb.ein = s.related_ein_clean
+                WHERE s.filer_system IS NOT NULL
+                  AND s.related_norm_name <> ''
                   AND s.tax_year IS NOT NULL
                   AND s.period_start IS NOT NULL
                   AND s.period_end IS NOT NULL
@@ -901,9 +1078,124 @@ class ScheduleRConnector:
                     "ruling": SCHEDULE_R_QUEUE_RULING,
                 },
             ).to_arrow_table()
+            # Selective Tier-2 minting: mint ONLY corroborated IRS EO BMF nonprofits that actually
+            # participate in >= 1 emitted Schedule R edge, stamping Form 990 filing SHA-256 (NEVER BMF SHA!).
+            if bmf_enabled and rel_claim_tbl.num_rows > 0:
+                con.register("emitted_rel_claims", rel_claim_tbl)
+                bmf_norm_sql = normalized_sql("b.canonical_name")
+                entity_obs_tbl = con.execute(
+                    f"""
+                    WITH participating AS (
+                        SELECT
+                            subject_identifier AS ein,
+                            MIN(source_sha256) AS rep_sha256,
+                            MIN(evidence_locator) AS rep_locator
+                        FROM emitted_rel_claims
+                        WHERE subject_system = '{BMF_ANCHOR_SYSTEM}'
+                        GROUP BY 1
+                        UNION ALL
+                        SELECT
+                            object_identifier AS ein,
+                            MIN(source_sha256) AS rep_sha256,
+                            MIN(evidence_locator) AS rep_locator
+                        FROM emitted_rel_claims
+                        WHERE object_system = '{BMF_ANCHOR_SYSTEM}'
+                        GROUP BY 1
+                    ),
+                    dedup_p AS (
+                        SELECT
+                            ein,
+                            MIN(rep_sha256) AS rep_sha256,
+                            MIN(rep_locator) AS rep_locator
+                        FROM participating
+                        GROUP BY ein
+                    )
+                    SELECT
+                        ('irs-eo-bmf:' || p.ein)::VARCHAR AS obs_key,
+                        'organization'::VARCHAR AS entity_kind,
+                        '{BMF_ANCHOR_SYSTEM}'::VARCHAR AS anchor_system,
+                        p.ein::VARCHAR AS anchor_identifier,
+                        b.canonical_name::VARCHAR AS canonical_name,
+                        {bmf_norm_sql}::VARCHAR AS normalized_name,
+                        'irs_exempt_organization'::VARCHAR AS role_or_kind,
+                        CAST(NULL AS VARCHAR) AS parent_anchor_system,
+                        CAST(NULL AS VARCHAR) AS parent_anchor_identifier,
+                        CASE
+                            WHEN regexp_full_match(b.org_state, '^[A-Z]{{2}}$') THEN b.org_state
+                            ELSE NULL
+                        END::VARCHAR AS state,
+                        'US'::VARCHAR AS country,
+                        CAST(NULL AS BIGINT) AS birth_year,
+                        'active'::VARCHAR AS status,
+                        'publishable'::VARCHAR AS audience,
+                        'tier2_ref'::VARCHAR AS mint_tier,
+                        p.rep_sha256::VARCHAR AS source_sha256,
+                        ('spicy-regs:irs990_schedule_r@sha256:' || p.rep_sha256 || '#' || to_json(struct_pack(
+                            bmf_corroborated := true,
+                            ein := p.ein
+                        ))::VARCHAR)::VARCHAR AS evidence_locator
+                    FROM dedup_p AS p
+                    JOIN bmf_ein_pool AS b ON b.ein = p.ein
+                    ORDER BY p.ein
+                    """
+                ).to_arrow_table()
+                id_claim_tbl = con.execute(
+                    f"""
+                    WITH participating AS (
+                        SELECT subject_identifier AS ein, MIN(source_sha256) AS rep_sha256
+                        FROM emitted_rel_claims
+                        WHERE subject_system = '{BMF_ANCHOR_SYSTEM}'
+                        GROUP BY 1
+                        UNION ALL
+                        SELECT object_identifier AS ein, MIN(source_sha256) AS rep_sha256
+                        FROM emitted_rel_claims
+                        WHERE object_system = '{BMF_ANCHOR_SYSTEM}'
+                        GROUP BY 1
+                    ),
+                    dedup_p AS (
+                        SELECT ein, MIN(rep_sha256) AS rep_sha256
+                        FROM participating
+                        GROUP BY ein
+                    )
+                    SELECT
+                        'organization'::VARCHAR AS entity_kind,
+                        '{BMF_ANCHOR_SYSTEM}'::VARCHAR AS anchor_system,
+                        p.ein::VARCHAR AS anchor_identifier,
+                        'ein'::VARCHAR AS source_system,
+                        p.ein::VARCHAR AS source_identifier,
+                        FALSE::BOOLEAN AS is_primary,
+                        CAST(NULL AS DATE) AS valid_from,
+                        CAST(NULL AS DATE) AS valid_through,
+                        'publishable'::VARCHAR AS audience,
+                        'E2'::VARCHAR AS evidence_grade,
+                        $method::VARCHAR AS method_version,
+                        p.rep_sha256::VARCHAR AS source_sha256,
+                        ('spicy-regs:irs990_schedule_r@sha256:' || p.rep_sha256 || '#' || to_json(struct_pack(
+                            bmf_corroborated := true,
+                            ein := p.ein
+                        ))::VARCHAR)::VARCHAR AS evidence_locator
+                    FROM dedup_p AS p
+                    JOIN bmf_ein_pool AS b ON b.ein = p.ein
+                    ORDER BY p.ein
+                    """,
+                    {"method": SCHEDULE_R_METHOD_VERSION},
+                ).to_arrow_table()
+            else:
+                entity_obs_tbl = ENTITY_OBS_SCHEMA.empty_table()
+                id_claim_tbl = ID_CLAIM_SCHEMA.empty_table()
         finally:
             con.close()
 
+        entity_obs = (
+            entity_obs_tbl.cast(ENTITY_OBS_SCHEMA)
+            if entity_obs_tbl.num_rows > 0
+            else ENTITY_OBS_SCHEMA.empty_table()
+        )
+        id_claim = (
+            id_claim_tbl.cast(ID_CLAIM_SCHEMA)
+            if id_claim_tbl.num_rows > 0
+            else ID_CLAIM_SCHEMA.empty_table()
+        )
         rel_claim = (
             rel_claim_tbl.cast(REL_CLAIM_SCHEMA)
             if rel_claim_tbl.num_rows > 0
@@ -916,8 +1208,8 @@ class ScheduleRConnector:
         )
         all_pins = tuple([p for p, _ in sr_verified] + [p for p, _ in fl_verified])
         output = ConnectorOutput(
-            entity_obs=ENTITY_OBS_SCHEMA.empty_table(),
-            id_claim=ID_CLAIM_SCHEMA.empty_table(),
+            entity_obs=entity_obs,
+            id_claim=id_claim,
             rel_claim=rel_claim,
             label_claim=LABEL_CLAIM_SCHEMA.empty_table(),
             judgement_or_queue=judgement_or_queue,

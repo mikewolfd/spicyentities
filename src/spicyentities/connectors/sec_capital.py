@@ -192,7 +192,7 @@ def _parse_date(raw: Any) -> date | None:
             return None
     for fmt in ("%d-%b-%Y", "%m/%d/%Y"):
         try:
-            return datetime.strptime(text.upper(), fmt).date()
+            return datetime.strptime(text.upper(), fmt).replace(tzinfo=UTC).date()
         except ValueError:
             continue
     return None
@@ -1066,10 +1066,10 @@ class SecCapitalConnector:
                     if decision.tier == "unknown":
                         # P0-3: Fail-closed — unknown-tier owners NEVER mint entity_obs or rel_claim!
                         continue
-                    clean_name = decision.canonical_name or sorted(raw_names)[-1]
+                    clean_name = decision.canonical_name or max(raw_names)
                     slash_raw = decision.raw_alias
                     if slash_raw is None:
-                        _, slash_raw = strip_sec_state_suffix(sorted(raw_names)[-1])
+                        _, slash_raw = strip_sec_state_suffix(max(raw_names))
 
                     if decision.tier == "trust" or owner_cik in known_trust_org_ciks:
                         owner_tier[owner_cik] = (

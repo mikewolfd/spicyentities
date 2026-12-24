@@ -182,7 +182,7 @@ def _collect_verified_pins(
         matched_keys = sorted(
             k
             for k in input_pins
-            if k == prefix or k.startswith(f"{prefix}:") or k.startswith(f"{prefix}/")
+            if k == prefix or k.startswith((f"{prefix}:", f"{prefix}/"))
         )
         pins_to_verify.extend(input_pins[k] for k in matched_keys)
     if not pins_to_verify:

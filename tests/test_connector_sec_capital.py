@@ -677,9 +677,8 @@ def test_sec_capital_full_stage4_run_connectors_and_zero_private_paths(
     ):
         text = (REPO_ROOT / rel_path).read_text(encoding="utf-8")
         for token in forbidden:
-            assert token not in text, (
-                f"Forbidden private path token {token!r} in {rel_path}"
-            )
+            msg = f"Forbidden private path token {token!r} in {rel_path}"
+            assert token not in text, msg
 
 
 def test_p0_1_sql_privacy_and_ein_guards_fail_closed_across_entity_and_projected_tables() -> (
@@ -712,8 +711,9 @@ def test_p0_1_sql_privacy_and_ein_guards_fail_closed_across_entity_and_projected
                 role_detail VARCHAR, asserted_by VARCHAR, evidence_locator VARCHAR, audience VARCHAR
             );
             CREATE TABLE projected_relationships (
-                relationship_key VARCHAR, subject_kind VARCHAR, subject_entity_id VARCHAR,
-                object_kind VARCHAR, object_entity_id VARCHAR,
+                relationship_key VARCHAR,
+                subject_kind VARCHAR, subject_system VARCHAR, subject_identifier VARCHAR, subject_entity_id VARCHAR,
+                object_kind VARCHAR, object_system VARCHAR, object_identifier VARCHAR, object_entity_id VARCHAR,
                 role_detail VARCHAR, asserted_by VARCHAR, audience VARCHAR
             );
             CREATE TABLE entity_judgements (
@@ -721,38 +721,47 @@ def test_p0_1_sql_privacy_and_ein_guards_fail_closed_across_entity_and_projected
                 left_source_system VARCHAR, right_source_system VARCHAR
             );
         """)
-        # Clean baseline -> all 3 guards return 0
+        # Clean baseline -> all 3 guards return 0, including a clean corp-to-corp ADV edge
+        # touching a person -> org S8_REKINDED corporate org (P1-R2-1 regression)!
         con.execute("INSERT INTO people VALUES ('person:001')")
-        con.execute(
-            "INSERT INTO entity_redirects VALUES ('org:old_rekind', 'organization', 'person:001', 'rekinded')"
-        )
-        con.execute(
-            "INSERT INTO entity_identifiers VALUES ('organization', 'org:old_rekind', NULL, 'sec_crd', '999', TRUE)"
-        )
-        con.execute(
-            "INSERT INTO entity_identifiers VALUES ('organization', 'org:ok', NULL, 'ein', '123456789', FALSE)"
-        )
+        con.execute("""
+            INSERT INTO entity_redirects VALUES
+            ('org:old_rekind', 'organization', 'person:001', 'rekinded'),
+            ('person:old_cantor', 'person', 'org:cantor', 'rekinded')
+        """)
+        con.execute("""
+            INSERT INTO entity_identifiers VALUES
+            ('organization', 'org:old_rekind', NULL, 'sec_crd', '999', TRUE),
+            ('organization', 'org:cantor', NULL, 'sec_crd', '134', TRUE),
+            ('organization', 'org:ok', NULL, 'sec_crd', '104518', TRUE),
+            ('organization', 'org:ok', NULL, 'ein', '123456789', FALSE)
+        """)
         con.execute("""
             INSERT INTO entity_relationships VALUES
             ('rk-adv-clean', 'sec_adv_direct_owner_of', 'person', 'person_mention', 'sec-adv-indiv:1',
              'organization', 'sec_crd', '104518', 'schedule=A', 'sec:foia-adv-schedule-ab', 'loc', 'internal_evidence_only'),
+            ('rk-adv-cantor-clean', 'sec_adv_direct_owner_of', 'organization', 'sec_crd', '134',
+             'organization', 'sec_crd', '104518', 'schedule=A', 'sec:foia-adv-schedule-ab', 'loc-cantor', 'publishable'),
             ('rk-fd-clean', 'director_of', 'person', 'person_mention', 'sec-formd-rp:abc',
              'organization', 'sec', '0000100001', 'related_person_row', 'sec:forms345',
              'spicy-regs:sec_dera_formd_issuers#{"related_person_row":1}', 'internal_evidence_only')
         """)
         con.execute("""
             INSERT INTO projected_relationships VALUES
-            ('rk-adv-clean', 'person', 'person:001', 'organization', 'org:ok', 'schedule=A',
+            ('rk-adv-clean', 'person', 'person_mention', 'sec-adv-indiv:1', 'person:001',
+             'organization', 'sec_crd', '104518', 'org:ok', 'schedule=A',
              'sec:foia-adv-schedule-ab', 'internal_evidence_only'),
-            ('rk-fd-clean', 'person', 'sec-formd-rp:abc', 'organization', 'org:ok', 'related_person_row',
+            ('rk-adv-cantor-clean', 'organization', 'sec_crd', '134', 'org:cantor',
+             'organization', 'sec_crd', '104518', 'org:ok', 'schedule=A',
+             'sec:foia-adv-schedule-ab', 'publishable'),
+            ('rk-fd-clean', 'person', 'person_mention', 'sec-formd-rp:abc', 'sec-formd-rp:abc',
+             'organization', 'sec', '0000100001', 'org:ok', 'related_person_row',
              'sec:forms345', 'internal_evidence_only')
         """)
         for gname, sql in guards_by_name.items():
-            assert con.execute(sql).fetchone()[0] == 0, (
-                f"{gname} false positive on clean data"
-            )
+            assert con.execute(sql).fetchone()[0] == 0, f"{gname} false positive"
 
-        # 1) ADV individual leak via 1-hop redirect on entity_relationships (NULL audience!) + projected leak
+        # 1) ADV individual leak via org -> person rekind on entity_relationships (NULL audience!) + projected leak
         con.execute("""
             INSERT INTO entity_relationships VALUES
             ('rk-adv-leak-1', 'sec_adv_direct_owner_of', 'organization', 'sec_crd', '999',
@@ -766,8 +775,9 @@ def test_p0_1_sql_privacy_and_ein_guards_fail_closed_across_entity_and_projected
         )
         con.execute("""
             INSERT INTO projected_relationships VALUES
-            ('rk-adv-leak-2', 'organization', 'org:old_rekind', 'organization', 'org:ok',
-             'schedule=A', 'sec:foia-adv-schedule-ab', 'publishable')
+            ('rk-adv-leak-2', 'organization', 'sec_crd', '999', 'org:old_rekind',
+             'organization', 'sec_crd', '104518', 'org:ok', 'schedule=A',
+             'sec:foia-adv-schedule-ab', 'publishable')
         """)
         assert (
             con.execute(
@@ -776,7 +786,8 @@ def test_p0_1_sql_privacy_and_ein_guards_fail_closed_across_entity_and_projected
             == 2
         )
 
-        # 2) Form D related_person_row / sec-formd-rp: leak in entity_relationships AND projected_relationships
+        # 2) Form D related_person_row / sec-formd-rp: leak in entity_relationships, joined projected row,
+        #    AND direct projected_relationships.subject_identifier='sec-formd-rp:...' (P2-R2-2)!
         con.execute("""
             INSERT INTO entity_relationships VALUES
             ('rk-fd-leak-1', 'director_of', 'person', 'person_mention', 'sec-formd-rp:leak1',
@@ -791,13 +802,25 @@ def test_p0_1_sql_privacy_and_ein_guards_fail_closed_across_entity_and_projected
         )
         con.execute("""
             INSERT INTO projected_relationships VALUES
-            ('rk-fd-leak-1', 'person', 'person:001', 'organization', 'org:ok', NULL, 'sec:forms345', NULL)
+            ('rk-fd-leak-1', 'person', 'sec_person', '0009999999', 'person:001',
+             'organization', 'sec', '0000100001', 'org:ok', NULL, 'sec:forms345', NULL)
         """)
         assert (
             con.execute(
                 guards_by_name["guard:sec-formd-relatedpersons-internal"]
             ).fetchone()[0]
             == 2
+        )
+        con.execute("""
+            INSERT INTO projected_relationships VALUES
+            ('rk-fd-leak-direct-proj', 'person', 'person_mention', 'sec-formd-rp:direct1', NULL,
+             'organization', 'sec', '0000100001', 'org:ok', NULL, 'sec:forms345', 'publishable')
+        """)
+        assert (
+            con.execute(
+                guards_by_name["guard:sec-formd-relatedpersons-internal"]
+            ).fetchone()[0]
+            == 3
         )
 
         # 3) guard:no-ein-merge catches BOTH primary EIN identifier AND positive EIN judgement

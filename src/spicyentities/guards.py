@@ -1318,7 +1318,7 @@ WHERE retracted_at IS NULL AND judgement = 'positive'
         """
 SELECT COUNT(*) AS violations FROM entity_identifiers
 WHERE source_system = 'cms_pac_id'
-  AND (NOT regexp_like(source_identifier, '^[0-9]{10}$') OR source_identifier = '0000000000')
+  AND (NOT regexp_like(COALESCE(source_identifier, ''), '^[0-9]{10}$') OR source_identifier = '0000000000')
 """,
     ))
     rules.append(_rule(
@@ -2746,9 +2746,9 @@ WHERE relationship_type = 'excluded_by_agency'
         """
 SELECT COUNT(*) AS violations FROM entity_relationships
 WHERE (subject_system = 'cms_pac_id'
-       AND (NOT regexp_like(subject_identifier, '^[0-9]{10}$') OR subject_identifier = '0000000000'))
+       AND (NOT regexp_like(COALESCE(subject_identifier, ''), '^[0-9]{10}$') OR subject_identifier = '0000000000'))
    OR (object_system = 'cms_pac_id'
-       AND (NOT regexp_like(object_identifier, '^[0-9]{10}$') OR object_identifier = '0000000000'))
+       AND (NOT regexp_like(COALESCE(object_identifier, ''), '^[0-9]{10}$') OR object_identifier = '0000000000'))
 """,
     ))
     rules.append(_rule(
@@ -2963,7 +2963,7 @@ SELECT
      AND role_detail LIKE '%[SC]%'
      AND COALESCE(audience, '') <> 'internal_evidence_only')
   + (SELECT COUNT(*) FROM ${object}
-     WHERE asserted_by = 'opm:plum-book'
+     WHERE lower(COALESCE(asserted_by, '')) LIKE '%opm:plum-book%'
        AND subject_system = 'opm_plum_appointee'
        AND role_detail LIKE '%[SC]%'
        AND COALESCE(audience, '') <> 'internal_evidence_only')

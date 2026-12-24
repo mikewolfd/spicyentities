@@ -818,9 +818,12 @@ def validate_publication_manifest(
         allowed_dt_keys = {"audience", *pp.DERIVED_TABLE_FILENAMES.keys()}
         if unknown_dt := sorted(set(dt) - allowed_dt_keys):
             raise SidecarError(f"Fail-closed privacy refusal: disallowed derivedTables key(s): {', '.join(unknown_dt)}")
-        for dkey, dfile in pp.DERIVED_TABLE_FILENAMES.items():
-            if (ditem := dt.get(dkey)) is None:
-                continue
+        present_dkeys = [dkey for dkey in pp.DERIVED_TABLE_FILENAMES if dkey in dt]
+        if not present_dkeys:
+            raise SidecarError("derivedTables must declare at least one derived table")
+        for dkey in present_dkeys:
+            dfile = pp.DERIVED_TABLE_FILENAMES[dkey]
+            ditem = dt[dkey]
             if not isinstance(ditem, Mapping):
                 raise SidecarError(f"derivedTables.{dkey} must be a JSON object")
             if ditem.get("assertionBasis") != "derived":
@@ -828,6 +831,12 @@ def validate_publication_manifest(
             if not isinstance(ditem.get("methodVersion"), str) or not ditem["methodVersion"].strip():
                 raise SidecarError(f"derivedTables.{dkey} missing valid methodVersion")
             _validate_file_pin(ditem, label=f"derivedTables.{dkey}", suffix=f"/{dfile}", clean_origin=clean_origin, req_prefix=req_prefix, allow_insecure_http=allow_insecure_http, require_rows=True, require_url=True)
+            if resolved_dir is not None and isinstance(ditem.get("path"), str):
+                cur_dpath = resolved_dir
+                for seg in _safe_rel_path(ditem["path"], label=f"derivedTables.{dkey}.path", allow_equals=False).split("/"):
+                    cur_dpath = cur_dpath / seg
+                    if cur_dpath.is_symlink():
+                        raise SidecarError(f"Local derivedTables.{dkey}.path traverses or targets a symlink: {ditem['path']!r}")
 
     return ValidatedPublication(
         release_id=release_id.strip(), lock_sha256=lock_sha256, published_at=eff_published_at,

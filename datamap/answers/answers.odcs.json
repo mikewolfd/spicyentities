@@ -955,7 +955,7 @@
           "name": "guard:cms-pac-id-10-digits",
           "description": "Every indexed cms_pac_id is a 10-digit zero-padded numeric string and never the all-zero placeholder 0000000000.",
           "type": "sql",
-          "query": "SELECT COUNT(*) AS violations FROM entity_identifiers\nWHERE source_system = 'cms_pac_id'\n  AND (NOT regexp_like(source_identifier, '^[0-9]{10}$') OR source_identifier = '0000000000')",
+          "query": "SELECT COUNT(*) AS violations FROM entity_identifiers\nWHERE source_system = 'cms_pac_id'\n  AND (NOT regexp_like(COALESCE(source_identifier, ''), '^[0-9]{10}$') OR source_identifier = '0000000000')",
           "mustBe": 0
         },
         {
@@ -1331,7 +1331,7 @@
           "name": "guard:cms-pac-id-10-digits-relationships",
           "description": "Every cms_pac_id endpoint on entity_relationships is a 10-digit zero-padded numeric string and never 0000000000.",
           "type": "sql",
-          "query": "SELECT COUNT(*) AS violations FROM entity_relationships\nWHERE (subject_system = 'cms_pac_id'\n       AND (NOT regexp_like(subject_identifier, '^[0-9]{10}$') OR subject_identifier = '0000000000'))\n   OR (object_system = 'cms_pac_id'\n       AND (NOT regexp_like(object_identifier, '^[0-9]{10}$') OR object_identifier = '0000000000'))",
+          "query": "SELECT COUNT(*) AS violations FROM entity_relationships\nWHERE (subject_system = 'cms_pac_id'\n       AND (NOT regexp_like(COALESCE(subject_identifier, ''), '^[0-9]{10}$') OR subject_identifier = '0000000000'))\n   OR (object_system = 'cms_pac_id'\n       AND (NOT regexp_like(COALESCE(object_identifier, ''), '^[0-9]{10}$') OR object_identifier = '0000000000'))",
           "mustBe": 0
         },
         {
@@ -1380,7 +1380,7 @@
           "name": "guard:opm-plum-no-uncorroborated-sc-publish",
           "description": "Uncorroborated Schedule C (SC) appointees must never be published in entity_relationships or projected_relationships as newly minted opm_plum_appointee entities.",
           "type": "sql",
-          "query": "SELECT\n  (SELECT COUNT(*) FROM entity_relationships\n   WHERE asserted_by = 'opm:plum-book'\n     AND subject_system = 'opm_plum_appointee'\n     AND role_detail LIKE '%[SC]%'\n     AND COALESCE(audience, '') <> 'internal_evidence_only')\n  + (SELECT COUNT(*) FROM ${object}\n     WHERE asserted_by = 'opm:plum-book'\n       AND subject_system = 'opm_plum_appointee'\n       AND role_detail LIKE '%[SC]%'\n       AND COALESCE(audience, '') <> 'internal_evidence_only')\n  AS violations",
+          "query": "SELECT\n  (SELECT COUNT(*) FROM entity_relationships\n   WHERE asserted_by = 'opm:plum-book'\n     AND subject_system = 'opm_plum_appointee'\n     AND role_detail LIKE '%[SC]%'\n     AND COALESCE(audience, '') <> 'internal_evidence_only')\n  + (SELECT COUNT(*) FROM ${object}\n     WHERE lower(COALESCE(asserted_by, '')) LIKE '%opm:plum-book%'\n       AND subject_system = 'opm_plum_appointee'\n       AND role_detail LIKE '%[SC]%'\n       AND COALESCE(audience, '') <> 'internal_evidence_only')\n  AS violations",
           "mustBe": 0
         }
       ]

@@ -1,13 +1,14 @@
 {
-  "description": "Unified cross-stack person identifier across legislative, judicial, executive, healthcare, and campaign finance records (person:<slug/uuid>).",
+  "description": "Unified cross-stack person identifier across legislative, judicial, executive, healthcare, and campaign finance records (Tier-1 person:<slug/uuid> or Tier-2 ref_person:<hash>).",
   "logicalType": "string",
   "logicalTypeOptions": {
-    "pattern": "^person:[a-z0-9]+(-[a-z0-9]+)*$"
+    "pattern": "^(person|ref_person):[a-z0-9]+(-[a-z0-9]+)*$"
   },
   "examples": [
     "person:nancy-pelosi",
     "person:ketanji-brown-jackson",
-    "person:550e8400-e29b-41d4-a716-446655440000"
+    "person:550e8400-e29b-41d4-a716-446655440000",
+    "ref_person:0123456789abcdef"
   ],
   "customProperties": [
     {

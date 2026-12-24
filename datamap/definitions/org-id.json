@@ -1,13 +1,14 @@
 {
-  "description": "Unified cross-stack organization identifier across federal agencies, corporations, nonprofits, healthcare providers, committees, and registrants (org:<slug/uuid>).",
+  "description": "Unified cross-stack organization identifier across federal agencies, corporations, nonprofits, healthcare providers, committees, and registrants (Tier-1 org:<slug/uuid> or Tier-2 ref_org:<hash>).",
   "logicalType": "string",
   "logicalTypeOptions": {
-    "pattern": "^org:[a-z0-9]+(-[a-z0-9]+)*$"
+    "pattern": "^(org|ref_org):[a-z0-9]+(-[a-z0-9]+)*$"
   },
   "examples": [
     "org:environmental-protection-agency",
     "org:3m-company",
-    "org:550e8400-e29b-41d4-a716-446655440000"
+    "org:550e8400-e29b-41d4-a716-446655440000",
+    "ref_org:0123456789abcdef"
   ],
   "customProperties": [
     {

@@ -302,7 +302,7 @@ def test_all_15_wave3_sql_guards_catch_violations_and_pass_on_clean_tables() -> 
 
     con = duckdb.connect(":memory:")
     try:
-        # 1. guard:cms-pac-id-10-digits
+        # 1. guard:cms-pac-id-10-digits (including NULL safety)
         q = _df_to_duckdb(er_rules["guard:cms-pac-id-10-digits"], "entity_resolution")
         con.register(
             "entity_identifiers",
@@ -312,13 +312,13 @@ def test_all_15_wave3_sql_guards_catch_violations_and_pass_on_clean_tables() -> 
         con.register(
             "entity_identifiers",
             pa.table({
-                "source_system": ["cms_pac_id", "cms_pac_id"],
-                "source_identifier": ["42198374", "0000000000"],
+                "source_system": ["cms_pac_id", "cms_pac_id", "cms_pac_id"],
+                "source_identifier": ["42198374", "0000000000", None],
             }),
         )
-        assert con.execute(q).fetchone()[0] == 2
+        assert con.execute(q).fetchone()[0] == 3
 
-        # 2. guard:cms-pac-id-10-digits-relationships
+        # 2. guard:cms-pac-id-10-digits-relationships (including NULL safety)
         q = _df_to_duckdb(rel_rules["guard:cms-pac-id-10-digits-relationships"], "projected_relationships")
         con.register(
             "entity_relationships",
@@ -333,13 +333,13 @@ def test_all_15_wave3_sql_guards_catch_violations_and_pass_on_clean_tables() -> 
         con.register(
             "entity_relationships",
             pa.table({
-                "subject_system": ["cms_pac_id", "cms_pac_id"],
-                "subject_identifier": ["143493197", "0143493197"],
-                "object_system": ["cms_pac_id", "cms_pac_id"],
-                "object_identifier": ["0042198374", "0000000000"],
+                "subject_system": ["cms_pac_id", "cms_pac_id", "cms_pac_id"],
+                "subject_identifier": ["143493197", "0143493197", None],
+                "object_system": ["cms_pac_id", "cms_pac_id", "cms_pac_id"],
+                "object_identifier": ["0042198374", "0000000000", "0042198374"],
             }),
         )
-        assert con.execute(q).fetchone()[0] == 2
+        assert con.execute(q).fetchone()[0] == 3
 
         # 3. guard:no-ccn-merge
         q = _df_to_duckdb(er_rules["guard:no-ccn-merge"], "entity_resolution")
@@ -766,7 +766,7 @@ def test_all_15_wave3_sql_guards_catch_violations_and_pass_on_clean_tables() -> 
         )
         assert con.execute(q).fetchone()[0] == 1
 
-        # 15. guard:opm-plum-no-uncorroborated-sc-publish
+        # 15. guard:opm-plum-no-uncorroborated-sc-publish (including multi-asserter comma-joined projected_relationships)
         q = _df_to_duckdb(rel_rules["guard:opm-plum-no-uncorroborated-sc-publish"], "projected_relationships")
         con.register(
             "entity_relationships",
@@ -790,13 +790,13 @@ def test_all_15_wave3_sql_guards_catch_violations_and_pass_on_clean_tables() -> 
         con.register(
             "projected_relationships",
             pa.table({
-                "asserted_by": ["opm:plum-book"],
-                "subject_system": ["opm_plum_appointee"],
-                "role_detail": ["Special Assistant [SC]"],
-                "audience": ["publishable"],
+                "asserted_by": ["opm:plum-book", "senate:nomination,opm:plum-book"],
+                "subject_system": ["opm_plum_appointee", "opm_plum_appointee"],
+                "role_detail": ["Special Assistant [SC]", "Special Assistant [SC]"],
+                "audience": ["publishable", "publishable"],
             }),
         )
-        assert con.execute(q).fetchone()[0] == 1
+        assert con.execute(q).fetchone()[0] == 2
     finally:
         con.close()
 
@@ -1980,6 +1980,114 @@ def test_wave3_cross_stream_end_to_end_engine_guards_alpha_icon_v2_csr_freeze_an
     v2_bad_dt["derivedTables"]["ultimate_controllers"]["assertionBasis"] = "publisher_stated"
     with pytest.raises(ds.SidecarError, match="assertionBasis"):
         ds.validate_publication_manifest(v2_bad_dt, public_dir=export_dir)
+
+    # P1-1 & P1-2 Blind-Review hardening regressions on isolated export copies!
+    import shutil
+
+    def _copy_export(tag: str) -> tuple[Path, dict]:
+        dst = tmp_path / f"hardening-{tag}"
+        shutil.copytree(export_dir, dst)
+        v2_doc = json.loads((dst / "publication.v2.json").read_text(encoding="utf-8"))
+        return dst, v2_doc
+
+    def _rewrite_duc(dst: Path, v2_doc: dict, tbl: pa.Table) -> None:
+        rel = v2_doc["derivedTables"]["ultimate_controllers"]["path"]
+        p = dst / rel
+        pq.write_table(tbl, p, compression="zstd")
+        v2_doc["derivedTables"]["ultimate_controllers"]["sha256"] = _sha256_file(p)
+        v2_doc["derivedTables"]["ultimate_controllers"]["bytes"] = p.stat().st_size
+        v2_doc["derivedTables"]["ultimate_controllers"]["rows"] = tbl.num_rows
+        (dst / "publication.v2.json").write_text(json.dumps(v2_doc, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+
+    # P1-1a: Leaked internal/absent supporting_relationship_keys rejected fail-closed!
+    dst_leak, v2_leak = _copy_export("p1-1-leaked-rel-key")
+    rows_leak = duc_tbl.to_pylist()
+    rows_leak[0]["supporting_relationship_keys"] = ["internal:fake_key_not_in_projected"]
+    _rewrite_duc(dst_leak, v2_leak, pa.Table.from_pylist(rows_leak, schema=DERIVED_ULTIMATE_CONTROLLERS_SCHEMA))
+    with pytest.raises(pp.PrivacyAuditError, match="supporting_relationship_keys"):
+        pp.verify_export_dir(dst_leak)
+
+    # P1-1b: Self-controller row (ultimate_controller_entity_id == subject_entity_id) rejected!
+    dst_self, v2_self = _copy_export("p1-1-self-controller")
+    rows_self = duc_tbl.to_pylist()
+    rows_self[0]["ultimate_controller_entity_id"] = rows_self[0]["subject_entity_id"]
+    _rewrite_duc(dst_self, v2_self, pa.Table.from_pylist(rows_self, schema=DERIVED_ULTIMATE_CONTROLLERS_SCHEMA))
+    with pytest.raises(pp.PrivacyAuditError, match="self-controller"):
+        pp.verify_export_dir(dst_self)
+
+    # P1-1c: Resolved controller with empty supporting_relationship_keys rejected!
+    dst_empty_keys, v2_empty_keys = _copy_export("p1-1-empty-keys")
+    rows_ek = duc_tbl.to_pylist()
+    resolved_idx = next(i for i, r in enumerate(rows_ek) if r["ultimate_controller_entity_id"] is not None)
+    rows_ek[resolved_idx]["supporting_relationship_keys"] = []
+    _rewrite_duc(dst_empty_keys, v2_empty_keys, pa.Table.from_pylist(rows_ek, schema=DERIVED_ULTIMATE_CONTROLLERS_SCHEMA))
+    with pytest.raises(pp.PrivacyAuditError, match="empty supporting_relationship_keys"):
+        pp.verify_export_dir(dst_empty_keys)
+
+    # P1-1d: subject_entity_id inside its own conduit_entity_ids rejected!
+    dst_self_cond, v2_self_cond = _copy_export("p1-1-self-conduit")
+    rows_sc = duc_tbl.to_pylist()
+    rows_sc[0]["conduit_entity_ids"] = [rows_sc[0]["subject_entity_id"]]
+    _rewrite_duc(dst_self_cond, v2_self_cond, pa.Table.from_pylist(rows_sc, schema=DERIVED_ULTIMATE_CONTROLLERS_SCHEMA))
+    with pytest.raises(pp.PrivacyAuditError, match="conduit_entity_ids contains subject_entity_id"):
+        pp.verify_export_dir(dst_self_cond)
+
+    # P1-2a: Boolean rows: True rejected (never accepted as int 1!)
+    dst_bool, v2_bool = _copy_export("p1-2-bool-rows")
+    v2_bool["derivedTables"]["ultimate_controllers"]["rows"] = True
+    (dst_bool / "publication.v2.json").write_text(json.dumps(v2_bool), encoding="utf-8")
+    with pytest.raises(ValueError, match="rows"):
+        pp.verify_export_dir(dst_bool)
+    with pytest.raises(ds.SidecarError, match="row count"):
+        ds.validate_publication_manifest(v2_bool, public_dir=dst_bool)
+
+    # P1-2b: Missing "bytes" key raises ValueError (never raw KeyError) & SidecarError!
+    dst_nobytes, v2_nobytes = _copy_export("p1-2-missing-bytes")
+    del v2_nobytes["derivedTables"]["ultimate_controllers"]["bytes"]
+    (dst_nobytes / "publication.v2.json").write_text(json.dumps(v2_nobytes), encoding="utf-8")
+    with pytest.raises(ValueError, match="bytes"):
+        pp.verify_export_dir(dst_nobytes)
+    with pytest.raises(ds.SidecarError, match="byte size"):
+        ds.validate_publication_manifest(v2_nobytes, public_dir=dst_nobytes)
+
+    # P1-2c: Empty derivedTables {"audience": "publishable"} AND explicit None entry rejected!
+    dst_empty_dt, v2_empty_dt = _copy_export("p1-2-empty-dt")
+    v2_empty_dt["derivedTables"] = {"audience": "publishable"}
+    (dst_empty_dt / "publication.v2.json").write_text(json.dumps(v2_empty_dt), encoding="utf-8")
+    with pytest.raises(ValueError, match="at least one derived table"):
+        pp.verify_export_dir(dst_empty_dt)
+    with pytest.raises(ds.SidecarError, match="at least one derived table"):
+        ds.validate_publication_manifest(v2_empty_dt, public_dir=dst_empty_dt)
+
+    v2_none_dt = json.loads(json.dumps(v2))
+    v2_none_dt["derivedTables"]["ultimate_controllers"] = None
+    (dst_empty_dt / "publication.v2.json").write_text(json.dumps(v2_none_dt), encoding="utf-8")
+    with pytest.raises(ValueError, match="must be an object"):
+        pp.verify_export_dir(dst_empty_dt)
+    with pytest.raises(ds.SidecarError, match="must be a JSON object"):
+        ds.validate_publication_manifest(v2_none_dt, public_dir=dst_empty_dt)
+
+    # P1-2d: Wrong path prefix rejected!
+    dst_wrong_pfx, v2_wrong_pfx = _copy_export("p1-2-wrong-prefix")
+    v2_wrong_pfx["derivedTables"]["ultimate_controllers"]["path"] = "releases/other/derived_ultimate_controllers.parquet"
+    v2_wrong_pfx["derivedTables"]["ultimate_controllers"]["url"] = (
+        f"{v2_wrong_pfx['baseUrl']}/releases/other/derived_ultimate_controllers.parquet"
+    )
+    (dst_wrong_pfx / "publication.v2.json").write_text(json.dumps(v2_wrong_pfx), encoding="utf-8")
+    with pytest.raises(ValueError, match="expected"):
+        pp.verify_export_dir(dst_wrong_pfx)
+
+    # P1-2e: Intra-release symlink rejected BEFORE resolve()!
+    dst_sym, v2_sym = _copy_export("p1-2-symlink")
+    sym_rel = v2_sym["derivedTables"]["ultimate_controllers"]["path"]
+    sym_target = dst_sym / sym_rel
+    real_copy = sym_target.with_name("real_derived_target.parquet")
+    sym_target.rename(real_copy)
+    sym_target.symlink_to(real_copy.name)
+    with pytest.raises(ValueError, match="symlink"):
+        pp.verify_export_dir(dst_sym)
+    with pytest.raises(ds.SidecarError, match="symlink"):
+        ds.validate_publication_manifest(v2_sym, public_dir=dst_sym)
 
     # Build DDK sidecar + DuckDB iceberg_scan() parity check
     sidecar_dir = tmp_path / "wave3-sidecar"

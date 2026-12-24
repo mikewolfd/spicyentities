@@ -3698,16 +3698,63 @@ def _run_audit_export_dir(
                     )
                 ).as_py():
                     violations.append("derived_ultimate_controllers.parquet contains invalid control_status")
-                conduits_flat = pc.list_flatten(duc_tbl["conduit_entity_ids"])
-                if len(conduits_flat) > 0 and pc.any(
-                    pc.or_kleene(
-                        pc.is_null(conduits_flat),
-                        pc.invert(pc.is_in(conduits_flat, value_set=pub_entities_arr)),
+                if duc_tbl["conduit_entity_ids"].null_count > 0:
+                    violations.append("derived_ultimate_controllers.parquet contains NULL conduit_entity_ids list")
+                if duc_tbl["supporting_relationship_keys"].null_count > 0:
+                    violations.append(
+                        "derived_ultimate_controllers.parquet contains NULL supporting_relationship_keys list"
                     )
+                subj_arr = duc_tbl["subject_entity_id"].combine_chunks()
+                ctrl_arr = duc_tbl["ultimate_controller_entity_id"].combine_chunks()
+                conduits_arr = duc_tbl["conduit_entity_ids"].combine_chunks()
+                sup_arr = duc_tbl["supporting_relationship_keys"].combine_chunks()
+                has_ctrl = pc.is_valid(ctrl_arr)
+                if pc.any(pc.and_kleene(has_ctrl, pc.equal(ctrl_arr, subj_arr))).as_py():
+                    violations.append(
+                        "derived_ultimate_controllers.parquet contains self-controller row (ultimate_controller_entity_id == subject_entity_id)"
+                    )
+                sup_lens = pc.list_value_length(sup_arr)
+                if pc.any(
+                    pc.and_kleene(has_ctrl, pc.or_kleene(pc.is_null(sup_lens), pc.equal(sup_lens, 0)))
                 ).as_py():
                     violations.append(
-                        "derived_ultimate_controllers.parquet.conduit_entity_ids references non-publishable entity"
+                        "derived_ultimate_controllers.parquet contains resolved controller with empty supporting_relationship_keys"
                     )
+                conduits_flat = pc.list_flatten(conduits_arr)
+                if len(conduits_flat) > 0:
+                    if pc.any(
+                        pc.or_kleene(
+                            pc.is_null(conduits_flat),
+                            pc.invert(pc.is_in(conduits_flat, value_set=pub_entities_arr)),
+                        )
+                    ).as_py():
+                        violations.append(
+                            "derived_ultimate_controllers.parquet.conduit_entity_ids references non-publishable entity"
+                        )
+                    parent_subjs = pc.take(subj_arr, pc.list_parent_indices(conduits_arr))
+                    if pc.any(pc.equal(conduits_flat, parent_subjs)).as_py():
+                        violations.append(
+                            "derived_ultimate_controllers.parquet.conduit_entity_ids contains subject_entity_id"
+                        )
+                sup_flat = pc.list_flatten(sup_arr)
+                if len(sup_flat) > 0:
+                    if "projected_relationships" not in tables:
+                        violations.append(
+                            "derived_ultimate_controllers.parquet references supporting_relationship_keys without projected_relationships.parquet"
+                        )
+                    else:
+                        pub_rel_keys_arr = pc.unique(
+                            pc.drop_null(_as_string_col(tables["projected_relationships"]["relationship_key"]))
+                        )
+                        if pc.any(
+                            pc.or_kleene(
+                                pc.is_null(sup_flat),
+                                pc.invert(pc.is_in(sup_flat, value_set=pub_rel_keys_arr)),
+                            )
+                        ).as_py():
+                            violations.append(
+                                "derived_ultimate_controllers.parquet.supporting_relationship_keys references non-publishable or absent relationship_key"
+                            )
 
     people_rows = people_tbl.num_rows
     labels_rows = tables["entity_labels"].num_rows if "entity_labels" in tables else None
@@ -4168,13 +4215,16 @@ def _emit_publication_v2(
         pr_src = release_dir / PUBLIC_TABLE_MAP["projected_relationships"].output_filename
         duc_filename = DERIVED_TABLE_FILENAMES["ultimate_controllers"]
         duc_path = release_dir / duc_filename
+        tmp_duc = duc_path.with_name(f"{duc_filename}.tmp")
         try:
             _, alpha_stats = compute_alpha_icon(
                 pr_src,
-                output_path=duc_path,
+                output_path=tmp_duc,
                 return_table=False,
             )
+            os.replace(tmp_duc, duc_path)
         except BaseException:
+            tmp_duc.unlink(missing_ok=True)
             v2_path.unlink(missing_ok=True)
             raise
         duc_sha = _sha256_file(duc_path)
@@ -5092,10 +5142,12 @@ def verify_export_dir(export_dir: Path) -> dict[str, Any]:
                 raise PrivacyAuditError(
                     "publication.v2.json derivedTables contains disallowed key(s): " + ", ".join(unknown_dt)
                 )
-            for dkey, dfile in DERIVED_TABLE_FILENAMES.items():
-                ditem = v2_dt.get(dkey)
-                if ditem is None:
-                    continue
+            present_dkeys = [dkey for dkey in DERIVED_TABLE_FILENAMES if dkey in v2_dt]
+            if not present_dkeys:
+                raise ValueError("publication.v2.json derivedTables must declare at least one derived table")
+            for dkey in present_dkeys:
+                dfile = DERIVED_TABLE_FILENAMES[dkey]
+                ditem = v2_dt[dkey]
                 if not isinstance(ditem, Mapping):
                     raise ValueError(f"publication.v2.json derivedTables.{dkey} must be an object")
                 if ditem.get("assertionBasis") != "derived":
@@ -5105,26 +5157,47 @@ def verify_export_dir(export_dir: Path) -> dict[str, Any]:
                 if not isinstance(ditem.get("methodVersion"), str) or not ditem["methodVersion"].strip():
                     raise ValueError(f"publication.v2.json derivedTables.{dkey}.methodVersion missing")
                 d_rel = _validate_manifest_rel_path(f"derivedTables.{dkey}", ditem.get("path"))
-                if not d_rel.endswith(f"/{dfile}"):
+                expected_drel = f"{prefix}/{dfile}" if prefix else dfile
+                if d_rel != expected_drel:
                     raise ValueError(
-                        f"publication.v2.json derivedTables.{dkey}.path {d_rel!r} must end with '/{dfile}'"
+                        f"publication.v2.json derivedTables.{dkey}.path {d_rel!r} != expected {expected_drel!r}"
                     )
                 expected_durl = f"{v2_base}/{d_rel}"
                 if ditem.get("url") != expected_durl:
                     raise ValueError(
                         f"publication.v2.json derivedTables.{dkey}.url {ditem.get('url')!r} != {expected_durl!r}"
                     )
-                d_path = (root / d_rel).resolve()
+                cur_dpath = root
+                for seg in d_rel.split("/"):
+                    cur_dpath = cur_dpath / seg
+                    if cur_dpath.is_symlink():
+                        raise ValueError(
+                            f"publication.v2.json derivedTables.{dkey}.path {d_rel!r} traverses or targets a symlink"
+                        )
+                d_path = cur_dpath.resolve()
                 d_path.relative_to(release_dir)
                 if not d_path.is_file():
                     raise FileNotFoundError(f"publication.v2.json derived table missing: {d_rel}")
+                d_expected_bytes = ditem.get("bytes")
+                if isinstance(d_expected_bytes, bool) or not isinstance(d_expected_bytes, int) or d_expected_bytes <= 0:
+                    raise ValueError(
+                        f"publication.v2.json derivedTables.{dkey}.bytes must be a positive integer, got {d_expected_bytes!r}"
+                    )
+                d_expected_rows = ditem.get("rows")
+                if isinstance(d_expected_rows, bool) or not isinstance(d_expected_rows, int) or d_expected_rows < 0:
+                    raise ValueError(
+                        f"publication.v2.json derivedTables.{dkey}.rows must be a non-negative integer, got {d_expected_rows!r}"
+                    )
+                d_expected_sha = ditem.get("sha256")
+                if not isinstance(d_expected_sha, str) or not d_expected_sha.strip():
+                    raise ValueError(f"publication.v2.json derivedTables.{dkey}.sha256 missing or invalid")
                 manifest_paths.add(d_path)
                 d_size = d_path.stat().st_size
                 d_dig = verified_hashes.get(d_path) or _sha256_file(d_path)
-                if d_size != ditem["bytes"] or d_dig != ditem["sha256"]:
+                if d_size != d_expected_bytes or d_dig != d_expected_sha:
                     raise ValueError(f"publication.v2.json derivedTables.{dkey} digest/size mismatch")
                 verified_hashes[d_path] = d_dig
-                if pq.ParquetFile(d_path).metadata.num_rows != ditem["rows"]:
+                if pq.ParquetFile(d_path).metadata.num_rows != d_expected_rows:
                     raise ValueError(f"publication.v2.json derivedTables.{dkey} row count mismatch")
 
     extra_files = sorted(p.resolve() for p in release_dir.rglob("*.parquet") if p.resolve() not in manifest_paths)

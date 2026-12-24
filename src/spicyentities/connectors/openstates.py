@@ -169,15 +169,18 @@ def _normalize_external_id(scheme: str, raw: object) -> str:
     if scheme == "bioguide":
         return val.upper()
     if scheme == "wikidata":
+        val = val.split("#", 1)[0].split("?", 1)[0].strip()
         if "/" in val:
             val = val.rstrip("/").rsplit("/", 1)[-1]
         return val.upper()
     if scheme == "votesmart":
+        val = val.split("#", 1)[0].split("?", 1)[0].strip()
         digits = re.sub(r"\D+", "", val)
         return digits
     if scheme == "ballotpedia":
+        val = val.split("#", 1)[0].split("?", 1)[0].strip()
         if "ballotpedia.org/" in val.lower():
-            val = val.split("ballotpedia.org/", 1)[-1].strip("/")
+            val = re.split(r"ballotpedia\.org/", val, maxsplit=1, flags=re.IGNORECASE)[-1].strip("/")
         return val.replace(" ", "_")
     return val
 
@@ -221,10 +224,13 @@ _NICKNAME_GROUPS: tuple[frozenset[str], ...] = (
     frozenset({"ronald", "ron", "ronnie"}),
     frozenset({"donald", "don", "donnie"}),
     frozenset({"francis", "frank", "frankie"}),
-    frozenset({"albert", "alan", "allan", "alexander", "al"}),
-    frozenset({"alexander", "alexandra", "alex", "sandy", "lex"}),
+    frozenset({"albert", "al", "bert"}),
+    frozenset({"alan", "allan", "allen", "al"}),
+    frozenset({"alexander", "alex", "lex"}),
+    frozenset({"alexandra", "alex", "lexi", "sandy"}),
     frozenset({"andrew", "andy", "drew"}),
-    frozenset({"samuel", "samantha", "sam", "sammy"}),
+    frozenset({"samuel", "sam", "sammy"}),
+    frozenset({"samantha", "sam", "sammy"}),
     frozenset({"benjamin", "ben", "benny"}),
     frozenset({"joshua", "josh"}),
     frozenset({"nathaniel", "nathan", "nate"}),
@@ -272,7 +278,8 @@ _NICKNAME_GROUPS: tuple[frozenset[str], ...] = (
     frozenset({"phillip", "philip", "phil"}),
     frozenset({"roger", "rodger"}),
     frozenset({"scott", "scotty"}),
-    frozenset({"terry", "terence", "terrence", "theresa"}),
+    frozenset({"terence", "terrence", "terry"}),
+    frozenset({"theresa", "teresa", "terry", "tess", "tessa"}),
     frozenset({"virginia", "ginny"}),
     frozenset({"judith", "judy"}),
     frozenset({"dorothy", "dot", "dottie"}),
@@ -287,8 +294,26 @@ for _grp in _NICKNAME_GROUPS:
         _NICKNAME_MAP.setdefault(_tok, set()).update(_grp)
 
 
-def _split_name_parts(raw_name: str) -> tuple[list[str], str | None]:
-    """Return ``(core_tokens_without_honorific_or_suffix, generational_suffix_or_none)``."""
+def _split_name_parts(raw_name: str) -> tuple[list[str], str | None, tuple[str, ...]]:
+    """Return ``(core_tokens, generational_suffix_or_none, hyphenated_surname_parts)``.
+
+    Tracks raw hyphenated final-token surnames (e.g. ``Ocasio-Cortez`` -> ``("ocasio", "cortez")``)
+    so hyphenated compound surnames match either surname component cleanly without confusing a
+    3-token ``First Middle Last`` name with a 2-token ``First Middle`` name.
+    """
+    raw_words = [w for w in str(raw_name or "").strip().split() if w]
+    # Strip trailing generational suffixes on raw words to locate the raw surname token.
+    raw_core = list(raw_words)
+    while raw_core and normalize_name(raw_core[0]) in _HONORIFIC_PREFIXES:
+        raw_core = raw_core[1:]
+    while raw_core and normalize_name(raw_core[-1]) in _GENERATIONAL_SUFFIXES:
+        raw_core = raw_core[:-1]
+    hyphen_parts: tuple[str, ...] = ()
+    if raw_core and "-" in raw_core[-1]:
+        parts = [p for p in (normalize_name(seg) for seg in raw_core[-1].split("-")) if p]
+        if len(parts) >= 2:
+            hyphen_parts = tuple(parts)
+
     toks = normalize_name(raw_name).split()
     while toks and toks[0] in _HONORIFIC_PREFIXES:
         toks = toks[1:]
@@ -296,52 +321,60 @@ def _split_name_parts(raw_name: str) -> tuple[list[str], str | None]:
     while toks and toks[-1] in _GENERATIONAL_SUFFIXES:
         suffix = toks[-1]
         toks = toks[:-1]
-    return toks, suffix
+    return toks, suffix, hyphen_parts
 
 
-def _given_tokens_match(tok_a: str, tok_b: str) -> bool:
+def _given_tokens_match(tok_a: str, tok_b: str, *, allow_initial: bool = False) -> bool:
     if not tok_a or not tok_b:
         return False
     if tok_a == tok_b:
         return True
-    if (len(tok_a) == 1 or len(tok_b) == 1) and tok_a[0] == tok_b[0]:
+    if allow_initial and (len(tok_a) == 1 or len(tok_b) == 1) and tok_a[0] == tok_b[0]:
         return True
-    if tok_b in _NICKNAME_MAP.get(tok_a, ()):
-        return True
-    # Allow clean prefix match on >= 4-char stems (e.g. "alex" / "alexander", "chris" / "christopher").
-    if len(tok_a) >= 4 and len(tok_b) >= 4 and (
-        tok_a.startswith(tok_b) or tok_b.startswith(tok_a)
-    ):
+    if len(tok_a) >= 2 and len(tok_b) >= 2 and tok_b in _NICKNAME_MAP.get(tok_a, ()):
         return True
     return False
 
 
 def _single_name_pair_compatible(name_a: str, name_b: str) -> bool:
-    toks_a, suf_a = _split_name_parts(name_a)
-    toks_b, suf_b = _split_name_parts(name_b)
+    toks_a, suf_a, hyph_a = _split_name_parts(name_a)
+    toks_b, suf_b, hyph_b = _split_name_parts(name_b)
     if len(toks_a) < 2 or len(toks_b) < 2:
         return False
     if suf_a and suf_b and suf_a != suf_b:
         return False
 
-    # Surname check: exact final token OR compound/hyphenated surname overlap (last 2 non-first tokens).
-    surnames_a = {toks_a[-1]} | (set(toks_a[1:]) if len(toks_a) >= 3 else set())
-    surnames_b = {toks_b[-1]} | (set(toks_b[1:]) if len(toks_b) >= 3 else set())
-    last_match = toks_a[-1] == toks_b[-1]
-    compound_surname_match = bool(
-        (toks_a[-1] in surnames_b or toks_b[-1] in surnames_a)
-        and (len(toks_a) >= 3 or len(toks_b) >= 3)
-    )
-    if not (last_match or compound_surname_match):
+    # Determine matched surname span so NO token can serve as both surname and given name!
+    # 1. Exact final-token surname match (also handles "Maria de la Cruz" vs "Maria Cruz").
+    # 2. Hyphenated compound surname match ("Alexandria Ocasio-Cortez" vs "Alexandria Ocasio"),
+    #    requiring strictly preceding given tokens on both sides.
+    # Never treat a middle name in an unhyphenated 3-token name ("John Michael Smith") as a
+    # surname match against a 2-token name ("John Michael").
+    given_a: list[str]
+    given_b: list[str]
+    if toks_a[-1] == toks_b[-1]:
+        given_a = toks_a[:-1]
+        given_b = toks_b[:-1]
+    elif hyph_a and toks_b[-1] in hyph_a and len(toks_a) > len(hyph_a):
+        given_a = toks_a[: -len(hyph_a)]
+        given_b = toks_b[:-1]
+    elif hyph_b and toks_a[-1] in hyph_b and len(toks_b) > len(hyph_b):
+        given_a = toks_a[:-1]
+        given_b = toks_b[: -len(hyph_b)]
+    elif hyph_a and hyph_b and (set(hyph_a) & set(hyph_b)) and len(toks_a) > len(hyph_a) and len(toks_b) > len(hyph_b):
+        given_a = toks_a[: -len(hyph_a)]
+        given_b = toks_b[: -len(hyph_b)]
+    else:
         return False
 
-    # Given/middle name check: compare given-name pool (all tokens before final surname,
-    # excluding single-char initials unless paired with exact initial match).
-    given_a = toks_a[:-1]
-    given_b = toks_b[:-1]
-    for ga in given_a:
-        for gb in given_b:
-            if _given_tokens_match(ga, gb):
+    if not given_a or not given_b:
+        return False
+
+    # Single-char initial matching is permitted STRICTLY for first-name vs first-name (idx 0 vs 0);
+    # a middle initial ("John M. Smith") MUST NEVER match a first name ("Mary Smith")!
+    for i, ga in enumerate(given_a):
+        for j, gb in enumerate(given_b):
+            if _given_tokens_match(ga, gb, allow_initial=(i == 0 and j == 0)):
                 return True
     return False
 
@@ -357,9 +390,9 @@ def _person_match_compatible(
 ) -> bool:
     """Hardened person sanity guard for OpenStates external-ID matches.
 
-    Supports generational suffixes, nicknames, middle-name usage, compound surnames, and
-    other_names/entity_labels aliases while blocking father/son birth-year conflicts and
-    mis-assigned external IDs pointing to unrelated people!
+    Supports generational suffixes, nicknames, middle-name usage, hyphenated compound surnames,
+    and other_names/entity_labels aliases while blocking father/son birth-year conflicts,
+    cross-gender nicknames, middle-initial false matches, and mis-assigned external IDs!
     """
     if (
         os_birth_year is not None
@@ -369,8 +402,8 @@ def _person_match_compatible(
         return False
 
     # Check conflicting generational suffixes between canonical names when birth years don't confirm same person.
-    _, os_suf = _split_name_parts(os_name)
-    _, base_suf = _split_name_parts(base_norm_name)
+    _, os_suf, _ = _split_name_parts(os_name)
+    _, base_suf, _ = _split_name_parts(base_norm_name)
     if (
         os_suf
         and base_suf
@@ -464,22 +497,37 @@ def _probe_base_external_people(
                    prim.source_identifier AS prim_id
             FROM resolved_ids AS ri
             JOIN b_people AS p ON p.person_id = ri.resolved_person_id
-            JOIN resolved_ids AS prim
-              ON prim.resolved_person_id = p.person_id AND prim.is_primary = TRUE
+            JOIN b_ids AS prim
+              ON prim.person_id = p.person_id
+             AND prim.entity_kind = 'person'
+             AND prim.is_primary = TRUE
             WHERE p.status IN ('active', 'inactive')
               AND p.audience = 'publishable'
               AND p.person_id NOT IN (SELECT person_id FROM judicial_people)
               AND ri.source_system IN ('bioguide', 'wikidata', 'votesmart', 'ballotpedia')
+            ORDER BY ri.source_system ASC, ri.source_identifier ASC,
+                     p.person_id ASC, prim.source_system ASC, prim.source_identifier ASC
             """
         ).fetchall()
         result: dict[tuple[str, str], dict[str, Any]] = {}
+        ambiguous_keys: set[tuple[str, str]] = set()
         for sys_name, ident, pid, norm_name, role, byear, prim_sys, prim_id in rows:
             scheme = str(sys_name)
             norm_id = _normalize_external_id(scheme, ident)
             if not norm_id:
                 continue
+            key = (scheme, norm_id)
+            if key in ambiguous_keys:
+                continue
             pid_s = str(pid)
-            result[(scheme, norm_id)] = {
+            existing = result.get(key)
+            if existing is not None:
+                if existing["person_id"] != pid_s:
+                    # External ID collides across >1 distinct base person_ids -> quarantine (never overwrite!).
+                    ambiguous_keys.add(key)
+                    del result[key]
+                continue
+            result[key] = {
                 "person_id": pid_s,
                 "normalized_name": str(norm_name or ""),
                 "primary_role": str(role or ""),

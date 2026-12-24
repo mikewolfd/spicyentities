@@ -251,12 +251,16 @@ def _compact_json(payload: Mapping[str, Any]) -> str:
     return json.dumps(payload, separators=(",", ":"), sort_keys=True, ensure_ascii=True)
 
 
-def _open_duckdb() -> duckdb.DuckDBPyConnection:
+def _open_duckdb(*, temp_dir: Path | None = None) -> duckdb.DuckDBPyConnection:
     con = duckdb.connect(":memory:")
     con.execute("SET memory_limit = '2GB'")
     con.execute("SET threads = 3")
     con.execute("SET preserve_insertion_order = false")
     con.execute("SET TimeZone = 'UTC'")
+    if temp_dir is not None:
+        temp_dir.mkdir(parents=True, exist_ok=True)
+        escaped = str(temp_dir).replace("'", "''")
+        con.execute(f"SET temp_directory = '{escaped}'")
     return con
 
 
@@ -350,14 +354,19 @@ def _probe_base_gleif_ra_matches(
     base_tables: Mapping[str, Path],
     *,
     as_of: date,
+    scratch_dir: Path | None = None,
 ) -> tuple[
-    dict[str, str],
     set[str],
     dict[tuple[str, str], list[dict[str, Any]]],
 ]:
-    """Load existing ``state_charter`` owners and active Tier-1 orgs keyed by ``(jurisdiction, charter_number_raw)`` via ``gleif_ra_entity``.
+    """Load active GLEIF-RA orgs keyed by ``(jurisdiction, charter_number_match)`` via ``gleif_ra_entity``.
 
-    Returns ``(existing_state_charter_to_org, orgs_with_state_charter, (jurisdiction, raw_charter_num) -> [spine_org_record])``.
+    Restricts ALL base-table queries via ``SEMI JOIN ra_orgs`` (the ~320K orgs carrying
+    ``gleif_ra_entity``) and configures a spill ``temp_directory`` so 10M-22M base catalogs
+    never OOM. Existing ``state_charter`` anti-joins execute directly inside the disk-backed
+    ``state_charters.duckdb`` connection.
+
+    Returns ``(ra_orgs_with_state_charter, (jurisdiction, match_charter_num) -> [spine_org_record])``.
     """
     orgs_path = base_tables.get("linked/organizations")
     ids_path = base_tables.get("linked/entity-identifiers")
@@ -368,113 +377,135 @@ def _probe_base_gleif_ra_matches(
         or not Path(orgs_path).is_file()
         or not Path(ids_path).is_file()
     ):
-        return {}, set(), {}
+        return set(), {}
 
-    con = _open_duckdb()
-    try:
-        _register_parquet_literal(con, "b_orgs", Path(orgs_path))
-        _register_parquet_literal(con, "b_ids", Path(ids_path))
-        if redir_path and Path(redir_path).is_file():
-            _register_parquet_literal(con, "b_redir", Path(redir_path))
-            redir_join = "LEFT JOIN b_redir AS r ON r.superseded_id = i.org_id"
-            resolved_org = "COALESCE(r.current_id, i.org_id)"
-        else:
-            redir_join = ""
-            resolved_org = "i.org_id"
+    if scratch_dir is not None:
+        Path(scratch_dir).mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(
+        dir=scratch_dir, prefix="state_charters_ra_probe_"
+    ) as tmp_dir_str:
+        con = _open_duckdb(temp_dir=Path(tmp_dir_str) / "spill")
+        try:
+            _register_parquet_literal(con, "b_orgs", Path(orgs_path))
+            _register_parquet_literal(con, "b_ids", Path(ids_path))
+            if redir_path and Path(redir_path).is_file():
+                _register_parquet_literal(con, "b_redir", Path(redir_path))
+                redir_join = "LEFT JOIN b_redir AS r ON r.superseded_id = i.org_id"
+                resolved_org = "COALESCE(r.current_id, i.org_id)"
+            else:
+                redir_join = ""
+                resolved_org = "i.org_id"
 
-        existing_charters: dict[str, str] = {}
-        orgs_with_state_charter: set[str] = set()
-        for cid, oid in con.execute(
-            f"""
-            SELECT i.source_identifier, {resolved_org}
-            FROM b_ids AS i
-            {redir_join}
-            WHERE i.entity_kind = 'organization'
-              AND i.source_system = 'state_charter'
-              AND i.org_id IS NOT NULL
-            """
-        ).fetchall():
-            if cid and oid:
-                existing_charters[str(cid)] = str(oid)
-                orgs_with_state_charter.add(str(oid))
-
-        # Resolve primary anchor (lei / sam / sec / ...) for each active publishable org
-        # (both Tier-1 org:* and Phase-1A Tier-2 ref_org:* GLEIF legal entities, preferring org:*).
-        prim_by_org: dict[str, tuple[str, str]] = {}
-        for oid, ssys, sid in con.execute(
-            f"""
-            SELECT {resolved_org} AS resolved_id, i.source_system, i.source_identifier
-            FROM b_ids AS i
-            {redir_join}
-            JOIN b_orgs AS o ON o.org_id = {resolved_org}
-            WHERE i.entity_kind = 'organization'
-              AND i.is_primary = TRUE
-              AND o.status = 'active'
-              AND o.audience = 'publishable'
-            ORDER BY CASE WHEN o.org_id LIKE 'org:%' THEN 0 ELSE 1 END,
-                     resolved_id,
-                     i.source_system,
-                     i.source_identifier
-            """
-        ).fetchall():
-            prim_by_org.setdefault(str(oid), (str(ssys), str(sid)))
-
-        gleif_matches: dict[tuple[str, str], list[dict[str, Any]]] = {}
-        seen_org_match: set[tuple[str, str, str]] = set()
-        for oid, cname, ra_entity in con.execute(
-            f"""
-            SELECT {resolved_org} AS resolved_id, o.canonical_name, i.source_identifier
-            FROM b_ids AS i
-            {redir_join}
-            JOIN b_orgs AS o ON o.org_id = {resolved_org}
-            WHERE i.entity_kind = 'organization'
-              AND i.source_system = 'gleif_ra_entity'
-              AND i.audience = 'publishable'
-              AND (i.valid_from IS NULL OR i.valid_from <= ?)
-              AND (i.valid_through IS NULL OR i.valid_through >= ?)
-              AND o.status = 'active'
-              AND o.audience = 'publishable'
-            ORDER BY CASE WHEN o.org_id LIKE 'org:%' THEN 0 ELSE 1 END,
-                     resolved_id,
-                     i.source_identifier
-            """,
-            [as_of, as_of],
-        ).fetchall():
-            parts = str(ra_entity or "").split("|")
-            if len(parts) != 3:
-                continue
-            ra_code = _clean_text(parts[0]).upper()
-            jur = _clean_text(parts[1]).upper()
-            norm_native_id = normalize_charter_number_for_gleif_match(jur, parts[2])
-            if not norm_native_id:
-                continue
-            allowed_ras = GLEIF_STATE_SOS_RA_CODES.get(jur)
-            if not allowed_ras or ra_code not in allowed_ras:
-                continue
-            prim = prim_by_org.get(str(oid))
-            if prim is None:
-                continue
-            dedup_key = (jur, norm_native_id, str(oid))
-            if dedup_key in seen_org_match:
-                continue
-            seen_org_match.add(dedup_key)
-            norm_cname = normalize_name(str(cname or ""))
-            gleif_matches.setdefault((jur, norm_native_id), []).append(
-                {
-                    "org_id": str(oid),
-                    "is_tier1": str(oid).startswith("org:"),
-                    "primary_system": prim[0],
-                    "primary_identifier": prim[1],
-                    "canonical_name": str(cname or ""),
-                    "norm_name": norm_cname,
-                    "reg_key": registered_key(norm_cname) if norm_cname else "",
-                    "gleif_ra_entity": str(ra_entity),
-                    "ra_code": ra_code,
-                }
+            # Restrict all downstream joins strictly to active publishable orgs holding in-period gleif_ra_entity!
+            con.execute(
+                f"""
+                CREATE TEMP TABLE ra_orgs AS
+                SELECT DISTINCT {resolved_org} AS resolved_id
+                FROM b_ids AS i
+                {redir_join}
+                JOIN b_orgs AS o ON o.org_id = {resolved_org}
+                WHERE i.entity_kind = 'organization'
+                  AND i.source_system = 'gleif_ra_entity'
+                  AND i.audience = 'publishable'
+                  AND (i.valid_from IS NULL OR i.valid_from <= ?)
+                  AND (i.valid_through IS NULL OR i.valid_through >= ?)
+                  AND o.status = 'active'
+                  AND o.audience = 'publishable'
+                """,
+                [as_of, as_of],
             )
-        return existing_charters, orgs_with_state_charter, gleif_matches
-    finally:
-        con.close()
+            if int(con.execute("SELECT COUNT(*) FROM ra_orgs").fetchone()[0]) == 0:
+                return set(), {}
+
+            orgs_with_state_charter: set[str] = {
+                str(oid)
+                for (oid,) in con.execute(
+                    f"""
+                    SELECT DISTINCT {resolved_org} AS resolved_id
+                    FROM b_ids AS i
+                    {redir_join}
+                    SEMI JOIN ra_orgs AS ro ON ro.resolved_id = {resolved_org}
+                    WHERE i.entity_kind = 'organization'
+                      AND i.source_system = 'state_charter'
+                      AND i.org_id IS NOT NULL
+                    """
+                ).fetchall()
+                if oid
+            }
+
+            # Resolve primary anchor ONLY for active publishable GLEIF-RA orgs (never scanning all 22M orgs!).
+            prim_by_org: dict[str, tuple[str, str]] = {}
+            for oid, ssys, sid in con.execute(
+                f"""
+                SELECT {resolved_org} AS resolved_id, i.source_system, i.source_identifier
+                FROM b_ids AS i
+                {redir_join}
+                SEMI JOIN ra_orgs AS ro ON ro.resolved_id = {resolved_org}
+                WHERE i.entity_kind = 'organization'
+                  AND i.is_primary = TRUE
+                ORDER BY CASE WHEN {resolved_org} LIKE 'org:%' THEN 0 ELSE 1 END,
+                         resolved_id,
+                         i.source_system,
+                         i.source_identifier
+                """
+            ).fetchall():
+                prim_by_org.setdefault(str(oid), (str(ssys), str(sid)))
+
+            gleif_matches: dict[tuple[str, str], list[dict[str, Any]]] = {}
+            seen_org_match: set[tuple[str, str, str]] = set()
+            for oid, cname, ra_entity in con.execute(
+                f"""
+                SELECT {resolved_org} AS resolved_id, o.canonical_name, i.source_identifier
+                FROM b_ids AS i
+                {redir_join}
+                JOIN b_orgs AS o ON o.org_id = {resolved_org}
+                SEMI JOIN ra_orgs AS ro ON ro.resolved_id = {resolved_org}
+                WHERE i.entity_kind = 'organization'
+                  AND i.source_system = 'gleif_ra_entity'
+                  AND i.audience = 'publishable'
+                  AND (i.valid_from IS NULL OR i.valid_from <= ?)
+                  AND (i.valid_through IS NULL OR i.valid_through >= ?)
+                ORDER BY CASE WHEN o.org_id LIKE 'org:%' THEN 0 ELSE 1 END,
+                         resolved_id,
+                         i.source_identifier
+                """,
+                [as_of, as_of],
+            ).fetchall():
+                parts = str(ra_entity or "").split("|")
+                if len(parts) != 3:
+                    continue
+                ra_code = _clean_text(parts[0]).upper()
+                jur = _clean_text(parts[1]).upper()
+                norm_native_id = normalize_charter_number_for_gleif_match(jur, parts[2])
+                if not norm_native_id:
+                    continue
+                allowed_ras = GLEIF_STATE_SOS_RA_CODES.get(jur)
+                if not allowed_ras or ra_code not in allowed_ras:
+                    continue
+                prim = prim_by_org.get(str(oid))
+                if prim is None:
+                    continue
+                dedup_key = (jur, norm_native_id, str(oid))
+                if dedup_key in seen_org_match:
+                    continue
+                seen_org_match.add(dedup_key)
+                norm_cname = normalize_name(str(cname or ""))
+                gleif_matches.setdefault((jur, norm_native_id), []).append(
+                    {
+                        "org_id": str(oid),
+                        "is_tier1": str(oid).startswith("org:"),
+                        "primary_system": prim[0],
+                        "primary_identifier": prim[1],
+                        "canonical_name": str(cname or ""),
+                        "norm_name": norm_cname,
+                        "reg_key": registered_key(norm_cname) if norm_cname else "",
+                        "gleif_ra_entity": str(ra_entity),
+                        "ra_code": ra_code,
+                    }
+                )
+            return orgs_with_state_charter, gleif_matches
+        finally:
+            con.close()
 
 
 def _table_from_rows(rows: list[dict[str, Any]], schema: pa.Schema) -> pa.Table:
@@ -667,11 +698,10 @@ class StateChartersConnector:
             used_pins.append(stoplist_pin)
 
         now_utc = datetime(ctx.as_of.year, ctx.as_of.month, ctx.as_of.day, tzinfo=UTC)
-        existing_charters, orgs_with_state_charter, gleif_matches = (
-            _probe_base_gleif_ra_matches(ctx.base_tables, as_of=ctx.as_of)
-        )
-
         ctx.scratch_dir.mkdir(parents=True, exist_ok=True)
+        orgs_with_state_charter, gleif_matches = _probe_base_gleif_ra_matches(
+            ctx.base_tables, as_of=ctx.as_of, scratch_dir=ctx.scratch_dir
+        )
         id_claim_rows: list[dict[str, Any]] = []
         jq_rows: list[dict[str, Any]] = []
         rel_claim_rows: list[dict[str, Any]] = []
@@ -854,13 +884,24 @@ class StateChartersConnector:
                 else:
                     stoplist = mined_stoplist
 
-                # Register base state tables (existing_charters, orgs_with_state_charter, gleif_matches).
-                con.register(
-                    "b_existing_charters",
-                    pa.table(
-                        {"cid": pa.array(sorted(existing_charters), type=pa.string())}
-                    ),
-                )
+                # Build b_existing_charters directly inside disk-backed state_charters.duckdb
+                # (zero Python dict materialization over 10M-22M base state_charter rows!).
+                base_ids_path = ctx.base_tables.get("linked/entity-identifiers")
+                if base_ids_path is not None and Path(base_ids_path).is_file():
+                    _register_parquet_literal(con, "__base_ids", Path(base_ids_path))
+                    con.execute(
+                        """
+                        CREATE TEMP TABLE b_existing_charters AS
+                        SELECT DISTINCT source_identifier AS cid
+                        FROM __base_ids
+                        WHERE entity_kind = 'organization'
+                          AND source_system = 'state_charter'
+                          AND org_id IS NOT NULL
+                          AND source_identifier IS NOT NULL
+                        """
+                    )
+                else:
+                    con.execute("CREATE TEMP TABLE b_existing_charters (cid VARCHAR)")
                 con.register(
                     "b_orgs_with_sc",
                     pa.table(
@@ -954,7 +995,7 @@ class StateChartersConnector:
                         oid = matched[0]["org_id"]
                         gleif_org_hit_counts[oid] = gleif_org_hit_counts.get(oid, 0) + 1
 
-                corroborated_cids: set[str] = set()
+                corroborated_targets: dict[str, tuple[str, str]] = {}
                 for (
                     cid,
                     jur,
@@ -987,7 +1028,10 @@ class StateChartersConnector:
                         and gleif_org_hit_counts.get(matching_candidates[0]["org_id"], 0) == 1
                     ):
                         target = matching_candidates[0]
-                        corroborated_cids.add(cid)
+                        corroborated_targets[cid] = (
+                            str(target["primary_system"]),
+                            str(target["primary_identifier"]),
+                        )
                         claim_valid_from = form_dt
                         claim_valid_through = diss_dt
                         if (
@@ -1071,9 +1115,20 @@ class StateChartersConnector:
                             }
                         )
 
+                corr_sorted = sorted(corroborated_targets.items())
                 con.register(
                     "corroborated_cids",
-                    pa.table({"cid": pa.array(sorted(corroborated_cids), type=pa.string())}),
+                    pa.table(
+                        {
+                            "cid": pa.array([k for k, _ in corr_sorted], type=pa.string()),
+                            "anchor_system": pa.array(
+                                [v[0] for _, v in corr_sorted], type=pa.string()
+                            ),
+                            "anchor_identifier": pa.array(
+                                [v[1] for _, v in corr_sorted], type=pa.string()
+                            ),
+                        }
+                    ),
                 )
 
                 # Emit 100% Tier-2 ref_org entity_obs directly via DuckDB -> Arrow (ZERO Python per-row loop!).
@@ -1208,7 +1263,8 @@ class StateChartersConnector:
                             f"""
                             WITH filtered AS (
                                 SELECT
-                                    nh.state_charter_id AS anchor_identifier,
+                                    COALESCE(cc.anchor_system, 'state_charter')::VARCHAR AS anchor_system,
+                                    COALESCE(cc.anchor_identifier, nh.state_charter_id)::VARCHAR AS anchor_identifier,
                                     nh.label_kind,
                                     nh.label_raw AS label,
                                     {nh_norm} AS norm_lbl,
@@ -1223,6 +1279,7 @@ class StateChartersConnector:
                                     nh.source_sha256
                                 FROM raw_name_history AS nh
                                 JOIN admitted_cids AS ac ON ac.cid = nh.state_charter_id
+                                LEFT JOIN corroborated_cids AS cc ON cc.cid = nh.state_charter_id
                                 LEFT JOIN dedup_charters AS dc ON dc.state_charter_id = nh.state_charter_id
                                 WHERE nh.state_charter_id <> ''
                                   AND nh.label_raw <> ''
@@ -1231,6 +1288,7 @@ class StateChartersConnector:
                             ),
                             deduped AS (
                                 SELECT
+                                    anchor_system,
                                     anchor_identifier,
                                     label_kind,
                                     norm_lbl,
@@ -1239,11 +1297,11 @@ class StateChartersConnector:
                                     MAX(valid_through) AS valid_through,
                                     MIN(source_sha256) AS source_sha256
                                 FROM filtered
-                                GROUP BY anchor_identifier, label_kind, norm_lbl
+                                GROUP BY anchor_system, anchor_identifier, label_kind, norm_lbl
                             )
                             SELECT
                                 'organization'::VARCHAR AS entity_kind,
-                                'state_charter'::VARCHAR AS anchor_system,
+                                anchor_system,
                                 anchor_identifier,
                                 label_kind,
                                 label,
@@ -1258,7 +1316,7 @@ class StateChartersConnector:
                                 END AS valid_through,
                                 source_sha256
                             FROM deduped
-                            ORDER BY anchor_identifier ASC, label_kind ASC, label ASC, tenure ASC
+                            ORDER BY anchor_system ASC, anchor_identifier ASC, label_kind ASC, label ASC, tenure ASC
                             """
                         )
                         .to_arrow_table()

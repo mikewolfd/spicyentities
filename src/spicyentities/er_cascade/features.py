@@ -21,12 +21,16 @@ from __future__ import annotations
 import math
 import re
 import statistics
+import tempfile
 from collections import Counter, defaultdict
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal, Protocol, runtime_checkable
 
+import duckdb
+import pyarrow as pa
+import pyarrow.dataset as ds
 import pyarrow.parquet as pq
 
 from spicyentities.guards import (
@@ -1383,22 +1387,70 @@ def check_pair_hard_exclusions(
 
 def load_prior_negatives_from_parquet(
     path: Path,
+    *,
+    entity_kind: str | None = None,
+    scratch_dir: Path | None = None,
 ) -> frozenset[tuple[str, str, str, str, str]]:
-    """Load unretracted ``judgement = 'negative'`` pairs from ``prior/entity-judgements.parquet``."""
-    tbl = pq.read_table(Path(path))
+    """Load unretracted ``judgement = 'negative'`` pairs from ``prior/entity-judgements.parquet`` via DuckDB."""
+    path = Path(path)
+    if scratch_dir is not None:
+        Path(scratch_dir).mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(
+        dir=scratch_dir, prefix="er_prior_neg_"
+    ) as tmp_dir_str:
+        spill_dir = Path(tmp_dir_str) / "spill"
+        spill_dir.mkdir(parents=True, exist_ok=True)
+        con = duckdb.connect(":memory:")
+        try:
+            con.execute("SET memory_limit = '2GB'")
+            con.execute("SET threads = 3")
+            con.execute("SET preserve_insertion_order = false")
+            con.execute(
+                f"SET temp_directory = '{str(spill_dir).replace(chr(39), chr(39) * 2)}'"
+            )
+            raw = str(path)
+            if any(ch in raw for ch in "*?[]"):
+                con.register("j_tbl", ds.dataset(path, format="parquet"))
+            else:
+                con.register("j_tbl", con.read_parquet(raw))
+            kind_clause = ""
+            params: list[Any] = []
+            if entity_kind is not None:
+                kind_clause = "AND entity_kind = ?"
+                params.append(entity_kind)
+            rows = con.execute(
+                f"""
+                SELECT DISTINCT
+                    entity_kind,
+                    left_source_system,
+                    left_source_identifier,
+                    right_source_system,
+                    right_source_identifier
+                FROM j_tbl
+                WHERE retracted_at IS NULL
+                  AND judgement = 'negative'
+                  AND entity_kind IS NOT NULL
+                  AND left_source_system IS NOT NULL
+                  AND left_source_identifier IS NOT NULL
+                  AND right_source_system IS NOT NULL
+                  AND right_source_identifier IS NOT NULL
+                  {kind_clause}
+                """,
+                params,
+            ).fetchall()
+        finally:
+            con.close()
     negatives: set[tuple[str, str, str, str, str]] = set()
-    for row in tbl.to_pylist():
-        if row.get("retracted_at") is not None:
-            continue
-        if row.get("judgement") != "negative":
-            continue
-        kind = str(row.get("entity_kind") or "")
-        ls = str(row.get("left_source_system") or "")
-        li = str(row.get("left_source_identifier") or "")
-        rs = str(row.get("right_source_system") or "")
-        ri = str(row.get("right_source_identifier") or "")
-        if kind and ls and li and rs and ri:
-            negatives.add(_canonical_sys_pair(kind, ls, li, rs, ri))
+    for kind, ls, li, rs, ri in rows:
+        k_s, ls_s, li_s, rs_s, ri_s = (
+            str(kind),
+            str(ls),
+            str(li),
+            str(rs),
+            str(ri),
+        )
+        if k_s and ls_s and li_s and rs_s and ri_s:
+            negatives.add(_canonical_sys_pair(k_s, ls_s, li_s, rs_s, ri_s))
     return frozenset(negatives)
 
 
@@ -1406,36 +1458,212 @@ def load_parent_subsidiary_pairs_from_parquet(
     path: Path,
     *,
     entity_identifiers_path: Path | None = None,
+    candidate_entity_ids: Collection[str] | None = None,
+    candidate_anchors: Collection[tuple[str, str]] | None = None,
+    scratch_dir: Path | None = None,
 ) -> frozenset[tuple[str, str]]:
-    """Load ownership/parent-subsidiary pairs from ``entity-relationships`` or ``projected_relationships``."""
-    id_to_eid: dict[tuple[str, str], str] = {}
-    if entity_identifiers_path is not None and Path(entity_identifiers_path).is_file():
-        id_tbl = pq.read_table(Path(entity_identifiers_path))
-        for irow in id_tbl.to_pylist():
-            sys_name = str(irow.get("source_system") or "")
-            ident = str(irow.get("source_identifier") or "")
-            eid = irow.get("org_id") or irow.get("person_id")
-            if sys_name and ident and eid:
-                id_to_eid[(sys_name, ident)] = str(eid)
+    """Load ownership/parent-subsidiary pairs via spillable DuckDB (never materializing 22M IDs in Python).
 
-    tbl = pq.read_table(Path(path))
+    When ``candidate_entity_ids`` and/or ``candidate_anchors`` are supplied, pushes a ``SEMI JOIN``
+    filter inside DuckDB so only pairs touching the active candidate set are returned.
+    """
+    path = Path(path)
+    has_cand_filter = (
+        candidate_entity_ids is not None or candidate_anchors is not None
+    )
+    cand_eids = sorted({str(e) for e in (candidate_entity_ids or ()) if e})
+    cand_ancs = sorted(
+        {(str(s), str(i)) for s, i in (candidate_anchors or ()) if s and i}
+    )
+    if has_cand_filter and not cand_eids and not cand_ancs:
+        return frozenset()
+
+    if scratch_dir is not None:
+        Path(scratch_dir).mkdir(parents=True, exist_ok=True)
+    own_in = ", ".join(f"'{p}'" for p in sorted(OWNERSHIP_SUBSIDIARY_PREDICATES))
+    with tempfile.TemporaryDirectory(
+        dir=scratch_dir, prefix="er_corpfam_"
+    ) as tmp_dir_str:
+        spill_dir = Path(tmp_dir_str) / "spill"
+        spill_dir.mkdir(parents=True, exist_ok=True)
+        con = duckdb.connect(":memory:")
+        try:
+            con.execute("SET memory_limit = '2GB'")
+            con.execute("SET threads = 3")
+            con.execute("SET preserve_insertion_order = false")
+            con.execute(
+                f"SET temp_directory = '{str(spill_dir).replace(chr(39), chr(39) * 2)}'"
+            )
+            raw = str(path)
+            if any(ch in raw for ch in "*?[]"):
+                con.register("rels", ds.dataset(path, format="parquet"))
+            else:
+                con.register("rels", con.read_parquet(raw))
+            r_cols = {
+                str(r[0]).lower() for r in con.execute("DESCRIBE rels").fetchall()
+            }
+
+            aud_clause = (
+                "AND (audience IS NULL OR audience = 'publishable')"
+                if "audience" in r_cols
+                else ""
+            )
+            s_eid_col = (
+                "CAST(subject_entity_id AS VARCHAR)"
+                if "subject_entity_id" in r_cols
+                else "NULL::VARCHAR"
+            )
+            o_eid_col = (
+                "CAST(object_entity_id AS VARCHAR)"
+                if "object_entity_id" in r_cols
+                else "NULL::VARCHAR"
+            )
+            s_sys_col = (
+                "CAST(subject_system AS VARCHAR)"
+                if "subject_system" in r_cols
+                else "NULL::VARCHAR"
+            )
+            s_id_col = (
+                "CAST(subject_identifier AS VARCHAR)"
+                if "subject_identifier" in r_cols
+                else "NULL::VARCHAR"
+            )
+            o_sys_col = (
+                "CAST(object_system AS VARCHAR)"
+                if "object_system" in r_cols
+                else "NULL::VARCHAR"
+            )
+            o_id_col = (
+                "CAST(object_identifier AS VARCHAR)"
+                if "object_identifier" in r_cols
+                else "NULL::VARCHAR"
+            )
+
+            con.execute(
+                f"""
+                CREATE TEMP TABLE _own_rels AS
+                SELECT DISTINCT
+                    {s_eid_col} AS s_eid,
+                    {o_eid_col} AS o_eid,
+                    {s_sys_col} AS s_sys,
+                    {s_id_col} AS s_id,
+                    {o_sys_col} AS o_sys,
+                    {o_id_col} AS o_id
+                FROM rels
+                WHERE relationship_type IN ({own_in})
+                  {aud_clause}
+                """
+            )
+            if int(con.execute("SELECT COUNT(*) FROM _own_rels").fetchone()[0]) == 0:
+                return frozenset()
+
+            if (
+                entity_identifiers_path is not None
+                and Path(entity_identifiers_path).is_file()
+            ):
+                id_raw = str(entity_identifiers_path)
+                if any(ch in id_raw for ch in "*?[]"):
+                    con.register(
+                        "b_ids",
+                        ds.dataset(Path(entity_identifiers_path), format="parquet"),
+                    )
+                else:
+                    con.register("b_ids", con.read_parquet(id_raw))
+                id_cols = {
+                    str(r[0]).lower()
+                    for r in con.execute("DESCRIBE b_ids").fetchall()
+                }
+                eid_expr = (
+                    "COALESCE(CAST(org_id AS VARCHAR), CAST(person_id AS VARCHAR))"
+                    if ("org_id" in id_cols and "person_id" in id_cols)
+                    else (
+                        "CAST(org_id AS VARCHAR)"
+                        if "org_id" in id_cols
+                        else "CAST(person_id AS VARCHAR)"
+                    )
+                )
+                # Resolve ONLY anchors appearing in _own_rels (never scanning 22M IDs into Python!).
+                con.execute(
+                    """
+                    CREATE TEMP TABLE _own_ancs AS
+                    SELECT DISTINCT s_sys AS sys, s_id AS ident
+                    FROM _own_rels WHERE s_sys IS NOT NULL AND s_id IS NOT NULL
+                    UNION
+                    SELECT DISTINCT o_sys AS sys, o_id AS ident
+                    FROM _own_rels WHERE o_sys IS NOT NULL AND o_id IS NOT NULL
+                    """
+                )
+                con.execute(
+                    f"""
+                    CREATE TEMP TABLE _own_id_map AS
+                    SELECT
+                        i.source_system AS sys,
+                        i.source_identifier AS ident,
+                        MIN({eid_expr}) AS eid
+                    FROM b_ids AS i
+                    SEMI JOIN _own_ancs AS oa
+                      ON oa.sys = i.source_system AND oa.ident = i.source_identifier
+                    WHERE {eid_expr} IS NOT NULL
+                    GROUP BY i.source_system, i.source_identifier
+                    """
+                )
+                resolved_sql = """
+                    SELECT
+                        COALESCE(r.s_eid, ms.eid) AS s_eid,
+                        COALESCE(r.o_eid, mo.eid) AS o_eid,
+                        r.s_sys,
+                        r.s_id,
+                        r.o_sys,
+                        r.o_id
+                    FROM _own_rels AS r
+                    LEFT JOIN _own_id_map AS ms ON ms.sys = r.s_sys AND ms.ident = r.s_id
+                    LEFT JOIN _own_id_map AS mo ON mo.sys = r.o_sys AND mo.ident = r.o_id
+                """
+            else:
+                resolved_sql = (
+                    "SELECT s_eid, o_eid, s_sys, s_id, o_sys, o_id FROM _own_rels"
+                )
+
+            if has_cand_filter:
+                filter_clauses: list[str] = []
+                if cand_eids:
+                    con.register(
+                        "_cand_eids",
+                        pa.table({"eid": pa.array(cand_eids, type=pa.string())}),
+                    )
+                    filter_clauses.append(
+                        "s_eid IN (SELECT eid FROM _cand_eids) OR o_eid IN (SELECT eid FROM _cand_eids)"
+                    )
+                if cand_ancs:
+                    con.register(
+                        "_cand_ancs",
+                        pa.table(
+                            {
+                                "sys": pa.array(
+                                    [s for s, _ in cand_ancs], type=pa.string()
+                                ),
+                                "ident": pa.array(
+                                    [i for _, i in cand_ancs], type=pa.string()
+                                ),
+                            }
+                        ),
+                    )
+                    filter_clauses.append(
+                        "EXISTS (SELECT 1 FROM _cand_ancs ca WHERE (ca.sys = s_sys AND ca.ident = s_id) OR (ca.sys = o_sys AND ca.ident = o_id))"
+                    )
+                where_cand = "WHERE " + " OR ".join(filter_clauses)
+                rows = con.execute(
+                    f"WITH res AS ({resolved_sql}) SELECT * FROM res {where_cand}"
+                ).fetchall()
+            else:
+                rows = con.execute(resolved_sql).fetchall()
+        finally:
+            con.close()
+
     pairs: set[tuple[str, str]] = set()
-    for row in tbl.to_pylist():
-        rtype = str(row.get("relationship_type") or "")
-        if rtype not in OWNERSHIP_SUBSIDIARY_PREDICATES:
-            continue
-        if row.get("audience") and row.get("audience") != "publishable":
-            continue
-        s_eid = row.get("subject_entity_id")
-        o_eid = row.get("object_entity_id")
-        s_sys, s_id = row.get("subject_system"), row.get("subject_identifier")
-        o_sys, o_id = row.get("object_system"), row.get("object_identifier")
+    for s_eid, o_eid, s_sys, s_id, o_sys, o_id in rows:
         if s_sys and s_id and o_sys and o_id:
             pairs.add(_canonical_unordered(f"{s_sys}:{s_id}", f"{o_sys}:{o_id}"))
-            if not s_eid:
-                s_eid = id_to_eid.get((str(s_sys), str(s_id)))
-            if not o_eid:
-                o_eid = id_to_eid.get((str(o_sys), str(o_id)))
         if s_eid and o_eid and str(s_eid) != str(o_eid):
             pairs.add(_canonical_unordered(str(s_eid), str(o_eid)))
     return frozenset(pairs)

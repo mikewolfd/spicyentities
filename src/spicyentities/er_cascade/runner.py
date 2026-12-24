@@ -33,8 +33,9 @@ from __future__ import annotations
 import json
 import math
 import re
+import tempfile
 from collections import Counter, defaultdict
-from collections.abc import Mapping, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime
 from pathlib import Path
@@ -43,7 +44,6 @@ from typing import Any, Literal
 import duckdb
 import pyarrow as pa
 import pyarrow.dataset as ds
-import pyarrow.parquet as pq
 
 from spicyentities.connector_spec import (
     ENTITY_OBS_SCHEMA,
@@ -596,17 +596,103 @@ def verify_challenge_zero_regressions(
 # ---------------------------------------------------------------------------
 
 
-def load_entity_identifier_index(path: Path) -> dict[tuple[str, str, str], str]:
-    """Load ``linked/entity-identifiers.parquet`` into ``(entity_kind, source_system, source_identifier) -> entity_id``."""
-    tbl = pq.read_table(Path(path))
+def load_entity_identifier_index(
+    path: Path,
+    *,
+    candidate_keys: Collection[tuple[str, str, str]] | None = None,
+    scratch_dir: Path | None = None,
+) -> dict[tuple[str, str, str], str]:
+    """Load ``(entity_kind, source_system, source_identifier) -> entity_id`` via spillable DuckDB.
+
+    When ``candidate_keys`` is supplied, joins against a small Arrow table inside DuckDB so
+    only keys for the active candidate cards are returned (never loading 22M rows into Python!).
+    """
+    path = Path(path)
+    if candidate_keys is not None:
+        uniq_keys = sorted(
+            {(str(k), str(s), str(i)) for k, s, i in candidate_keys if k and s and i}
+        )
+        if not uniq_keys:
+            return {}
+    else:
+        uniq_keys = None
+
+    if scratch_dir is not None:
+        Path(scratch_dir).mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(
+        dir=scratch_dir, prefix="er_eid_idx_"
+    ) as tmp_dir_str:
+        spill_dir = Path(tmp_dir_str) / "spill"
+        spill_dir.mkdir(parents=True, exist_ok=True)
+        con = duckdb.connect(":memory:")
+        try:
+            con.execute("SET memory_limit = '2GB'")
+            con.execute("SET threads = 3")
+            con.execute("SET preserve_insertion_order = false")
+            con.execute(
+                f"SET temp_directory = '{str(spill_dir).replace(chr(39), chr(39) * 2)}'"
+            )
+            _register_parquet_duck(con, "b_ids", path)
+            cols = {
+                str(r[0]).lower() for r in con.execute("DESCRIBE b_ids").fetchall()
+            }
+            eid_expr = (
+                "COALESCE(CAST(org_id AS VARCHAR), CAST(person_id AS VARCHAR))"
+                if ("org_id" in cols and "person_id" in cols)
+                else (
+                    "CAST(org_id AS VARCHAR)"
+                    if "org_id" in cols
+                    else "CAST(person_id AS VARCHAR)"
+                )
+            )
+            if uniq_keys is not None:
+                con.register(
+                    "_cand_keys",
+                    pa.table(
+                        {
+                            "entity_kind": pa.array(
+                                [k for k, _, _ in uniq_keys], type=pa.string()
+                            ),
+                            "source_system": pa.array(
+                                [s for _, s, _ in uniq_keys], type=pa.string()
+                            ),
+                            "source_identifier": pa.array(
+                                [i for _, _, i in uniq_keys], type=pa.string()
+                            ),
+                        }
+                    ),
+                )
+                rows = con.execute(
+                    f"""
+                    SELECT i.entity_kind, i.source_system, i.source_identifier, {eid_expr} AS eid
+                    FROM b_ids AS i
+                    SEMI JOIN _cand_keys AS ck
+                      ON ck.entity_kind = i.entity_kind
+                     AND ck.source_system = i.source_system
+                     AND ck.source_identifier = i.source_identifier
+                    WHERE {eid_expr} IS NOT NULL
+                    ORDER BY i.entity_kind, i.source_system, i.source_identifier, eid
+                    """
+                ).fetchall()
+            else:
+                rows = con.execute(
+                    f"""
+                    SELECT entity_kind, source_system, source_identifier, {eid_expr} AS eid
+                    FROM b_ids
+                    WHERE entity_kind IS NOT NULL
+                      AND source_system IS NOT NULL
+                      AND source_identifier IS NOT NULL
+                      AND {eid_expr} IS NOT NULL
+                    ORDER BY entity_kind, source_system, source_identifier, eid
+                    """
+                ).fetchall()
+        finally:
+            con.close()
+
     index: dict[tuple[str, str, str], str] = {}
-    for row in tbl.to_pylist():
-        kind = str(row.get("entity_kind") or "")
-        sys_name = str(row.get("source_system") or "")
-        ident = str(row.get("source_identifier") or "")
-        eid = row.get("org_id") or row.get("person_id")
+    for kind, sys_name, ident, eid in rows:
         if kind and sys_name and ident and eid:
-            index[(kind, sys_name, ident)] = str(eid)
+            index[(str(kind), str(sys_name), str(ident))] = str(eid)
     return index
 
 
@@ -1727,12 +1813,14 @@ def load_entity_cards_from_tables(
     as_of: date | None = None,
     include_tier2: bool = True,
     max_cards: int = 250_000,
+    scratch_dir: Path | None = None,
 ) -> tuple[EntityCard, ...]:
     """Load publishable active organization ``EntityCard``s from a full Phase-1+base catalog.
 
-    Scales cleanly to 10M+ state-charter catalogs by pre-filtering ``state_charter`` Tier-2
-    rows in DuckDB strictly to charters sharing a non-empty ``(normalized_name, state)`` with
-    at least one other distinct active publishable organization!
+    Scales cleanly to 10M+ state-charter catalogs by running spillable DuckDB with a
+    ``temp_directory`` and pre-filtering ``state_charter`` Tier-2 rows strictly to charters
+    sharing a non-empty ``(reg_key, state)`` with at least one other distinct active
+    publishable organization!
     """
     orgs_path = base_tables.get("linked/organizations")
     ids_path = base_tables.get("linked/entity-identifiers")
@@ -1757,193 +1845,205 @@ def load_entity_cards_from_tables(
         else ""
     )
 
-    con = duckdb.connect(":memory:")
-    try:
-        con.execute("SET memory_limit = '2GB'")
-        con.execute("SET threads = 3")
-        con.execute("SET preserve_insertion_order = false")
-        con.execute("SET TimeZone = 'UTC'")
-        _register_parquet_duck(con, "c_orgs", Path(orgs_path))
-        _register_parquet_duck(con, "c_ids", Path(ids_path))
-        if redir_path is not None and Path(redir_path).is_file():
-            _register_parquet_duck(con, "c_redir", Path(redir_path))
-            redir_join = "LEFT JOIN c_redir AS r ON r.superseded_id = i.org_id"
-            resolved_oid = "COALESCE(r.current_id, i.org_id)"
-        else:
-            redir_join = ""
-            resolved_oid = "i.org_id"
+    if scratch_dir is not None:
+        Path(scratch_dir).mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(
+        dir=scratch_dir, prefix="er_cards_"
+    ) as tmp_dir_str:
+        spill_dir = Path(tmp_dir_str) / "spill"
+        spill_dir.mkdir(parents=True, exist_ok=True)
+        con = duckdb.connect(":memory:")
+        try:
+            con.execute("SET memory_limit = '2GB'")
+            con.execute("SET threads = 3")
+            con.execute("SET preserve_insertion_order = false")
+            con.execute("SET TimeZone = 'UTC'")
+            con.execute(
+                f"SET temp_directory = '{str(spill_dir).replace(chr(39), chr(39) * 2)}'"
+            )
+            _register_parquet_duck(con, "c_orgs", Path(orgs_path))
+            _register_parquet_duck(con, "c_ids", Path(ids_path))
+            if redir_path is not None and Path(redir_path).is_file():
+                _register_parquet_duck(con, "c_redir", Path(redir_path))
+                redir_join = "LEFT JOIN c_redir AS r ON r.superseded_id = i.org_id"
+                resolved_oid = "COALESCE(r.current_id, i.org_id)"
+            else:
+                redir_join = ""
+                resolved_oid = "i.org_id"
 
-        o_cols = {str(r[0]).lower() for r in con.execute("DESCRIBE c_orgs").fetchall()}
-        norm_expr = (
-            f"COALESCE(NULLIF(TRIM(o.normalized_name), ''), {normalized_sql('o.canonical_name')})"
-            if "normalized_name" in o_cols
-            else normalized_sql("o.canonical_name")
-        )
-        reg_expr = registered_sql(norm_expr)
-        # Active publishable non-trust orgs with a non-merge-key primary anchor.
-        con.execute(
-            f"""
-            CREATE TEMP TABLE _cand_base AS
-            WITH resolved_ids AS (
-                SELECT {resolved_oid} AS org_id,
-                       i.source_system,
-                       i.source_identifier,
-                       i.is_primary
+            o_cols = {
+                str(r[0]).lower() for r in con.execute("DESCRIBE c_orgs").fetchall()
+            }
+            norm_expr = (
+                f"COALESCE(NULLIF(TRIM(o.normalized_name), ''), {normalized_sql('o.canonical_name')})"
+                if "normalized_name" in o_cols
+                else normalized_sql("o.canonical_name")
+            )
+            reg_expr = registered_sql(norm_expr)
+            # Active publishable non-trust orgs with a non-merge-key primary anchor.
+            con.execute(
+                f"""
+                CREATE TEMP TABLE _cand_base AS
+                WITH resolved_ids AS (
+                    SELECT {resolved_oid} AS org_id,
+                           i.source_system,
+                           i.source_identifier,
+                           i.is_primary
+                    FROM c_ids AS i
+                    {redir_join}
+                    WHERE i.entity_kind = 'organization'
+                      AND i.org_id IS NOT NULL
+                      AND i.audience = 'publishable'
+                      {as_of_clause}
+                ),
+                prim_id AS (
+                    SELECT
+                        org_id,
+                        MIN(struct_pack(
+                            prio := CASE WHEN is_primary THEN 0 ELSE 1 END,
+                            sys := source_system,
+                            ident := source_identifier
+                        )) AS w
+                    FROM resolved_ids
+                    WHERE source_system NOT IN ({non_merge_in})
+                    GROUP BY org_id
+                ),
+                active_orgs AS (
+                    SELECT
+                        o.org_id,
+                        o.canonical_name,
+                        {norm_expr} AS norm_name,
+                        {reg_expr} AS reg_key,
+                        o.org_kind,
+                        UPPER(TRIM(COALESCE(o.state, ''))) AS state_2,
+                        p.w.sys AS source_system,
+                        p.w.ident AS source_identifier
+                    FROM c_orgs AS o
+                    JOIN prim_id AS p ON p.org_id = o.org_id
+                    WHERE o.status = 'active'
+                      AND o.audience = 'publishable'
+                      AND COALESCE(o.org_kind, '') <> 'sec_reporting_trust'
+                      AND o.canonical_name IS NOT NULL
+                      AND TRIM(o.canonical_name) <> ''
+                      {tier_filter}
+                ),
+                shared_name_state AS (
+                    SELECT reg_key, state_2
+                    FROM active_orgs
+                    WHERE reg_key <> '' AND length(state_2) = 2
+                    GROUP BY reg_key, state_2
+                    HAVING COUNT(DISTINCT org_id) >= 2
+                )
+                SELECT ao.*
+                FROM active_orgs AS ao
+                LEFT JOIN shared_name_state AS s
+                  ON s.reg_key = ao.reg_key AND s.state_2 = ao.state_2
+                WHERE ao.org_id LIKE 'org:%'
+                   OR ao.source_system <> 'state_charter'
+                   OR s.reg_key IS NOT NULL
+                ORDER BY CASE WHEN ao.org_id LIKE 'org:%' THEN 0 ELSE 1 END,
+                         ao.org_id ASC
+                LIMIT {int(max_cards)}
+                """
+            )
+
+            selected_rows = con.execute(
+                """
+                SELECT org_id, canonical_name, norm_name, org_kind, state_2,
+                       source_system, source_identifier
+                FROM _cand_base
+                ORDER BY org_id ASC
+                """
+            ).fetchall()
+            if not selected_rows:
+                return ()
+
+            # Collect non-sensitive once_per_entity anchors for selected orgs.
+            anchors_by_oid: dict[str, dict[str, set[str]]] = defaultdict(
+                lambda: defaultdict(set)
+            )
+            for oid, ssys, sid in con.execute(
+                f"""
+                SELECT {resolved_oid} AS org_id, i.source_system, i.source_identifier
                 FROM c_ids AS i
                 {redir_join}
+                SEMI JOIN _cand_base AS cb ON cb.org_id = {resolved_oid}
                 WHERE i.entity_kind = 'organization'
-                  AND i.org_id IS NOT NULL
                   AND i.audience = 'publishable'
                   {as_of_clause}
-            ),
-            prim_id AS (
-                SELECT
-                    org_id,
-                    MIN(struct_pack(
-                        prio := CASE WHEN is_primary THEN 0 ELSE 1 END,
-                        sys := source_system,
-                        ident := source_identifier
-                    )) AS w
-                FROM resolved_ids
-                WHERE source_system NOT IN ({non_merge_in})
-                GROUP BY org_id
-            ),
-            active_orgs AS (
-                SELECT
-                    o.org_id,
-                    o.canonical_name,
-                    {norm_expr} AS norm_name,
-                    {reg_expr} AS reg_key,
-                    o.org_kind,
-                    UPPER(TRIM(COALESCE(o.state, ''))) AS state_2,
-                    p.w.sys AS source_system,
-                    p.w.ident AS source_identifier
-                FROM c_orgs AS o
-                JOIN prim_id AS p ON p.org_id = o.org_id
-                WHERE o.status = 'active'
-                  AND o.audience = 'publishable'
-                  AND COALESCE(o.org_kind, '') <> 'sec_reporting_trust'
-                  AND o.canonical_name IS NOT NULL
-                  AND TRIM(o.canonical_name) <> ''
-                  {tier_filter}
-            ),
-            shared_name_state AS (
-                SELECT reg_key, state_2
-                FROM active_orgs
-                WHERE reg_key <> '' AND length(state_2) = 2
-                GROUP BY reg_key, state_2
-                HAVING COUNT(DISTINCT org_id) >= 2
-            )
-            SELECT ao.*
-            FROM active_orgs AS ao
-            LEFT JOIN shared_name_state AS s
-              ON s.reg_key = ao.reg_key AND s.state_2 = ao.state_2
-            WHERE ao.org_id LIKE 'org:%'
-               OR ao.source_system <> 'state_charter'
-               OR s.reg_key IS NOT NULL
-            ORDER BY CASE WHEN ao.org_id LIKE 'org:%' THEN 0 ELSE 1 END,
-                     ao.org_id ASC
-            LIMIT {int(max_cards)}
-            """
-        )
-
-        selected_rows = con.execute(
-            """
-            SELECT org_id, canonical_name, norm_name, org_kind, state_2,
-                   source_system, source_identifier
-            FROM _cand_base
-            ORDER BY org_id ASC
-            """
-        ).fetchall()
-        if not selected_rows:
-            return ()
-
-        # Collect non-sensitive once_per_entity anchors for selected orgs.
-        anchors_by_oid: dict[str, dict[str, set[str]]] = defaultdict(
-            lambda: defaultdict(set)
-        )
-        for oid, ssys, sid in con.execute(
-            f"""
-            SELECT {resolved_oid} AS org_id, i.source_system, i.source_identifier
-            FROM c_ids AS i
-            {redir_join}
-            SEMI JOIN _cand_base AS cb ON cb.org_id = {resolved_oid}
-            WHERE i.entity_kind = 'organization'
-              AND i.audience = 'publishable'
-              {as_of_clause}
-            """
-        ).fetchall():
-            if str(ssys) in once_sys:
-                anchors_by_oid[str(oid)][str(ssys)].add(str(sid))
-
-        aliases_by_oid: dict[str, list[str]] = defaultdict(list)
-        if labels_path is not None and Path(labels_path).is_file():
-            _register_parquet_duck(con, "c_lbl", Path(labels_path))
-            for oid, lbl in con.execute(
-                """
-                SELECT l.entity_id, l.label
-                FROM c_lbl AS l
-                SEMI JOIN _cand_base AS cb ON cb.org_id = l.entity_id
-                WHERE l.entity_kind = 'organization'
-                  AND l.label_kind IN ('former', 'dba', 'alias', 'short')
-                  AND l.label IS NOT NULL
                 """
             ).fetchall():
-                aliases_by_oid[str(oid)].append(str(lbl))
+                if str(ssys) in once_sys:
+                    anchors_by_oid[str(oid)][str(ssys)].add(str(sid))
 
-        parents_by_oid: dict[str, set[str]] = defaultdict(set)
-        if rels_path is not None and Path(rels_path).is_file():
-            _register_parquet_duck(con, "c_rels", Path(rels_path))
-            own_in = ", ".join(
-                f"'{p}'" for p in sorted(OWNERSHIP_SUBSIDIARY_PREDICATES)
-            )
-            for child_oid, parent_oid in con.execute(
-                f"""
-                SELECT cb_s.org_id, cb_o.org_id
-                FROM c_rels AS r
-                JOIN _cand_base AS cb_s
-                  ON cb_s.source_system = r.subject_system
-                 AND cb_s.source_identifier = r.subject_identifier
-                JOIN _cand_base AS cb_o
-                  ON cb_o.source_system = r.object_system
-                 AND cb_o.source_identifier = r.object_identifier
-                WHERE r.audience = 'publishable'
-                  AND r.relationship_type IN ({own_in})
-                """
-            ).fetchall():
-                if child_oid and parent_oid and child_oid != parent_oid:
-                    parents_by_oid[str(child_oid)].add(str(parent_oid))
+            aliases_by_oid: dict[str, list[str]] = defaultdict(list)
+            if labels_path is not None and Path(labels_path).is_file():
+                _register_parquet_duck(con, "c_lbl", Path(labels_path))
+                for oid, lbl in con.execute(
+                    """
+                    SELECT l.entity_id, l.label
+                    FROM c_lbl AS l
+                    SEMI JOIN _cand_base AS cb ON cb.org_id = l.entity_id
+                    WHERE l.entity_kind = 'organization'
+                      AND l.label_kind IN ('former', 'dba', 'alias', 'short')
+                      AND l.label IS NOT NULL
+                    """
+                ).fetchall():
+                    aliases_by_oid[str(oid)].append(str(lbl))
 
-        cards: list[EntityCard] = []
-        for oid, cname, nname, okind, st2, ssys, sid in selected_rows:
-            oid_s = str(oid)
-            norm_s = normalize_name(str(cname)) or str(nname)
-            ns_anchors = {
-                sys_k: frozenset(vals)
-                for sys_k, vals in anchors_by_oid.get(oid_s, {}).items()
-            }
-            cards.append(
-                EntityCard(
-                    card_id=f"{ssys}:{sid}",
-                    entity_kind="organization",
-                    source_system=str(ssys),
-                    source_identifier=str(sid),
-                    canonical_name=str(cname),
-                    normalized_name=norm_s,
-                    entity_id=oid_s,
-                    state=str(st2) if len(str(st2 or "")) == 2 else None,
-                    primary_role_or_kind=str(okind or ""),
-                    audience="publishable",
-                    source_table="linked/organizations",
-                    non_sensitive_anchors=ns_anchors,
-                    alias_names=tuple(sorted(set(aliases_by_oid.get(oid_s, ())))[:10]),
-                    publishable_parents=frozenset(parents_by_oid.get(oid_s, ())),
-                    evidence_locator=f"catalog:linked/organizations#{oid_s}",
+            parents_by_oid: dict[str, set[str]] = defaultdict(set)
+            if rels_path is not None and Path(rels_path).is_file():
+                _register_parquet_duck(con, "c_rels", Path(rels_path))
+                own_in = ", ".join(
+                    f"'{p}'" for p in sorted(OWNERSHIP_SUBSIDIARY_PREDICATES)
                 )
-            )
-        return tuple(cards)
-    finally:
-        con.close()
+                for child_oid, parent_oid in con.execute(
+                    f"""
+                    SELECT cb_s.org_id, cb_o.org_id
+                    FROM c_rels AS r
+                    JOIN _cand_base AS cb_s
+                      ON cb_s.source_system = r.subject_system
+                     AND cb_s.source_identifier = r.subject_identifier
+                    JOIN _cand_base AS cb_o
+                      ON cb_o.source_system = r.object_system
+                     AND cb_o.source_identifier = r.object_identifier
+                    WHERE r.audience = 'publishable'
+                      AND r.relationship_type IN ({own_in})
+                    """
+                ).fetchall():
+                    if child_oid and parent_oid and child_oid != parent_oid:
+                        parents_by_oid[str(child_oid)].add(str(parent_oid))
+
+            cards: list[EntityCard] = []
+            for oid, cname, nname, okind, st2, ssys, sid in selected_rows:
+                oid_s = str(oid)
+                norm_s = normalize_name(str(cname)) or str(nname)
+                ns_anchors = {
+                    sys_k: frozenset(vals)
+                    for sys_k, vals in anchors_by_oid.get(oid_s, {}).items()
+                }
+                cards.append(
+                    EntityCard(
+                        card_id=f"{ssys}:{sid}",
+                        entity_kind="organization",
+                        source_system=str(ssys),
+                        source_identifier=str(sid),
+                        canonical_name=str(cname),
+                        normalized_name=norm_s,
+                        entity_id=oid_s,
+                        state=str(st2) if len(str(st2 or "")) == 2 else None,
+                        primary_role_or_kind=str(okind or ""),
+                        audience="publishable",
+                        source_table="linked/organizations",
+                        non_sensitive_anchors=ns_anchors,
+                        alias_names=tuple(sorted(set(aliases_by_oid.get(oid_s, ())))[:10]),
+                        publishable_parents=frozenset(parents_by_oid.get(oid_s, ())),
+                        evidence_locator=f"catalog:linked/organizations#{oid_s}",
+                    )
+                )
+            return tuple(cards)
+        finally:
+            con.close()
 
 
 # ---------------------------------------------------------------------------
@@ -2121,6 +2221,9 @@ class CrossConnectorReconciler:
     stoplist: StoplistProvider | None = None
     source_pins: tuple[ConnectorInputPin, ...] = ()
     last_stats: dict[str, int] = field(default_factory=dict, init=False, repr=False)
+    last_verified_merge_proposals: tuple[CrossEntityMergeProposal, ...] = field(
+        default=(), init=False, repr=False
+    )
 
     name: str = "cross-connector-reconcile"
     version: str = "1.0.0"
@@ -2135,8 +2238,10 @@ class CrossConnectorReconciler:
             private_individuals_internal=True,
             notes=(
                 "Read-only Phase-2 cross-connector reconciler over full Phase-1+base publishable "
-                "organizations; enforces strict 1:1 uniqueness, corporate-designator + non-generic + "
-                "stoplist walls, zero once_per_entity/CorpFam collisions, and fail-closed org_precision_gate()."
+                "organizations; executes Pass A/B candidate discovery inside disk-backed spillable "
+                "DuckDB, enforces strict whole-bucket 1:1 uniqueness, pairwise conflict checks, "
+                "corporate-designator + non-generic + stoplist walls, fail-closed org_precision_gate(), "
+                "and Stage 4C-safe CrossEntityMergeProposal routing."
             ),
         )
     )
@@ -2160,9 +2265,11 @@ class CrossConnectorReconciler:
             self.last_stats = {
                 "gleif_ra_proposals": 0,
                 "name_state_proposals": 0,
+                "verified_merge_proposals": 0,
                 "judgements_emitted": 0,
                 "queue_rows_emitted": 0,
             }
+            self.last_verified_merge_proposals = ()
             return ConnectorOutput(
                 entity_obs=ENTITY_OBS_SCHEMA.empty_table(),
                 id_claim=ID_CLAIM_SCHEMA.empty_table(),
@@ -2174,6 +2281,7 @@ class CrossConnectorReconciler:
 
         from spicyentities.connectors.state_charters import (
             GLEIF_STATE_SOS_RA_CODES,
+            _sql_normalize_charter_match,
             normalize_charter_number_for_gleif_match,
         )
 
@@ -2210,144 +2318,342 @@ class CrossConnectorReconciler:
             finally:
                 con_sha.close()
 
-        prior_negatives: set[tuple[str, str, str, str, str]] = set()
-        if judg_path is not None and Path(judg_path).is_file():
-            prior_negatives = set(load_prior_negatives_from_parquet(Path(judg_path)))
-        parent_subs: set[tuple[str, str]] = set()
-        if rels_path is not None and Path(rels_path).is_file():
-            parent_subs = set(
-                load_parent_subsidiary_pairs_from_parquet(
-                    Path(rels_path), entity_identifiers_path=Path(ids_path)
-                )
-            )
-
         once_sys = set(once_per_entity_systems())
+        non_merge_in = ", ".join(f"'{s}'" for s in sorted(NON_MERGE_KEY_SYSTEMS))
+        spine_sys_in = ", ".join(f"'{s}'" for s in sorted(_SPINE_RECONCILE_SYSTEMS))
+        us_states_in = ", ".join(f"'{s}'" for s in sorted(_US_STATES_2))
         as_of_sql = f"DATE '{ctx.as_of.isoformat()}'"
         now_utc = datetime(ctx.as_of.year, ctx.as_of.month, ctx.as_of.day, tzinfo=UTC)
 
-        con = duckdb.connect(":memory:")
-        try:
-            con.execute("SET memory_limit = '2GB'")
-            con.execute("SET threads = 3")
-            con.execute("SET preserve_insertion_order = false")
-            con.execute("SET TimeZone = 'UTC'")
-            _register_parquet_duck(con, "b_orgs", Path(orgs_path))
-            _register_parquet_duck(con, "b_ids", Path(ids_path))
-            if redir_path is not None and Path(redir_path).is_file():
-                _register_parquet_duck(con, "b_redir", Path(redir_path))
-                redir_join = "LEFT JOIN b_redir AS r ON r.superseded_id = i.org_id"
-                resolved_oid = "COALESCE(r.current_id, i.org_id)"
-            else:
-                redir_join = ""
-                resolved_oid = "i.org_id"
+        # Execute Pass A & Pass B candidate discovery inside a disk-backed spillable DuckDB
+        # connection so 10M-22M base catalogs NEVER materialize full Python dicts or OOM!
+        ctx.scratch_dir.mkdir(parents=True, exist_ok=True)
+        org_meta: dict[str, dict[str, Any]] = {}
+        gleif_ra_index: dict[tuple[str, str], list[str]] = defaultdict(list)
+        charter_index: dict[tuple[str, str], list[tuple[str, str]]] = defaultdict(list)
+        held_anchors: set[tuple[str, str]] = set()
 
-            held_anchors: set[tuple[str, str]] = set()
-            if rq_path is not None and Path(rq_path).is_file():
-                _register_parquet_duck(con, "b_rq", Path(rq_path))
-                for ls, li, rs, ri in con.execute(
+        with tempfile.TemporaryDirectory(
+            dir=ctx.scratch_dir, prefix="cross_reconcile_duck_"
+        ) as duck_dir_str:
+            duck_dir = Path(duck_dir_str)
+            tmp_db = duck_dir / "cross_reconcile.duckdb"
+            spill_dir = duck_dir / "spill"
+            spill_dir.mkdir(parents=True, exist_ok=True)
+            tmp_db.unlink(missing_ok=True)
+            Path(f"{tmp_db}.wal").unlink(missing_ok=True)
+            con = duckdb.connect(str(tmp_db))
+            try:
+                con.execute("SET memory_limit = '2GB'")
+                con.execute("SET threads = 3")
+                con.execute("SET preserve_insertion_order = false")
+                con.execute("SET TimeZone = 'UTC'")
+                con.execute(
+                    f"SET temp_directory = '{str(spill_dir).replace(chr(39), chr(39) * 2)}'"
+                )
+                _register_parquet_duck(con, "b_orgs", Path(orgs_path))
+                _register_parquet_duck(con, "b_ids", Path(ids_path))
+                if redir_path is not None and Path(redir_path).is_file():
+                    _register_parquet_duck(con, "b_redir", Path(redir_path))
+                    redir_join = "LEFT JOIN b_redir AS r ON r.superseded_id = i.org_id"
+                    resolved_oid = "COALESCE(r.current_id, i.org_id)"
+                else:
+                    redir_join = ""
+                    resolved_oid = "i.org_id"
+
+                con.execute(
+                    f"""
+                    CREATE TABLE _resolved_ids AS
+                    SELECT
+                        {resolved_oid} AS org_id,
+                        i.source_system,
+                        i.source_identifier,
+                        COALESCE(i.is_primary, FALSE) AS is_primary
+                    FROM b_ids AS i
+                    {redir_join}
+                    WHERE i.entity_kind = 'organization'
+                      AND i.org_id IS NOT NULL
+                      AND i.audience = 'publishable'
+                      AND (i.valid_from IS NULL OR i.valid_from <= {as_of_sql})
+                      AND (i.valid_through IS NULL OR i.valid_through >= {as_of_sql})
                     """
-                    SELECT left_source_system, left_source_identifier,
-                           right_source_system, right_source_identifier
-                    FROM b_rq
-                    WHERE entity_kind = 'organization' AND disposition = 'held'
+                )
+                con.execute(
+                    f"""
+                    CREATE TABLE _prim_id AS
+                    SELECT
+                        org_id,
+                        MIN(struct_pack(
+                            prio := CASE
+                                WHEN is_primary AND source_system IN ({spine_sys_in}) THEN 0
+                                WHEN is_primary THEN 1
+                                ELSE 2
+                            END,
+                            sys := source_system,
+                            ident := source_identifier
+                        )) AS w
+                    FROM _resolved_ids
+                    WHERE source_system NOT IN ({non_merge_in})
+                    GROUP BY org_id
+                    """
+                )
+
+                norm_expr = normalized_sql("o.canonical_name")
+                reg_expr = registered_sql(norm_expr)
+                con.execute(
+                    f"""
+                    CREATE TABLE _active_orgs AS
+                    SELECT
+                        o.org_id,
+                        o.canonical_name,
+                        {norm_expr} AS norm_name,
+                        {reg_expr} AS reg_key,
+                        COALESCE(o.org_kind, '') AS org_kind,
+                        CASE
+                            WHEN UPPER(TRIM(COALESCE(o.state, ''))) IN ({us_states_in})
+                                THEN UPPER(TRIM(COALESCE(o.state, '')))
+                            ELSE ''
+                        END AS state_2,
+                        p.w.sys AS prim_sys,
+                        p.w.ident AS prim_id
+                    FROM b_orgs AS o
+                    JOIN _prim_id AS p ON p.org_id = o.org_id
+                    WHERE o.status = 'active'
+                      AND o.audience = 'publishable'
+                      AND COALESCE(o.org_kind, '') <> 'sec_reporting_trust'
+                      AND o.canonical_name IS NOT NULL
+                      AND TRIM(o.canonical_name) <> ''
+                      AND {norm_expr} <> ''
+                    """
+                )
+
+                # Pass A candidate discovery inside disk-backed DuckDB: exact (jur, match_num) joins!
+                ra_jurs: list[str] = []
+                ra_codes: list[str] = []
+                for jur_k, codes_v in sorted(GLEIF_STATE_SOS_RA_CODES.items()):
+                    for code_v in codes_v:
+                        ra_jurs.append(jur_k)
+                        ra_codes.append(code_v)
+                con.register(
+                    "_allowed_ra",
+                    pa.table(
+                        {
+                            "jur": pa.array(ra_jurs, type=pa.string()),
+                            "ra_code": pa.array(ra_codes, type=pa.string()),
+                        }
+                    ),
+                )
+                ra_match_sql = _sql_normalize_charter_match("jur", "raw_nid")
+                ch_match_sql = _sql_normalize_charter_match("jur", "raw_nid")
+                con.execute(
+                    f"""
+                    CREATE TABLE _pass_a_ra AS
+                    WITH parsed AS (
+                        SELECT
+                            ri.org_id,
+                            UPPER(TRIM(split_part(ri.source_identifier, '|', 1))) AS ra_code,
+                            UPPER(TRIM(split_part(ri.source_identifier, '|', 2))) AS jur,
+                            split_part(ri.source_identifier, '|', 3) AS raw_nid
+                        FROM _resolved_ids AS ri
+                        SEMI JOIN _active_orgs AS ao ON ao.org_id = ri.org_id
+                        WHERE ri.source_system = 'gleif_ra_entity'
+                          AND length(ri.source_identifier) - length(replace(ri.source_identifier, '|', '')) = 2
+                    )
+                    SELECT DISTINCT p.org_id, p.jur, {ra_match_sql} AS match_num
+                    FROM parsed AS p
+                    SEMI JOIN _allowed_ra AS ar ON ar.jur = p.jur AND ar.ra_code = p.ra_code
+                    WHERE {ra_match_sql} <> ''
+                    """
+                )
+                con.execute(
+                    f"""
+                    CREATE TABLE _pass_a_ch AS
+                    WITH parsed AS (
+                        SELECT
+                            ri.org_id,
+                            UPPER(TRIM(split_part(ri.source_identifier, '|', 1))) AS jur,
+                            substr(ri.source_identifier, instr(ri.source_identifier, '|') + 1) AS raw_nid
+                        FROM _resolved_ids AS ri
+                        SEMI JOIN _active_orgs AS ao ON ao.org_id = ri.org_id
+                        WHERE ri.source_system = 'state_charter'
+                          AND instr(ri.source_identifier, '|') > 1
+                    )
+                    SELECT DISTINCT p.org_id, p.jur, {ch_match_sql} AS match_num
+                    FROM parsed AS p
+                    WHERE {ch_match_sql} <> ''
+                    """
+                )
+                con.execute(
+                    """
+                    CREATE TABLE _pass_a_cand_oids AS
+                    SELECT DISTINCT ra.org_id
+                    FROM _pass_a_ra AS ra
+                    JOIN _pass_a_ch AS ch
+                      ON ch.jur = ra.jur AND ch.match_num = ra.match_num AND ch.org_id <> ra.org_id
+                    UNION
+                    SELECT DISTINCT ch.org_id
+                    FROM _pass_a_ra AS ra
+                    JOIN _pass_a_ch AS ch
+                      ON ch.jur = ra.jur AND ch.match_num = ra.match_num AND ch.org_id <> ra.org_id
+                    """
+                )
+
+                # Pass B candidate discovery inside disk-backed DuckDB: shared (state_2, reg_key) with >= 1 spine org!
+                con.execute(
+                    f"""
+                    CREATE TABLE _pass_b_cand_oids AS
+                    WITH shared_buckets AS (
+                        SELECT state_2, reg_key
+                        FROM _active_orgs
+                        WHERE state_2 <> ''
+                          AND reg_key <> ''
+                        GROUP BY state_2, reg_key
+                        HAVING COUNT(DISTINCT org_id) >= 2
+                           AND BOOL_OR(prim_sys IN ({spine_sys_in}))
+                    )
+                    SELECT DISTINCT ao.org_id
+                    FROM _active_orgs AS ao
+                    SEMI JOIN shared_buckets AS sb
+                      ON sb.state_2 = ao.state_2 AND sb.reg_key = ao.reg_key
+                    """
+                )
+
+                con.execute(
+                    """
+                    CREATE TABLE _cand_orgs AS
+                    SELECT org_id FROM _pass_a_cand_oids
+                    UNION
+                    SELECT org_id FROM _pass_b_cand_oids
+                    """
+                )
+
+                # Fetch ONLY surviving candidate orgs & their identifiers into Python!
+                for oid, cname, nname, rkey, okind, st2, psys, pid in con.execute(
+                    """
+                    SELECT ao.org_id, ao.canonical_name, ao.norm_name, ao.reg_key,
+                           ao.org_kind, ao.state_2, ao.prim_sys, ao.prim_id
+                    FROM _active_orgs AS ao
+                    SEMI JOIN _cand_orgs AS co ON co.org_id = ao.org_id
+                    ORDER BY ao.org_id ASC
                     """
                 ).fetchall():
-                    if ls and li:
-                        held_anchors.add((str(ls), str(li)))
-                    if rs and ri:
-                        held_anchors.add((str(rs), str(ri)))
+                    oid_s = str(oid)
+                    org_meta[oid_s] = {
+                        "org_id": oid_s,
+                        "canonical_name": str(cname),
+                        "norm_name": str(nname),
+                        "reg_key": str(rkey),
+                        "org_kind": str(okind),
+                        "state": str(st2),
+                        "primary": (str(psys), str(pid)),
+                        "systems": defaultdict(set),
+                    }
 
-            # Load primary anchor, all once_per_entity systems, gleif_ra_entity, and state_charter per org.
-            org_meta: dict[str, dict[str, Any]] = {}
-            for oid, cname, okind, st_raw in con.execute(
-                """
-                SELECT org_id, canonical_name, org_kind, UPPER(TRIM(COALESCE(state, '')))
-                FROM b_orgs
-                WHERE status = 'active'
-                  AND audience = 'publishable'
-                  AND COALESCE(org_kind, '') <> 'sec_reporting_trust'
-                  AND canonical_name IS NOT NULL
-                  AND TRIM(canonical_name) <> ''
-                """
-            ).fetchall():
-                cname_s = str(cname)
-                norm = normalize_name(cname_s)
-                if not norm:
-                    continue
-                oid_s = str(oid)
-                st_s = str(st_raw) if str(st_raw) in _US_STATES_2 else ""
-                org_meta[oid_s] = {
-                    "org_id": oid_s,
-                    "canonical_name": cname_s,
-                    "norm_name": norm,
-                    "reg_key": registered_key(norm),
-                    "org_kind": str(okind or ""),
-                    "state": st_s,
-                    "primary": None,
-                    "systems": defaultdict(set),
-                }
+                if org_meta:
+                    con.execute(
+                        """
+                        CREATE TABLE _cand_ids AS
+                        SELECT ri.org_id, ri.source_system, ri.source_identifier
+                        FROM _resolved_ids AS ri
+                        SEMI JOIN _cand_orgs AS co ON co.org_id = ri.org_id
+                        """
+                    )
+                    for oid, ssys, sid in con.execute(
+                        """
+                        SELECT org_id, source_system, source_identifier
+                        FROM _cand_ids
+                        ORDER BY org_id, source_system, source_identifier
+                        """
+                    ).fetchall():
+                        oid_s = str(oid)
+                        meta = org_meta.get(oid_s)
+                        if meta is None:
+                            continue
+                        sys_s, sid_s = str(ssys), str(sid)
+                        meta["systems"][sys_s].add(sid_s)
+                        if sys_s == "gleif_ra_entity":
+                            parts = sid_s.split("|")
+                            if len(parts) == 3:
+                                ra_code, jur, raw_nid = (
+                                    parts[0].upper(),
+                                    parts[1].upper(),
+                                    parts[2],
+                                )
+                                if ra_code in GLEIF_STATE_SOS_RA_CODES.get(jur, ()):
+                                    norm_nid = normalize_charter_number_for_gleif_match(
+                                        jur, raw_nid
+                                    )
+                                    if norm_nid and oid_s not in gleif_ra_index[(jur, norm_nid)]:
+                                        gleif_ra_index[(jur, norm_nid)].append(oid_s)
+                        elif sys_s == "state_charter":
+                            parts = sid_s.split("|", 1)
+                            if len(parts) == 2:
+                                jur, raw_nid = parts[0].upper(), parts[1]
+                                norm_nid = normalize_charter_number_for_gleif_match(
+                                    jur, raw_nid
+                                )
+                                if norm_nid:
+                                    charter_index[(jur, norm_nid)].append((oid_s, sid_s))
 
-            gleif_ra_index: dict[tuple[str, str], list[str]] = defaultdict(list)
-            charter_index: dict[tuple[str, str], list[tuple[str, str]]] = defaultdict(list)
-            for oid, ssys, sid, is_prim in con.execute(
-                f"""
-                SELECT {resolved_oid} AS org_id, i.source_system, i.source_identifier, i.is_primary
-                FROM b_ids AS i
-                {redir_join}
-                WHERE i.entity_kind = 'organization'
-                  AND i.org_id IS NOT NULL
-                  AND i.audience = 'publishable'
-                  AND (i.valid_from IS NULL OR i.valid_from <= {as_of_sql})
-                  AND (i.valid_through IS NULL OR i.valid_through >= {as_of_sql})
-                ORDER BY org_id, CASE WHEN i.is_primary THEN 0 ELSE 1 END,
-                         i.source_system, i.source_identifier
-                """
-            ).fetchall():
-                oid_s = str(oid)
-                meta = org_meta.get(oid_s)
-                if meta is None:
-                    continue
-                sys_s, sid_s = str(ssys), str(sid)
-                meta["systems"][sys_s].add(sid_s)
-                if (
-                    meta["primary"] is None
-                    and sys_s not in NON_MERGE_KEY_SYSTEMS
-                ):
-                    meta["primary"] = (sys_s, sid_s)
-                elif (
-                    is_prim
-                    and sys_s not in NON_MERGE_KEY_SYSTEMS
-                    and meta["primary"] is not None
-                    and meta["primary"][0] not in _SPINE_RECONCILE_SYSTEMS
-                    and sys_s in _SPINE_RECONCILE_SYSTEMS
-                ):
-                    meta["primary"] = (sys_s, sid_s)
+                    if rq_path is not None and Path(rq_path).is_file():
+                        _register_parquet_duck(con, "b_rq", Path(rq_path))
+                        for ls, li, rs, ri in con.execute(
+                            """
+                            SELECT DISTINCT
+                                q.left_source_system,
+                                q.left_source_identifier,
+                                q.right_source_system,
+                                q.right_source_identifier
+                            FROM b_rq AS q
+                            WHERE q.entity_kind = 'organization'
+                              AND q.disposition = 'held'
+                              AND (
+                                  EXISTS (
+                                      SELECT 1 FROM _cand_ids AS ci
+                                      WHERE ci.source_system = q.left_source_system
+                                        AND ci.source_identifier = q.left_source_identifier
+                                  )
+                                  OR EXISTS (
+                                      SELECT 1 FROM _cand_ids AS ci
+                                      WHERE ci.source_system = q.right_source_system
+                                        AND ci.source_identifier = q.right_source_identifier
+                                  )
+                              )
+                            """
+                        ).fetchall():
+                            if ls and li:
+                                held_anchors.add((str(ls), str(li)))
+                            if rs and ri:
+                                held_anchors.add((str(rs), str(ri)))
+            finally:
+                con.close()
 
-                if sys_s == "gleif_ra_entity":
-                    parts = sid_s.split("|")
-                    if len(parts) == 3:
-                        ra_code, jur, raw_nid = (
-                            parts[0].upper(),
-                            parts[1].upper(),
-                            parts[2],
-                        )
-                        if ra_code in GLEIF_STATE_SOS_RA_CODES.get(jur, ()):
-                            norm_nid = normalize_charter_number_for_gleif_match(
-                                jur, raw_nid
-                            )
-                            if norm_nid and oid_s not in gleif_ra_index[(jur, norm_nid)]:
-                                gleif_ra_index[(jur, norm_nid)].append(oid_s)
-                elif sys_s == "state_charter":
-                    parts = sid_s.split("|", 1)
-                    if len(parts) == 2:
-                        jur, raw_nid = parts[0].upper(), parts[1]
-                        norm_nid = normalize_charter_number_for_gleif_match(
-                            jur, raw_nid
-                        )
-                        if norm_nid:
-                            charter_index[(jur, norm_nid)].append((oid_s, sid_s))
-        finally:
-            con.close()
+        prior_negatives: set[tuple[str, str, str, str, str]] = set()
+        if org_meta and judg_path is not None and Path(judg_path).is_file():
+            prior_negatives = set(
+                load_prior_negatives_from_parquet(
+                    Path(judg_path),
+                    entity_kind="organization",
+                    scratch_dir=ctx.scratch_dir,
+                )
+            )
+        parent_subs: set[tuple[str, str]] = set()
+        if org_meta and rels_path is not None and Path(rels_path).is_file():
+            cand_anchors_all = [
+                (s, v)
+                for m in org_meta.values()
+                for s, vals in m["systems"].items()
+                for v in vals
+            ]
+            parent_subs = set(
+                load_parent_subsidiary_pairs_from_parquet(
+                    Path(rels_path),
+                    entity_identifiers_path=Path(ids_path),
+                    candidate_entity_ids=set(org_meta),
+                    candidate_anchors=cand_anchors_all,
+                    scratch_dir=ctx.scratch_dir,
+                )
+            )
 
         def _has_pair_conflict(oid_a: str, oid_b: str) -> bool:
             if oid_a == oid_b:
@@ -2355,8 +2661,6 @@ class CrossConnectorReconciler:
             ma, mb = org_meta[oid_a], org_meta[oid_b]
             pa_anc, pb_anc = ma["primary"], mb["primary"]
             if pa_anc is None or pb_anc is None:
-                return True
-            if pa_anc in held_anchors or pb_anc in held_anchors:
                 return True
             if (oid_a, oid_b) in parent_subs or (oid_b, oid_a) in parent_subs:
                 return True
@@ -2366,12 +2670,34 @@ class CrossConnectorReconciler:
                 vb = mb["systems"].get(sys_k)
                 if va and vb and va != vb:
                     return True
-            # Check prior negative judgements on primary anchors.
-            l_key = (pa_anc[0], pa_anc[1])
-            r_key = (pb_anc[0], pb_anc[1])
-            (ls, li), (rs, ri) = sorted((l_key, r_key))
-            if ("organization", ls, li, rs, ri) in prior_negatives:
-                return True
+            # Check held_anchors across ALL identifiers (not just primary) on both orgs!
+            a_all = [
+                (sa, va) for sa, vals in ma["systems"].items() for va in vals
+            ]
+            b_all = [
+                (sb, vb) for sb, vals in mb["systems"].items() for vb in vals
+            ]
+            for anc in a_all:
+                if anc in held_anchors:
+                    return True
+            for anc in b_all:
+                if anc in held_anchors:
+                    return True
+            # Check prior negative judgements AND parent-subsidiary pairs across the full
+            # Cartesian product of ma["systems"] x mb["systems"]!
+            for sa, va in a_all:
+                a_key = (sa, va)
+                a_tok = f"{sa}:{va}"
+                for sb, vb in b_all:
+                    b_key = (sb, vb)
+                    if prior_negatives:
+                        (ls, li), (rs, ri) = sorted((a_key, b_key))
+                        if ("organization", ls, li, rs, ri) in prior_negatives:
+                            return True
+                    if parent_subs:
+                        b_tok = f"{sb}:{vb}"
+                        if (a_tok, b_tok) in parent_subs or (b_tok, a_tok) in parent_subs:
+                            return True
             return False
 
         proposed_pairs: list[dict[str, Any]] = []
@@ -2408,7 +2734,8 @@ class CrossConnectorReconciler:
             )
 
         # Pass B: Same-state exact registered_key legal-name reconciliation (SAM/ADV/CMS/SEC/LEI
-        # <-> state_charter & cross-spine Tier-1/Tier-2 pairs) with strict 1:1 uniqueness + guard!
+        # <-> state_charter & cross-spine Tier-1/Tier-2 pairs) with strict whole-bucket 1:1
+        # uniqueness + full all-pairs conflict guard!
         buckets: dict[tuple[str, str], list[str]] = defaultdict(list)
         for oid_s, meta in org_meta.items():
             if not meta["state"] or not meta["reg_key"] or meta["primary"] is None:
@@ -2420,17 +2747,18 @@ class CrossConnectorReconciler:
         for (st_2, reg_k), oids in sorted(buckets.items()):
             if len(oids) < 2:
                 continue
-            # Partition into spine orgs (SAM/SEC/ADV/CMS/LEI/FDIC) vs state_charter orgs;
-            # enforce strict 1:1 uniqueness within each side!
             by_prim_sys: dict[str, list[str]] = defaultdict(list)
             for oid_s in oids:
                 by_prim_sys[org_meta[oid_s]["primary"][0]].append(oid_s)
-            # Every participating primary system must be 1:1 unique in this (state, reg_key) bucket!
+            # Whole-bucket 1:1 ambiguity guard: if ANY system has >1 distinct org in this
+            # (state, reg_key) bucket, reject the ENTIRE bucket (never drop the ambiguous
+            # system and link remaining orgs!).
+            if any(len(sys_oids) > 1 for sys_oids in by_prim_sys.values()):
+                continue
             unique_sys_oids = {
                 sys_k: sys_oids[0]
                 for sys_k, sys_oids in by_prim_sys.items()
-                if len(sys_oids) == 1
-                and (sys_k in _SPINE_RECONCILE_SYSTEMS or sys_k == "state_charter")
+                if sys_k in _SPINE_RECONCILE_SYSTEMS or sys_k == "state_charter"
             }
             if len(unique_sys_oids) < 2:
                 continue
@@ -2440,6 +2768,20 @@ class CrossConnectorReconciler:
             )
             if not spine_present:
                 continue
+            # Full pairwise conflict check across ALL org pairs in the bucket (not only star edges
+            # from anchor_oid) so transitive 3-system contradictions are strictly refused!
+            bucket_oids = [unique_sys_oids[s] for s in sorted(unique_sys_oids)]
+            bucket_has_conflict = False
+            for idx_i in range(len(bucket_oids)):
+                for idx_j in range(idx_i + 1, len(bucket_oids)):
+                    if _has_pair_conflict(bucket_oids[idx_i], bucket_oids[idx_j]):
+                        bucket_has_conflict = True
+                        break
+                if bucket_has_conflict:
+                    break
+            if bucket_has_conflict:
+                continue
+
             anchor_sys = spine_present[0]
             anchor_oid = unique_sys_oids[anchor_sys]
             for other_sys in sorted(unique_sys_oids):
@@ -2447,7 +2789,7 @@ class CrossConnectorReconciler:
                     continue
                 other_oid = unique_sys_oids[other_sys]
                 pair_ord = tuple(sorted((anchor_oid, other_oid)))
-                if pair_ord in seen_org_pairs or _has_pair_conflict(anchor_oid, other_oid):
+                if pair_ord in seen_org_pairs:
                     continue
                 seen_org_pairs.add(pair_ord)
                 proposed_pairs.append(
@@ -2482,6 +2824,7 @@ class CrossConnectorReconciler:
                 verified_strata.add(skey)
 
         jq_rows: list[dict[str, Any]] = []
+        verified_merge_proposals: list[CrossEntityMergeProposal] = []
         judgements_emitted = 0
         queue_rows_emitted = 0
         gleif_ra_proposals = 0
@@ -2506,31 +2849,88 @@ class CrossConnectorReconciler:
                 f"left={la_sys}:{la_id};right={rb_sys}:{rb_id};key={prop['detail_key']}"
             )
             if prop["stratum"] in verified_strata:
-                judgements_emitted += 1
-                jq_rows.append(
-                    {
-                        "record_kind": "judgement",
-                        "entity_kind": "organization",
-                        "left_source_system": la_sys,
-                        "left_source_identifier": la_id,
-                        "right_source_system": rb_sys,
-                        "right_source_identifier": rb_id,
-                        "verdict_or_proposed": "positive",
-                        "evidence_grade": prop["grade"],
-                        "method_version": CROSS_RECONCILE_METHOD_VERSION,
-                        "actor": CROSS_RECONCILE_ACTOR,
-                        "created_at": now_utc,
-                        "retracted_at": None,
-                        "rationale_or_detail": detail,
-                        "audience": "publishable",
-                        "category": None,
-                        "reason": None,
-                        "locator": loc,
-                        "disposition": None,
-                        "ruling": None,
-                        "source_sha256": fallback_sha,
-                    }
+                # Mirror ErCascadeConnector Stage 4C alignment: emit direct `judgement` ONLY for
+                # mention-to-entity or same-entity pairs; route verified cross-entity spine merges
+                # cleanly to CrossEntityMergeProposal + non-poisoning org_mention review_queue so
+                # Stage 4C never quarantines them with identifier-conflict / e3-s13-held!
+                stage4c_admissible = (
+                    la_sys in MENTION_SYSTEMS
+                    or rb_sys in MENTION_SYSTEMS
+                    or ma["org_id"] == mb["org_id"]
                 )
+                if stage4c_admissible:
+                    judgements_emitted += 1
+                    jq_rows.append(
+                        {
+                            "record_kind": "judgement",
+                            "entity_kind": "organization",
+                            "left_source_system": la_sys,
+                            "left_source_identifier": la_id,
+                            "right_source_system": rb_sys,
+                            "right_source_identifier": rb_id,
+                            "verdict_or_proposed": "positive",
+                            "evidence_grade": prop["grade"],
+                            "method_version": CROSS_RECONCILE_METHOD_VERSION,
+                            "actor": CROSS_RECONCILE_ACTOR,
+                            "created_at": now_utc,
+                            "retracted_at": None,
+                            "rationale_or_detail": detail,
+                            "audience": "publishable",
+                            "category": None,
+                            "reason": None,
+                            "locator": loc,
+                            "disposition": None,
+                            "ruling": None,
+                            "source_sha256": fallback_sha,
+                        }
+                    )
+                else:
+                    verified_merge_proposals.append(
+                        CrossEntityMergeProposal(
+                            pair_id=f"{prop['rule']}:{ma['org_id']}|{mb['org_id']}",
+                            stage="cross_connector_reconcile",
+                            entity_kind="organization",
+                            left_source_system=la_sys,
+                            left_source_identifier=la_id,
+                            left_entity_id=ma["org_id"],
+                            right_source_system=rb_sys,
+                            right_source_identifier=rb_id,
+                            right_entity_id=mb["org_id"],
+                            evidence_grade=prop["grade"],
+                            method_version=CROSS_RECONCILE_METHOD_VERSION,
+                            structured_detail=detail,
+                            locator=loc,
+                            source_sha256=fallback_sha,
+                        )
+                    )
+                    queue_rows_emitted += 1
+                    handle = mention_identifier(
+                        "cross-reconcile-verified", f"{ma['org_id']}|{mb['org_id']}"
+                    )
+                    jq_rows.append(
+                        {
+                            "record_kind": "review_queue",
+                            "entity_kind": "organization",
+                            "left_source_system": "org_mention",
+                            "left_source_identifier": handle,
+                            "right_source_system": None,
+                            "right_source_identifier": None,
+                            "verdict_or_proposed": "positive",
+                            "evidence_grade": prop["grade"],
+                            "method_version": CROSS_RECONCILE_METHOD_VERSION,
+                            "actor": CROSS_RECONCILE_ACTOR,
+                            "created_at": now_utc,
+                            "retracted_at": None,
+                            "rationale_or_detail": f"verified_audit=true;{detail}",
+                            "audience": "internal_evidence_only",
+                            "category": "cross-connector-name-state",
+                            "reason": "verified_cross_entity_merge_proposal_for_ledger_closure",
+                            "locator": loc,
+                            "disposition": "held",
+                            "ruling": RULING_CROSS_NAME_STATE_HELD,
+                            "source_sha256": fallback_sha,
+                        }
+                    )
             else:
                 queue_rows_emitted += 1
                 handle = mention_identifier(
@@ -2563,9 +2963,11 @@ class CrossConnectorReconciler:
                     }
                 )
 
+        self.last_verified_merge_proposals = tuple(verified_merge_proposals)
         self.last_stats = {
             "gleif_ra_proposals": gleif_ra_proposals,
             "name_state_proposals": name_state_proposals,
+            "verified_merge_proposals": len(verified_merge_proposals),
             "judgements_emitted": judgements_emitted,
             "queue_rows_emitted": queue_rows_emitted,
         }
@@ -2665,20 +3067,53 @@ class ErCascadeConnector:
                 if stoplist_pin not in active_pins:
                     active_pins.append(stoplist_pin)
 
+        # Resolve active_cards FIRST so base entity-identifier & CorpFam queries filter strictly
+        # to the candidate card set inside spillable DuckDB (zero 22M-row Python dicts!).
+        active_cards: Sequence[EntityCard] = self.cards
+        if not active_cards and self.auto_load_cards:
+            active_cards = load_entity_cards_from_tables(
+                ctx.base_tables,
+                as_of=ctx.as_of,
+                include_tier2=self.auto_load_include_tier2,
+                max_cards=self.auto_load_max_cards,
+                scratch_dir=ctx.scratch_dir,
+            )
+
+        cand_keys: set[tuple[str, str, str]] = set()
+        cand_eids: set[str] = set()
+        cand_anchors: set[tuple[str, str]] = set()
+        for card in active_cards:
+            if card.entity_id:
+                cand_eids.add(card.entity_id)
+            cand_keys.add((card.entity_kind, card.source_system, card.source_identifier))
+            cand_anchors.add((card.source_system, card.source_identifier))
+            for sys_k, vals in card.all_anchor_map().items():
+                for val_k in vals:
+                    cand_keys.add((card.entity_kind, sys_k, val_k))
+                    cand_anchors.add((sys_k, val_k))
+
         # Load prior negative judgements from base snapshot if present.
         negatives = set(self.prior_negatives)
         prior_j_path = ctx.base_tables.get("linked/entity-judgements")
         if prior_j_path is not None and Path(prior_j_path).is_file():
-            negatives |= load_prior_negatives_from_parquet(Path(prior_j_path))
+            negatives |= load_prior_negatives_from_parquet(
+                Path(prior_j_path), scratch_dir=ctx.scratch_dir
+            )
 
-        # Load base entity identifier index for Stage 4C alignment (P0-1) & CorpFam entity resolution (P0-4).
+        # Load base entity identifier index strictly for active_cards (P0-1 Stage 4C alignment).
         ent_id_path = ctx.base_tables.get("linked/entity-identifiers")
         indexed_eids: dict[tuple[str, str, str], str] | None = None
         if ent_id_path is not None and Path(ent_id_path).is_file():
-            indexed_eids = load_entity_identifier_index(Path(ent_id_path))
+            indexed_eids = load_entity_identifier_index(
+                Path(ent_id_path),
+                candidate_keys=cand_keys,
+                scratch_dir=ctx.scratch_dir,
+            )
+            cand_eids.update(indexed_eids.values())
 
         # P0-4: Load CorpFam parent-subsidiary pairs from BOTH linked/entity-relationships
-        # (guaranteed in VerifiedBaseSnapshot) AND answers/projected-relationships if present!
+        # (guaranteed in VerifiedBaseSnapshot) AND answers/projected-relationships if present,
+        # filtered strictly to active_cards inside spillable DuckDB!
         parent_subs = set(self.parent_subsidiary_pairs)
         for rel_alias in (
             "answers/projected-relationships",
@@ -2689,6 +3124,9 @@ class ErCascadeConnector:
                 parent_subs |= load_parent_subsidiary_pairs_from_parquet(
                     Path(rel_path),
                     entity_identifiers_path=Path(ent_id_path) if ent_id_path else None,
+                    candidate_entity_ids=cand_eids,
+                    candidate_anchors=cand_anchors,
+                    scratch_dir=ctx.scratch_dir,
                 )
 
         fallback_sha = active_pins[0].sha256 if active_pins else ""
@@ -2708,15 +3146,6 @@ class ErCascadeConnector:
         created_dt = datetime(
             ctx.as_of.year, ctx.as_of.month, ctx.as_of.day, 0, 0, tzinfo=UTC
         )
-
-        active_cards: Sequence[EntityCard] = self.cards
-        if not active_cards and self.auto_load_cards:
-            active_cards = load_entity_cards_from_tables(
-                ctx.base_tables,
-                as_of=ctx.as_of,
-                include_tier2=self.auto_load_include_tier2,
-                max_cards=self.auto_load_max_cards,
-            )
 
         result = run_er_cascade(
             active_cards,

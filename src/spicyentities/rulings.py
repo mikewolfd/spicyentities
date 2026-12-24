@@ -790,11 +790,16 @@ CATEGORY_RULINGS: Mapping[str, str] = {
     "state-charter-merger-cycle": "state-charter-merger-cycle-held",
     "state-charter-merger-cycle-held": "state-charter-merger-cycle-held",
     "cross-connector-reconcile": "cross-connector-name-state-held",
+    "cross-connector-name-state": "cross-connector-name-state-held",
     "cross-connector-name-state-held": "cross-connector-name-state-held",
-    # Wave C
+    # Wave C (aligned verbatim with wavec_registry.WAVEC_CATEGORY_RULINGS)
+    "irs990-self-grant": "irs990-self-grant-held",
     "irs990-self-grant-held": "irs990-self-grant-held",
+    "lda-target-agency-unmapped": "lda-target-agency-unmapped-held",
     "lda-target-agency-unmapped-held": "lda-target-agency-unmapped-held",
+    "reg-comments-agency-unmapped": "reg-comments-agency-unmapped-held",
     "reg-comments-agency-unmapped-held": "reg-comments-agency-unmapped-held",
+    "state-dual-employment-ambiguous": "state-dual-employment-ambiguous-held",
     "state-dual-employment-ambiguous-held": "state-dual-employment-ambiguous-held",
     # Wave 4B
     "er-cascade-residual-held": "er-cascade-residual-held",

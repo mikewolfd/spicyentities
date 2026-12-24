@@ -334,6 +334,8 @@ SYSTEM_DEFINITIONS: Mapping[str, str | None] = {
     "courtlistener_school": None,
     "scorecard_publisher": None,
     "election_vendor_org": None,
+    # Carries multiplicity="once_per_entity" in wavec_registry.WAVEC_NEW_REFSPEC_SCHEMES["election-jurisdiction-fips"]
+    # once installed in RefSpec; validated locally via LOCAL_GRAMMARS until the RefSpec definition ships.
     "election_jurisdiction": None,
     "state_lobbying_firm": None,
     "state_lobbying_client": None,

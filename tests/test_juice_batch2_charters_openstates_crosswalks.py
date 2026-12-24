@@ -198,10 +198,14 @@ def test_state_charters_or_fix_8state_gleif_ra_mergers_name_history_and_blind_re
     q_rows = out.judgement_or_queue.to_pylist()
     assert sum(1 for q in q_rows if q["ruling"] == RULING_MERGER_CYCLE) == 2
 
-    # Name history labels emitted cleanly!
-    lbls = {(r["anchor_identifier"], r["label_kind"], r["label"]) for r in out.label_claim.to_pylist()}
-    assert ("US-VA|00012345", "former", "Chesapeake Maritime Holdings LLC") in lbls
-    assert ("US-VA|00012345", "dba", "Dominion Maritime DBA") in lbls
+    # Name history labels emitted cleanly: corroborated charter anchors on GLEIF spine (lei)
+    # so Stage 4E never aborts if Stage 4A quarantines the state_charter id_claim (P2-2)!
+    lbls = {
+        (r["anchor_system"], r["anchor_identifier"], r["label_kind"], r["label"])
+        for r in out.label_claim.to_pylist()
+    }
+    assert ("lei", "549300VA000000000001", "former", "Chesapeake Maritime Holdings LLC") in lbls
+    assert ("lei", "549300VA000000000001", "dba", "Dominion Maritime DBA") in lbls
 
     # Blind-Review Fix #1: allow_tier2_mint=False STILL quarantines hit_cnt > 1 manager ambiguity!
     out_nomint = conn.extract(
@@ -293,6 +297,125 @@ def test_openstates_hardened_external_id_matching_and_negative_controls(
         base_aliases=(),
         base_birth_year=1980,
     ) is False
+    # P1-2 regression 1: middle initial NEVER matches first name ("John M. Smith" vs "Mary Smith")!
+    assert _person_match_compatible(
+        os_name="John M. Smith",
+        os_aliases=(),
+        os_birth_year=1970,
+        base_norm_name="mary smith",
+        base_aliases=(),
+        base_birth_year=1970,
+    ) is False
+    # P1-2 regression 2: middle name NEVER doubles as surname ("John Michael Smith" vs "John Michael")!
+    assert _person_match_compatible(
+        os_name="John Michael Smith",
+        os_aliases=(),
+        os_birth_year=1970,
+        base_norm_name="john michael",
+        base_aliases=(),
+        base_birth_year=1970,
+    ) is False
+    # P1-2 regression 3: no unconstrained 4-char prefix ("Paul Miller" vs "Paula Miller")!
+    assert _person_match_compatible(
+        os_name="Paul Miller",
+        os_aliases=(),
+        os_birth_year=1975,
+        base_norm_name="paula miller",
+        base_aliases=(),
+        base_birth_year=1975,
+    ) is False
+    # P1-2 regression 4: cross-gender / distinct-name pairings blocked!
+    for n_a, n_b in (
+        ("Samuel Jones", "samantha jones"),
+        ("Alexander Lee", "alexandra lee"),
+        ("Terence Brown", "theresa brown"),
+        ("Albert King", "alexander king"),
+    ):
+        assert _person_match_compatible(
+            os_name=n_a,
+            os_aliases=(),
+            os_birth_year=1975,
+            base_norm_name=n_b,
+            base_aliases=(),
+            base_birth_year=1975,
+        ) is False
+    # Positive first-initial & middle-name checks still pass cleanly!
+    assert _person_match_compatible(
+        os_name="J. Michael Smith",
+        os_aliases=(),
+        os_birth_year=1970,
+        base_norm_name="john smith",
+        base_aliases=(),
+        base_birth_year=1970,
+    ) is True
+    assert _person_match_compatible(
+        os_name="W. Robert Smith",
+        os_aliases=(),
+        os_birth_year=1970,
+        base_norm_name="robert smith",
+        base_aliases=(),
+        base_birth_year=1970,
+    ) is True
+    # P2-5: _normalize_external_id strips ?query and #fragment!
+    from spicyentities.connectors.openstates import (
+        _normalize_external_id,
+        _probe_base_external_people,
+    )
+
+    assert _normalize_external_id("wikidata", "https://www.wikidata.org/wiki/Q472385?uselang=en#sitelinks") == "Q472385"
+    assert _normalize_external_id("ballotpedia", "https://ballotpedia.org/Jane_Doe?ref=1#bio") == "Jane_Doe"
+    assert _normalize_external_id("votesmart", "https://justfacts.votesmart.org/candidate/12345?tab=bio#top") == "12345"
+
+    # P1-2 regression 5: _probe_base_external_people deterministic redirect primary + collision ambiguity!
+    probe_dir = tmp_path / "probe_base"
+    probe_dir.mkdir(parents=True, exist_ok=True)
+    p_ppl = probe_dir / "people.parquet"
+    p_ids = probe_dir / "ids.parquet"
+    p_red = probe_dir / "redir.parquet"
+    pq.write_table(
+        pa.Table.from_pylist(
+            [
+                {"person_id": "person:curr", "canonical_name": "Jane Civic", "normalized_name": "jane civic", "birth_year": 1975, "primary_role": "legislator", "status": "active", "audience": "publishable"},
+                {"person_id": "person:dup1", "canonical_name": "Alex Twin", "normalized_name": "alex twin", "birth_year": 1970, "primary_role": "legislator", "status": "active", "audience": "publishable"},
+                {"person_id": "person:dup2", "canonical_name": "Alex Twin", "normalized_name": "alex twin", "birth_year": 1970, "primary_role": "legislator", "status": "active", "audience": "publishable"},
+            ]
+        ),
+        p_ppl,
+    )
+    pq.write_table(
+        pa.Table.from_pylist(
+            [
+                # Superseded person had its own is_primary=True bioguide OLD001 AND wikidata Q777;
+                # current person has is_primary=True bioguide NEW001 -> probe MUST choose NEW001!
+                {"entity_kind": "person", "person_id": "person:old", "source_system": "bioguide", "source_identifier": "OLD001", "is_primary": True, "audience": "publishable"},
+                {"entity_kind": "person", "person_id": "person:old", "source_system": "wikidata", "source_identifier": "Q777", "is_primary": False, "audience": "publishable"},
+                {"entity_kind": "person", "person_id": "person:curr", "source_system": "bioguide", "source_identifier": "NEW001", "is_primary": True, "audience": "publishable"},
+                # Colliding wikidata Q999 pointing to two distinct base person_ids -> MUST be dropped as ambiguous!
+                {"entity_kind": "person", "person_id": "person:dup1", "source_system": "bioguide", "source_identifier": "DUP001", "is_primary": True, "audience": "publishable"},
+                {"entity_kind": "person", "person_id": "person:dup1", "source_system": "wikidata", "source_identifier": "Q999", "is_primary": False, "audience": "publishable"},
+                {"entity_kind": "person", "person_id": "person:dup2", "source_system": "bioguide", "source_identifier": "DUP002", "is_primary": True, "audience": "publishable"},
+                {"entity_kind": "person", "person_id": "person:dup2", "source_system": "wikidata", "source_identifier": "Q999", "is_primary": False, "audience": "publishable"},
+            ]
+        ),
+        p_ids,
+    )
+    pq.write_table(
+        pa.Table.from_pylist(
+            [{"superseded_id": "person:old", "current_id": "person:curr"}]
+        ),
+        p_red,
+    )
+    probed = _probe_base_external_people(
+        {
+            "linked/people": p_ppl,
+            "linked/entity-identifiers": p_ids,
+            "linked/entity-redirects": p_red,
+        }
+    )
+    assert ("wikidata", "Q777") in probed
+    assert probed[("wikidata", "Q777")]["person_id"] == "person:curr"
+    assert probed[("wikidata", "Q777")]["primary_identifier"] == "NEW001"
+    assert ("wikidata", "Q999") not in probed  # Ambiguous collision dropped!
 
     # Connector end-to-end check with wikidata URL normalization + father/son trap
     base_dir = tmp_path / "base"

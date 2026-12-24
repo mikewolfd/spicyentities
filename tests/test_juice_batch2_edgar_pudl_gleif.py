@@ -233,6 +233,81 @@ def test_sec_edgar_spine_minting_former_names_ein_and_privacy_negative_controls(
                 "has_form_d": False,
                 "source_locator": "CIK0007000007.json",
             },
+            # 10. P0-1 regression: un-suffixed natural-person 13F filer with entity_type="" -> MUST NOT mint!
+            {
+                "cik": "0007000008",
+                "entity_name": "ICAHN CARL C",
+                "entity_type": "",
+                "sic": None,
+                "ein": None,
+                "state_of_incorporation": "NY",
+                "former_names_json": "[]",
+                "latest_filing_date": "2026-01-01",
+                "has_10k": False,
+                "has_13f": True,
+                "has_form_d": False,
+                "source_locator": "CIK0007000008.json",
+            },
+            # 11. P0-1 regression: un-suffixed natural-person Form-D filer with entity_type="other" -> MUST NOT mint!
+            {
+                "cik": "0007000009",
+                "entity_name": "SMITH JOHN A",
+                "entity_type": "other",
+                "sic": None,
+                "ein": None,
+                "state_of_incorporation": "CA",
+                "former_names_json": "[]",
+                "latest_filing_date": "2026-01-01",
+                "has_10k": False,
+                "has_13f": False,
+                "has_form_d": True,
+                "source_locator": "CIK0007000009.json",
+            },
+            # 12. P0-1 regression: corporate Form-D /DE/ filer -> MUST mint publishable!
+            {
+                "cik": "0007000010",
+                "entity_name": "ACME CAPITAL PARTNERS LP /DE/",
+                "entity_type": "",
+                "sic": None,
+                "ein": None,
+                "state_of_incorporation": "DE",
+                "former_names_json": "[]",
+                "latest_filing_date": "2026-01-01",
+                "has_10k": False,
+                "has_13f": False,
+                "has_form_d": True,
+                "source_locator": "CIK0007000010.json",
+            },
+            # 13. P0-1 regression: non-target corporate operating filer -> mints ONLY when include_all_corporate_filers=True!
+            {
+                "cik": "0007000011",
+                "entity_name": "ACME CORP",
+                "entity_type": "operating",
+                "sic": "3571",
+                "ein": None,
+                "state_of_incorporation": "DE",
+                "former_names_json": "[]",
+                "latest_filing_date": "2025-01-01",
+                "has_10k": False,
+                "has_13f": False,
+                "has_form_d": False,
+                "source_locator": "CIK0007000011.json",
+            },
+            # 14. P0-1 regression: bare person name with entity_type="operating" -> MUST NOT mint even with include_all_corporate_filers=True!
+            {
+                "cik": "0007000012",
+                "entity_name": "JANE DOE",
+                "entity_type": "operating",
+                "sic": None,
+                "ein": None,
+                "state_of_incorporation": "NY",
+                "former_names_json": "[]",
+                "latest_filing_date": "2025-01-01",
+                "has_10k": False,
+                "has_13f": False,
+                "has_form_d": False,
+                "source_locator": "CIK0007000012.json",
+            },
         ],
     )
 
@@ -253,7 +328,35 @@ def test_sec_edgar_spine_minting_former_names_ein_and_privacy_negative_controls(
     )
 
     obs_by_cik = {r["anchor_identifier"]: r for r in out.entity_obs.to_pylist()}
-    assert set(obs_by_cik) == {"0007000001", "0007000002", "0007000003", "0007000004"}
+    assert set(obs_by_cik) == {
+        "0007000001",
+        "0007000002",
+        "0007000003",
+        "0007000004",
+        "0007000010",
+    }
+    assert obs_by_cik["0007000010"]["role_or_kind"] == "sec_registrant"
+    assert obs_by_cik["0007000010"]["audience"] == "publishable"
+    assert "0007000008" not in obs_by_cik  # ICAHN CARL C excluded!
+    assert "0007000009" not in obs_by_cik  # SMITH JOHN A excluded!
+    assert "0007000011" not in obs_by_cik  # ACME CORP excluded when include_all_corporate_filers=False
+
+    # P0-1 regression: include_all_corporate_filers=True mints ACME CORP (operating) while keeping JANE DOE out!
+    conn_all = SecEdgarSpineConnector(include_all_corporate_filers=True)
+    out_all = conn_all.extract(
+        ConnectorContext(
+            as_of=AS_OF,
+            base_tables=base_tables,
+            scratch_dir=tmp_path / "scratch_all",
+            allow_tier2_mint=True,
+            input_pins={"sec_edgar_entities": pin},
+        )
+    )
+    obs_all_ciks = {r["anchor_identifier"] for r in out_all.entity_obs.to_pylist()}
+    assert "0007000011" in obs_all_ciks
+    assert "0007000012" not in obs_all_ciks
+    assert "0007000008" not in obs_all_ciks
+    assert "0007000009" not in obs_all_ciks
     assert obs_by_cik["0007000001"]["audience"] == "publishable"
     assert obs_by_cik["0007000001"]["state"] is None  # Foreign E9 ignored!
     assert obs_by_cik["0007000002"]["role_or_kind"] == "sec_reporting_trust"
@@ -365,6 +468,17 @@ def test_pudl_ex21_subsidiary_cik_id_claims_and_once_per_entity_negative_control
             "subsidiary_company_location": "Delaware",
             "fraction_owned": 1.0,
             "subsidiary_cik": "3000001",
+        },
+        # Negative 3 (P2-1): sub_cik matching PORTUGUESE_SA_TRAP_CIKS 0001033605 -> BLOCKED!
+        {
+            "filename_sec10k": "f1.txt",
+            "report_date": date(2023, 12, 31),
+            "parent_company_cik": "1000001",
+            "parent_company_name": "Parent Corp",
+            "subsidiary_company_name": "Portuguese SA Trap Sub LLC",
+            "subsidiary_company_location": "Delaware",
+            "fraction_owned": 1.0,
+            "subsidiary_cik": "1033605",
         },
     ]
 

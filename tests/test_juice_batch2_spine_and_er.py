@@ -547,7 +547,8 @@ def test_cross_connector_reconciler_negative_controls_and_org_precision_gate(
     with pytest.raises(CascadeGateError):
         org_precision_gate(bad_receipt, stratum=skey, emitted_positive_count=1)
 
-    # 3. Verified 299/299 blind audit (LB 0.99003 >= 0.99) -> promotes cleanly to positive judgement!
+    # 3. Verified 299/299 blind audit (LB 0.99003 >= 0.99) -> routes cross-entity spine merges cleanly
+    #    to CrossEntityMergeProposal + non-poisoning org_mention review_queue (zero Stage 4C quarantine!).
     good_path = tmp_path / "good_receipt.json"
     good_payload = {**bad_payload, "sample_n": 299, "successes": 299}
     good_path.write_text(json.dumps(good_payload), encoding="utf-8")
@@ -566,12 +567,356 @@ def test_cross_connector_reconciler_negative_controls_and_org_precision_gate(
     )
     jq_aud = out_aud.judgement_or_queue.to_pylist()
     assert len(jq_aud) == 1
-    assert jq_aud[0]["record_kind"] == "judgement"
-    assert jq_aud[0]["verdict_or_proposed"] == "positive"
-    assert jq_aud[0]["audience"] == "publishable"
+    assert jq_aud[0]["record_kind"] == "review_queue"
+    assert jq_aud[0]["left_source_system"] == "org_mention"
+    assert jq_aud[0]["right_source_system"] is None
+    assert jq_aud[0]["category"] == "cross-connector-name-state"
+    assert jq_aud[0]["reason"] == "verified_cross_entity_merge_proposal_for_ledger_closure"
+    assert len(rec_audited.last_verified_merge_proposals) == 1
+    prop_v = rec_audited.last_verified_merge_proposals[0]
+    assert prop_v.left_entity_id == "org:tp_sam"
+    assert prop_v.right_entity_id == "ref_org:tp_ch"
+    assert rec_audited.last_stats["verified_merge_proposals"] == 1
+    assert rec_audited.last_stats["judgements_emitted"] == 0
 
     # Also verify load_entity_cards_from_tables pre-filters cleanly and excludes sec_reporting_trust!
-    cards = load_entity_cards_from_tables(base_tables, as_of=AS_OF, include_tier2=True)
+    cards = load_entity_cards_from_tables(
+        base_tables, as_of=AS_OF, include_tier2=True, scratch_dir=tmp_path / "sc_cards"
+    )
     card_ids = {c.entity_id for c in cards}
     assert "org:tp_sam" in card_ids and "ref_org:tp_ch" in card_ids
     assert "org:tr_sec" not in card_ids
+
+
+def test_p1_1_and_p2_4_audited_cross_reconciler_end_to_end_zero_stage4c_poisoning(
+    tmp_path: Path,
+) -> None:
+    """End-to-end run_connectors() with audited CrossConnectorReconciler emits zero identifier-conflict /
+    e3-s13-held quarantines, keeps real anchors out of open_held_keys, and propagates options.org_audit_receipts."""
+    from spicyentities.connector_engine import ConnectorEngineError
+
+    base, ledger_tail = _make_base_snapshot(tmp_path)
+    edgar_pin = _pin_parquet(
+        tmp_path / "inputs" / "sec_edgar_entities.parquet",
+        [
+            {
+                "cik": "0009005555",
+                "entity_name": "Olympic Cryogenics Holdings Inc.",
+                "entity_type": "operating",
+                "sic": "3571",
+                "ein": "475551111",
+                "state_of_incorporation": "OR",
+                "tickers": [],
+                "exchanges": [],
+                "former_names_json": "[]",
+                "latest_filing_date": "2026-03-01",
+                "has_10k": True,
+                "has_13f": False,
+                "has_form_d": False,
+                "source_locator": "CIK0009005555.json",
+            }
+        ],
+        system="sec",
+    )
+    charters_pin = _pin_parquet(
+        tmp_path / "inputs" / "state_business_charters.parquet",
+        [
+            {
+                "state_charter_id": "US-OR|55551111",
+                "jurisdiction": "US-OR",
+                "charter_number_raw": "55551111",
+                "legal_name": "Olympic Cryogenics Holdings Incorporated",
+                "status_norm": "unknown",
+                "status_raw": None,
+                "formation_date": date(2018, 1, 1),
+                "dissolution_date": None,
+                "release_date": AS_OF,
+                "registered_agent_name_raw": None,
+                "registered_agent_name_norm": None,
+                "source_locator_json": "{}",
+            }
+        ],
+        system="state_charter",
+    )
+
+    skey = stratum_key_for_pair(
+        "organization", "sec", "state_charter", CROSS_RECONCILE_METHOD_VERSION
+    )
+    rpath = tmp_path / "audited_sec_charter.json"
+    rpath.write_text(
+        json.dumps(
+            {
+                "stratum": skey,
+                "method_version": CROSS_RECONCILE_METHOD_VERSION,
+                "reviewer_family": "independent-blind-human-audit",
+                "bound_method": "clopper_pearson_one_sided_95",
+                "frame_N_h": 500,
+                "sample_n": 299,
+                "successes": 299,
+            }
+        ),
+        encoding="utf-8",
+    )
+    good_receipt = BlindAuditReceipt(
+        stratum=skey,
+        method_version=CROSS_RECONCILE_METHOD_VERSION,
+        expected_sha256=sha256(rpath.read_bytes()).hexdigest(),
+        frame_N_h=500,
+        sample_n=299,
+        successes=299,
+        receipt_path=rpath,
+    )
+
+    # Explicit CrossConnectorReconciler(org_audit_receipts=None) inherits options.org_audit_receipts (P2-4)!
+    reconciler = CrossConnectorReconciler()
+    res = run_connectors(
+        base,
+        [SecEdgarSpineConnector(), StateChartersConnector(), reconciler],
+        output_dir=tmp_path / "out_audited",
+        ledger=ledger_tail,
+        options=EngineOptions(
+            as_of=AS_OF,
+            allow_tier2_mint=True,
+            two_phase=True,
+            run_precision_gate=False,
+            org_audit_receipts=good_receipt,
+        ),
+        input_pins={
+            "sec_edgar_entities": edgar_pin,
+            "state_business_charters": charters_pin,
+        },
+    )
+    assert len(reconciler.last_verified_merge_proposals) == 1
+    rq_rows = pq.read_table(res.tables_dir / "linked/review-queue.parquet").to_pylist()
+    # Zero Stage 4C identifier-conflict / e3-s13-held quarantines and zero real anchor poisoning!
+    assert not any(r.get("category") == "identifier-conflict" for r in rq_rows)
+    assert not any(r.get("ruling") == "e3-s13-held" for r in rq_rows)
+    cross_rows = [r for r in rq_rows if r.get("category") == "cross-connector-name-state"]
+    assert len(cross_rows) == 1
+    assert cross_rows[0]["left_source_system"] == "org_mention"
+    assert cross_rows[0]["right_source_system"] is None
+    assert cross_rows[0]["ruling"] == RULING_CROSS_NAME_STATE_HELD
+
+    # Conflicting org_audit_receipts between EngineOptions and explicit CrossConnectorReconciler MUST raise!
+    other_rpath = tmp_path / "other_receipt.json"
+    other_rpath.write_text(
+        json.dumps(
+            {
+                "stratum": skey,
+                "method_version": CROSS_RECONCILE_METHOD_VERSION,
+                "reviewer_family": "independent-blind-human-audit",
+                "bound_method": "clopper_pearson_one_sided_95",
+                "frame_N_h": 600,
+                "sample_n": 300,
+                "successes": 300,
+            }
+        ),
+        encoding="utf-8",
+    )
+    other_receipt = BlindAuditReceipt(
+        stratum=skey,
+        method_version=CROSS_RECONCILE_METHOD_VERSION,
+        expected_sha256=sha256(other_rpath.read_bytes()).hexdigest(),
+        frame_N_h=600,
+        sample_n=300,
+        successes=300,
+        receipt_path=other_rpath,
+    )
+    with pytest.raises(ConnectorEngineError, match="Conflicting org_audit_receipts"):
+        run_connectors(
+            base,
+            [CrossConnectorReconciler(org_audit_receipts=other_receipt)],
+            output_dir=tmp_path / "out_conflict",
+            ledger=ledger_tail,
+            options=EngineOptions(
+                as_of=AS_OF,
+                allow_tier2_mint=True,
+                two_phase=True,
+                run_precision_gate=False,
+                org_audit_receipts=good_receipt,
+            ),
+        )
+
+
+def test_p1_4_cross_reconciler_bucket_ambiguity_pairwise_and_secondary_conflicts(
+    tmp_path: Path,
+) -> None:
+    """Verify whole-bucket ambiguity refusal (4-way), 3-system transitive conflict refusal,
+    secondary-identifier held/negative blocking, and candidate-scoped DuckDB index loaders (P0-2)."""
+    from spicyentities.er_cascade.features import load_parent_subsidiary_pairs_from_parquet
+    from spicyentities.er_cascade.runner import load_entity_identifier_index
+    from spicyentities.rulings import CATEGORY_RULINGS
+
+    # P1-3: Verify rulings.CATEGORY_RULINGS exact parity for cross-reconciler + all 4 Wave C categories!
+    assert CATEGORY_RULINGS["cross-connector-name-state"] == "cross-connector-name-state-held"
+    assert CATEGORY_RULINGS["irs990-self-grant"] == "irs990-self-grant-held"
+    assert CATEGORY_RULINGS["lda-target-agency-unmapped"] == "lda-target-agency-unmapped-held"
+    assert CATEGORY_RULINGS["reg-comments-agency-unmapped"] == "reg-comments-agency-unmapped-held"
+    assert CATEGORY_RULINGS["state-dual-employment-ambiguous"] == "state-dual-employment-ambiguous-held"
+
+    base_dir = tmp_path / "tables"
+    base_dir.mkdir(parents=True, exist_ok=True)
+    orgs_p = base_dir / "organizations.parquet"
+    ids_p = base_dir / "entity-identifiers.parquet"
+    rq_p = base_dir / "review-queue.parquet"
+    judg_p = base_dir / "entity-judgements.parquet"
+    rels_p = base_dir / "entity-relationships.parquet"
+    orig_p = base_dir / "originals.parquet"
+    dummy_sha = "b" * 64
+    pq.write_table(
+        pa.Table.from_pylist(
+            [
+                {
+                    "sha256": dummy_sha,
+                    "byte_size": 10,
+                    "media_type": "application/octet-stream",
+                    "first_seen_at": None,
+                    "storage_locator": "sources/test",
+                }
+            ]
+        ),
+        orig_p,
+    )
+    pq.write_table(
+        pa.Table.from_pylist(
+            [
+                # Bucket 1 (4-way ambiguity): SAM + SEC + 2 state_charters -> ENTIRE bucket MUST be rejected!
+                {"org_id": "org:b1_sam", "canonical_name": "Kestrel Optics LLC", "org_kind": "sam_entity", "state": "TX", "status": "active", "audience": "publishable"},
+                {"org_id": "org:b1_sec", "canonical_name": "Kestrel Optics LLC", "org_kind": "sec_registrant", "state": "TX", "status": "active", "audience": "publishable"},
+                {"org_id": "ref_org:b1_ch1", "canonical_name": "Kestrel Optics LLC", "org_kind": "state_registered_entity", "state": "TX", "status": "active", "audience": "publishable"},
+                {"org_id": "ref_org:b1_ch2", "canonical_name": "Kestrel Optics LLC", "org_kind": "state_registered_entity", "state": "TX", "status": "active", "audience": "publishable"},
+                # Bucket 2 (3-system transitive conflict): SAM + SEC + LEI where SEC & LEI share a prior_negative!
+                {"org_id": "org:b2_sam", "canonical_name": "Triton Turbines LLC", "org_kind": "sam_entity", "state": "TX", "status": "active", "audience": "publishable"},
+                {"org_id": "org:b2_sec", "canonical_name": "Triton Turbines LLC", "org_kind": "sec_registrant", "state": "TX", "status": "active", "audience": "publishable"},
+                {"org_id": "org:b2_lei", "canonical_name": "Triton Turbines LLC", "org_kind": "gleif_legal_entity", "state": "TX", "status": "active", "audience": "publishable"},
+                # Bucket 3 (secondary-ID held anchor): SAM (also has secondary LEI held in review_queue) + charter!
+                {"org_id": "org:b3_sam", "canonical_name": "Vanguard Sensors LLC", "org_kind": "sam_entity", "state": "TX", "status": "active", "audience": "publishable"},
+                {"org_id": "ref_org:b3_ch", "canonical_name": "Vanguard Sensors LLC", "org_kind": "state_registered_entity", "state": "TX", "status": "active", "audience": "publishable"},
+                # Bucket 4 (secondary-ID prior_negative): SAM (secondary LEI) vs charter (secondary SEC) with negative between LEI & SEC!
+                {"org_id": "org:b4_sam", "canonical_name": "Helios Photonics LLC", "org_kind": "sam_entity", "state": "TX", "status": "active", "audience": "publishable"},
+                {"org_id": "ref_org:b4_ch", "canonical_name": "Helios Photonics LLC", "org_kind": "state_registered_entity", "state": "TX", "status": "active", "audience": "publishable"},
+                # Bucket 5 (clean true positive): MUST still emit!
+                {"org_id": "org:b5_sam", "canonical_name": "Solstice Robotics LLC", "org_kind": "sam_entity", "state": "TX", "status": "active", "audience": "publishable"},
+                {"org_id": "ref_org:b5_ch", "canonical_name": "Solstice Robotics LLC", "org_kind": "state_registered_entity", "state": "TX", "status": "active", "audience": "publishable"},
+            ]
+        ),
+        orgs_p,
+    )
+    pq.write_table(
+        pa.Table.from_pylist(
+            [
+                {"entity_kind": "organization", "org_id": "org:b1_sam", "source_system": "sam", "source_identifier": "B1SAM0000001", "is_primary": True, "valid_from": None, "valid_through": None, "audience": "publishable"},
+                {"entity_kind": "organization", "org_id": "org:b1_sec", "source_system": "sec", "source_identifier": "0008100001", "is_primary": True, "valid_from": None, "valid_through": None, "audience": "publishable"},
+                {"entity_kind": "organization", "org_id": "ref_org:b1_ch1", "source_system": "state_charter", "source_identifier": "US-TX|81001", "is_primary": True, "valid_from": None, "valid_through": None, "audience": "publishable"},
+                {"entity_kind": "organization", "org_id": "ref_org:b1_ch2", "source_system": "state_charter", "source_identifier": "US-TX|81002", "is_primary": True, "valid_from": None, "valid_through": None, "audience": "publishable"},
+                {"entity_kind": "organization", "org_id": "org:b2_sam", "source_system": "sam", "source_identifier": "B2SAM0000001", "is_primary": True, "valid_from": None, "valid_through": None, "audience": "publishable"},
+                {"entity_kind": "organization", "org_id": "org:b2_sec", "source_system": "sec", "source_identifier": "0008200001", "is_primary": True, "valid_from": None, "valid_through": None, "audience": "publishable"},
+                {"entity_kind": "organization", "org_id": "org:b2_lei", "source_system": "lei", "source_identifier": "549300B2000000000001", "is_primary": True, "valid_from": None, "valid_through": None, "audience": "publishable"},
+                {"entity_kind": "organization", "org_id": "org:b3_sam", "source_system": "sam", "source_identifier": "B3SAM0000001", "is_primary": True, "valid_from": None, "valid_through": None, "audience": "publishable"},
+                {"entity_kind": "organization", "org_id": "org:b3_sam", "source_system": "lei", "source_identifier": "549300B3HELD00000001", "is_primary": False, "valid_from": None, "valid_through": None, "audience": "publishable"},
+                {"entity_kind": "organization", "org_id": "ref_org:b3_ch", "source_system": "state_charter", "source_identifier": "US-TX|83001", "is_primary": True, "valid_from": None, "valid_through": None, "audience": "publishable"},
+                {"entity_kind": "organization", "org_id": "org:b4_sam", "source_system": "sam", "source_identifier": "B4SAM0000001", "is_primary": True, "valid_from": None, "valid_through": None, "audience": "publishable"},
+                {"entity_kind": "organization", "org_id": "org:b4_sam", "source_system": "lei", "source_identifier": "549300B4NEG000000001", "is_primary": False, "valid_from": None, "valid_through": None, "audience": "publishable"},
+                {"entity_kind": "organization", "org_id": "ref_org:b4_ch", "source_system": "state_charter", "source_identifier": "US-TX|84001", "is_primary": True, "valid_from": None, "valid_through": None, "audience": "publishable"},
+                {"entity_kind": "organization", "org_id": "ref_org:b4_ch", "source_system": "sec", "source_identifier": "0008400001", "is_primary": False, "valid_from": None, "valid_through": None, "audience": "publishable"},
+                {"entity_kind": "organization", "org_id": "org:b5_sam", "source_system": "sam", "source_identifier": "B5SAM0000001", "is_primary": True, "valid_from": None, "valid_through": None, "audience": "publishable"},
+                {"entity_kind": "organization", "org_id": "ref_org:b5_ch", "source_system": "state_charter", "source_identifier": "US-TX|85001", "is_primary": True, "valid_from": None, "valid_through": None, "audience": "publishable"},
+            ]
+        ),
+        ids_p,
+    )
+    pq.write_table(
+        pa.Table.from_pylist(
+            [
+                {
+                    "entity_kind": "organization",
+                    "disposition": "held",
+                    "left_source_system": "lei",
+                    "left_source_identifier": "549300B3HELD00000001",
+                    "right_source_system": None,
+                    "right_source_identifier": None,
+                }
+            ]
+        ),
+        rq_p,
+    )
+    pq.write_table(
+        pa.Table.from_pylist(
+            [
+                {
+                    "entity_kind": "organization",
+                    "judgement": "negative",
+                    "retracted_at": None,
+                    "left_source_system": "sec",
+                    "left_source_identifier": "0008200001",
+                    "right_source_system": "lei",
+                    "right_source_identifier": "549300B2000000000001",
+                },
+                {
+                    "entity_kind": "organization",
+                    "judgement": "negative",
+                    "retracted_at": None,
+                    "left_source_system": "lei",
+                    "left_source_identifier": "549300B4NEG000000001",
+                    "right_source_system": "sec",
+                    "right_source_identifier": "0008400001",
+                },
+            ]
+        ),
+        judg_p,
+    )
+    pq.write_table(
+        pa.Table.from_pylist(
+            [
+                {
+                    "relationship_type": "ultimate_parent",
+                    "audience": "publishable",
+                    "subject_system": "sam",
+                    "subject_identifier": "B1SAM0000001",
+                    "object_system": "sec",
+                    "object_identifier": "0008100001",
+                }
+            ]
+        ),
+        rels_p,
+    )
+    base_tables = {
+        "linked/organizations": orgs_p,
+        "linked/entity-identifiers": ids_p,
+        "linked/review-queue": rq_p,
+        "linked/entity-judgements": judg_p,
+        "linked/entity-relationships": rels_p,
+        "original/originals": orig_p,
+    }
+
+    rec = CrossConnectorReconciler()
+    out = rec.extract(
+        ConnectorContext(as_of=AS_OF, base_tables=base_tables, scratch_dir=tmp_path / "sc_p14")
+    )
+    jq = out.judgement_or_queue.to_pylist()
+    # ONLY Bucket 5 (Solstice Robotics LLC) survives; Buckets 1, 2, 3, 4 are ALL strictly blocked!
+    assert len(jq) == 1
+    assert "org:b5_sam" in jq[0]["rationale_or_detail"]
+    assert "ref_org:b5_ch" in jq[0]["rationale_or_detail"]
+
+    # P0-2: Candidate-scoped DuckDB helpers return strictly the requested subset!
+    sub_idx = load_entity_identifier_index(
+        ids_p,
+        candidate_keys=[("organization", "sam", "B5SAM0000001")],
+        scratch_dir=tmp_path / "sc_idx",
+    )
+    assert sub_idx == {("organization", "sam", "B5SAM0000001"): "org:b5_sam"}
+    sub_pairs_empty = load_parent_subsidiary_pairs_from_parquet(
+        rels_p,
+        entity_identifiers_path=ids_p,
+        candidate_entity_ids={"org:b5_sam"},
+        scratch_dir=tmp_path / "sc_ps1",
+    )
+    assert sub_pairs_empty == frozenset()
+    sub_pairs_hit = load_parent_subsidiary_pairs_from_parquet(
+        rels_p,
+        entity_identifiers_path=ids_p,
+        candidate_entity_ids={"org:b1_sam"},
+        scratch_dir=tmp_path / "sc_ps2",
+    )
+    assert ("org:b1_sam", "org:b1_sec") in sub_pairs_hit

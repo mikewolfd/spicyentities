@@ -11,8 +11,12 @@ plus Kill-List #6 composite registration-authority namespacing and crosswalk gua
      consolidations onto existing active ``base`` LEIs or as Tier-2 ``ref_org``
      (``mint_tier='tier2_ref'``, ``role_or_kind='gleif_legal_entity'``). Never recovers an
      ID from a parent alone.
-   - Keeps ``LAPSED`` LEIs strictly as date-bounded historical evidence
-     (``valid_through = last_update_date``, ``audience='internal_evidence_only'``).
+   - Keeps non-US / consolidation-only ``LAPSED`` LEIs strictly as date-bounded historical
+     evidence (``valid_through = last_update_date``, ``audience='internal_evidence_only'``).
+     Active US legal entities (``entity_status='ACTIVE'``) with valid US state-SOS
+     ``gleif_ra_entity`` may mint as Tier-2 ``gleif_legal_entity`` (``mint_us_ra_entities=True``)
+     even when LEI renewal ``registration_status='LAPSED'`` so GLEIF <-> state-charter bridging
+     covers all active US RA LEIs without leaking lapsed LEIs into L4 consolidation edges.
    - Holds ``RETIRED``, ``MERGED``, ``DUPLICATE``, ``ANNULLED``, and ``TRANSFERRED`` LEIs
      in ``review_queue`` (``gleif-status-held``), keyed cleanly on ``org_mention`` with zero
      ``open_held_keys`` collision.

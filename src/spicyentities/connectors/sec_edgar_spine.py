@@ -29,6 +29,7 @@ import csv
 import json
 import math
 import re
+import tempfile
 from collections import Counter
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
@@ -39,7 +40,7 @@ from typing import Any
 import duckdb
 import pyarrow as pa
 import pyarrow.dataset as ds
-import pyarrow.parquet as pq
+import spicy_docs_persons as sdp
 
 from spicyentities.connector_spec import (
     ENTITY_OBS_SCHEMA,
@@ -65,8 +66,8 @@ from spicyentities.sec_owner_kind import (
     PORTUGUESE_SA_TRAP_CIKS,
     PUBLISHABLE,
     US_STATE_POSTAL_CODES,
+    has_corporate_marker,
     has_trust_or_family_marker,
-    rl4_owner_org_classification,
 )
 
 SEC_EDGAR_SPINE_METHOD_VERSION = "sec-edgar-spine@1.0"
@@ -77,6 +78,19 @@ _EIN_RE = re.compile(r"^[0-9]{9}$")
 _CTRL_RE = re.compile(r"[\x00-\x1f\x7f]+")
 _WS_RE = re.compile(r"\s+")
 _SLASH_STATE_RE = re.compile(r"\s*/([A-Za-z]{2})/?$", re.IGNORECASE)
+# Unambiguous legal-entity / institutional designators supplementing sec_owner_kind.has_corporate_marker
+# (which targets Form 4 queue names where INC/CORP/LLC/LP/LTD were pre-filtered upstream).
+_EDGAR_LEGAL_ENTITY_RE = re.compile(
+    r"(?:"
+    r"\b(?:INC\.?|INCORPORATED|CORP\.?|CORPORATION|LLC|L\.L\.C\.?|PLLC|P\.L\.L\.C\.?|"
+    r"LP|L\.P\.?|LLP|L\.L\.P\.?|LLLP|LTD\.?|LIMITED|PLC|P\.L\.C\.?|"
+    r"BANCORP|BANCSHARES|REIT|ETF|FUND|FUNDS|PENSION|ENDOWMENT|"
+    r"UNIVERSITY|COLLEGE|HOSPITAL|AUTHORITY|ASSOCIATION|SOCIETY|INSTITUTE)\b"
+    r"|\b(?:ASSET|INVESTMENT|CAPITAL|WEALTH|PORTFOLIO)\s+MANAGEMENT\b"
+    r"|\bRETIREMENT\s+SYSTEM\b"
+    r")",
+    re.IGNORECASE,
+)
 
 _INDIVIDUAL_ENTITY_TYPES: frozenset[str] = frozenset({
     "individual",
@@ -219,12 +233,21 @@ def _parse_former_names(raw: object) -> list[tuple[str, date | None, date | None
     return out
 
 
-def _open_duckdb() -> duckdb.DuckDBPyConnection:
-    con = duckdb.connect(":memory:")
-    con.execute("SET memory_limit = '1GB'")
+def _open_duckdb(*, temp_dir: Path | None = None, db_path: Path | None = None) -> duckdb.DuckDBPyConnection:
+    if db_path is not None:
+        db_path.unlink(missing_ok=True)
+        Path(f"{db_path}.wal").unlink(missing_ok=True)
+        con = duckdb.connect(str(db_path))
+    else:
+        con = duckdb.connect(":memory:")
+    con.execute("SET memory_limit = '2GB'")
     con.execute("SET threads = 2")
     con.execute("SET preserve_insertion_order = false")
     con.execute("SET TimeZone = 'UTC'")
+    if temp_dir is not None:
+        temp_dir.mkdir(parents=True, exist_ok=True)
+        escaped = str(temp_dir).replace("'", "''")
+        con.execute(f"SET temp_directory = '{escaped}'")
     return con
 
 
@@ -239,92 +262,202 @@ def _register_parquet(
 
 
 def _load_base_sec_state(
-    base_tables: Mapping[str, Path], *, as_of: date
+    base_tables: Mapping[str, Path],
+    *,
+    as_of: date,
+    scratch_dir: Path | None = None,
 ) -> tuple[set[str], set[str], set[str], set[str]]:
     """Return ``(active_pub_sec, all_sec, all_sec_person, all_eins)`` from ``base_tables``."""
     ids_path = base_tables.get("linked/entity-identifiers")
     if ids_path is None or not Path(ids_path).is_file():
         return set(), set(), set(S8_CONFIRMED_PERSONS), set()
     orgs_path = base_tables.get("linked/organizations")
-    con = _open_duckdb()
-    try:
-        _register_parquet(con, "base_ids", Path(ids_path))
-        all_sec: set[str] = set()
-        all_sec_person: set[str] = set(S8_CONFIRMED_PERSONS)
-        all_eins: set[str] = set()
-        for sys_name, raw_id in con.execute(
-            """
-            SELECT DISTINCT source_system, TRIM(source_identifier)
-            FROM base_ids
-            WHERE source_system IN ('sec', 'sec_person', 'ein')
-              AND source_identifier IS NOT NULL
-            """
-        ).fetchall():
-            if sys_name == "sec":
-                cik = normalize_sec_cik(raw_id)
-                if cik is not None:
-                    all_sec.add(cik)
-            elif sys_name == "sec_person":
-                cik = normalize_sec_cik(raw_id)
-                if cik is not None:
-                    all_sec_person.add(cik)
-            elif sys_name == "ein":
-                ein = normalize_ein(raw_id)
-                if ein is not None:
-                    all_eins.add(ein)
-
-        if orgs_path is not None and Path(orgs_path).is_file():
-            _register_parquet(con, "base_orgs", Path(orgs_path))
-            pub_rows = con.execute(
+    if scratch_dir is not None:
+        Path(scratch_dir).mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(
+        dir=scratch_dir, prefix="sec_edgar_base_"
+    ) as tmp_dir_str:
+        tmp_dir = Path(tmp_dir_str)
+        con = _open_duckdb(temp_dir=tmp_dir / "spill")
+        try:
+            _register_parquet(con, "base_ids", Path(ids_path))
+            all_sec: set[str] = set()
+            all_sec_person: set[str] = set(S8_CONFIRMED_PERSONS)
+            all_eins: set[str] = set()
+            for sys_name, raw_id in con.execute(
                 """
-                SELECT DISTINCT TRIM(i.source_identifier)
-                FROM base_ids AS i
-                JOIN base_orgs AS o ON o.org_id = i.org_id
-                WHERE i.entity_kind = 'organization'
-                  AND i.source_system = 'sec'
-                  AND i.audience = 'publishable'
-                  AND (i.valid_from IS NULL OR i.valid_from <= ?)
-                  AND (i.valid_through IS NULL OR i.valid_through >= ?)
-                  AND o.status = 'active'
-                  AND o.audience = 'publishable'
-                """,
-                [as_of, as_of],
-            ).fetchall()
-        else:
-            pub_rows = con.execute(
-                """
-                SELECT DISTINCT TRIM(source_identifier)
+                SELECT DISTINCT source_system, TRIM(source_identifier)
                 FROM base_ids
-                WHERE entity_kind = 'organization'
-                  AND source_system = 'sec'
-                  AND audience = 'publishable'
-                  AND (valid_from IS NULL OR valid_from <= ?)
-                  AND (valid_through IS NULL OR valid_through >= ?)
-                """,
-                [as_of, as_of],
-            ).fetchall()
-        active_pub_sec = {
-            cik for (raw,) in pub_rows if (cik := normalize_sec_cik(raw)) is not None
-        }
-    finally:
-        con.close()
+                WHERE source_system IN ('sec', 'sec_person', 'ein')
+                  AND source_identifier IS NOT NULL
+                """
+            ).fetchall():
+                if sys_name == "sec":
+                    cik = normalize_sec_cik(raw_id)
+                    if cik is not None:
+                        all_sec.add(cik)
+                elif sys_name == "sec_person":
+                    cik = normalize_sec_cik(raw_id)
+                    if cik is not None:
+                        all_sec_person.add(cik)
+                elif sys_name == "ein":
+                    ein = normalize_ein(raw_id)
+                    if ein is not None:
+                        all_eins.add(ein)
+
+            if orgs_path is not None and Path(orgs_path).is_file():
+                _register_parquet(con, "base_orgs", Path(orgs_path))
+                pub_rows = con.execute(
+                    """
+                    SELECT DISTINCT TRIM(i.source_identifier)
+                    FROM base_ids AS i
+                    JOIN base_orgs AS o ON o.org_id = i.org_id
+                    WHERE i.entity_kind = 'organization'
+                      AND i.source_system = 'sec'
+                      AND i.audience = 'publishable'
+                      AND (i.valid_from IS NULL OR i.valid_from <= ?)
+                      AND (i.valid_through IS NULL OR i.valid_through >= ?)
+                      AND o.status = 'active'
+                      AND o.audience = 'publishable'
+                    """,
+                    [as_of, as_of],
+                ).fetchall()
+            else:
+                pub_rows = con.execute(
+                    """
+                    SELECT DISTINCT TRIM(source_identifier)
+                    FROM base_ids
+                    WHERE entity_kind = 'organization'
+                      AND source_system = 'sec'
+                      AND audience = 'publishable'
+                      AND (valid_from IS NULL OR valid_from <= ?)
+                      AND (valid_through IS NULL OR valid_through >= ?)
+                    """,
+                    [as_of, as_of],
+                ).fetchall()
+            active_pub_sec = {
+                cik for (raw,) in pub_rows if (cik := normalize_sec_cik(raw)) is not None
+            }
+        finally:
+            con.close()
     return active_pub_sec, all_sec, all_sec_person, all_eins
 
 
-def _iter_input_rows(path: Path) -> Iterable[dict[str, Any]]:
+def _iter_input_rows(
+    path: Path,
+    *,
+    include_all_corporate_filers: bool = False,
+    scratch_dir: Path | None = None,
+) -> tuple[Iterable[dict[str, Any]], int, int]:
+    """Yield candidate rows from Parquet (filtered in disk-backed DuckDB) or CSV.
+
+    Returns ``(row_iterator, total_rows_read, prefiltered_non_target_rows)``.
+    """
     path = Path(path)
     if path.suffix.lower() == ".parquet":
-        pf = pq.ParquetFile(path)
-        for batch in pf.iter_batches(batch_size=16_384):
-            cols = batch.to_pydict()
-            names = list(cols.keys())
-            for idx in range(batch.num_rows):
-                yield {name: cols[name][idx] for name in names}
-        return
+        if scratch_dir is not None:
+            Path(scratch_dir).mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(
+            dir=scratch_dir, prefix="sec_edgar_scan_"
+        ) as tmp_dir_str:
+            tmp_dir = Path(tmp_dir_str)
+            con = _open_duckdb(
+                temp_dir=tmp_dir / "spill", db_path=tmp_dir / "scan.duckdb"
+            )
+            try:
+                _register_parquet(con, "in_edgar", path)
+                total_rows = int(con.execute("SELECT COUNT(*) FROM in_edgar").fetchone()[0])
+                cols = {
+                    str(r[0]).lower(): str(r[0])
+                    for r in con.execute("DESCRIBE in_edgar").fetchall()
+                }
 
-    with path.open("r", encoding="utf-8-sig", newline="") as handle:
-        reader = csv.DictReader(handle)
-        yield from reader
+                def _col_or_null(name: str, default_sql: str = "NULL") -> str:
+                    if name in cols:
+                        q = '"' + cols[name].replace('"', '""') + '"'
+                        return q
+                    return default_sql
+
+                c_has_10k = _col_or_null("has_10k", "FALSE")
+                c_has_13f = _col_or_null("has_13f", "FALSE")
+                c_has_form_d = _col_or_null("has_form_d", "FALSE")
+                c_etype = _col_or_null("entity_type", "''")
+                if include_all_corporate_filers:
+                    corp_types_sql = ", ".join(
+                        f"'{t}'" for t in sorted(_CORPORATE_ENTITY_TYPES)
+                    )
+                    where_sql = (
+                        f"COALESCE(TRY_CAST({c_has_10k} AS BOOLEAN), FALSE) "
+                        f"OR COALESCE(TRY_CAST({c_has_13f} AS BOOLEAN), FALSE) "
+                        f"OR COALESCE(TRY_CAST({c_has_form_d} AS BOOLEAN), FALSE) "
+                        f"OR LOWER(TRIM(COALESCE(CAST({c_etype} AS VARCHAR), ''))) IN ({corp_types_sql})"
+                    )
+                else:
+                    where_sql = (
+                        f"COALESCE(TRY_CAST({c_has_10k} AS BOOLEAN), FALSE) "
+                        f"OR COALESCE(TRY_CAST({c_has_13f} AS BOOLEAN), FALSE) "
+                        f"OR COALESCE(TRY_CAST({c_has_form_d} AS BOOLEAN), FALSE)"
+                    )
+
+                sel_cols = [
+                    "cik",
+                    "entity_name",
+                    "entity_type",
+                    "sic",
+                    "ein",
+                    "state_of_incorporation",
+                    "has_10k",
+                    "has_13f",
+                    "has_form_d",
+                    "former_names_json",
+                    "latest_filing_date",
+                    "source_locator",
+                ]
+                select_exprs = ", ".join(
+                    f"{_col_or_null(c)} AS {c}" for c in sel_cols
+                )
+                arrow_tbl = con.execute(
+                    f"SELECT {select_exprs} FROM in_edgar WHERE {where_sql}"
+                ).to_arrow_table()
+                kept = arrow_tbl.num_rows
+                prefiltered = max(0, total_rows - kept)
+            finally:
+                con.close()
+
+        def _gen_arrow() -> Iterable[dict[str, Any]]:
+            for batch in arrow_tbl.to_batches(max_chunksize=16_384):
+                col_dict = batch.to_pydict()
+                names = list(col_dict.keys())
+                for idx in range(batch.num_rows):
+                    yield {name: col_dict[name][idx] for name in names}
+
+        return _gen_arrow(), total_rows, prefiltered
+
+    def _gen_csv() -> Iterable[dict[str, Any]]:
+        with path.open("r", encoding="utf-8-sig", newline="") as handle:
+            reader = csv.DictReader(handle)
+            yield from reader
+
+    return _gen_csv(), -1, 0
+
+
+def _is_confirmed_edgar_org_name(entity_name: str) -> bool:
+    """Return True iff ``entity_name`` carries positive corporate/institutional evidence.
+
+    Combines ``sec_owner_kind.has_corporate_marker`` (with its ``CO``/``BANK``/``NV`` guards),
+    unambiguous legal-entity designators (``INC``, ``CORP``, ``LLC``, ``LP``, ``LTD``, etc.),
+    and ``spicy_docs_persons.is_non_person_or_error_name`` (blocked on trailing ``/ST/`` tags).
+    """
+    if has_corporate_marker(entity_name):
+        return True
+    if _EDGAR_LEGAL_ENTITY_RE.search(entity_name):
+        return True
+    # Allow spicy_docs_persons non-person confirmation only when no trailing /ST/ tag could be a person.
+    slash_match = _SLASH_STATE_RE.search(entity_name)
+    if not (slash_match and slash_match.group(1).upper() in US_STATE_POSTAL_CODES):
+        if sdp.is_non_person_or_error_name(entity_name):
+            return True
+    return False
 
 
 def _classify_edgar_issuer(
@@ -350,9 +483,8 @@ def _classify_edgar_issuer(
     if not is_target:
         if not include_all_corporate_filers:
             return None, None, "non_target_filing_class"
-        if (
-            etype not in _CORPORATE_ENTITY_TYPES
-            or rl4_owner_org_classification(entity_name) != "corp"
+        if etype not in _CORPORATE_ENTITY_TYPES or not _is_confirmed_edgar_org_name(
+            entity_name
         ):
             return None, None, "non_corporate_other_filer"
 
@@ -360,14 +492,17 @@ def _classify_edgar_issuer(
     if has_trust_or_family_marker(entity_name):
         return KIND_TRUST, INTERNAL, None
 
-    # Trailing `/ST/` SEC disambiguation tag without strong institutional corporate marker -> skip
-    # on non-10-K filers (10-K filers are Exchange Act corporate issuers; non-10-K `/ST/` without
-    # corporate markers can be natural persons).
+    # Non-10-K privacy guards: 13F/Form-D/other filers can include natural-person filers with
+    # trailing `/ST/` suffixes or blank/`other` `entity_type`. Require positive institutional /
+    # corporate evidence before minting `publishable` `sec_registrant`.
     if not has_10k:
         slash_match = _SLASH_STATE_RE.search(entity_name)
         if slash_match and slash_match.group(1).upper() in US_STATE_POSTAL_CODES:
-            if rl4_owner_org_classification(entity_name) != "corp":
+            if not _is_confirmed_edgar_org_name(entity_name):
                 return None, None, "slash_state_person_name"
+        if etype not in _CORPORATE_ENTITY_TYPES:
+            if not _is_confirmed_edgar_org_name(entity_name):
+                return None, None, "uncorroborated_non_10k_person_or_other"
 
     return KIND_CORP, PUBLISHABLE, None
 
@@ -432,16 +567,25 @@ class SecEdgarSpineConnector:
         pin_sha, _ = verify_input_pin(pin)
 
         active_pub_sec, all_base_sec, all_sec_person, all_base_eins = (
-            _load_base_sec_state(ctx.base_tables, as_of=ctx.as_of)
+            _load_base_sec_state(
+                ctx.base_tables, as_of=ctx.as_of, scratch_dir=ctx.scratch_dir
+            )
         )
 
-        # Deduplicate input rows deterministically by CIK (latest_filing_date desc, entity_name asc).
+        # Deduplicate target input rows deterministically by CIK (latest_filing_date desc, entity_name asc).
         by_cik: dict[str, dict[str, Any]] = {}
         skip_counts: Counter[str] = Counter()
-        total_rows = 0
+        row_iter, pre_total_rows, prefiltered_rows = _iter_input_rows(
+            Path(pin.path),
+            include_all_corporate_filers=self.include_all_corporate_filers,
+            scratch_dir=ctx.scratch_dir,
+        )
+        if prefiltered_rows > 0:
+            skip_counts["non_target_filing_class"] += prefiltered_rows
+        scanned_rows = 0
 
-        for raw in _iter_input_rows(Path(pin.path)):
-            total_rows += 1
+        for raw in row_iter:
+            scanned_rows += 1
             cik = normalize_sec_cik(raw.get("cik"))
             if cik is None:
                 skip_counts["invalid_cik"] += 1
@@ -653,10 +797,13 @@ class SecEdgarSpineConnector:
                 )
                 stats["unique_ein_claims_emitted"] += 1
 
+        total_rows = pre_total_rows if pre_total_rows >= 0 else scanned_rows
+        distinct_ciks_read = len(by_cik)
+        del by_cik
         ctx.scratch_dir.mkdir(parents=True, exist_ok=True)
         stats_payload = {
             "total_rows_read": total_rows,
-            "distinct_ciks_read": len(by_cik),
+            "distinct_ciks_read": distinct_ciks_read,
             "emitted_entity_obs": len(entity_obs_rows),
             "emitted_id_claims": len(id_claim_rows),
             "emitted_label_claims": len(label_rows),
@@ -685,11 +832,18 @@ class SecEdgarSpineConnector:
             )
         )
 
+        entity_obs_tbl = _table_from_rows(entity_obs_rows, ENTITY_OBS_SCHEMA)
+        entity_obs_rows.clear()
+        id_claim_tbl = _table_from_rows(id_claim_rows, ID_CLAIM_SCHEMA)
+        id_claim_rows.clear()
+        label_claim_tbl = _table_from_rows(label_rows, LABEL_CLAIM_SCHEMA)
+        label_rows.clear()
+
         out = ConnectorOutput(
-            entity_obs=_table_from_rows(entity_obs_rows, ENTITY_OBS_SCHEMA),
-            id_claim=_table_from_rows(id_claim_rows, ID_CLAIM_SCHEMA),
+            entity_obs=entity_obs_tbl,
+            id_claim=id_claim_tbl,
             rel_claim=REL_CLAIM_SCHEMA.empty_table(),
-            label_claim=_table_from_rows(label_rows, LABEL_CLAIM_SCHEMA),
+            label_claim=label_claim_tbl,
             judgement_or_queue=JUDGEMENT_OR_QUEUE_SCHEMA.empty_table(),
             source_pins=(pin,),
         )

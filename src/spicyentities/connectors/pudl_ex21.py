@@ -65,6 +65,7 @@ from spicyentities.connector_spec import (
 )
 from spicyentities.names import normalize_name
 from spicyentities.rulings import S8_CONFIRMED_PERSONS
+from spicyentities.sec_owner_kind import PORTUGUESE_SA_TRAP_CIKS
 
 PUDL_EX21_METHOD_VERSION = "pudl-ex21-connector@1.0"
 PUDL_EX21_SUB_SYSTEM = "pudl_ex21_sub"
@@ -431,12 +432,16 @@ def make_parent_scoped_sub_key(
     return f"pudl-ex21-sub:{digest}"
 
 
-def _open_duckdb() -> duckdb.DuckDBPyConnection:
+def _open_duckdb(*, temp_dir: Path | None = None) -> duckdb.DuckDBPyConnection:
     con = duckdb.connect(":memory:")
     con.execute("SET memory_limit = '2GB'")
     con.execute("SET threads = 3")
     con.execute("SET preserve_insertion_order = false")
     con.execute("SET TimeZone = 'UTC'")
+    if temp_dir is not None:
+        temp_dir.mkdir(parents=True, exist_ok=True)
+        escaped = str(temp_dir).replace("'", "''")
+        con.execute(f"SET temp_directory = '{escaped}'")
     return con
 
 
@@ -451,66 +456,75 @@ def _register_parquet_literal(
 
 
 def _load_base_sec_context(
-    base_tables: Mapping[str, Path], *, as_of: date
+    base_tables: Mapping[str, Path],
+    *,
+    as_of: date,
+    scratch_dir: Path | None = None,
 ) -> tuple[set[str] | None, set[str], set[str]]:
     """Return ``(active_pub_sec_or_none, all_sec_ciks, all_sec_person_ciks)`` from ``base_tables``."""
+    base_blocked_persons = set(S8_CONFIRMED_PERSONS) | set(PORTUGUESE_SA_TRAP_CIKS)
     ids_path = base_tables.get("linked/entity-identifiers")
     if ids_path is None or not Path(ids_path).is_file():
-        return None, set(), set(S8_CONFIRMED_PERSONS)
+        return None, set(), base_blocked_persons
     orgs_path = base_tables.get("linked/organizations")
-    con = _open_duckdb()
-    try:
-        _register_parquet_literal(con, "base_ids", Path(ids_path))
-        all_sec: set[str] = set()
-        all_sec_person: set[str] = set(S8_CONFIRMED_PERSONS)
-        for sys_name, raw_id in con.execute(
-            """
-            SELECT DISTINCT source_system, TRIM(source_identifier)
-            FROM base_ids
-            WHERE source_system IN ('sec', 'sec_person')
-              AND source_identifier IS NOT NULL
-            """
-        ).fetchall():
-            cik = normalize_sec_cik(raw_id)
-            if cik is None:
-                continue
-            if sys_name == "sec":
-                all_sec.add(cik)
-            elif sys_name == "sec_person":
-                all_sec_person.add(cik)
-
-        if orgs_path is not None and Path(orgs_path).is_file():
-            _register_parquet_literal(con, "base_orgs", Path(orgs_path))
-            rows = con.execute(
+    if scratch_dir is not None:
+        Path(scratch_dir).mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(
+        dir=scratch_dir, prefix="pudl_ex21_base_"
+    ) as tmp_dir_str:
+        con = _open_duckdb(temp_dir=Path(tmp_dir_str) / "spill")
+        try:
+            _register_parquet_literal(con, "base_ids", Path(ids_path))
+            all_sec: set[str] = set()
+            all_sec_person: set[str] = set(base_blocked_persons)
+            for sys_name, raw_id in con.execute(
                 """
-                SELECT DISTINCT TRIM(i.source_identifier)
-                FROM base_ids AS i
-                JOIN base_orgs AS o ON o.org_id = i.org_id
-                WHERE i.entity_kind = 'organization'
-                  AND i.source_system = 'sec'
-                  AND i.audience = 'publishable'
-                  AND (i.valid_from IS NULL OR i.valid_from <= ?)
-                  AND (i.valid_through IS NULL OR i.valid_through >= ?)
-                  AND o.status = 'active'
-                  AND o.audience = 'publishable'
-                """,
-                [as_of, as_of],
-            ).fetchall()
-        else:
-            rows = con.execute(
-                """
-                SELECT DISTINCT TRIM(source_identifier)
+                SELECT DISTINCT source_system, TRIM(source_identifier)
                 FROM base_ids
-                WHERE entity_kind = 'organization'
-                  AND source_system = 'sec'
-                  AND audience = 'publishable'
-                  AND (valid_from IS NULL OR valid_from <= ?)
-                  AND (valid_through IS NULL OR valid_through >= ?)
-                """,
-                [as_of, as_of],
-            ).fetchall()
-    finally:
-        con.close()
+                WHERE source_system IN ('sec', 'sec_person')
+                  AND source_identifier IS NOT NULL
+                """
+            ).fetchall():
+                cik = normalize_sec_cik(raw_id)
+                if cik is None:
+                    continue
+                if sys_name == "sec":
+                    all_sec.add(cik)
+                elif sys_name == "sec_person":
+                    all_sec_person.add(cik)
+
+            if orgs_path is not None and Path(orgs_path).is_file():
+                _register_parquet_literal(con, "base_orgs", Path(orgs_path))
+                rows = con.execute(
+                    """
+                    SELECT DISTINCT TRIM(i.source_identifier)
+                    FROM base_ids AS i
+                    JOIN base_orgs AS o ON o.org_id = i.org_id
+                    WHERE i.entity_kind = 'organization'
+                      AND i.source_system = 'sec'
+                      AND i.audience = 'publishable'
+                      AND (i.valid_from IS NULL OR i.valid_from <= ?)
+                      AND (i.valid_through IS NULL OR i.valid_through >= ?)
+                      AND o.status = 'active'
+                      AND o.audience = 'publishable'
+                    """,
+                    [as_of, as_of],
+                ).fetchall()
+            else:
+                rows = con.execute(
+                    """
+                    SELECT DISTINCT TRIM(source_identifier)
+                    FROM base_ids
+                    WHERE entity_kind = 'organization'
+                      AND source_system = 'sec'
+                      AND audience = 'publishable'
+                      AND (valid_from IS NULL OR valid_from <= ?)
+                      AND (valid_through IS NULL OR valid_through >= ?)
+                    """,
+                    [as_of, as_of],
+                ).fetchall()
+        finally:
+            con.close()
     active_pub = {cik for (raw,) in rows if (cik := normalize_sec_cik(raw)) is not None}
     return active_pub, all_sec, all_sec_person
 
@@ -1358,7 +1372,9 @@ class PudlEx21Connector:
         pin = ctx.input_pins["pudl_ex21"]
         pin_sha, _ = verify_input_pin(pin)
         base_sec_ciks, all_base_sec_ciks, all_base_sec_person_ciks = (
-            _load_base_sec_context(ctx.base_tables, as_of=ctx.as_of)
+            _load_base_sec_context(
+                ctx.base_tables, as_of=ctx.as_of, scratch_dir=ctx.scratch_dir
+            )
         )
 
         if Path(pin.path).suffix.lower() == ".parquet":

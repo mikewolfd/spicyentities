@@ -1169,9 +1169,21 @@ def run_connectors(
         )
 
     effective_connectors: list[ConnectorSpec] = list(connectors)
-    if options.run_phase2_reconciliation and not any(
-        c.name == "cross-connector-reconcile" for c in effective_connectors
-    ):
+    existing_reconcilers = [
+        c for c in effective_connectors if c.name == "cross-connector-reconcile"
+    ]
+    if existing_reconcilers:
+        if options.org_audit_receipts is not None:
+            for rec_conn in existing_reconcilers:
+                cur_receipts = getattr(rec_conn, "org_audit_receipts", None)
+                if cur_receipts is None:
+                    rec_conn.org_audit_receipts = options.org_audit_receipts  # type: ignore[attr-defined]
+                elif cur_receipts != options.org_audit_receipts:
+                    raise ConnectorEngineError(
+                        "Conflicting org_audit_receipts supplied on both EngineOptions "
+                        "and explicit CrossConnectorReconciler connector"
+                    )
+    elif options.run_phase2_reconciliation:
         from spicyentities.er_cascade.runner import CrossConnectorReconciler
 
         effective_connectors.append(

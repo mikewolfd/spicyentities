@@ -160,7 +160,7 @@ def _probe_base_openstates_people(
         return {}, {}
     con = open_duckdb()
     try:
-        register_parquet_literal(con, "b_people", Path(people_path))
+        pcols = register_parquet_literal(con, "b_people", Path(people_path))
         register_parquet_literal(con, "b_ids", Path(ids_path))
         if redir_path and Path(redir_path).is_file():
             register_parquet_literal(con, "b_redir", Path(redir_path))
@@ -170,6 +170,7 @@ def _probe_base_openstates_people(
             redir_join = ""
             res_pid = "i.person_id"
 
+        state_expr = "UPPER(COALESCE(p.state, ''))" if "state" in pcols else "''"
         rows = con.execute(
             f"""
             WITH res AS (
@@ -185,7 +186,7 @@ def _probe_base_openstates_people(
                 SELECT pid FROM res
                 WHERE source_system IN ('fjc', 'courtlistener_person', 'scdb_justice')
             )
-            SELECT r.source_identifier, p.person_id, p.canonical_name, UPPER(COALESCE(p.state, ''))
+            SELECT r.source_identifier, p.person_id, p.canonical_name, {state_expr}
             FROM res AS r
             JOIN b_people AS p ON p.person_id = r.pid
             WHERE r.source_system = 'ocd_person'

@@ -1062,7 +1062,7 @@ def _resolve_connector_input_pins(
 # Phase 2:      post-Wave-3/4A full-catalog reconciliation & ER cascade
 #               (cross-connector-reconcile, er-cascade)
 _PHASE1B_CONNECTOR_NAMES: frozenset[str] = frozenset(
-    {"pudl_ex21", "state_charters", "odf_state_charters_enclave"}
+    {"pudl_ex21", "state_charters", "odf_state_charters_enclave", "legiscan_state_bills"}
 )
 _PHASE2_CONNECTOR_NAMES: frozenset[str] = frozenset(
     {"cross-connector-reconcile", "er-cascade"}

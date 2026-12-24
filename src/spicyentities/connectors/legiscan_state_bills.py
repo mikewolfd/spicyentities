@@ -11,24 +11,32 @@ duplicate person entities:
    - Attaches ``legiscan_person`` (``ls-person:<people_id>``, multiplicity ``multiple`` across
      chamber/term/state-to-federal tenures) and missing non-colliding RefSpec-normalized
      ``votesmart`` / ``ballotpedia`` / ``opensecrets`` identifiers to corroborated publishable
-     non-judicial base legislators via exact external-ID matches plus ``_person_match_compatible``.
-   - Zero bare-name or name+district auto-merges; cross-state non-US external-ID collisions
-     (e.g. ``votesmart_id=60154`` PA vs WY) quarantine fail-closed to ``review_queue``;
-     ``ftm_eid`` (father/son conflation observed in visual review) and ``bio_json`` (personal
-     social links) are strictly excluded.
+     non-judicial base legislators via exact external-ID matches plus ``_person_match_compatible``
+     (including the ``suffix`` column for generational conflict checks).
+   - Positive person merge-bearing judgements are opt-in (``emit_judgements: bool = False``) so
+     production builds stay green under ``precision_gate()`` until a digest-pinned blind audit
+     covers all LegiScan strata.
+   - Respects ``linked/review-queue`` open identity holds (``open_held_keys``) so already-held
+     anchors never trigger Stage 4C ``identifier-conflict`` / ``e3-s13-held`` quarantine.
+   - Zero bare-name or name+district auto-merges; cross-state external-ID collisions across ALL
+     rows (deriving ``effective_state`` for ``US`` federal rows from district/Ballotpedia so
+     state-vs-US and US-vs-US different-state homonyms are caught) AND intra-state
+     incompatible-name collisions quarantine fail-closed to ``review_queue``; ``ftm_eid`` and
+     ``bio_json`` are strictly excluded.
 2. **State Lobbying <-> Canonical LegiScan Bill & Primary Sponsor Linkage:**
+   - Runs in Phase 1B after Phase 1A ``openstates`` and ``state_lobbying_and_travel``; pushes
+     base-org and Phase-1A ``slob-client``/``slob-firm`` semi-joins into bounded DuckDB (never
+     materializing 10M+ base orgs or 8.6M state charters in Python RAM) and reuses existing
+     Phase-1A anchors to avoid ``obs_conflict``.
    - Deterministically joins state lobbying bill positions to LegiScan bills on
      ``(state_code, session_window, session_special, canonical_prefix, canonical_num)`` with
      fail-closed 1-to-1 uniqueness (preventing cross-session ``HB 1`` and regular-vs-special
      ``SB 4`` collisions).
    - Emits enriched ``state_lobbied_bill`` edges targeting the corroborated state legislature
-     (``ocd_organization`` / ``org_mention``, never synthetic bill organizations) carrying exact
-     LegiScan ``bill_id``, ``session_id``, ``bill_number``, and positions in ``role_detail`` and
-     ``evidence_locator``.
-   - Emits ``lobbied_bill_sponsored_by`` edges linking lobbying clients/firms strictly to
+     (``ocd_organization`` / ``org_mention``, never synthetic bill organizations) and
+     ``lobbied_bill_sponsored_by`` edges linking corporate lobbying actors strictly to
      corroborated publishable non-judicial elected primary sponsors (``ocd_person`` / ``bioguide``,
-     ``sponsor_type_id = 1`` and ``committee_sponsor = 0``; never private individuals, never judges,
-     never committee sponsors).
+     ``sponsor_type_id = 1`` and ``committee_sponsor = 0``).
 """
 
 from __future__ import annotations
@@ -43,7 +51,10 @@ from typing import Any
 import duckdb
 import pyarrow as pa
 
-from spicyentities.connector_engine import StatutoryWallViolationError
+from spicyentities.connector_engine import (
+    _NON_IDENTITY_HOLD_CATEGORIES,
+    StatutoryWallViolationError,
+)
 from spicyentities.connector_spec import (
     ConnectorContext,
     ConnectorInputPin,
@@ -65,12 +76,10 @@ from spicyentities.connectors._wavec_common import (
     compact_json,
     has_corporate_or_institutional_marker,
     is_natural_person_or_placeholder_org,
-    match_corroborated_org,
-    probe_base_orgs,
-    probe_base_system_ids,
     register_parquet_literal,
 )
 from spicyentities.connectors.openstates import (
+    _GENERATIONAL_SUFFIXES,
     _person_match_compatible,
     _split_name_parts,
 )
@@ -79,7 +88,7 @@ from spicyentities.connectors.state_lobbying_and_travel import (
     _probe_base_state_legislatures,
     _slug_id,
 )
-from spicyentities.names import normalize_name
+from spicyentities.names import normalize_name, normalized_sql
 from spicyentities.relationships import mention_identifier
 
 LEGISCAN_METHOD_VERSION = "legiscan-state-bills-connector@1.0"
@@ -118,6 +127,7 @@ _FORBIDDEN_PERSONAL_PII_COLS: frozenset[str] = frozenset({
 })
 
 _STATE_RE = re.compile(r"^[A-Z]{2}$")
+_US_DISTRICT_STATE_RE = re.compile(r"^[HS]D-([A-Z]{2})(?:-|$)")
 _BIOGUIDE_RE = re.compile(r"^[A-Z][0-9]{6}$")
 _OPENSECRETS_RE = re.compile(r"^N[0-9]{8}$")
 _VOTESMART_RE = re.compile(r"^[1-9][0-9]*$")
@@ -140,8 +150,24 @@ _CO_EMBEDDED_BILL_RE = re.compile(r"^([A-Z]{1,5})(\d{2})-([A-Z]?)0*(\d{1,5})$")
 _STD_BILL_CODE_RE = re.compile(r"^([A-Z]{1,5})(?:[\s.-]+|(?=[0-9]))0*(\d{1,5})(?:-?[A-Z])?$")
 _DOTTED_PREFIX_RE = re.compile(r"^([A-Z])\.([A-Z])\.?\s*([0-9].*)$")
 _LEGISCAN_BILL_NUM_RE = re.compile(r"^([A-Z]{1,5})0*(\d{1,5})$")
-_PARENS_SUFFIX_RE = re.compile(r"\s*\([^)]*\)\s*$")
+_PARENS_SUFFIX_RE = re.compile(r"\s*\(([^)]*)\)\s*$")
 _SPECIAL_MARKER_RE = re.compile(r"(?i)\b(?:special|extraordinary|spec)\b")
+
+_US_STATE_NAME_TO_ABBR: Mapping[str, str] = {
+    "alabama": "AL", "alaska": "AK", "arizona": "AZ", "arkansas": "AR", "california": "CA",
+    "colorado": "CO", "connecticut": "CT", "delaware": "DE", "district of columbia": "DC",
+    "florida": "FL", "georgia": "GA", "hawaii": "HI", "idaho": "ID", "illinois": "IL",
+    "indiana": "IN", "iowa": "IA", "kansas": "KS", "kentucky": "KY", "louisiana": "LA",
+    "maine": "ME", "maryland": "MD", "massachusetts": "MA", "michigan": "MI", "minnesota": "MN",
+    "mississippi": "MS", "missouri": "MO", "montana": "MT", "nebraska": "NE", "nevada": "NV",
+    "new hampshire": "NH", "new jersey": "NJ", "new mexico": "NM", "new york": "NY",
+    "north carolina": "NC", "north dakota": "ND", "ohio": "OH", "oklahoma": "OK", "oregon": "OR",
+    "pennsylvania": "PA", "puerto rico": "PR", "rhode island": "RI", "south carolina": "SC",
+    "south dakota": "SD", "tennessee": "TN", "texas": "TX", "utah": "UT", "vermont": "VT",
+    "virginia": "VA", "washington": "WA", "west virginia": "WV", "wisconsin": "WI", "wyoming": "WY",
+    "american samoa": "AS", "guam": "GU", "northern mariana islands": "MP", "u.s. virgin islands": "VI",
+    "virgin islands": "VI",
+}
 
 
 def _open_bounded_duckdb(scratch_dir: Path | None = None) -> duckdb.DuckDBPyConnection:
@@ -164,6 +190,53 @@ def normalize_state_code(raw: object) -> str:
     if val.startswith("US-") and len(val) == 5:
         val = val[3:]
     return val if _STATE_RE.fullmatch(val) else ""
+
+
+def derive_effective_state(state_code: str, district: object, ballotpedia: object = None) -> str:
+    """Derive effective 2-letter U.S. state for every LegiScan row including ``state_abbr == 'US'``.
+
+    When ``state_code == 'US'``, extracts the congressional delegation state from ``district``
+    (``^[HS]D-([A-Z]{2})(?:-|$)``, e.g. ``HD-FL-17`` -> ``FL``, ``SD-PA`` -> ``PA``) and falls back
+    to any Ballotpedia parenthetical state disambiguator (e.g. ``(Florida)`` -> ``FL``).
+    """
+    st = normalize_state_code(state_code)
+    if not st:
+        return ""
+    if st != "US":
+        return st
+    dist = clean_text(district).upper()
+    m_dist = _US_DISTRICT_STATE_RE.match(dist)
+    if m_dist:
+        cand = m_dist.group(1)
+        if cand != "US":
+            return cand
+    bp = normalize_legiscan_external_id("ballotpedia", ballotpedia)
+    if bp:
+        m_par = _PARENS_SUFFIX_RE.search(bp)
+        if m_par:
+            inner = m_par.group(1).strip().lower()
+            if inner in _US_STATE_NAME_TO_ABBR:
+                return _US_STATE_NAME_TO_ABBR[inner]
+            for st_name, abbr in _US_STATE_NAME_TO_ABBR.items():
+                if inner.startswith(st_name + " ") or inner.endswith(" " + st_name):
+                    return abbr
+    return ""
+
+
+def append_generational_suffix(name: str, suffix: object) -> str:
+    """Append a valid generational suffix (``Jr.``, ``Sr.``, ``II``, ``III``, ``IV``, ``V``, ``VI``)
+    from LegiScan's separate ``suffix`` column when absent from ``legislator_name``."""
+    base = clean_text(name)
+    suf_raw = clean_text(suffix)
+    if not base or not suf_raw:
+        return base
+    suf_norm = normalize_name(suf_raw)
+    if suf_norm not in _GENERATIONAL_SUFFIXES:
+        return base
+    _, existing_suf, _ = _split_name_parts(base)
+    if existing_suf is not None:
+        return base
+    return f"{base} {suf_raw}"
 
 
 def normalize_legiscan_external_id(scheme: str, raw: object) -> str:
@@ -198,13 +271,43 @@ def _ballotpedia_person_stem(bp_title: str) -> str:
     return _PARENS_SUFFIX_RE.sub("", bp_title).strip()
 
 
-def _ballotpedia_suffix_conflict(bp_title: str, base_name: str) -> bool:
-    """Return True if Ballotpedia title carries an explicit generational suffix conflicting with base_name."""
-    if not bp_title or not base_name:
+def _explicit_suffix_conflict(name_a: str, name_b: str, *, bp_a: str = "", bp_b: str = "") -> bool:
+    """Return True if two person records carry conflicting explicit generational suffixes."""
+    sufs_a = {
+        s
+        for s in (
+            _split_name_parts(name_a)[1],
+            _split_name_parts(_ballotpedia_person_stem(bp_a))[1] if bp_a else None,
+        )
+        if s
+    }
+    sufs_b = {
+        s
+        for s in (
+            _split_name_parts(name_b)[1],
+            _split_name_parts(_ballotpedia_person_stem(bp_b))[1] if bp_b else None,
+        )
+        if s
+    }
+    return bool(sufs_a and sufs_b and not (sufs_a & sufs_b))
+
+
+def _legiscan_claimants_compatible(a: Mapping[str, Any], b: Mapping[str, Any]) -> bool:
+    """Return True iff two LegiScan person rows sharing an external ID are name- and suffix-compatible."""
+    bp_a = a["ext_ids"]["ballotpedia"]
+    bp_b = b["ext_ids"]["ballotpedia"]
+    if _explicit_suffix_conflict(a["full_name"], b["full_name"], bp_a=bp_a, bp_b=bp_b):
         return False
-    _, bp_suf, _ = _split_name_parts(_ballotpedia_person_stem(bp_title))
-    _, base_suf, _ = _split_name_parts(base_name)
-    return bool(bp_suf and base_suf and bp_suf != base_suf)
+    aliases_a = (_ballotpedia_person_stem(bp_a),) if bp_a else ()
+    aliases_b = (_ballotpedia_person_stem(bp_b),) if bp_b else ()
+    return _person_match_compatible(
+        os_name=a["full_name"],
+        os_aliases=aliases_a,
+        os_birth_year=None,
+        base_norm_name=b["full_name"],
+        base_aliases=aliases_b,
+        base_birth_year=None,
+    )
 
 
 def parse_reporting_year_window(raw: object) -> tuple[int, int] | None:
@@ -265,7 +368,8 @@ def parse_lobbying_bill_ref(
     """Parse a state lobbying bill reference into ``(prefix, bill_num, y_start, y_end, is_special)``.
 
     Handles:
-    - Colorado embedded-year & special-session codes (``HB20-1319``, ``SB25-B004`` -> exact year + special flag)
+    - Colorado embedded-year & special-session codes (strictly when ``st == 'CO'``:
+      ``HB20-1319``, ``SB25-B004`` -> exact year + special flag)
     - New York generic ``bill_or_subject_id = 'State Bill'`` with exact code in ``bill_or_subject_text``
       (``S7756``, ``A7822``, ``S699-D``, ``A3556-E``) while rejecting prose descriptions
     - Standard state bill codes (``HB 1``, ``AB10``, ``SB 5001``, ``SF 45``, ``H.B. 123``)
@@ -279,8 +383,8 @@ def parse_lobbying_bill_ref(
     rep_window = parse_reporting_year_window(reporting_year)
     rep_special = 1 if _SPECIAL_MARKER_RE.search(clean_text(reporting_year)) else 0
 
-    # 1. Colorado embedded-year format (e.g. HB20-1319, SB25-B004).
-    if raw_id:
+    # 1. Colorado embedded-year format (F8: strictly scoped to st == 'CO'!).
+    if st == "CO" and raw_id:
         m_co = _CO_EMBEDDED_BILL_RE.fullmatch(raw_id.upper())
         if m_co:
             prefix, yy_s, spec_letter, num_s = m_co.groups()
@@ -318,10 +422,17 @@ def _probe_base_external_legislators(
     dict[str, set[str]],
     dict[str, set[str]],
 ]:
-    """Probe publishable non-judicial base legislators indexed by ``bioguide/opensecrets/votesmart/ballotpedia``.
+    """Probe publishable non-judicial, non-held base legislators indexed by ``bioguide/opensecrets/votesmart/ballotpedia``.
+
+    Excludes:
+    - All judicial people (``primary_role IN ('judge', 'non_article_iii_judge')`` OR ``fjc`` /
+      ``courtlistener_person`` / ``scdb_justice``) under the Daniel Anderl Act.
+    - All people holding any open identity hold in ``linked/review-queue`` (matching
+      ``connector_engine.py`` ``open_held_keys`` semantics excluding ``_NON_IDENTITY_HOLD_CATEGORIES``)
+      so attaching ``legiscan_person`` never triggers Stage 4C ``identifier-conflict`` / ``e3-s13-held``.
 
     Returns:
-    - ``by_ext_key``: ``(scheme, lookup_key) -> base person metadata`` (excluding any multi-person collisions)
+    - ``by_ext_key``: ``(scheme, lookup_key) -> base person metadata`` (excluding multi-person collisions)
     - ``held_schemes_by_pid``: ``person_id -> set of schemes already held``
     - ``taken_ext_vals``: ``scheme -> set of normalized values already claimed by ANY base person``
     """
@@ -329,6 +440,7 @@ def _probe_base_external_legislators(
     ids_path = base_tables.get("linked/entity-identifiers")
     redir_path = base_tables.get("linked/entity-redirects")
     labels_path = base_tables.get("linked/entity-labels")
+    rq_path = base_tables.get("linked/review-queue")
     if (
         not people_path
         or not ids_path
@@ -348,6 +460,41 @@ def _probe_base_external_legislators(
         else:
             redir_join = ""
             res_pid = "i.person_id"
+
+        # F3: Mirror connector_engine.open_held_keys on linked/review-queue!
+        if rq_path and Path(rq_path).is_file():
+            register_parquet_literal(con, "b_rq", Path(rq_path))
+            non_id_in = ", ".join(
+                "'" + c.replace("'", "''") + "'" for c in sorted(_NON_IDENTITY_HOLD_CATEGORIES)
+            )
+            held_cte = f"""
+            open_held_person_keys AS (
+                SELECT DISTINCT left_source_system AS source_system, left_source_identifier AS source_identifier
+                FROM b_rq
+                WHERE entity_kind = 'person'
+                  AND disposition = 'held'
+                  AND COALESCE(category, '') NOT IN ({non_id_in})
+                  AND left_source_system IS NOT NULL AND left_source_identifier IS NOT NULL
+                UNION
+                SELECT DISTINCT right_source_system AS source_system, right_source_identifier AS source_identifier
+                FROM b_rq
+                WHERE entity_kind = 'person'
+                  AND disposition = 'held'
+                  AND COALESCE(category, '') NOT IN ({non_id_in})
+                  AND right_source_system IS NOT NULL AND right_source_identifier IS NOT NULL
+            ),
+            held_people AS (
+                SELECT DISTINCT ri.resolved_person_id AS person_id
+                FROM resolved_ids AS ri
+                JOIN open_held_person_keys AS oh
+                  ON oh.source_system = ri.source_system
+                 AND oh.source_identifier = ri.source_identifier
+            ),
+            """
+            held_filter = "AND p.person_id NOT IN (SELECT person_id FROM held_people)"
+        else:
+            held_cte = ""
+            held_filter = ""
 
         aliases_by_pid: dict[str, list[str]] = {}
         if labels_path and Path(labels_path).is_file():
@@ -370,7 +517,7 @@ def _probe_base_external_legislators(
         byear_expr = "p.birth_year" if "birth_year" in pcols else "NULL::BIGINT AS birth_year"
         norm_expr = "p.normalized_name" if "normalized_name" in pcols else "p.canonical_name"
 
-        # Record all schemes held per person + all claimed external values (even on judicial/inactive rows)
+        # Record all schemes held per person + all claimed external values (even on judicial/held/inactive rows)
         # so secondary enrichment never attempts to attach an already-owned once_per_entity identifier!
         held_schemes_by_pid: dict[str, set[str]] = {}
         taken_ext_vals: dict[str, set[str]] = {}
@@ -408,6 +555,7 @@ def _probe_base_external_legislators(
                 SELECT resolved_person_id AS person_id FROM resolved_ids
                 WHERE source_system IN ('fjc', 'courtlistener_person', 'scdb_justice')
             ),
+            {held_cte}
             preferred_anchor AS (
                 SELECT resolved_person_id AS person_id,
                        source_system AS prim_sys,
@@ -447,6 +595,7 @@ def _probe_base_external_legislators(
             WHERE p.status IN ('active', 'inactive')
               AND p.audience = 'publishable'
               AND p.person_id NOT IN (SELECT person_id FROM judicial_people)
+              {held_filter}
               AND ri.source_system IN ('bioguide', 'opensecrets', 'votesmart', 'ballotpedia')
             ORDER BY ri.source_system ASC, ri.source_identifier ASC, p.person_id ASC
             """
@@ -500,14 +649,187 @@ def _probe_base_external_legislators(
         con.close()
 
 
+def _probe_base_orgs_bounded(
+    con: duckdb.DuckDBPyConnection,
+    base_tables: Mapping[str, Path],
+    *,
+    needed_name_states: set[tuple[str, str]],
+    needed_charter_ids: set[str],
+    candidate_slob_ids: set[tuple[str, str]],
+) -> tuple[
+    dict[tuple[str, str], tuple[str, str]],
+    dict[str, tuple[str, str]],
+    set[tuple[str, str]],
+]:
+    """Bounded DuckDB semi-join against base orgs, state charters, and Phase-1A lobbying anchors (F5 & F6).
+
+    Never materializes 10M+ base organizations or 8.6M state charters into Python RAM!
+    Returns:
+    - ``matched_name_state``: ``(norm_name, state) -> (primary_system, primary_identifier)``
+      strictly for unique active/inactive publishable matches in ``ALLOWED_STATE_ORG_SPINE_SYSTEMS``.
+    - ``matched_charters``: ``state_charter_id -> (primary_system, primary_identifier)``
+      (only queried when ``needed_charter_ids`` is non-empty!).
+    - ``existing_slob_anchors``: set of ``(source_system, source_identifier)`` already present
+      in ``linked/entity-identifiers`` (e.g. materialized in Phase 1A by ``state_lobbying_and_travel``)
+      so Phase-1B ``legiscan_state_bills`` reuses them without re-emitting conflicting ``entity_obs``.
+    """
+    orgs_path = base_tables.get("linked/organizations")
+    ids_path = base_tables.get("linked/entity-identifiers")
+    redir_path = base_tables.get("linked/entity-redirects")
+    if (
+        not orgs_path
+        or not ids_path
+        or not Path(orgs_path).is_file()
+        or not Path(ids_path).is_file()
+    ):
+        return {}, {}, set()
+
+    register_parquet_literal(con, "b_orgs_semi", Path(orgs_path))
+    register_parquet_literal(con, "b_ids_semi", Path(ids_path))
+    if redir_path and Path(redir_path).is_file():
+        register_parquet_literal(con, "b_redir_semi", Path(redir_path))
+        redir_join = "LEFT JOIN b_redir_semi AS r ON r.superseded_id = i.org_id"
+        res_oid = "COALESCE(r.current_id, i.org_id)"
+    else:
+        redir_join = ""
+        res_oid = "i.org_id"
+
+    allowed_in = ", ".join(f"'{s}'" for s in sorted(ALLOWED_STATE_ORG_SPINE_SYSTEMS))
+
+    # 1. Semi-join distinct lobbying (norm_name, state) against base organizations inside DuckDB!
+    matched_name_state: dict[tuple[str, str], tuple[str, str]] = {}
+    if needed_name_states:
+        ns_list = sorted(needed_name_states)
+        con.register(
+            "lob_need_orgs",
+            pa.table({
+                "norm_name": pa.array([r[0] for r in ns_list], type=pa.string()),
+                "state": pa.array([r[1] for r in ns_list], type=pa.string()),
+            }),
+        )
+        org_norm_sql = normalized_sql("o.canonical_name")
+        rows = con.execute(
+            f"""
+            WITH matched_orgs AS (
+                SELECT DISTINCT
+                    n.norm_name,
+                    n.state,
+                    o.org_id
+                FROM lob_need_orgs AS n
+                JOIN b_orgs_semi AS o
+                  ON UPPER(COALESCE(o.state, '')) = n.state
+                 AND {org_norm_sql} = n.norm_name
+                WHERE o.status IN ('active', 'inactive')
+                  AND o.audience = 'publishable'
+            ),
+            org_prim AS (
+                SELECT
+                    m.norm_name,
+                    m.state,
+                    m.org_id,
+                    i.source_system,
+                    i.source_identifier
+                FROM matched_orgs AS m
+                JOIN b_ids_semi AS i
+                  ON i.entity_kind = 'organization'
+                 AND i.is_primary = TRUE
+                 AND i.source_system IN ({allowed_in})
+                 AND i.org_id = m.org_id
+            ),
+            uniq AS (
+                SELECT norm_name, state
+                FROM org_prim
+                GROUP BY 1, 2
+                HAVING COUNT(DISTINCT org_id) = 1
+                   AND COUNT(DISTINCT source_system || ':' || source_identifier) = 1
+            )
+            SELECT DISTINCT p.norm_name, p.state, p.source_system, p.source_identifier
+            FROM org_prim AS p
+            JOIN uniq AS u ON u.norm_name = p.norm_name AND u.state = p.state
+            """
+        ).fetchall()
+        for nm, st, ssys, sid in rows:
+            matched_name_state[(str(nm), str(st))] = (str(ssys), str(sid))
+
+    # 2. Semi-join explicit state_charter IDs ONLY when non-null charter IDs exist in lobbying pins!
+    matched_charters: dict[str, tuple[str, str]] = {}
+    if needed_charter_ids:
+        con.register(
+            "lob_need_charters",
+            pa.table({"charter_id": pa.array(sorted(needed_charter_ids), type=pa.string())}),
+        )
+        crows = con.execute(
+            f"""
+            WITH ch_hits AS (
+                SELECT DISTINCT c.charter_id, {res_oid} AS oid
+                FROM lob_need_charters AS c
+                JOIN b_ids_semi AS i
+                  {redir_join}
+                  ON i.entity_kind = 'organization'
+                 AND i.source_system = 'state_charter'
+                 AND i.source_identifier = c.charter_id
+                WHERE i.org_id IS NOT NULL
+            )
+            SELECT h.charter_id, p.source_system, p.source_identifier
+            FROM ch_hits AS h
+            JOIN b_orgs_semi AS o ON o.org_id = h.oid
+            JOIN b_ids_semi AS p
+              ON p.entity_kind = 'organization'
+             AND p.org_id = h.oid
+             AND p.is_primary = TRUE
+             AND p.source_system IN ({allowed_in})
+            WHERE o.status IN ('active', 'inactive')
+              AND o.audience = 'publishable'
+            """
+        ).fetchall()
+        by_cid: dict[str, set[tuple[str, str]]] = {}
+        for cid, ssys, sid in crows:
+            by_cid.setdefault(str(cid), set()).add((str(ssys), str(sid)))
+        for cid, vals in by_cid.items():
+            if len(vals) == 1:
+                matched_charters[cid] = next(iter(vals))
+
+    # 3. F6: Semi-join Phase-1A state_lobbying_client / state_lobbying_firm anchors so we reuse them cleanly!
+    existing_slob_anchors: set[tuple[str, str]] = set()
+    if candidate_slob_ids:
+        slob_list = sorted(candidate_slob_ids)
+        con.register(
+            "lob_cand_slob",
+            pa.table({
+                "source_system": pa.array([r[0] for r in slob_list], type=pa.string()),
+                "source_identifier": pa.array([r[1] for r in slob_list], type=pa.string()),
+            }),
+        )
+        srows = con.execute(
+            f"""
+            SELECT DISTINCT c.source_system, c.source_identifier
+            FROM lob_cand_slob AS c
+            JOIN b_ids_semi AS i
+              {redir_join}
+              ON i.entity_kind = 'organization'
+             AND i.source_system = c.source_system
+             AND i.source_identifier = c.source_identifier
+            JOIN b_orgs_semi AS o ON o.org_id = {res_oid}
+            WHERE o.status IN ('active', 'inactive')
+              AND o.audience = 'publishable'
+            """
+        ).fetchall()
+        existing_slob_anchors = {(str(s), str(i)) for s, i in srows}
+
+    return matched_name_state, matched_charters, existing_slob_anchors
+
+
 @dataclass(frozen=True, slots=True)
 class LegiScanStateBillsConnector:
-    """Declarative connector for LegiScan state bills, sponsors & legislator external-ID enrichment."""
+    """Declarative Phase-1B connector for LegiScan state bills, sponsors & legislator external-ID enrichment."""
 
     name: str = "legiscan_state_bills"
     version: str = "wavec.1.0"
     export_tier: ExportTier = "public_clean"
     mint_tier: MintTier = "tier2_ref"
+    # F1: Opt-in positive person judgements (default False) so production builds stay green under
+    # precision_gate() until a digest-pinned blind audit clears all LegiScan person strata.
+    emit_judgements: bool = False
     statutory_wall_attestation: StatutoryWallAttestation = field(
         default_factory=lambda: StatutoryWallAttestation(
             excludes_52_usc_30111_a_4=True,
@@ -518,10 +840,12 @@ class LegiScanStateBillsConnector:
             notes=(
                 "Corroborates LegiScan elected legislators (committee_sponsor=0) strictly via exact "
                 "RefSpec-normalized external IDs (bioguide/opensecrets/votesmart/ballotpedia) with "
-                "cross-state collision quarantine, _person_match_compatible verification, Daniel Anderl "
-                "judicial exclusion, and zero bare-name merges; ignores bio_json personal links and "
-                "ftm_eid; links state lobbying positions to canonical LegiScan bills and corroborated "
-                "public elected primary sponsors (ocd_person/bioguide) without minting synthetic bill orgs."
+                "effective-state cross-state + intra-state incompatible-name collision quarantine, "
+                "suffix-aware _person_match_compatible verification, open_held_keys avoidance, Daniel "
+                "Anderl judicial exclusion, and zero bare-name merges; ignores bio_json personal links "
+                "and ftm_eid; links corporate state lobbying positions to canonical LegiScan bills and "
+                "corroborated public elected primary sponsors (ocd_person/bioguide) without minting "
+                "synthetic bill orgs."
             ),
         )
     )
@@ -541,8 +865,9 @@ class LegiScanStateBillsConnector:
             sample_limits=(
                 "Full 22,830-row crosswalk + 206,482-row 2025 bills + 1,240,018-row 2025 sponsors + "
                 "2,307,978-row state lobbying integrity/join audits paired with 3 high-res visual review "
-                "PNG plates; corrected Ballotpedia underscore grammar, cross-state votesmart collisions, "
-                "ftm_eid father/son conflation, bio_json privacy exclusion, and CO/NY bill parsers."
+                "PNG plates; corrected Ballotpedia underscore grammar, effective-state & intra-state "
+                "votesmart collisions, suffix generational checks, ftm_eid exclusion, bio_json privacy "
+                "exclusion, and CO/NY bill parsers."
             ),
             disposition="corrected",
         )
@@ -611,11 +936,6 @@ class LegiScanStateBillsConnector:
         by_ext_base, held_schemes_by_pid, taken_ext_vals = _probe_base_external_legislators(
             base_tables_dict, scratch_dir=ctx.scratch_dir
         )
-        by_ein, by_name_state, _ = probe_base_orgs(ctx.base_tables)
-        base_charters = probe_base_system_ids(
-            ctx.base_tables, entity_kind="organization", source_systems=("state_charter",)
-        )
-        base_state_leg = _probe_base_state_legislatures(base_tables_dict)
         now_utc = datetime(ctx.as_of.year, ctx.as_of.month, ctx.as_of.day, tzinfo=UTC)
 
         entity_obs_by_key: dict[str, dict[str, Any]] = {}
@@ -624,7 +944,7 @@ class LegiScanStateBillsConnector:
         rel_rows: list[dict[str, Any]] = []
 
         # ------------------------------------------------------------------
-        # 1. Read LegiScan people (strictly excluding bio_json & ftm_eid!)
+        # 1. Read LegiScan people (strictly excluding bio_json & ftm_eid; including suffix!)
         # ------------------------------------------------------------------
         con = _open_bounded_duckdb(ctx.scratch_dir)
         try:
@@ -645,7 +965,7 @@ class LegiScanStateBillsConnector:
                             return c
                     return "NULL"
 
-                # Explicitly DO NOT select bio_json, ftm_eid, or knowwho_pid!
+                # Explicitly DO NOT select bio_json, ftm_eid, or knowwho_pid; DO select suffix (F4)!
                 rows = con.execute(
                     f"""
                     SELECT {_pcol('people_id')},
@@ -654,6 +974,7 @@ class LegiScanStateBillsConnector:
                            {_pcol('party')},
                            {_pcol('district')},
                            {_pcol('legislator_name', 'name')},
+                           {_pcol('suffix')},
                            {_pcol('votesmart_id')},
                            {_pcol('ballotpedia')},
                            {_pcol('bioguide_id')},
@@ -673,6 +994,7 @@ class LegiScanStateBillsConnector:
                     party_raw,
                     dist_raw,
                     name_raw,
+                    suffix_raw,
                     vs_raw,
                     bp_raw,
                     bio_raw,
@@ -698,12 +1020,15 @@ class LegiScanStateBillsConnector:
                     if not st_c or not name_c:
                         continue
 
+                    dist_c = clean_text(dist_raw)
                     ext_ids = {
                         "bioguide": normalize_legiscan_external_id("bioguide", bio_raw),
                         "opensecrets": normalize_legiscan_external_id("opensecrets", os_raw),
                         "votesmart": normalize_legiscan_external_id("votesmart", vs_raw),
                         "ballotpedia": normalize_legiscan_external_id("ballotpedia", bp_raw),
                     }
+                    eff_state = derive_effective_state(st_c, dist_c, ext_ids["ballotpedia"])
+                    full_name = append_generational_suffix(name_c, suffix_raw)
                     fyr = int(fyr_raw) if fyr_raw is not None else None
                     lyr = int(lyr_raw) if lyr_raw is not None else None
 
@@ -712,10 +1037,13 @@ class LegiScanStateBillsConnector:
                         ls_people_by_id[pid_int] = {
                             "people_id": pid_int,
                             "state": st_c,
+                            "effective_state": eff_state,
                             "role": role_c,
                             "party": clean_text(party_raw),
-                            "district": clean_text(dist_raw),
+                            "district": dist_c,
                             "name": name_c,
+                            "full_name": full_name,
+                            "suffix": clean_text(suffix_raw),
                             "ext_ids": ext_ids,
                             "first_seen_year": fyr,
                             "last_seen_year": lyr,
@@ -725,13 +1053,23 @@ class LegiScanStateBillsConnector:
                         for sc, v in ext_ids.items():
                             if v and not existing["ext_ids"][sc]:
                                 existing["ext_ids"][sc] = v
+                        if not existing["effective_state"] and eff_state:
+                            existing["effective_state"] = eff_state
+                        if not existing["suffix"] and clean_text(suffix_raw):
+                            existing["suffix"] = clean_text(suffix_raw)
+                            existing["full_name"] = append_generational_suffix(existing["name"], suffix_raw)
                         if fyr is not None and (existing["first_seen_year"] is None or fyr < existing["first_seen_year"]):
                             existing["first_seen_year"] = fyr
                         if lyr is not None and (existing["last_seen_year"] is None or lyr > existing["last_seen_year"]):
                             existing["last_seen_year"] = lyr
 
-            # Pre-scan cross-state non-US external-ID collisions (e.g. votesmart=60154 PA vs WY).
-            ext_non_us_states: dict[tuple[str, str], set[str]] = {}
+            # F2: Pre-scan ALL external-ID collisions:
+            # (a) Cross-state collisions across effective_state (catching state-vs-US-diff-state like
+            #     Tom Rooney IL vs US:FL, James Marshall PA vs US:GA, AND US-vs-US-diff-state like
+            #     Patrick Murphy US:PA vs US:FL, AND state-vs-state like John Bear PA vs WY!)
+            # (b) Intra-state incompatible-name collisions (e.g. Laura Jane Cohen vs Rozia Henson in VA;
+            #     Angelique Ashby vs Catherine Blakespear in CA!).
+            ext_eff_states: dict[tuple[str, str], set[str]] = {}
             ext_claimants: dict[tuple[str, str], list[int]] = {}
             for pid_int, pinfo in ls_people_by_id.items():
                 for scheme, val in pinfo["ext_ids"].items():
@@ -740,15 +1078,36 @@ class LegiScanStateBillsConnector:
                     lookup_v = val.lower() if scheme == "ballotpedia" else val
                     key = (scheme, lookup_v)
                     ext_claimants.setdefault(key, []).append(pid_int)
-                    if pinfo["state"] != "US":
-                        ext_non_us_states.setdefault(key, set()).add(pinfo["state"])
+                    if pinfo["effective_state"]:
+                        ext_eff_states.setdefault(key, set()).add(pinfo["effective_state"])
 
-            cross_state_collided: set[tuple[str, str]] = {
-                k for k, states in ext_non_us_states.items() if len(states) > 1
-            }
-            for scheme, lookup_v in sorted(cross_state_collided):
+            collided_ext_reasons: dict[tuple[str, str], str] = {}
+            for key, claimants in sorted(ext_claimants.items()):
+                states = sorted(ext_eff_states.get(key, set()))
+                if len(states) > 1:
+                    collided_ext_reasons[key] = f"cross-effective-state ({','.join(states)})"
+                    continue
+                if len(claimants) > 1:
+                    # Pairwise name & suffix compatibility check across all claimants sharing this ID.
+                    sorted_c = sorted(claimants)
+                    incompat_pair: tuple[str, str] | None = None
+                    for i_idx in range(len(sorted_c)):
+                        pa_info = ls_people_by_id[sorted_c[i_idx]]
+                        for j_idx in range(i_idx + 1, len(sorted_c)):
+                            pb_info = ls_people_by_id[sorted_c[j_idx]]
+                            if not _legiscan_claimants_compatible(pa_info, pb_info):
+                                incompat_pair = (pa_info["full_name"], pb_info["full_name"])
+                                break
+                        if incompat_pair is not None:
+                            break
+                    if incompat_pair is not None:
+                        collided_ext_reasons[key] = (
+                            f"incompatible-claimant-names ({incompat_pair[0]!r} vs {incompat_pair[1]!r})"
+                        )
+
+            for (scheme, lookup_v), reason_tag in sorted(collided_ext_reasons.items()):
                 claimants = sorted(ext_claimants[(scheme, lookup_v)])
-                states = sorted(ext_non_us_states[(scheme, lookup_v)])
+                states = sorted(ext_eff_states.get((scheme, lookup_v), set()))
                 first_sha = ls_people_by_id[claimants[0]]["sha256"]
                 handle = mention_identifier("legiscan-extid-collision", f"{scheme}|{lookup_v}")
                 loc = (
@@ -769,19 +1128,19 @@ class LegiScanStateBillsConnector:
                     "created_at": now_utc,
                     "retracted_at": None,
                     "rationale_or_detail": (
-                        f"Cross-state LegiScan external ID collision: {scheme}={lookup_v} "
-                        f"claimed across states={','.join(states)} (people_ids={claimants[:8]})"
+                        f"LegiScan external ID collision ({reason_tag}): {scheme}={lookup_v} "
+                        f"claimed by people_ids={claimants[:8]}"
                     ),
                     "audience": "internal_evidence_only",
                     "category": "legiscan-external-id-collision",
-                    "reason": "Cross-state non-US LegiScan external ID collision quarantined fail-closed",
+                    "reason": "Cross-state or incompatible-name LegiScan external ID collision quarantined fail-closed",
                     "locator": loc,
                     "disposition": "held",
                     "ruling": RULING_EXT_ID_COLLISION,
                     "source_sha256": first_sha,
                 })
 
-            # Match each LegiScan legislator against base publishable non-judicial legislators.
+            # Match each LegiScan legislator against base publishable non-judicial, non-held legislators.
             # ls_person_to_base: people_id -> (pub_target_sys, pub_target_id, base_person_id, prim_sys, prim_id)
             ls_person_to_base: dict[int, tuple[str | None, str | None, str, str, str]] = {}
             seen_judgements: set[tuple[str, str, str, str]] = set()
@@ -799,15 +1158,18 @@ class LegiScanStateBillsConnector:
                     if not val:
                         continue
                     lookup_v = val.lower() if scheme == "ballotpedia" else val
-                    if (scheme, lookup_v) in cross_state_collided:
+                    if (scheme, lookup_v) in collided_ext_reasons:
                         continue
                     base_hit = by_ext_base.get((scheme, lookup_v))
                     if base_hit is None:
                         continue
-                    if _ballotpedia_suffix_conflict(bp_raw_clean, base_hit["canonical_name"]):
+                    # F4: Enforce explicit suffix conflict across full_name (with suffix column!) and Ballotpedia stem!
+                    if _explicit_suffix_conflict(
+                        pinfo["full_name"], base_hit["canonical_name"], bp_a=bp_raw_clean
+                    ):
                         continue
                     if not _person_match_compatible(
-                        os_name=pinfo["name"],
+                        os_name=pinfo["full_name"],
                         os_aliases=os_aliases,
                         os_birth_year=None,
                         base_norm_name=base_hit["normalized_name"] or base_hit["canonical_name"],
@@ -838,7 +1200,7 @@ class LegiScanStateBillsConnector:
                         "created_at": now_utc,
                         "retracted_at": None,
                         "rationale_or_detail": (
-                            f"LegiScan people_id={pid_int} ({pinfo['name']}, {pinfo['state']}) "
+                            f"LegiScan people_id={pid_int} ({pinfo['full_name']}, {pinfo['state']}) "
                             f"matched {len(distinct_base_pids)} conflicting base people via external IDs"
                         ),
                         "audience": "internal_evidence_only",
@@ -884,44 +1246,45 @@ class LegiScanStateBillsConnector:
                         "evidence_locator": loc,
                     }
 
-                # Emit E3 positive judgement linking legiscan_person <-> matched corroborated external ID.
-                for scheme, _val, bhit in hits:
-                    base_ext_ident = normalize_legiscan_external_id(scheme, bhit["exact_base_identifier"])
-                    if not base_ext_ident:
-                        continue
-                    jkey = ("legiscan_person", ls_ident, scheme, base_ext_ident)
-                    if jkey in seen_judgements:
-                        continue
-                    seen_judgements.add(jkey)
-                    jloc = (
-                        f"legiscan:legiscan_people@sha256:{pinfo['sha256']}"
-                        f"#{compact_json({'people_id': pid_int, 'scheme': scheme, 'value': base_ext_ident})}"
-                    )
-                    jq_rows.append({
-                        "record_kind": "judgement",
-                        "entity_kind": "person",
-                        "left_source_system": "legiscan_person",
-                        "left_source_identifier": ls_ident,
-                        "right_source_system": scheme,
-                        "right_source_identifier": base_ext_ident,
-                        "verdict_or_proposed": "positive",
-                        "evidence_grade": "E3",
-                        "method_version": LEGISCAN_METHOD_VERSION,
-                        "actor": LEGISCAN_ACTOR,
-                        "created_at": now_utc,
-                        "retracted_at": None,
-                        "rationale_or_detail": (
-                            f"LegiScan people_id={pid_int} ({pinfo['state']} {pinfo['role']}) corroborated "
-                            f"via {scheme}={base_ext_ident} ({pinfo['name']!r} ~ {bhit['canonical_name']!r})"
-                        ),
-                        "audience": "publishable",
-                        "category": None,
-                        "reason": None,
-                        "locator": jloc,
-                        "disposition": None,
-                        "ruling": None,
-                        "source_sha256": pinfo["sha256"],
-                    })
+                # F1: Emit positive person judgements ONLY when emit_judgements=True (opt-in after audit)!
+                if self.emit_judgements:
+                    for scheme, _val, bhit in hits:
+                        base_ext_ident = normalize_legiscan_external_id(scheme, bhit["exact_base_identifier"])
+                        if not base_ext_ident:
+                            continue
+                        jkey = ("legiscan_person", ls_ident, scheme, base_ext_ident)
+                        if jkey in seen_judgements:
+                            continue
+                        seen_judgements.add(jkey)
+                        jloc = (
+                            f"legiscan:legiscan_people@sha256:{pinfo['sha256']}"
+                            f"#{compact_json({'people_id': pid_int, 'scheme': scheme, 'value': base_ext_ident})}"
+                        )
+                        jq_rows.append({
+                            "record_kind": "judgement",
+                            "entity_kind": "person",
+                            "left_source_system": "legiscan_person",
+                            "left_source_identifier": ls_ident,
+                            "right_source_system": scheme,
+                            "right_source_identifier": base_ext_ident,
+                            "verdict_or_proposed": "positive",
+                            "evidence_grade": "E3",
+                            "method_version": LEGISCAN_METHOD_VERSION,
+                            "actor": LEGISCAN_ACTOR,
+                            "created_at": now_utc,
+                            "retracted_at": None,
+                            "rationale_or_detail": (
+                                f"LegiScan people_id={pid_int} ({pinfo['state']} {pinfo['role']}) corroborated "
+                                f"via {scheme}={base_ext_ident} ({pinfo['full_name']!r} ~ {bhit['canonical_name']!r})"
+                            ),
+                            "audience": "publishable",
+                            "category": None,
+                            "reason": None,
+                            "locator": jloc,
+                            "disposition": None,
+                            "ruling": None,
+                            "source_sha256": pinfo["sha256"],
+                        })
 
                 # Stage missing secondary external IDs for non-conflicting enrichment after all people_ids scanned.
                 for sec_scheme in ("votesmart", "opensecrets", "ballotpedia"):
@@ -929,7 +1292,7 @@ class LegiScanStateBillsConnector:
                     if not sec_val:
                         continue
                     sec_lookup = sec_val.lower() if sec_scheme == "ballotpedia" else sec_val
-                    if (sec_scheme, sec_lookup) in cross_state_collided:
+                    if (sec_scheme, sec_lookup) in collided_ext_reasons:
                         continue
                     if sec_lookup in taken_ext_vals.get(sec_scheme, set()):
                         continue
@@ -940,7 +1303,6 @@ class LegiScanStateBillsConnector:
                     )
 
             # Emit non-colliding secondary external-ID enrichment (respecting once_per_entity strictly!).
-            # Track globally claimed values inside this snapshot so two base people never claim the same ID.
             snap_claimed_ext: dict[tuple[str, str], set[str]] = {}
             for bpid, scheme_map in secondary_enrichment_by_base.items():
                 for sec_scheme, entries in scheme_map.items():
@@ -960,7 +1322,6 @@ class LegiScanStateBillsConnector:
                         lk = val.lower() if sec_scheme == "ballotpedia" else val
                         if len(snap_claimed_ext.get((sec_scheme, lk), set())) != 1:
                             continue
-                        # Pick deterministic lowest people_id entry for provenance.
                         chosen = min((e for e in entries if e[0] == val), key=lambda e: e[4])
                         _v, prim_sys, prim_id, sha_v, src_pid = chosen
                         ckey = ("person", sec_scheme, val)
@@ -998,19 +1359,16 @@ class LegiScanStateBillsConnector:
                 )
 
             # ------------------------------------------------------------------
-            # 2. Deterministic State Lobbying <-> LegiScan Bills & Primary Sponsors
+            # 2. Deterministic State Lobbying <-> LegiScan Bills & Primary Sponsors (F5: bounded semi-join!)
             # ------------------------------------------------------------------
             if bill_pins and lobbying_pins:
                 self._extract_lobbying_bill_links(
                     con=con,
+                    base_tables=base_tables_dict,
                     bill_pins=bill_pins,
                     sponsor_pins=sponsor_pins,
                     lobbying_pins=lobbying_pins,
                     ls_person_to_base=ls_person_to_base,
-                    by_ein=by_ein,
-                    by_name_state=by_name_state,
-                    base_charters=base_charters,
-                    base_state_leg=base_state_leg,
                     entity_obs_by_key=entity_obs_by_key,
                     rel_rows=rel_rows,
                     jq_rows=jq_rows,
@@ -1063,7 +1421,7 @@ class LegiScanStateBillsConnector:
         now_utc: datetime,
     ) -> None:
         """Emit strictly held review_queue candidates for 1-to-1 (state, chamber, district, term, name)
-        OpenStates matches lacking shared external IDs — NEVER auto-merging!"""
+        OpenStates matches lacking shared external IDs — NEVER auto-merging! Enforces F4 suffix safety."""
         osp_cols = register_parquet_literal(con, "opt_os_ppl", Path(os_people_pin.path))
         assert_no_forbidden_columns(
             osp_cols,
@@ -1081,15 +1439,20 @@ class LegiScanStateBillsConnector:
             m_dist = re.search(r"(\d+)$", pinfo["district"])
             if not ch or not m_dist:
                 continue
-            norm_nm = normalize_name(pinfo["name"])
-            if not norm_nm:
+            # F4: Use full_name (including suffix!) for exact match, and core tokens (without suffix)
+            # for same-district generational homonym suppression!
+            norm_full = normalize_name(pinfo["full_name"])
+            core_toks, _, _ = _split_name_parts(pinfo["full_name"])
+            core_nm = " ".join(core_toks)
+            if not norm_full or not core_nm:
                 continue
             unmatched_rows.append((
                 pid_int,
                 pinfo["state"],
                 ch,
                 int(m_dist.group(1)),
-                norm_nm,
+                norm_full,
+                core_nm,
                 pinfo["first_seen_year"] or 0,
                 pinfo["last_seen_year"] or 9999,
             ))
@@ -1102,19 +1465,21 @@ class LegiScanStateBillsConnector:
             "chamber": pa.array([r[2] for r in unmatched_rows], type=pa.string()),
             "dist_num": pa.array([r[3] for r in unmatched_rows], type=pa.int64()),
             "norm_nm": pa.array([r[4] for r in unmatched_rows], type=pa.string()),
-            "fyr": pa.array([r[5] for r in unmatched_rows], type=pa.int64()),
-            "lyr": pa.array([r[6] for r in unmatched_rows], type=pa.int64()),
+            "core_nm": pa.array([r[5] for r in unmatched_rows], type=pa.string()),
+            "fyr": pa.array([r[6] for r in unmatched_rows], type=pa.int64()),
+            "lyr": pa.array([r[7] for r in unmatched_rows], type=pa.int64()),
         })
         con.register("ls_unmatched_os", ls_tbl)
+        os_norm_sql = normalized_sql("p.name")
         candidates = con.execute(
-            """
+            f"""
             WITH os_clean AS (
                 SELECT DISTINCT
                     p.ocd_person_id,
                     UPPER(TRIM(p.state_code)) AS state,
                     LOWER(TRIM(r.role_type)) AS chamber,
                     TRY_CAST(regexp_extract(COALESCE(r.district, ''), '([0-9]+)$', 1) AS BIGINT) AS dist_num,
-                    TRIM(REGEXP_REPLACE(LOWER(TRIM(p.name)), '[^a-z0-9]+', ' ', 'g')) AS norm_nm,
+                    {os_norm_sql} AS norm_nm,
                     COALESCE(TRY_CAST(LEFT(r.start_date, 4) AS BIGINT), 0) AS os_start,
                     COALESCE(TRY_CAST(LEFT(r.end_date, 4) AS BIGINT), 9999) AS os_end,
                     p.name AS os_name
@@ -1125,7 +1490,7 @@ class LegiScanStateBillsConnector:
                   AND p.ocd_person_id IS NOT NULL
             ),
             ls_homonyms AS (
-                SELECT state, chamber, dist_num, norm_nm
+                SELECT state, chamber, dist_num, core_nm
                 FROM ls_unmatched_os
                 GROUP BY 1, 2, 3, 4
                 HAVING COUNT(DISTINCT people_id) > 1
@@ -1142,7 +1507,7 @@ class LegiScanStateBillsConnector:
                  AND o.os_end >= l.fyr
                 LEFT JOIN ls_homonyms AS h
                   ON h.state = l.state AND h.chamber = l.chamber
-                 AND h.dist_num = l.dist_num AND h.norm_nm = l.norm_nm
+                 AND h.dist_num = l.dist_num AND h.core_nm = l.core_nm
                 WHERE h.state IS NULL
                 GROUP BY 1, 2, 3, 4, 5, 6
             ),
@@ -1159,7 +1524,10 @@ class LegiScanStateBillsConnector:
 
         for pid_int, ocd_id, st, ch, dist_num, os_name in candidates:
             pinfo = ls_people_by_id[int(pid_int)]
-            if _ballotpedia_suffix_conflict(pinfo["ext_ids"]["ballotpedia"], clean_text(os_name)):
+            os_name_c = clean_text(os_name)
+            if _explicit_suffix_conflict(
+                pinfo["full_name"], os_name_c, bp_a=pinfo["ext_ids"]["ballotpedia"]
+            ):
                 continue
             handle = mention_identifier("legiscan-os-cand", f"{pid_int}|{ocd_id}")
             loc = (
@@ -1181,7 +1549,7 @@ class LegiScanStateBillsConnector:
                 "retracted_at": None,
                 "rationale_or_detail": (
                     f"legiscan_person=ls-person:{pid_int}; candidate_ocd_person={ocd_id}; "
-                    f"state={st}; chamber={ch}; district={dist_num}; name={pinfo['name']}"
+                    f"state={st}; chamber={ch}; district={dist_num}; name={pinfo['full_name']}"
                 ),
                 "audience": "internal_evidence_only",
                 "category": "legiscan-openstates-candidate",
@@ -1196,20 +1564,19 @@ class LegiScanStateBillsConnector:
         self,
         *,
         con: duckdb.DuckDBPyConnection,
+        base_tables: Mapping[str, Path],
         bill_pins: list[ConnectorInputPin],
         sponsor_pins: list[ConnectorInputPin],
         lobbying_pins: list[ConnectorInputPin],
         ls_person_to_base: Mapping[int, tuple[str | None, str | None, str, str, str]],
-        by_ein: Mapping[str, list[tuple[str, str, str, str]]],
-        by_name_state: Mapping[tuple[str, str], list[tuple[str, str]]],
-        base_charters: Mapping[tuple[str, str], tuple[str, str, str]],
-        base_state_leg: Mapping[str, str],
         entity_obs_by_key: dict[str, dict[str, Any]],
         rel_rows: list[dict[str, Any]],
         jq_rows: list[dict[str, Any]],
         as_of: date,
         now_utc: datetime,
     ) -> None:
+        base_state_leg = _probe_base_state_legislatures(dict(base_tables))
+
         # Register unified bills view across all pinned bill partitions.
         bill_selects: list[str] = []
         for idx, bpin in enumerate(bill_pins):
@@ -1260,8 +1627,7 @@ class LegiScanStateBillsConnector:
             """
         )
 
-        # Register unified primary sponsors map (strictly sponsor_type_id=1!).
-        # Track both non-committee primary sponsors (people_id) and committee_sponsor presence per bill_id.
+        # Register unified primary sponsors view (strictly sponsor_type_id=1!).
         bill_primary_people: dict[int, list[int]] = {}
         bill_has_committee_sponsor: set[int] = set()
         if sponsor_pins:
@@ -1288,74 +1654,13 @@ class LegiScanStateBillsConnector:
                 )
             con.execute("CREATE OR REPLACE TEMP VIEW all_ls_primary_sponsors AS " + " UNION ALL ".join(sp_selects))
 
-        # Accumulators across all lobbying pins (exact PK deduplication!).
-        lobbied_bill_pk: dict[tuple[str, str, str, str, date], dict[str, Any]] = {}
-        sponsored_by_pk: dict[tuple[str, str, str, str, date], dict[str, Any]] = {}
+        # Pass 1: Collect aggregated matched rows across all lobbying pins & gather distinct org keys
+        # so we run ONE bounded DuckDB semi-join against base orgs, charters & Phase-1A slob anchors (F5/F6)!
+        per_pin_agg: list[tuple[ConnectorInputPin, list[tuple[Any, ...]]]] = []
+        needed_name_states: set[tuple[str, str]] = set()
+        needed_charter_ids: set[str] = set()
+        candidate_slob_ids: set[tuple[str, str]] = set()
         seen_ambig_bills: set[tuple[str, str, int, int, int, int]] = set()
-        org_anchor_cache: dict[tuple[str, str, str, str, str], tuple[str, str] | None] = {}
-
-        def _anchor_org(
-            kind_prefix: str,
-            anchor_sys: str,
-            role_kind: str,
-            state_code: str,
-            org_name: str,
-            charter_id: str | None,
-            source_sha256: str,
-            ev_locator: str,
-        ) -> tuple[str, str] | None:
-            ckey = (anchor_sys, state_code, org_name, charter_id or "", source_sha256)
-            if ckey in org_anchor_cache:
-                return org_anchor_cache[ckey]
-            if is_natural_person_or_placeholder_org(org_name):
-                org_anchor_cache[ckey] = None
-                return None
-            if charter_id and ("state_charter", charter_id) in base_charters:
-                hit = base_charters[("state_charter", charter_id)]
-                if hit[1] in ALLOWED_STATE_ORG_SPINE_SYSTEMS:
-                    res = (hit[1], hit[2])
-                    org_anchor_cache[ckey] = res
-                    return res
-            matched = match_corroborated_org(
-                org_name,
-                allowed_systems=ALLOWED_STATE_ORG_SPINE_SYSTEMS,
-                state=state_code,
-                by_ein=by_ein,
-                by_name_state=by_name_state,
-            )
-            if matched is not None:
-                res = (matched[0], matched[1])
-                org_anchor_cache[ckey] = res
-                return res
-            # Privacy wall: NEVER mint an uncorroborated bare human name (e.g. "John Doe") as an org!
-            if not has_corporate_or_institutional_marker(org_name):
-                org_anchor_cache[ckey] = None
-                return None
-            ident_part = _slug_id(normalize_name(org_name))
-            anchor_id = f"{kind_prefix}:{state_code.lower()}:{ident_part}"
-            if anchor_id not in entity_obs_by_key:
-                entity_obs_by_key[anchor_id] = {
-                    "obs_key": anchor_id,
-                    "entity_kind": "organization",
-                    "anchor_system": anchor_sys,
-                    "anchor_identifier": anchor_id,
-                    "canonical_name": org_name,
-                    "normalized_name": normalize_name(org_name) or ident_part,
-                    "role_or_kind": role_kind,
-                    "parent_anchor_system": None,
-                    "parent_anchor_identifier": None,
-                    "state": state_code,
-                    "country": "US",
-                    "birth_year": None,
-                    "status": "active",
-                    "audience": "publishable",
-                    "mint_tier": "tier2_ref",
-                    "source_sha256": source_sha256,
-                    "evidence_locator": ev_locator,
-                }
-            res = (anchor_sys, anchor_id)
-            org_anchor_cache[ckey] = res
-            return res
 
         for l_idx, lpin in enumerate(lobbying_pins):
             vname = f"lob_pos_{l_idx}"
@@ -1390,7 +1695,6 @@ class LegiScanStateBillsConnector:
             cch_l = _lcol("client_state_charter_id", "state_charter_id", alias="l")
             fch_l = _lcol("firm_state_charter_id", alias="l")
 
-            # Step A: Extract distinct raw lobbying bill keys (~16k rows vs 2.3M!) & parse strictly.
             distinct_keys = con.execute(
                 f"""
                 SELECT DISTINCT
@@ -1416,21 +1720,22 @@ class LegiScanStateBillsConnector:
             if not parsed_key_rows:
                 continue
 
-            pk_tbl = pa.table({
-                "raw_jur": pa.array([r[0] for r in parsed_key_rows], type=pa.string()),
-                "raw_yr": pa.array([r[1] for r in parsed_key_rows], type=pa.string()),
-                "raw_bid": pa.array([r[2] for r in parsed_key_rows], type=pa.string()),
-                "raw_btxt": pa.array([r[3] for r in parsed_key_rows], type=pa.string()),
-                "st": pa.array([r[4] for r in parsed_key_rows], type=pa.string()),
-                "prefix": pa.array([r[5] for r in parsed_key_rows], type=pa.string()),
-                "bill_num": pa.array([r[6] for r in parsed_key_rows], type=pa.int32()),
-                "y0": pa.array([r[7] for r in parsed_key_rows], type=pa.int32()),
-                "y1": pa.array([r[8] for r in parsed_key_rows], type=pa.int32()),
-                "is_spec": pa.array([r[9] for r in parsed_key_rows], type=pa.int32()),
-            })
-            con.register("lob_parsed_keys", pk_tbl)
+            con.register(
+                "lob_parsed_keys",
+                pa.table({
+                    "raw_jur": pa.array([r[0] for r in parsed_key_rows], type=pa.string()),
+                    "raw_yr": pa.array([r[1] for r in parsed_key_rows], type=pa.string()),
+                    "raw_bid": pa.array([r[2] for r in parsed_key_rows], type=pa.string()),
+                    "raw_btxt": pa.array([r[3] for r in parsed_key_rows], type=pa.string()),
+                    "st": pa.array([r[4] for r in parsed_key_rows], type=pa.string()),
+                    "prefix": pa.array([r[5] for r in parsed_key_rows], type=pa.string()),
+                    "bill_num": pa.array([r[6] for r in parsed_key_rows], type=pa.int32()),
+                    "y0": pa.array([r[7] for r in parsed_key_rows], type=pa.int32()),
+                    "y1": pa.array([r[8] for r in parsed_key_rows], type=pa.int32()),
+                    "is_spec": pa.array([r[9] for r in parsed_key_rows], type=pa.int32()),
+                }),
+            )
 
-            # Step B: Fail-closed 1-to-1 bill resolution against ls_bills_norm.
             con.execute(
                 """
                 CREATE OR REPLACE TEMP TABLE lob_key_matches AS
@@ -1457,7 +1762,6 @@ class LegiScanStateBillsConnector:
                 """
             )
 
-            # Record fail-closed ambiguous multi-bill collisions in review_queue (non-identity hold!).
             for st, prefix, bnum, y0, y1, is_spec, n_bills in con.execute(
                 """
                 SELECT DISTINCT st, prefix, bill_num, y0, y1, is_spec, n_bills
@@ -1503,7 +1807,6 @@ class LegiScanStateBillsConnector:
                     "source_sha256": lpin.sha256,
                 })
 
-            # Step C: Populate primary sponsors ONLY for the matched 1-to-1 bill_ids!
             if sponsor_pins:
                 sp_rows = con.execute(
                     """
@@ -1524,7 +1827,6 @@ class LegiScanStateBillsConnector:
                         if p_int not in lst:
                             lst.append(p_int)
 
-            # Step D: Bounded DuckDB aggregation over lobbying rows joined to exact 1-to-1 matched bills!
             agg_rows = con.execute(
                 f"""
                 SELECT
@@ -1556,6 +1858,103 @@ class LegiScanStateBillsConnector:
                 """
             ).fetchall()
 
+            per_pin_agg.append((lpin, agg_rows))
+            for row in agg_rows:
+                st_c = str(row[0])
+                cli_nm = clean_text(row[7])
+                firm_nm = clean_text(row[8])
+                cli_ch = clean_text(row[9])
+                firm_ch = clean_text(row[10])
+                if cli_ch:
+                    needed_charter_ids.add(cli_ch)
+                if firm_ch:
+                    needed_charter_ids.add(firm_ch)
+                if cli_nm:
+                    norm_c = normalize_name(cli_nm)
+                    if norm_c:
+                        needed_name_states.add((norm_c, st_c))
+                        candidate_slob_ids.add(("state_lobbying_client", f"slob-client:{st_c.lower()}:{_slug_id(norm_c)}"))
+                if firm_nm:
+                    norm_f = normalize_name(firm_nm)
+                    if norm_f:
+                        needed_name_states.add((norm_f, st_c))
+                        candidate_slob_ids.add(("state_lobbying_firm", f"slob-firm:{st_c.lower()}:{_slug_id(norm_f)}"))
+
+        # F5 & F6: Run ONE bounded DuckDB semi-join for base orgs, explicit charters, and Phase-1A slob anchors!
+        matched_name_state, matched_charters, existing_slob_anchors = _probe_base_orgs_bounded(
+            con,
+            base_tables,
+            needed_name_states=needed_name_states,
+            needed_charter_ids=needed_charter_ids,
+            candidate_slob_ids=candidate_slob_ids,
+        )
+
+        # Accumulators across all lobbying pins (exact PK deduplication!).
+        lobbied_bill_pk: dict[tuple[str, str, str, str, date], dict[str, Any]] = {}
+        sponsored_by_pk: dict[tuple[str, str, str, str, date], dict[str, Any]] = {}
+        org_anchor_cache: dict[tuple[str, str, str, str, str], tuple[str, str] | None] = {}
+
+        def _anchor_org(
+            kind_prefix: str,
+            anchor_sys: str,
+            role_kind: str,
+            state_code: str,
+            org_name: str,
+            charter_id: str | None,
+            source_sha256: str,
+            ev_locator: str,
+        ) -> tuple[str, str] | None:
+            ckey = (anchor_sys, state_code, org_name, charter_id or "", source_sha256)
+            if ckey in org_anchor_cache:
+                return org_anchor_cache[ckey]
+            if is_natural_person_or_placeholder_org(org_name):
+                org_anchor_cache[ckey] = None
+                return None
+            if charter_id and charter_id in matched_charters:
+                res = matched_charters[charter_id]
+                org_anchor_cache[ckey] = res
+                return res
+            norm_nm = normalize_name(org_name)
+            if norm_nm and (norm_nm, state_code) in matched_name_state:
+                res = matched_name_state[(norm_nm, state_code)]
+                org_anchor_cache[ckey] = res
+                return res
+            # Privacy wall: NEVER mint an uncorroborated bare human name (e.g. "John Doe") as an org!
+            if not has_corporate_or_institutional_marker(org_name):
+                org_anchor_cache[ckey] = None
+                return None
+            ident_part = _slug_id(norm_nm)
+            anchor_id = f"{kind_prefix}:{state_code.lower()}:{ident_part}"
+            # F6: Reuse Phase-1A already-materialized slob-client/slob-firm anchor without re-emitting entity_obs!
+            if (anchor_sys, anchor_id) in existing_slob_anchors:
+                res = (anchor_sys, anchor_id)
+                org_anchor_cache[ckey] = res
+                return res
+            if anchor_id not in entity_obs_by_key:
+                entity_obs_by_key[anchor_id] = {
+                    "obs_key": anchor_id,
+                    "entity_kind": "organization",
+                    "anchor_system": anchor_sys,
+                    "anchor_identifier": anchor_id,
+                    "canonical_name": org_name,
+                    "normalized_name": norm_nm or ident_part,
+                    "role_or_kind": role_kind,
+                    "parent_anchor_system": None,
+                    "parent_anchor_identifier": None,
+                    "state": state_code,
+                    "country": "US",
+                    "birth_year": None,
+                    "status": "active",
+                    "audience": "publishable",
+                    "mint_tier": "tier2_ref",
+                    "source_sha256": source_sha256,
+                    "evidence_locator": ev_locator,
+                }
+            res = (anchor_sys, anchor_id)
+            org_anchor_cache[ckey] = res
+            return res
+
+        for lpin, agg_rows in per_pin_agg:
             for (
                 st,
                 bill_id_raw,
@@ -1615,8 +2014,11 @@ class LegiScanStateBillsConnector:
                 if actor_anchor is None:
                     continue
 
-                v_from = min_rdate_raw if isinstance(min_rdate_raw, date) else date(ls_y0, 1, 1)
-                v_through = max_rdate_raw if isinstance(max_rdate_raw, date) else date(ls_y1, 12, 31)
+                # F8: Guard year bounds (1900..2100) before date construction!
+                fallback_from = date(ls_y0, 1, 1) if 1900 <= ls_y0 <= 2100 else as_of
+                fallback_through = date(ls_y1, 12, 31) if 1900 <= ls_y1 <= 2100 else fallback_from
+                v_from = min_rdate_raw if isinstance(min_rdate_raw, date) else fallback_from
+                v_through = max_rdate_raw if isinstance(max_rdate_raw, date) else fallback_through
                 v_from, v_through = clamp_date_range(v_from, v_through)
 
                 clean_pos = {
@@ -1808,6 +2210,8 @@ __all__ = [
     "RULING_BILL_AMBIGUOUS",
     "RULING_EXT_ID_COLLISION",
     "RULING_OPENSTATES_CANDIDATE",
+    "append_generational_suffix",
+    "derive_effective_state",
     "normalize_legiscan_external_id",
     "normalize_state_code",
     "parse_legiscan_bill_number",

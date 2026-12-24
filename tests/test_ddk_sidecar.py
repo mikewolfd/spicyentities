@@ -2936,3 +2936,10 @@ def test_v68_sidecar_duckdb_iceberg_scan_untouched_http_bundle_all_16_tables(tmp
         if server is not None:
             server.shutdown()
             server.server_close()
+
+
+def test_question_and_preset_titles_use_plain_words() -> None:
+    """The site shows these titles as they are, so internal terms must stay out of them."""
+    titles = [spec["title"] for spec in (*ds._PUBLIC_RECIPE_SPECS, *ds._PUBLIC_READ_PRESETS)]
+    internal = ("hop", "ratified", "crosswalk", "superseded", "canonical", "spine", "publishable", "standing", "registry")
+    assert not [title for title in titles if any(word in title.lower() for word in internal)]

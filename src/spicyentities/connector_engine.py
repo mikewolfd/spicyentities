@@ -179,6 +179,7 @@ _NON_IDENTITY_HOLD_CATEGORIES: frozenset[str] = frozenset({
     "irs990-self-grant",
     "lda-target-agency-unmapped",
     "reg-comments-agency-unmapped",
+    "legiscan-bill-join-ambiguous",
 })
 
 # `relationship-source-conflict` (including `[held-same-name]` parent edges) stays

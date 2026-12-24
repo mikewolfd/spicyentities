@@ -82,6 +82,7 @@ _FAMILY_PREDICATES: Mapping[str, frozenset[str]] = {
             "state_lobbies_for",
             "state_lobbyist_at",
             "state_lobbied_bill",
+            "lobbied_bill_sponsored_by",
             "sponsored_official_travel",
         }
     ),

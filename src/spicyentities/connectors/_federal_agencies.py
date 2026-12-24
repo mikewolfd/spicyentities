@@ -37,7 +37,7 @@ from pathlib import Path
 import duckdb
 import pyarrow.dataset as ds
 
-from spicyentities.names import normalize_name
+from spicyentities.names import normalize_name, normalized_sql
 from spicyentities.sec_owner_kind import has_trust_or_family_marker
 
 # Hard ss-dr3d constants (RefSpec Agency Registry View 1.9 + seed-v66+).
@@ -58,6 +58,9 @@ _EOP_PREFIX_RE = re.compile(
 )
 _OIG_SUFFIX_RE = re.compile(
     r"^(.+?)\s+office of (?:the )?inspector general$"
+)
+_OIG_PREFIX_RE = re.compile(
+    r"^office of (?:the )?inspector general(?:\s+(?:for|of|at)\s+|\s*-\s*|\s+)(?:the\s+)?(.+)$"
 )
 
 # Verified against live source/federal-agencies.parquet (RefSpec Agency Registry View 1.9).
@@ -912,6 +915,7 @@ def resolve_federal_agency_anchor(
 
         # Build ordered deterministic lookup variants for this candidate.
         probes: list[str] = []
+        oig_parent_fallbacks: list[str] = []
         for norm in base_norms:
             probes.append(norm)
             if norm.startswith("the "):
@@ -931,16 +935,29 @@ def resolve_federal_agency_anchor(
                         probes.append(sub)
 
             if allow_oig_parent:
+                parent_part = ""
                 if m_oig := _OIG_SUFFIX_RE.match(norm):
                     parent_part = m_oig.group(1).strip()
-                    if parent_part:
-                        probes.append(parent_part)
-                        if parent_part.startswith("u s "):
-                            probes.append("united states " + parent_part[4:])
-                        elif parent_part.startswith("us "):
-                            probes.append("u s " + parent_part[3:])
+                elif m_oig_pre := _OIG_PREFIX_RE.match(norm):
+                    parent_part = m_oig_pre.group(1).strip()
+                if parent_part:
+                    # P2-2: Probe dedicated inverted/direct OIG entries BEFORE falling back to parent!
+                    probes.append(f"office of inspector general {parent_part}")
+                    probes.append(f"office of the inspector general {parent_part}")
+                    probes.append(f"{parent_part} office of inspector general")
+                    oig_parent_fallbacks.append(parent_part)
+                    if parent_part.startswith("u s "):
+                        oig_parent_fallbacks.append("united states " + parent_part[4:])
+                    elif parent_part.startswith("us "):
+                        oig_parent_fallbacks.append("u s " + parent_part[3:])
+
+        probes.extend(oig_parent_fallbacks)
 
         for probe in dict.fromkeys(probes):
+            # P1-3: Fail-closed ss-dr3d lock — CISA must NEVER fall through to a later
+            # candidate (such as parent DHS) if the CISA anchor is absent from base_anchors!
+            if probe in CISA_NORMALIZED_NAMES:
+                return _validate_base(cisa_anchor)
             hit = _lookup_single_agency_norm(
                 probe,
                 index=index,
@@ -1171,6 +1188,24 @@ def corp_stem_key(raw: str | None) -> str:
     return " ".join(tokens)
 
 
+def corp_match_key_sql(expr: str) -> str:
+    """Exact DuckDB SQL twin of ``corp_match_key`` for bounded-memory SQL SEMI JOINs."""
+    cur = normalized_sql(expr)
+    for _ in range(2):
+        for full, short in _LEGAL_FORM_CANONICAL:
+            cur = f"regexp_replace({cur}, '{full}$', '{short}')"
+    return cur
+
+
+def corp_stem_key_sql(expr: str) -> str:
+    """Exact DuckDB SQL twin of ``corp_stem_key`` for bounded-memory SQL SEMI JOINs."""
+    cur = corp_match_key_sql(expr)
+    suffix_pat = "|".join(sorted(_LEGAL_SUFFIX_TOKENS))
+    for _ in range(2):
+        cur = f"regexp_replace({cur}, '^(.+?) (?:{suffix_pat})$', '\\1')"
+    return cur
+
+
 def is_safe_corporate_match_name(raw: str | None) -> bool:
     """Return True iff ``raw`` is specific enough for unambiguous corporate name resolution.
 
@@ -1211,7 +1246,9 @@ __all__ = [
     "FederalAgencyIndex",
     "clean_agency_text",
     "corp_match_key",
+    "corp_match_key_sql",
     "corp_stem_key",
+    "corp_stem_key_sql",
     "is_safe_corporate_match_name",
     "load_federal_agency_index",
     "resolve_federal_agency_anchor",

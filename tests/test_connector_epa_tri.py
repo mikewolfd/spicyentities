@@ -548,3 +548,82 @@ def test_j0_5_epa_tri_cross_state_fortune500_dod_and_negative_controls(
     assert any("43215AMBIG00006" in d for d in q_details)
     assert any("43215DUNSC00007" in d for d in q_details)
     assert not any("43215RINDF00004" in d for d in q_details)
+
+    # P1-2 & P2-3 regression:
+    # - Tier 1 same-state match with conflicting DUNS (via secondary SAM UEI on SEC org) MUST HOLD!
+    # - `former` / `short` labels NEVER cross-state match!
+    # - Tier-1 SAM + Tier-2 ref_org SAM ambiguity MUST HOLD (no Tier-1 shadowing)!
+    # - Non-SEC stem mismatch (LEI suffix difference) MUST HOLD!
+    p12_dir = tmp_path / "base_p12"
+    p12_dir.mkdir(parents=True, exist_ok=True)
+    p12_orgs = p12_dir / "organizations.parquet"
+    p12_ids = p12_dir / "entity-identifiers.parquet"
+    p12_lbls = p12_dir / "entity-labels.parquet"
+    p12_sam = p12_dir / "sam-entities-ref.parquet"
+    pq.write_table(
+        pa.Table.from_pylist(
+            [
+                {"org_id": "org:sec_duns000001", "canonical_name": "Cobalt Alloy Works Inc", "org_kind": "sec_registrant", "parent_org_id": None, "state": "TX", "country": "US", "status": "active", "audience": "publishable"},
+                {"org_id": "org:sec_frm0000001", "canonical_name": "Modernized Metals Corp", "org_kind": "sec_registrant", "parent_org_id": None, "state": "OH", "country": "US", "status": "active", "audience": "publishable"},
+                {"org_id": "org:sam_t1_0000001", "canonical_name": "Summit Aggregates LLC", "org_kind": "sam_entity", "parent_org_id": None, "state": "CO", "country": "US", "status": "active", "audience": "publishable"},
+                {"org_id": "ref_org:sam_t2_00001", "canonical_name": "Summit Aggregates LLC", "org_kind": "sam_entity", "parent_org_id": None, "state": "UT", "country": "US", "status": "active", "audience": "publishable"},
+                {"org_id": "ref_org:lei_suf00001", "canonical_name": "Boreal Paper Mills LLC", "org_kind": "gleif_legal_entity", "parent_org_id": None, "state": "ME", "country": "US", "status": "active", "audience": "publishable"},
+            ]
+        ),
+        p12_orgs,
+    )
+    pq.write_table(
+        pa.Table.from_pylist(
+            [
+                {"entity_kind": "organization", "source_system": "sec", "source_identifier": "0000881001", "person_id": None, "org_id": "org:sec_duns000001", "is_primary": True, "valid_from": None, "valid_through": None, "audience": "publishable"},
+                # Secondary SAM UEI on SEC-anchored org carrying verified DUNS!
+                {"entity_kind": "organization", "source_system": "sam", "source_identifier": "COB111111111", "person_id": None, "org_id": "org:sec_duns000001", "is_primary": False, "valid_from": None, "valid_through": None, "audience": "publishable"},
+                {"entity_kind": "organization", "source_system": "sec", "source_identifier": "0000881002", "person_id": None, "org_id": "org:sec_frm0000001", "is_primary": True, "valid_from": None, "valid_through": None, "audience": "publishable"},
+                {"entity_kind": "organization", "source_system": "sam", "source_identifier": "SUM111111111", "person_id": None, "org_id": "org:sam_t1_0000001", "is_primary": True, "valid_from": None, "valid_through": None, "audience": "publishable"},
+                {"entity_kind": "organization", "source_system": "sam", "source_identifier": "SUM222222222", "person_id": None, "org_id": "ref_org:sam_t2_00001", "is_primary": True, "valid_from": None, "valid_through": None, "audience": "publishable"},
+                {"entity_kind": "organization", "source_system": "lei", "source_identifier": "5493001KJTIIGC8Y1R12", "person_id": None, "org_id": "ref_org:lei_suf00001", "is_primary": True, "valid_from": None, "valid_through": None, "audience": "publishable"},
+            ]
+        ),
+        p12_ids,
+    )
+    pq.write_table(
+        pa.Table.from_pylist(
+            [
+                {"entity_kind": "organization", "entity_id": "org:sec_frm0000001", "label_kind": "former", "label": "Legacy Smelting Works Inc"},
+                {"entity_kind": "organization", "entity_id": "org:sec_frm0000001", "label_kind": "short", "label": "MODMET"},
+            ]
+        ),
+        p12_lbls,
+    )
+    pq.write_table(pa.Table.from_pylist([{"uei": "COB111111111", "duns": "123456789"}]), p12_sam)
+    p12_pin = _write_pin(
+        tmp_path / "tri_p12.parquet",
+        pa.Table.from_pylist(
+            [
+                # Same-state TX match but conflicting DUNS 987654321 vs secondary SAM DUNS 123456789 -> MUST HOLD!
+                {"reporting_year": 2024, "tri_facility_id": "77536COBAL00001", "frs_id": None, "facility_name": "COBALT TX", "city": "HOUSTON", "state": "TX", "naics_primary": "331110", "standardized_parent_company_name": "COBALT ALLOY WORKS INC", "parent_company_db_num": "987654321"},
+                # Former label -> MUST HOLD!
+                {"reporting_year": 2024, "tri_facility_id": "77536FORME00002", "frs_id": None, "facility_name": "LEGACY SITE", "city": "HOUSTON", "state": "TX", "naics_primary": "331110", "standardized_parent_company_name": "LEGACY SMELTING WORKS INC", "parent_company_db_num": None},
+                # Tier-1 + Tier-2 SAM ambiguity -> MUST HOLD!
+                {"reporting_year": 2024, "tri_facility_id": "77536SAMAM00003", "frs_id": None, "facility_name": "SUMMIT SITE", "city": "HOUSTON", "state": "TX", "naics_primary": "327320", "standardized_parent_company_name": "SUMMIT AGGREGATES LLC", "parent_company_db_num": None},
+                # Non-SEC LEI suffix mismatch (Corp vs LLC) -> MUST HOLD!
+                {"reporting_year": 2024, "tri_facility_id": "77536LEISU00004", "frs_id": None, "facility_name": "BOREAL SITE", "city": "HOUSTON", "state": "TX", "naics_primary": "322121", "standardized_parent_company_name": "BOREAL PAPER MILLS CORP", "parent_company_db_num": None},
+            ]
+        ),
+        "epa_tri_facility",
+    )
+    out_p12 = conn.extract(
+        ConnectorContext(
+            as_of=AS_OF,
+            base_tables={
+                "linked/organizations": p12_orgs,
+                "linked/entity-identifiers": p12_ids,
+                "linked/entity-labels": p12_lbls,
+                "source/sam-entities-ref": p12_sam,
+            },
+            scratch_dir=tmp_path / "scratch_p12",
+            input_pins={"epa_tri_facilities": p12_pin},
+        )
+    )
+    assert out_p12.rel_claim.num_rows == 0
+    assert out_p12.judgement_or_queue.num_rows == 4

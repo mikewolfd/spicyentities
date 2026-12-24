@@ -1683,3 +1683,107 @@ def test_j0_3_adv_owners_ciks_leis_13f_ncen_formd_multi_file_and_negative_contro
     assert any(r["relationship_type"] == "sec_ncen_adviser_of" and r["subject_identifier"] == "0007772001" and r["object_system"] == "lei" and r["object_identifier"] == lei_ncen_cust and r["audience"] == "publishable" for r in rels)
     assert any(r["anchor_identifier"] == "0007773001" and r["label"] == "Aurora Optics LLC" for r in out.label_claim.to_pylist())
     assert [r["ruling"] for r in out.judgement_or_queue.to_pylist()] == [RULING_ADV_INDIVIDUAL_HELD]
+
+    # P0-2, P0-4 & P1-4 regression checks:
+    # (a) Generic LLC ADV owners ("GP LLC") on 2 RIAs stay per-adviser org_mention (ZERO cross-RIA super-nodes!)
+    #     and DE vs FE distinctive owners get distinct sec_adv_owner IDs!
+    # (b) Absent gleif_lei2 pin -> ADV emits ZERO lei id_claims (fail closed!); LAPSED/FUND LEIs excluded!
+    # (c) S8_CONFIRMED_PERSONS CIK & Form D Individual entity_type NEVER mint as orgs;
+    #     Form D former labels NEVER attach onto known_trust_org_ciks / known_nonpub_sec_org_ciks!
+    from spicyentities.rulings import S8_CONFIRMED_PERSONS
+
+    s8_person_cik = next(iter(sorted(S8_CONFIRMED_PERSONS)))
+    lei_lapsed = "254900HSFJFPYVPQN082"
+    lei_fund = "254900SOAE0WU8JM0177"
+    gleif_neg_pin = _pin_parquet(
+        tmp_path / "gleif_neg.parquet",
+        pa.Table.from_pylist(
+            [
+                {"lei": lei_lapsed, "legal_name": "Lapsed Adviser LLC", "hq_country": "US", "entity_status": "ACTIVE", "registration_status": "LAPSED", "entity_category": "GENERAL"},
+                {"lei": lei_fund, "legal_name": "Fund Vehicle LP", "hq_country": "US", "entity_status": "ACTIVE", "registration_status": "ISSUED", "entity_category": "FUND"},
+                {"lei": lei_adv_ok, "legal_name": "Meridian Capital Advisors Corp", "hq_country": "US", "entity_status": "ACTIVE", "registration_status": "ISSUED", "entity_category": "GENERAL"},
+            ]
+        ),
+        system="lei",
+    )
+    firms_neg_pin = _pin_parquet(
+        tmp_path / "firms_neg.parquet",
+        pa.Table.from_pylist(
+            [
+                {"crd_number": "401001", "adv_file_number": "801-51111", "adviser_type": "RIA", "legal_name": "Lapsed Adviser LLC", "dba_name": None, "cik": s8_person_cik, "lei": lei_lapsed, "state": "NY", "country": "US"},
+                {"crd_number": "401002", "adv_file_number": "801-52222", "adviser_type": "RIA", "legal_name": "Fund Vehicle LP", "dba_name": None, "cik": None, "lei": lei_fund, "state": "NY", "country": "US"},
+                # Suffix mismatch (LLC vs GLEIF Corp) -> MUST NOT claim LEI!
+                {"crd_number": "401003", "adv_file_number": "801-53333", "adviser_type": "RIA", "legal_name": "Meridian Capital Advisors LLC", "dba_name": None, "cik": None, "lei": lei_adv_ok, "state": "NY", "country": "US"},
+            ]
+        ),
+        system="sec_crd",
+    )
+    sched_neg_pin = _pin_parquet(
+        tmp_path / "sched_neg.parquet",
+        pa.Table.from_pylist(
+            [
+                {"crd_number": "401001", "owner_type_code": "DE", "owner_org_name": "GP LLC", "owner_crd_number": None, "owner_record_sha256": "a" * 64, "ownership_code_raw": "E", "ownership_range": ">=75%", "control_person": True, "is_natural_person": False, "observed_at": "2026-06-01T00:00:00Z"},
+                {"crd_number": "401002", "owner_type_code": "DE", "owner_org_name": "GP LLC", "owner_crd_number": None, "owner_record_sha256": "b" * 64, "ownership_code_raw": "E", "ownership_range": ">=75%", "control_person": True, "is_natural_person": False, "observed_at": "2026-06-01T00:00:00Z"},
+                {"crd_number": "401001", "owner_type_code": "DE", "owner_org_name": "Nordic Sovereign Holdings Ltd", "owner_crd_number": None, "owner_record_sha256": "c" * 64, "ownership_code_raw": "C", "ownership_range": "25%-50%", "control_person": True, "is_natural_person": False, "observed_at": "2026-06-01T00:00:00Z"},
+                {"crd_number": "401002", "owner_type_code": "FE", "owner_org_name": "Nordic Sovereign Holdings Ltd", "owner_crd_number": None, "owner_record_sha256": "d" * 64, "ownership_code_raw": "C", "ownership_range": "25%-50%", "control_person": True, "is_natural_person": False, "observed_at": "2026-06-01T00:00:00Z"},
+            ]
+        ),
+        system="sec_crd",
+    )
+    formd_neg_pin = _pin_parquet(
+        tmp_path / "formd_neg.parquet",
+        pa.Table.from_pylist(
+            [
+                {"quarter": "2026q2", "accession_number": "0001999999-26-000201", "filing_date": "2026-04-20", "issuer_cik": "0007774001", "entity_name": "Solo Founder", "entity_type": "Individual", "state_or_country": "DE", "previous_names_json": '["Old Solo"]'},
+                {"quarter": "2026q2", "accession_number": "0001999999-26-000202", "filing_date": "2026-04-20", "issuer_cik": s8_person_cik, "entity_name": "Confirmed Person Entity", "entity_type": "Corporation", "state_or_country": "DE", "previous_names_json": '["Old Person"]'},
+                # Known trust CIK 0000100003 from base_tables -> MUST NOT attach former label!
+                {"quarter": "2026q2", "accession_number": "0001999999-26-000203", "filing_date": "2026-04-20", "issuer_cik": "0000100003", "entity_name": "Smith Family Trust", "entity_type": "Business Trust", "state_or_country": "DE", "previous_names_json": '["Old Trust Label"]'},
+            ]
+        ),
+        system="sec",
+    )
+    out_neg = conn.extract(
+        ConnectorContext(
+            as_of=AS_OF,
+            base_tables=base_tables,
+            scratch_dir=tmp_path / "scratch_j03_neg",
+            allow_tier2_mint=True,
+            input_pins={
+                "gleif_lei2": gleif_neg_pin,
+                "sec_adv_firms": firms_neg_pin,
+                "sec_adv_schedule_a": sched_neg_pin,
+                "sec_dera_formd_issuers": formd_neg_pin,
+            },
+        )
+    )
+    # Zero LEI or S8 person CIK id_claims emitted!
+    neg_claims = out_neg.id_claim.to_pylist()
+    assert not any(r["source_system"] == "lei" for r in neg_claims)
+    assert not any(r["source_system"] == "sec" and r["source_identifier"] == s8_person_cik for r in neg_claims)
+    # Generic "GP LLC" stayed per-adviser org_mention with 2 DISTINCT IDs (ZERO super-node!);
+    # DE vs FE "Nordic Sovereign Holdings Ltd" got 2 DISTINCT sec_adv_owner IDs!
+    neg_rels = out_neg.rel_claim.to_pylist()
+    gp_edges = [r for r in neg_rels if r["subject_mention_text"] == "GP LLC"]
+    assert len(gp_edges) == 2
+    assert all(r["subject_system"] == "org_mention" and r["audience"] == "internal_evidence_only" for r in gp_edges)
+    assert len({r["subject_identifier"] for r in gp_edges}) == 2
+    nordic_edges = [r for r in neg_rels if r["subject_system"] == "sec_adv_owner"]
+    assert len(nordic_edges) == 2
+    assert len({r["subject_identifier"] for r in nordic_edges}) == 2
+    # Form D individual, S8 person CIK, and trust former label all strictly blocked!
+    neg_obs_ids = {(r["anchor_system"], r["anchor_identifier"]) for r in out_neg.entity_obs.to_pylist()}
+    assert ("sec", "0007774001") not in neg_obs_ids
+    assert ("sec", s8_person_cik) not in neg_obs_ids
+    assert not any(r["label"] == "Old Trust Label" for r in out_neg.label_claim.to_pylist())
+
+    # Absent gleif_lei2 pin -> ADV fails closed and emits ZERO lei id_claims!
+    out_no_gleif = conn.extract(
+        ConnectorContext(
+            as_of=AS_OF,
+            base_tables=base_tables,
+            scratch_dir=tmp_path / "scratch_j03_nogleif",
+            allow_tier2_mint=True,
+            input_pins={"sec_adv_firms": firms_pin},
+        )
+    )
+    assert not any(r["source_system"] == "lei" for r in out_no_gleif.id_claim.to_pylist())

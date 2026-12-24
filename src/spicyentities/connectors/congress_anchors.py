@@ -672,6 +672,26 @@ class CongressAnchorsConnector:
             try:
                 con.execute(DUCKDB_LIMITS_SQL)
                 _register_parquet_safe(con, "base_rels", Path(base_rels_path))
+                base_rels_cols = {
+                    str(r[0]).lower()
+                    for r in con.execute("DESCRIBE base_rels").fetchall()
+                }
+                rel_sha_expr = (
+                    "CAST(source_sha256 AS VARCHAR)"
+                    if "source_sha256" in base_rels_cols
+                    else "NULL::VARCHAR"
+                )
+                r_rel_sha_expr = (
+                    "CAST(r.source_sha256 AS VARCHAR)"
+                    if "source_sha256" in base_rels_cols
+                    else "NULL::VARCHAR"
+                )
+
+                def _resolve_rel_sha(raw_sha: object) -> str:
+                    s = str(raw_sha or "").strip().lower()
+                    if len(s) == 64 and all(ch in "0123456789abcdef" for ch in s):
+                        return s
+                    return actual_sha
 
                 # 5a) Promote admitted Senate / Congress / SCOTUS covered-position edges in-place.
                 admitted_ids = [
@@ -694,7 +714,7 @@ class CongressAnchorsConnector:
                                 valid_from, valid_through, validity_basis,
                                 first_observed_on, last_observed_on, observation_count,
                                 role_detail, asserted_by, method_version, evidence_locator,
-                                assertion_basis
+                                assertion_basis, {rel_sha_expr} AS orig_source_sha256
                             FROM base_rels
                             WHERE asserted_by = 'lda:covered-position'
                               AND relationship_type = 'former_official_of'
@@ -736,15 +756,18 @@ class CongressAnchorsConnector:
                                     row["assertion_basis"] or "publisher_stated"
                                 ),
                                 "audience": "publishable",
-                                "source_sha256": actual_sha,
+                                "source_sha256": _resolve_rel_sha(row["orig_source_sha256"]),
                             }
                         )
 
                 # 5b) Crosswalk `congress:committee-assignments` house-committee-code mentions directly
-                # onto active publishable `house_committee` orgs (plus any missing E4 mention judgement).
+                # onto active publishable `house_committee` orgs (plus any missing E4 mention judgement,
+                # and in-place promotion of internal_evidence_only mention rows so relationship_episodes.sql
+                # never downgrades the merged episode to internal_evidence_only!).
                 rm_path = ctx.base_tables.get("source/relationship-mentions")
                 ids_path = ctx.base_tables.get("linked/entity-identifiers")
                 orgs_path = ctx.base_tables.get("linked/organizations")
+                redir_path = ctx.base_tables.get("linked/entity-redirects")
                 jdg_path = ctx.base_tables.get("linked/entity-judgements")
                 if (
                     rm_path is not None
@@ -754,45 +777,86 @@ class CongressAnchorsConnector:
                 ):
                     _register_parquet_safe(con, "base_rm", Path(rm_path))
                     _register_parquet_safe(con, "base_ids", Path(ids_path))
+                    b_ids_cols = {
+                        str(r[0]).lower()
+                        for r in con.execute("DESCRIBE base_ids").fetchall()
+                    }
+                    as_of_iso = ctx.as_of.isoformat()
+                    id_aud_clause = (
+                        "AND i.audience = 'publishable'"
+                        if "audience" in b_ids_cols
+                        else ""
+                    )
+                    id_vf_clause = (
+                        f"AND (i.valid_from IS NULL OR i.valid_from <= CAST('{as_of_iso}' AS DATE))"
+                        if "valid_from" in b_ids_cols
+                        else ""
+                    )
+                    id_vt_clause = (
+                        f"AND (i.valid_through IS NULL OR i.valid_through >= CAST('{as_of_iso}' AS DATE))"
+                        if "valid_through" in b_ids_cols
+                        else ""
+                    )
+                    if redir_path is not None and Path(redir_path).is_file():
+                        _register_parquet_safe(con, "base_redir", Path(redir_path))
+                        redir_join = "LEFT JOIN base_redir AS rr ON rr.superseded_id = i.org_id"
+                        resolved_oid = "COALESCE(rr.current_id, i.org_id)"
+                    else:
+                        redir_join = ""
+                        resolved_oid = "i.org_id"
+
                     if orgs_path is not None and Path(orgs_path).is_file():
                         _register_parquet_safe(con, "base_orgs", Path(orgs_path))
-                        hc_cte = """
+                        hc_cte = f"""
                             active_hc AS (
                                 SELECT DISTINCT LOWER(TRIM(i.source_identifier)) AS hc_code,
                                        i.source_identifier AS hc_id
                                 FROM base_ids AS i
-                                JOIN base_orgs AS o ON o.org_id = i.org_id
+                                {redir_join}
+                                JOIN base_orgs AS o ON o.org_id = {resolved_oid}
                                 WHERE i.entity_kind = 'organization'
                                   AND i.source_system = 'house_committee'
                                   AND o.status IN ('active', 'inactive')
                                   AND o.audience = 'publishable'
+                                  {id_aud_clause}
+                                  {id_vf_clause}
+                                  {id_vt_clause}
                             )
                         """
                     else:
-                        hc_cte = """
+                        hc_cte = f"""
                             active_hc AS (
                                 SELECT DISTINCT LOWER(TRIM(i.source_identifier)) AS hc_code,
                                        i.source_identifier AS hc_id
                                 FROM base_ids AS i
                                 WHERE i.entity_kind = 'organization'
                                   AND i.source_system = 'house_committee'
+                                  {id_aud_clause}
+                                  {id_vf_clause}
+                                  {id_vt_clause}
                             )
                         """
-                    existing_hc_mentions: set[tuple[str, str]] = set()
+                    # Track ALL existing active judgements (positive/negative/unsure) touching any org_mention
+                    # so we never collide with an existing judgement or override a standing negative!
+                    existing_any_mention_judgements: set[str] = set()
+                    existing_negative_mentions: set[str] = set()
                     if jdg_path is not None and Path(jdg_path).is_file():
                         _register_parquet_safe(con, "base_jdg", Path(jdg_path))
-                        for ls, li, rs, ri in con.execute(
+                        for ls, li, rs, ri, verdict in con.execute(
                             """
                             SELECT left_source_system, left_source_identifier,
-                                   right_source_system, right_source_identifier
+                                   right_source_system, right_source_identifier,
+                                   LOWER(TRIM(CAST(judgement AS VARCHAR))) AS verdict
                             FROM base_jdg
-                            WHERE retracted_at IS NULL AND judgement = 'positive'
-                              AND (left_source_system = 'house_committee' OR right_source_system = 'house_committee')
+                            WHERE retracted_at IS NULL
                               AND (left_source_system = 'org_mention' OR right_source_system = 'org_mention')
                             """
                         ).fetchall():
-                            existing_hc_mentions.add((str(ls), str(li)))
-                            existing_hc_mentions.add((str(rs), str(ri)))
+                            for s_sys, s_id in ((str(ls), str(li)), (str(rs), str(ri))):
+                                if s_sys == "org_mention":
+                                    existing_any_mention_judgements.add(s_id)
+                                    if str(verdict) == "negative":
+                                        existing_negative_mentions.add(s_id)
 
                     seen_new_hc_judgements: set[tuple[str, str]] = set()
                     for row in (
@@ -809,11 +873,15 @@ class CongressAnchorsConnector:
                             SELECT
                                 r.subject_kind, r.subject_system, r.subject_identifier,
                                 r.object_identifier AS mention_id,
+                                m.mention_text,
                                 hc.hc_id,
                                 r.valid_from, r.valid_through, r.validity_basis,
                                 r.first_observed_on, r.last_observed_on, r.observation_count,
                                 r.role_detail, r.method_version, r.evidence_locator,
-                                r.audience
+                                r.assertion_basis,
+                                r.audience,
+                                {r_rel_sha_expr} AS orig_source_sha256,
+                                (ed.object_identifier IS NOT NULL) AS has_existing_direct
                             FROM base_rels AS r
                             JOIN base_rm AS m
                               ON m.mention_system = r.object_system
@@ -829,7 +897,6 @@ class CongressAnchorsConnector:
                               AND r.relationship_type = 'committee_member'
                               AND r.object_system = 'org_mention'
                               AND starts_with(r.object_identifier, 'house-committee-code:')
-                              AND ed.object_identifier IS NULL
                             ORDER BY r.subject_system, r.subject_identifier, hc.hc_id, r.valid_from
                             """
                         )
@@ -838,35 +905,77 @@ class CongressAnchorsConnector:
                     ):
                         hc_id = str(row["hc_id"])
                         mention_id = str(row["mention_id"])
-                        rel_claim_rows.append(
-                            {
-                                "relationship_type": "committee_member",
-                                "subject_kind": str(row["subject_kind"]),
-                                "subject_system": str(row["subject_system"]),
-                                "subject_identifier": str(row["subject_identifier"]),
-                                "subject_mention_text": None,
-                                "object_kind": "organization",
-                                "object_system": "house_committee",
-                                "object_identifier": hc_id,
-                                "object_mention_text": None,
-                                "valid_from": row["valid_from"],
-                                "valid_through": row["valid_through"],
-                                "validity_basis": str(row["validity_basis"]),
-                                "first_observed_on": row["first_observed_on"],
-                                "last_observed_on": row["last_observed_on"],
-                                "observation_count": int(row["observation_count"] or 1),
-                                "role_detail": row["role_detail"],
-                                "asserted_by": "congress:committee-assignments",
-                                "method_version": CONGRESS_ANCHORS_METHOD_VERSION,
-                                "evidence_locator": str(row["evidence_locator"]),
-                                "assertion_basis": "publisher_stated",
-                                "audience": "publishable",
-                                "source_sha256": actual_sha,
-                            }
-                        )
+                        if mention_id in existing_negative_mentions:
+                            continue
+                        orig_sha = _resolve_rel_sha(row["orig_source_sha256"])
+
+                        if not row["has_existing_direct"]:
+                            rel_claim_rows.append(
+                                {
+                                    "relationship_type": "committee_member",
+                                    "subject_kind": str(row["subject_kind"]),
+                                    "subject_system": str(row["subject_system"]),
+                                    "subject_identifier": str(row["subject_identifier"]),
+                                    "subject_mention_text": None,
+                                    "object_kind": "organization",
+                                    "object_system": "house_committee",
+                                    "object_identifier": hc_id,
+                                    "object_mention_text": None,
+                                    "valid_from": row["valid_from"],
+                                    "valid_through": row["valid_through"],
+                                    "validity_basis": str(row["validity_basis"]),
+                                    "first_observed_on": row["first_observed_on"],
+                                    "last_observed_on": row["last_observed_on"],
+                                    "observation_count": int(row["observation_count"] or 1),
+                                    "role_detail": row["role_detail"],
+                                    "asserted_by": "congress:committee-assignments",
+                                    "method_version": CONGRESS_ANCHORS_METHOD_VERSION,
+                                    "evidence_locator": str(row["evidence_locator"]),
+                                    "assertion_basis": "publisher_stated",
+                                    "audience": "publishable",
+                                    "source_sha256": orig_sha,
+                                }
+                            )
+
+                        # P0-5: If the base org_mention row had audience='internal_evidence_only',
+                        # ALSO emit its in-place promotion row to 'publishable' so
+                        # relationship_episodes.sql computes MIN(ep_pub)=1 instead of downgrading!
+                        if str(row["audience"] or "") == "internal_evidence_only":
+                            rel_claim_rows.append(
+                                {
+                                    "relationship_type": "committee_member",
+                                    "subject_kind": str(row["subject_kind"]),
+                                    "subject_system": str(row["subject_system"]),
+                                    "subject_identifier": str(row["subject_identifier"]),
+                                    "subject_mention_text": None,
+                                    "object_kind": "organization",
+                                    "object_system": "org_mention",
+                                    "object_identifier": mention_id,
+                                    "object_mention_text": str(row["mention_text"] or hc_id),
+                                    "valid_from": row["valid_from"],
+                                    "valid_through": row["valid_through"],
+                                    "validity_basis": str(row["validity_basis"]),
+                                    "first_observed_on": row["first_observed_on"],
+                                    "last_observed_on": row["last_observed_on"],
+                                    "observation_count": int(row["observation_count"] or 1),
+                                    "role_detail": row["role_detail"],
+                                    "asserted_by": "congress:committee-assignments",
+                                    "method_version": str(
+                                        row["method_version"]
+                                        or CONGRESS_ANCHORS_METHOD_VERSION
+                                    ),
+                                    "evidence_locator": str(row["evidence_locator"]),
+                                    "assertion_basis": str(
+                                        row["assertion_basis"] or "publisher_stated"
+                                    ),
+                                    "audience": "publishable",
+                                    "source_sha256": orig_sha,
+                                }
+                            )
+
                         j_pair = (hc_id, mention_id)
                         if (
-                            ("org_mention", mention_id) not in existing_hc_mentions
+                            mention_id not in existing_any_mention_judgements
                             and j_pair not in seen_new_hc_judgements
                         ):
                             seen_new_hc_judgements.add(j_pair)

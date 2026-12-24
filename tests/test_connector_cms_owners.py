@@ -1889,3 +1889,94 @@ def test_j0_8_cms_ma_parent_resolution_and_multi_npi_subparts_with_negative_cont
     # Zero type_owner='I' PII anywhere!
     assert "PRIVATE INDIVIDUAL OWNER" not in json.dumps(out.entity_obs.to_pylist(), default=str)
     assert "9988776655" not in json.dumps(out.rel_claim.to_pylist(), default=str)
+
+    # P1-2 & P2-3 regression:
+    # - Tier-1 + Tier-2 SAM ambiguity -> stays org_mention (no Tier-1 shadowing)!
+    # - `former` label -> never matches MA parent!
+    # - Pre-held `cms_ma_plan` in linked/review-queue -> falls back to org_mention cleanly!
+    from spicyentities.connectors._federal_agencies import corp_match_key
+    from spicyentities.relationships import mention_identifier
+
+    held_plan_id = mention_identifier("cms-ma-entity", corp_match_key("CHA HMO, INC."))
+    p23_dir = tmp_path / "base_p23"
+    p23_dir.mkdir(parents=True, exist_ok=True)
+    p23_orgs = p23_dir / "organizations.parquet"
+    p23_ids = p23_dir / "entity-identifiers.parquet"
+    p23_lbls = p23_dir / "entity-labels.parquet"
+    p23_rq = p23_dir / "review-queue.parquet"
+    pq.write_table(
+        pa.Table.from_pylist(
+            [
+                {"org_id": "ref_org:lei_hum000001", "canonical_name": "HUMANA INC", "org_kind": "gleif_legal_entity", "status": "active", "audience": "publishable"},
+                {"org_id": "org:sam_amb1", "canonical_name": "Meridian Care Systems LLC", "org_kind": "sam_entity", "status": "active", "audience": "publishable"},
+                {"org_id": "ref_org:sam_amb2", "canonical_name": "Meridian Care Systems LLC", "org_kind": "sam_entity", "status": "active", "audience": "publishable"},
+                {"org_id": "org:sec_frm1", "canonical_name": "Rebranded Insurer Corp", "org_kind": "sec_registrant", "status": "active", "audience": "publishable"},
+            ]
+        ),
+        p23_orgs,
+    )
+    pq.write_table(
+        pa.Table.from_pylist(
+            [
+                {"entity_kind": "organization", "source_system": "lei", "source_identifier": "549300HUMANA00000001", "org_id": "ref_org:lei_hum000001", "is_primary": True, "audience": "publishable"},
+                {"entity_kind": "organization", "source_system": "sam", "source_identifier": "SAM111111111", "org_id": "org:sam_amb1", "is_primary": True, "audience": "publishable"},
+                {"entity_kind": "organization", "source_system": "sam", "source_identifier": "SAM222222222", "org_id": "ref_org:sam_amb2", "is_primary": True, "audience": "publishable"},
+                {"entity_kind": "organization", "source_system": "sec", "source_identifier": "0000999888", "org_id": "org:sec_frm1", "is_primary": True, "audience": "publishable"},
+            ]
+        ),
+        p23_ids,
+    )
+    pq.write_table(
+        pa.Table.from_pylist(
+            [{"entity_kind": "organization", "entity_id": "org:sec_frm1", "label_kind": "former", "label": "Old Legacy Insurer Corp"}]
+        ),
+        p23_lbls,
+    )
+    pq.write_table(
+        pa.Table.from_pylist(
+            [
+                {
+                    "entity_kind": "organization",
+                    "disposition": "held",
+                    "left_source_system": "cms_ma_plan",
+                    "left_source_identifier": held_plan_id,
+                    "right_source_system": None,
+                    "right_source_identifier": None,
+                }
+            ]
+        ),
+        p23_rq,
+    )
+    ma_p23 = pa.Table.from_pylist(
+        [
+            {"contract_id": "H2001", "plan_year": 2026, "legal_entity_name": "CHA HMO, INC.", "parent_organization_name": "Humana Inc.", "organization_type": "Local CCP", "plan_type": "HMO", "release_date": date(2026, 11, 1), "source_locator_json": "{}"},
+            {"contract_id": "H2002", "plan_year": 2026, "legal_entity_name": "MERIDIAN PLAN TX LLC", "parent_organization_name": "Meridian Care Systems LLC", "organization_type": "Local CCP", "plan_type": "HMO", "release_date": date(2026, 11, 1), "source_locator_json": "{}"},
+            {"contract_id": "H2003", "plan_year": 2026, "legal_entity_name": "LEGACY PLAN OH LLC", "parent_organization_name": "Old Legacy Insurer Corp", "organization_type": "Local CCP", "plan_type": "HMO", "release_date": date(2026, 11, 1), "source_locator_json": "{}"},
+        ]
+    )
+    out_p23 = conn.extract(
+        ConnectorContext(
+            as_of=AS_OF,
+            base_tables={
+                "linked/organizations": p23_orgs,
+                "linked/entity-identifiers": p23_ids,
+                "linked/entity-labels": p23_lbls,
+                "linked/review-queue": p23_rq,
+            },
+            scratch_dir=tmp_path / "scratch_p23",
+            allow_tier2_mint=True,
+            input_pins={"cms_ma_plan_parents": _pin_parquet(tmp_path / "ma_p23.parquet", ma_p23, system="cms_pac_id")},
+        )
+    )
+    p23_rels = {
+        json.loads(r["evidence_locator"].split("#", 1)[1])["contract_id"]: r
+        for r in out_p23.rel_claim.to_pylist()
+    }
+    # H2001 pre-held cms_ma_plan -> falls back cleanly to org_mention without minting!
+    assert p23_rels["H2001"]["subject_system"] == "org_mention"
+    assert p23_rels["H2001"]["object_system"] == "lei"
+    assert out_p23.entity_obs.num_rows == 0
+    # H2002 SAM ambiguity & H2003 former label -> both stay org_mention / internal_evidence_only!
+    for neg_c in ("H2002", "H2003"):
+        assert p23_rels[neg_c]["object_system"] == "org_mention"
+        assert p23_rels[neg_c]["audience"] == "internal_evidence_only"

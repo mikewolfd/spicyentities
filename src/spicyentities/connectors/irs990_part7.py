@@ -729,6 +729,7 @@ class Irs990Part7Connector:
                             regexp_replace(COALESCE(CAST(ein AS VARCHAR), ''), '[^0-9]', '', 'g'),
                             '^[0-9]00000000$'
                           )
+                      AND {normalized_sql('organization_name')} <> ''
                       AND bridge_key(organization_name) <> ''
                       AND regexp_replace(COALESCE(CAST(ein AS VARCHAR), ''), '[^0-9]', '', 'g')
                           NOT IN (SELECT ein FROM base_any_eins)

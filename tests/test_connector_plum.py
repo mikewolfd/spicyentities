@@ -1472,3 +1472,24 @@ def test_j0_8_plum_secretary_of_war_eop_oig_html_entities_and_negative_controls(
         "opm-plum-schedule-c-held",
     }
     assert q_by_ruling["opm-plum-schedule-c-held"]["audience"] == "internal_evidence_only"
+
+    # P1-3 & P2-2 regression:
+    # (a) When CISA anchor (federal_hierarchy_org:500044551) is ABSENT from base_anchors, CISA MUST NOT
+    #     fall through to DHS (homeland-security-department) -> fails closed into opm-plum-agency-unmapped-held!
+    # (b) Inverted OIG prefix ("OFFICE OF INSPECTOR GENERAL FOR DEPARTMENT OF LABOR") resolves cleanly!
+    from spicyentities.connectors._federal_agencies import resolve_federal_agency_anchor
+
+    dhs_only_anchors = frozenset({("federal_agencies", "homeland-security-department")})
+    assert (
+        resolve_federal_agency_anchor(
+            ["Cybersecurity & Infrastructure Security Agency", "Department of Homeland Security"],
+            base_anchors=dhs_only_anchors,
+            has_base=True,
+        )
+        is None
+    )
+    assert resolve_federal_agency_anchor(
+        ["OFFICE OF INSPECTOR GENERAL FOR DEPARTMENT OF LABOR"],
+        base_anchors=frozenset({("federal_agencies", "labor-department")}),
+        has_base=True,
+    ) == ("federal_agencies", "labor-department")

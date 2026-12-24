@@ -446,13 +446,15 @@ def test_usac_erate_refuses_int64_frn_column_and_fcc_cores_url(tmp_path: Path) -
 def test_j0_8_usac_erate_1to1_promotion_and_negative_controls(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """J0-8: Promote unambiguous 1:1 non-generic SAM/IPEDS matches when base lacks address tables,
-    while holding generic tokens, duplicate USAC FRNs, and contradicting base addresses."""
+    """J0-8 / P1-1: Address-absent 1:1 promotions stay opt-in by default for org_precision_gate()
+    safety, and when opted in promote unambiguous 1:1 non-generic SAM/IPEDS matches while blocking
+    generic school names, blank-FRN sibling duplicates, base_labels collisions, generic tokens, and 2-FRN collisions."""
     _patch_stream_3d_registries(monkeypatch)
     base_dir = tmp_path / "base_j08"
     base_dir.mkdir(parents=True, exist_ok=True)
     orgs_p = base_dir / "organizations.parquet"
     ids_p = base_dir / "entity-identifiers.parquet"
+    labels_p = base_dir / "entity-labels.parquet"
     pq.write_table(
         pa.Table.from_pylist(
             [
@@ -462,6 +464,13 @@ def test_j0_8_usac_erate_1to1_promotion_and_negative_controls(
                 {"org_id": "org:sam_gen1", "canonical_name": "National Telecom Services LLC", "org_kind": "sam_entity", "parent_org_id": None, "state": "WA", "country": "US", "status": "active", "audience": "publishable"},
                 # Planted negative: 2 distinct USAC FRNs share same (name, state) -> MUST HOLD!
                 {"org_id": "org:sam_dup1", "canonical_name": "Twin Peak Fiber LLC", "org_kind": "sam_entity", "parent_org_id": None, "state": "WA", "country": "US", "status": "active", "audience": "publishable"},
+                # Planted negative (P1-1): generic school name ("St Mary Elementary School") -> MUST HOLD!
+                {"org_id": "org:ipeds_sch1", "canonical_name": "St Mary Elementary School", "org_kind": "ipeds_institution", "parent_org_id": None, "state": "OR", "country": "US", "status": "active", "audience": "publishable"},
+                # Planted negative (P1-1): blank-FRN sibling USAC row shares (name, state) -> MUST HOLD!
+                {"org_id": "org:sam_blank1", "canonical_name": "Olympic Backbone Systems LLC", "org_kind": "sam_entity", "parent_org_id": None, "state": "WA", "country": "US", "status": "active", "audience": "publishable"},
+                # Planted negative (P1-1): base_labels alias on second org creates 2-org collision -> MUST HOLD!
+                {"org_id": "org:sam_lbl1", "canonical_name": "Rainier Fiber Networks LLC", "org_kind": "sam_entity", "parent_org_id": None, "state": "WA", "country": "US", "status": "active", "audience": "publishable"},
+                {"org_id": "org:sam_lbl2", "canonical_name": "Puget Sound Holdings LLC", "org_kind": "sam_entity", "parent_org_id": None, "state": "WA", "country": "US", "status": "active", "audience": "publishable"},
             ]
         ),
         orgs_p,
@@ -473,22 +482,39 @@ def test_j0_8_usac_erate_1to1_promotion_and_negative_controls(
                 {"entity_kind": "organization", "source_system": "ipeds_unitid", "source_identifier": "209999", "person_id": None, "org_id": "org:ipeds_or1", "is_primary": True, "valid_from": None, "valid_through": None, "audience": "publishable"},
                 {"entity_kind": "organization", "source_system": "sam", "source_identifier": "GEN222222222", "person_id": None, "org_id": "org:sam_gen1", "is_primary": True, "valid_from": None, "valid_through": None, "audience": "publishable"},
                 {"entity_kind": "organization", "source_system": "sam", "source_identifier": "DUP333333333", "person_id": None, "org_id": "org:sam_dup1", "is_primary": True, "valid_from": None, "valid_through": None, "audience": "publishable"},
+                {"entity_kind": "organization", "source_system": "ipeds_unitid", "source_identifier": "208888", "person_id": None, "org_id": "org:ipeds_sch1", "is_primary": True, "valid_from": None, "valid_through": None, "audience": "publishable"},
+                {"entity_kind": "organization", "source_system": "sam", "source_identifier": "BLK444444444", "person_id": None, "org_id": "org:sam_blank1", "is_primary": True, "valid_from": None, "valid_through": None, "audience": "publishable"},
+                {"entity_kind": "organization", "source_system": "sam", "source_identifier": "LBL555555555", "person_id": None, "org_id": "org:sam_lbl1", "is_primary": True, "valid_from": None, "valid_through": None, "audience": "publishable"},
+                {"entity_kind": "organization", "source_system": "sam", "source_identifier": "LBL666666666", "person_id": None, "org_id": "org:sam_lbl2", "is_primary": True, "valid_from": None, "valid_through": None, "audience": "publishable"},
             ]
         ),
         ids_p,
+    )
+    pq.write_table(
+        pa.Table.from_pylist(
+            [
+                {"entity_kind": "organization", "entity_id": "org:sam_lbl2", "label_kind": "dba", "label": "Rainier Fiber Networks LLC"},
+            ]
+        ),
+        labels_p,
     )
 
     prov_pin = _write_pin(
         tmp_path / "prov_j08.parquet",
         pa.Table.from_pylist(
             [
-                # 1) Unambiguous 1:1 SAM corp (Corporation <-> Corp) -> PROMOTED!
+                # 1) Unambiguous 1:1 SAM corp (Corporation <-> Corp) -> PROMOTED when opted in!
                 {"spin": "143010001", "service_provider_name": "Cascade Broadband Corp", "dba_name": None, "fcc_frn": "0011111111", "frn_status": "exact_10_digit", "city": "Seattle", "state": "WA", "zip5": "98101", "source_locator_json": "{}"},
                 # 2) Planted negative: generic token name -> HELD!
                 {"spin": "143010002", "service_provider_name": "National Telecom Services LLC", "dba_name": None, "fcc_frn": "0022222222", "frn_status": "exact_10_digit", "city": "Seattle", "state": "WA", "zip5": "98101", "source_locator_json": "{}"},
                 # 3) Planted negative: 2 distinct USAC FRNs targeting same SAM org -> BOTH HELD!
                 {"spin": "143010003", "service_provider_name": "Twin Peak Fiber LLC", "dba_name": None, "fcc_frn": "0033333331", "frn_status": "exact_10_digit", "city": "Tacoma", "state": "WA", "zip5": "98402", "source_locator_json": "{}"},
                 {"spin": "143010004", "service_provider_name": "Twin Peak Fiber LLC", "dba_name": None, "fcc_frn": "0033333332", "frn_status": "exact_10_digit", "city": "Tacoma", "state": "WA", "zip5": "98402", "source_locator_json": "{}"},
+                # 4) Planted negative (P1-1): blank-FRN sibling record breaks 1:1 uniqueness -> HELD!
+                {"spin": "143010005", "service_provider_name": "Olympic Backbone Systems LLC", "dba_name": None, "fcc_frn": "0055555555", "frn_status": "exact_10_digit", "city": "Olympia", "state": "WA", "zip5": "98501", "source_locator_json": "{}"},
+                {"spin": "143010006", "service_provider_name": "Olympic Backbone Systems LLC", "dba_name": None, "fcc_frn": None, "frn_status": "absent", "city": "Olympia", "state": "WA", "zip5": "98501", "source_locator_json": "{}"},
+                # 5) Planted negative (P1-1): base_labels DBA collision on 2nd SAM org -> HELD!
+                {"spin": "143010007", "service_provider_name": "Rainier Fiber Networks LLC", "dba_name": None, "fcc_frn": "0066666666", "frn_status": "exact_10_digit", "city": "Seattle", "state": "WA", "zip5": "98101", "source_locator_json": "{}"},
             ]
         ),
         "fcc_frn",
@@ -497,20 +523,54 @@ def test_j0_8_usac_erate_1to1_promotion_and_negative_controls(
         tmp_path / "ben_j08.parquet",
         pa.Table.from_pylist(
             [
-                # 4) Unambiguous 1:1 IPEDS institution -> PROMOTED!
+                # 6) Unambiguous 1:1 IPEDS institution -> PROMOTED when opted in!
                 {"ben": "150001", "billed_entity_name": "Willamette Technical Institute", "entity_type": "School", "fcc_frn": "0044444444", "frn_status": "exact_10_digit", "city": "Salem", "state": "OR", "zip5": "97301", "source_locator_json": "{}"},
+                # 7) Planted negative (P1-1): generic school name ("St Mary Elementary School") -> HELD!
+                {"ben": "150002", "billed_entity_name": "St Mary Elementary School", "entity_type": "School", "fcc_frn": "0077777777", "frn_status": "exact_10_digit", "city": "Portland", "state": "OR", "zip5": "97201", "source_locator_json": "{}"},
             ]
         ),
         "fcc_frn",
     )
 
-    conn = UsacErateConnector()
+    base_map = {
+        "linked/organizations": orgs_p,
+        "linked/entity-identifiers": ids_p,
+        "linked/entity-labels": labels_p,
+    }
+    pins_map = {
+        "usac_erate_service_providers": prov_pin,
+        "usac_erate_billed_entities": ben_pin,
+    }
+
+    # A) Default allow_unverified_name_state_1to1=False holds address-absent pairs safely for org_precision_gate()!
+    out_def = UsacErateConnector().extract(
+        ConnectorContext(
+            as_of=AS_OF,
+            base_tables=base_map,
+            scratch_dir=tmp_path / "scratch_j08_def",
+            input_pins=pins_map,
+        )
+    )
+    assert not any(
+        r["record_kind"] == "judgement" for r in out_def.judgement_or_queue.to_pylist()
+    )
+    strict_cands = [
+        r["rationale_or_detail"]
+        for r in out_def.judgement_or_queue.to_pylist()
+        if "strict_1to1_candidate=true" in r["rationale_or_detail"]
+    ]
+    assert len(strict_cands) == 2
+    assert any("0011111111" in d for d in strict_cands)
+    assert any("0044444444" in d for d in strict_cands)
+
+    # B) Opted-in allow_unverified_name_state_1to1=True promotes ONLY the 2 genuine 1:1 orgs!
+    conn = UsacErateConnector(allow_unverified_name_state_1to1=True)
     out = conn.extract(
         ConnectorContext(
             as_of=AS_OF,
-            base_tables={"linked/organizations": orgs_p, "linked/entity-identifiers": ids_p},
+            base_tables=base_map,
             scratch_dir=tmp_path / "scratch_j08",
-            input_pins={"usac_erate_service_providers": prov_pin, "usac_erate_billed_entities": ben_pin},
+            input_pins=pins_map,
         )
     )
     connector_engine._validate_connector_output_duckdb(
@@ -535,7 +595,6 @@ def test_j0_8_usac_erate_1to1_promotion_and_negative_controls(
         for r in out.judgement_or_queue.to_pylist()
         if r["record_kind"] == "review_queue"
     ]
-    assert len(held) == 3
-    assert any("0022222222" in d for d in held)
-    assert any("0033333331" in d for d in held)
-    assert any("0033333332" in d for d in held)
+    assert len(held) == 6
+    for neg_frn in ("0022222222", "0033333331", "0033333332", "0055555555", "0066666666", "0077777777"):
+        assert any(neg_frn in d for d in held)

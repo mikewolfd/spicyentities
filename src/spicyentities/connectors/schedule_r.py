@@ -70,6 +70,7 @@ from spicyentities.connector_spec import (
     validate_arrow_table_schema,
     verify_input_pin,
 )
+from spicyentities.connectors._federal_agencies import corp_match_key_sql
 from spicyentities.names import normalized_sql
 from spicyentities.nonprofit_review import _BRIDGE_MACROS
 
@@ -526,7 +527,9 @@ class ScheduleRConnector:
                     SELECT
                         regexp_replace(coalesce(ein::VARCHAR, ''), '[^0-9]', '', 'g') AS ein,
                         trim(coalesce(organization_name::VARCHAR, '')) AS canonical_name,
+                        length(trim(coalesce(organization_name::VARCHAR, ''))) AS raw_name_len,
                         bridge_key(coalesce(organization_name::VARCHAR, '')) AS name_key,
+                        {corp_match_key_sql('organization_name::VARCHAR')} AS corp_key,
                         {bmf_state_expr} AS org_state
                     FROM raw_bmf
                     WHERE regexp_full_match(
@@ -538,6 +541,7 @@ class ScheduleRConnector:
                             regexp_replace(coalesce(ein::VARCHAR, ''), '[^0-9]', '', 'g'),
                             '^[0-9]00000000$'
                           )
+                      AND {normalized_sql('organization_name')} <> ''
                       AND bridge_key(coalesce(organization_name::VARCHAR, '')) <> ''
                       AND regexp_replace(coalesce(ein::VARCHAR, ''), '[^0-9]', '', 'g')
                           NOT IN (SELECT ein FROM base_any_eins)
@@ -549,7 +553,7 @@ class ScheduleRConnector:
             else:
                 con.execute(
                     "CREATE TEMP TABLE bmf_ein_pool ("
-                    "ein VARCHAR, canonical_name VARCHAR, name_key VARCHAR, org_state VARCHAR)"
+                    "ein VARCHAR, canonical_name VARCHAR, raw_name_len BIGINT, name_key VARCHAR, corp_key VARCHAR, org_state VARCHAR)"
                 )
 
             con.execute(
@@ -633,10 +637,12 @@ class ScheduleRConnector:
                                 )
                             THEN fo.org_id
                             WHEN fo.org_id IS NULL AND fb.ein IS NOT NULL
+                                AND bridge_key(s.filer_name) <> ''
                                 AND (
                                     fb.name_key = bridge_key(s.filer_name)
-                                    OR (length(fb.name_key) >= 20 AND starts_with(bridge_key(s.filer_name), fb.name_key))
-                                    OR (length(bridge_key(s.filer_name)) >= 20 AND starts_with(fb.name_key, bridge_key(s.filer_name)))
+                                    OR fb.corp_key = {corp_match_key_sql('s.filer_name')}
+                                    OR (fb.raw_name_len >= 30 AND length(fb.name_key) >= 20 AND starts_with(bridge_key(s.filer_name), fb.name_key))
+                                    OR (length(trim(s.filer_name)) >= 30 AND length(bridge_key(s.filer_name)) >= 20 AND starts_with(fb.name_key, bridge_key(s.filer_name)))
                                 )
                             THEN 'bmf:' || fb.ein
                             ELSE NULL
@@ -650,10 +656,12 @@ class ScheduleRConnector:
                                 )
                             THEN fo.anchor_system
                             WHEN fo.org_id IS NULL AND fb.ein IS NOT NULL
+                                AND bridge_key(s.filer_name) <> ''
                                 AND (
                                     fb.name_key = bridge_key(s.filer_name)
-                                    OR (length(fb.name_key) >= 20 AND starts_with(bridge_key(s.filer_name), fb.name_key))
-                                    OR (length(bridge_key(s.filer_name)) >= 20 AND starts_with(fb.name_key, bridge_key(s.filer_name)))
+                                    OR fb.corp_key = {corp_match_key_sql('s.filer_name')}
+                                    OR (fb.raw_name_len >= 30 AND length(fb.name_key) >= 20 AND starts_with(bridge_key(s.filer_name), fb.name_key))
+                                    OR (length(trim(s.filer_name)) >= 30 AND length(bridge_key(s.filer_name)) >= 20 AND starts_with(fb.name_key, bridge_key(s.filer_name)))
                                 )
                             THEN '{BMF_ANCHOR_SYSTEM}'
                             ELSE NULL
@@ -667,10 +675,12 @@ class ScheduleRConnector:
                                 )
                             THEN fo.anchor_identifier
                             WHEN fo.org_id IS NULL AND fb.ein IS NOT NULL
+                                AND bridge_key(s.filer_name) <> ''
                                 AND (
                                     fb.name_key = bridge_key(s.filer_name)
-                                    OR (length(fb.name_key) >= 20 AND starts_with(bridge_key(s.filer_name), fb.name_key))
-                                    OR (length(bridge_key(s.filer_name)) >= 20 AND starts_with(fb.name_key, bridge_key(s.filer_name)))
+                                    OR fb.corp_key = {corp_match_key_sql('s.filer_name')}
+                                    OR (fb.raw_name_len >= 30 AND length(fb.name_key) >= 20 AND starts_with(bridge_key(s.filer_name), fb.name_key))
+                                    OR (length(trim(s.filer_name)) >= 30 AND length(bridge_key(s.filer_name)) >= 20 AND starts_with(fb.name_key, bridge_key(s.filer_name)))
                                 )
                             THEN fb.ein
                             ELSE NULL
@@ -701,10 +711,12 @@ class ScheduleRConnector:
                          AND ro.org_id IS NULL
                          AND rb.ein IS NOT NULL
                          AND ('bmf:' || rb.ein) <> s.filer_org_id
+                         AND bridge_key(s.related_name) <> ''
                          AND (
                              rb.name_key = bridge_key(s.related_name)
-                             OR (length(rb.name_key) >= 20 AND starts_with(bridge_key(s.related_name), rb.name_key))
-                             OR (length(bridge_key(s.related_name)) >= 20 AND starts_with(rb.name_key, bridge_key(s.related_name)))
+                             OR rb.corp_key = {corp_match_key_sql('s.related_name')}
+                             OR (rb.raw_name_len >= 30 AND length(rb.name_key) >= 20 AND starts_with(bridge_key(s.related_name), rb.name_key))
+                             OR (length(trim(s.related_name)) >= 30 AND length(bridge_key(s.related_name)) >= 20 AND starts_with(rb.name_key, bridge_key(s.related_name)))
                          )
                          AND (
                              s.domicile_state = ''
@@ -734,10 +746,12 @@ class ScheduleRConnector:
                          AND ro.org_id IS NULL
                          AND rb.ein IS NOT NULL
                          AND ('bmf:' || rb.ein) <> s.filer_org_id
+                         AND bridge_key(s.related_name) <> ''
                          AND (
                              rb.name_key = bridge_key(s.related_name)
-                             OR (length(rb.name_key) >= 20 AND starts_with(bridge_key(s.related_name), rb.name_key))
-                             OR (length(bridge_key(s.related_name)) >= 20 AND starts_with(rb.name_key, bridge_key(s.related_name)))
+                             OR rb.corp_key = {corp_match_key_sql('s.related_name')}
+                             OR (rb.raw_name_len >= 30 AND length(rb.name_key) >= 20 AND starts_with(bridge_key(s.related_name), rb.name_key))
+                             OR (length(trim(s.related_name)) >= 30 AND length(bridge_key(s.related_name)) >= 20 AND starts_with(rb.name_key, bridge_key(s.related_name)))
                          )
                          AND (
                              s.domicile_state = ''

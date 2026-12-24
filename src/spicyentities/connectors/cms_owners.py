@@ -72,7 +72,9 @@ from spicyentities.connector_spec import (
 )
 from spicyentities.connectors._federal_agencies import (
     corp_match_key,
+    corp_match_key_sql,
     corp_stem_key,
+    corp_stem_key_sql,
     is_safe_corporate_match_name,
 )
 from spicyentities.names import normalize_name
@@ -462,7 +464,7 @@ class CmsOwnersConnector:
         base_sam_ids: set[str] = set()
         base_held_org_keys: set[tuple[str, str]] = set()
         base_ma_parents_by_ckey: dict[str, list[tuple[str, str, str, bool]]] = {}
-        base_ma_parents_by_stem: dict[str, list[tuple[str, str, str, bool]]] = {}
+        base_ma_sec_canon_by_stem: dict[str, list[tuple[str, str, str, bool]]] = {}
         base_pac_by_ckey: dict[str, set[str]] = {}
 
         ma_sig = guards.RELATIONSHIP_TYPES.get("cms_ma_parent_of")
@@ -491,6 +493,42 @@ class CmsOwnersConnector:
 
         con = _connect_duckdb(ctx.scratch_dir / "duckdb-tmp")
         try:
+            # P0-1: Read raw MA plan rows FIRST (~400 distinct corporate names) so base_orgs &
+            # base_labels SEMI JOIN cleanly in DuckDB SQL before .fetchall() (zero OOM!).
+            if "cms_ma_plan_parents" in pins:
+                _register_parquet_glob_safe(
+                    con, "raw_ma", pins["cms_ma_plan_parents"].path
+                )
+                ma_rows = (
+                    con.execute(
+                        "SELECT * FROM raw_ma ORDER BY plan_year, contract_id, legal_entity_name"
+                    )
+                    .to_arrow_table()
+                    .to_pylist()
+                )
+
+            ma_cand_ckeys: set[str] = set()
+            ma_cand_stems: set[str] = set()
+            ma_cand_ciks: set[str] = set()
+            ma_cand_ueis: set[str] = set()
+            for row in ma_rows:
+                for col_n in ("parent_organization_name", "legal_entity_name"):
+                    v = _norm_text(row.get(col_n))
+                    if v:
+                        ck = corp_match_key(v)
+                        if ck:
+                            ma_cand_ckeys.add(ck)
+                        if col_n == "parent_organization_name":
+                            st_k = corp_stem_key(v)
+                            if st_k:
+                                ma_cand_stems.add(st_k)
+                pcik = _norm_text(row.get("parent_cik"))
+                if pcik:
+                    ma_cand_ciks.add(pcik)
+                puei = _norm_text(row.get("parent_uei")).upper()
+                if puei:
+                    ma_cand_ueis.add(puei)
+
             ids_path = ctx.base_tables.get("linked/entity-identifiers")
             orgs_path = ctx.base_tables.get("linked/organizations")
             labels_path = ctx.base_tables.get("linked/entity-labels")
@@ -499,6 +537,26 @@ class CmsOwnersConnector:
 
             if ids_path is not None and ids_path.exists():
                 _register_parquet_glob_safe(con, "base_ids", ids_path)
+                b_ids_cols = {
+                    str(r[0]).lower()
+                    for r in con.execute("DESCRIBE base_ids").fetchall()
+                }
+                as_of_iso = ctx.as_of.isoformat()
+                id_aud_clause = (
+                    "AND i.audience = 'publishable'"
+                    if "audience" in b_ids_cols
+                    else ""
+                )
+                id_vf_clause = (
+                    f"AND (i.valid_from IS NULL OR i.valid_from <= CAST('{as_of_iso}' AS DATE))"
+                    if "valid_from" in b_ids_cols
+                    else ""
+                )
+                id_vt_clause = (
+                    f"AND (i.valid_through IS NULL OR i.valid_through >= CAST('{as_of_iso}' AS DATE))"
+                    if "valid_through" in b_ids_cols
+                    else ""
+                )
                 if redirects_path is not None and redirects_path.exists():
                     _register_parquet_glob_safe(con, "base_redirects", redirects_path)
                 else:
@@ -507,7 +565,7 @@ class CmsOwnersConnector:
                         "SELECT NULL::VARCHAR AS superseded_id, NULL::VARCHAR AS current_id WHERE FALSE"
                     )
                 for kind, sys_name, ident, cur_org_id in con.execute(
-                    """
+                    f"""
                     SELECT
                         i.entity_kind,
                         i.source_system,
@@ -515,7 +573,9 @@ class CmsOwnersConnector:
                         COALESCE(r.current_id, i.org_id) AS cur_org_id
                     FROM base_ids AS i
                     LEFT JOIN base_redirects AS r ON r.superseded_id = i.org_id
-                    WHERE i.source_system IN ('cms_pac_id', 'cms_ccn', 'npi', 'nppes', 'sec', 'sam')
+                    WHERE i.source_system IN ('cms_pac_id', 'cms_ccn', 'npi', 'nppes')
+                      {id_vf_clause}
+                      {id_vt_clause}
                     ORDER BY i.entity_kind, i.source_system, i.source_identifier
                     """
                 ).fetchall():
@@ -542,24 +602,73 @@ class CmsOwnersConnector:
                         base_org_to_npis.setdefault(cur_org_s, set()).add(ident_s)
                     elif kind == "person" and sys_name == "nppes":
                         base_person_npis.add(ident_s)
-                    elif kind == "organization" and sys_name == "sec":
-                        base_sec_ids.add(ident_s)
-                    elif kind == "organization" and sys_name == "sam":
-                        base_sam_ids.add(ident_s)
 
-                # Index active publishable base parent orgs (sec/sam/lei/pudl_ex21_sub) + base cms_pac_id names
-                # when linked/organizations is available for J0-8 MA parent resolution!
-                if orgs_path is not None and orgs_path.exists():
+                # Semi-join explicit MA parent_cik / parent_uei against base_ids (P0-1 + P2-3).
+                if ma_cand_ciks:
+                    con.register(
+                        "ma_cand_ciks",
+                        pa.table({"v": pa.array(sorted(ma_cand_ciks), type=pa.string())}),
+                    )
+                    for (ident,) in con.execute(
+                        f"""
+                        SELECT DISTINCT i.source_identifier
+                        FROM base_ids AS i
+                        WHERE i.entity_kind = 'organization'
+                          AND i.source_system = 'sec'
+                          AND i.source_identifier IN (SELECT v FROM ma_cand_ciks)
+                          {id_aud_clause}
+                          {id_vf_clause}
+                          {id_vt_clause}
+                        """
+                    ).fetchall():
+                        base_sec_ids.add(str(ident))
+                if ma_cand_ueis:
+                    con.register(
+                        "ma_cand_ueis",
+                        pa.table({"v": pa.array(sorted(ma_cand_ueis), type=pa.string())}),
+                    )
+                    for (ident,) in con.execute(
+                        f"""
+                        SELECT DISTINCT i.source_identifier
+                        FROM base_ids AS i
+                        WHERE i.entity_kind = 'organization'
+                          AND i.source_system = 'sam'
+                          AND i.source_identifier IN (SELECT v FROM ma_cand_ueis)
+                          {id_aud_clause}
+                          {id_vf_clause}
+                          {id_vt_clause}
+                        """
+                    ).fetchall():
+                        base_sam_ids.add(str(ident))
+
+                # P0-1, P1-2, P2-3: Semi-join active publishable base parent orgs (sec/sam/lei/pudl_ex21_sub)
+                # + base cms_pac_id names in DuckDB SQL against MA candidate keys ONLY!
+                if orgs_path is not None and orgs_path.exists() and (ma_cand_ckeys or ma_cand_stems):
                     _register_parquet_glob_safe(con, "base_orgs", orgs_path)
+                    con.register(
+                        "ma_cand_ckeys",
+                        pa.table({"k": pa.array(sorted(ma_cand_ckeys), type=pa.string())}),
+                    )
+                    con.register(
+                        "ma_cand_stems",
+                        pa.table({"k": pa.array(sorted(ma_cand_stems), type=pa.string())}),
+                    )
                     obj_sys_sql = ", ".join(
                         f"'{s}'" for s in (*ma_allowed_obj_systems, "cms_pac_id")
                     )
-                    parent_org_meta: dict[str, tuple[str, str, bool]] = {}
+                    o_ckey_sql = corp_match_key_sql("o.canonical_name")
+                    o_stem_sql = corp_stem_key_sql("o.canonical_name")
                     seen_p_ckey: set[tuple[str, str, str]] = set()
                     seen_p_stem: set[tuple[str, str, str]] = set()
 
                     def _index_ma_parent_name(
-                        raw_n: str, oid_s: str, ssys_s: str, sid_s: str, is_t1: bool
+                        raw_n: str,
+                        oid_s: str,
+                        ssys_s: str,
+                        sid_s: str,
+                        is_t1: bool,
+                        *,
+                        is_sec_canonical: bool,
                     ) -> None:
                         ck = corp_match_key(raw_n)
                         if not ck:
@@ -572,12 +681,13 @@ class CmsOwnersConnector:
                             base_ma_parents_by_ckey.setdefault(ck, []).append(
                                 (oid_s, ssys_s, sid_s, is_t1)
                             )
-                        st_k = corp_stem_key(raw_n)
-                        if st_k and (st_k, ssys_s, oid_s) not in seen_p_stem:
-                            seen_p_stem.add((st_k, ssys_s, oid_s))
-                            base_ma_parents_by_stem.setdefault(st_k, []).append(
-                                (oid_s, ssys_s, sid_s, is_t1)
-                            )
+                        if is_sec_canonical and ssys_s == "sec":
+                            st_k = corp_stem_key(raw_n)
+                            if st_k and (st_k, ssys_s, oid_s) not in seen_p_stem:
+                                seen_p_stem.add((st_k, ssys_s, oid_s))
+                                base_ma_sec_canon_by_stem.setdefault(st_k, []).append(
+                                    (oid_s, ssys_s, sid_s, is_t1)
+                                )
 
                     for oid_v, cname, ssys_v, sid_v in con.execute(
                         f"""
@@ -590,31 +700,77 @@ class CmsOwnersConnector:
                           AND o.status IN ('active', 'inactive')
                           AND o.audience = 'publishable'
                           AND i.source_system IN ({obj_sys_sql})
+                          {id_aud_clause}
+                          {id_vf_clause}
+                          {id_vt_clause}
+                          AND (
+                              {o_ckey_sql} IN (SELECT k FROM ma_cand_ckeys)
+                              OR (i.source_system = 'sec' AND {o_stem_sql} IN (SELECT k FROM ma_cand_stems))
+                          )
                         """
                     ).fetchall():
                         oid_s = str(oid_v)
                         ssys_s = str(ssys_v)
                         sid_s = str(sid_v)
                         is_t1 = not oid_s.startswith("ref_org:")
-                        if ssys_s != "cms_pac_id":
-                            parent_org_meta.setdefault(oid_s, (ssys_s, sid_s, is_t1))
-                        _index_ma_parent_name(str(cname or ""), oid_s, ssys_s, sid_s, is_t1)
+                        _index_ma_parent_name(
+                            str(cname or ""),
+                            oid_s,
+                            ssys_s,
+                            sid_s,
+                            is_t1,
+                            is_sec_canonical=True,
+                        )
 
-                    if labels_path is not None and labels_path.exists():
+                    # P1-2: Semi-join base_labels strictly on canonical/dba/alias (NEVER former/short!).
+                    if labels_path is not None and labels_path.exists() and ma_cand_ckeys:
                         _register_parquet_glob_safe(con, "base_labels", labels_path)
-                        for ent_id, lbl in con.execute(
-                            """
-                            SELECT entity_id, label
-                            FROM base_labels
-                            WHERE entity_kind = 'organization'
-                              AND label_kind IN ('canonical', 'dba', 'alias', 'former', 'short')
+                        l_ckey_sql = corp_match_key_sql("l.label")
+                        lbl_cols = {
+                            str(r[0]).lower()
+                            for r in con.execute("DESCRIBE base_labels").fetchall()
+                        }
+                        lbl_vf = (
+                            f"AND (l.valid_from IS NULL OR l.valid_from <= CAST('{as_of_iso}' AS DATE))"
+                            if "valid_from" in lbl_cols
+                            else ""
+                        )
+                        lbl_vt = (
+                            f"AND (l.valid_through IS NULL OR l.valid_through >= CAST('{as_of_iso}' AS DATE))"
+                            if "valid_through" in lbl_cols
+                            else ""
+                        )
+                        for oid_v, lbl, ssys_v, sid_v in con.execute(
+                            f"""
+                            SELECT o.org_id, l.label, i.source_system, i.source_identifier
+                            FROM base_labels AS l
+                            JOIN base_orgs AS o ON o.org_id = l.entity_id
+                            JOIN base_ids AS i ON i.org_id = o.org_id AND i.entity_kind = 'organization' AND i.is_primary = TRUE
+                            WHERE l.entity_kind = 'organization'
+                              AND l.label_kind IN ('canonical', 'dba', 'alias')
+                              AND o.status IN ('active', 'inactive')
+                              AND o.audience = 'publishable'
+                              AND i.source_system IN ({obj_sys_sql})
+                              {id_aud_clause}
+                              {id_vf_clause}
+                              {id_vt_clause}
+                              {lbl_vf}
+                              {lbl_vt}
+                              AND {l_ckey_sql} IN (SELECT k FROM ma_cand_ckeys)
                             """
                         ).fetchall():
-                            meta = parent_org_meta.get(str(ent_id or ""))
-                            if meta is not None and lbl:
-                                _index_ma_parent_name(
-                                    str(lbl), str(ent_id), meta[0], meta[1], meta[2]
-                                )
+                            oid_s = str(oid_v)
+                            ssys_s = str(ssys_v)
+                            sid_s = str(sid_v)
+                            is_t1 = not oid_s.startswith("ref_org:")
+                            _index_ma_parent_name(
+                                str(lbl or ""),
+                                oid_s,
+                                ssys_s,
+                                sid_s,
+                                is_t1,
+                                is_sec_canonical=False,
+                            )
 
             if review_q_path is not None and review_q_path.exists():
                 _register_parquet_glob_safe(con, "base_review_queue", review_q_path)
@@ -676,18 +832,6 @@ class CmsOwnersConnector:
                 chow_rows = (
                     con.execute(
                         "SELECT * FROM raw_chows ORDER BY effective_date, seller_pac_id, buyer_pac_id, chow_id"
-                    )
-                    .to_arrow_table()
-                    .to_pylist()
-                )
-
-            if "cms_ma_plan_parents" in pins:
-                _register_parquet_glob_safe(
-                    con, "raw_ma", pins["cms_ma_plan_parents"].path
-                )
-                ma_rows = (
-                    con.execute(
-                        "SELECT * FROM raw_ma ORDER BY plan_year, contract_id, legal_entity_name"
                     )
                     .to_arrow_table()
                     .to_pylist()
@@ -1614,34 +1758,27 @@ class CmsOwnersConnector:
             if not ck:
                 return None
             ck_hits = base_ma_parents_by_ckey.get(ck, [])
-            st_hits = base_ma_parents_by_stem.get(st_k, []) if st_k else []
+            sec_stem_hits = base_ma_sec_canon_by_stem.get(st_k, []) if st_k else []
             stem_distinctive = bool(st_k) and (len(st_k.split()) >= 2 or len(st_k) >= 6)
-            tier_plan: list[tuple[str, bool | None, bool]] = [
-                ("sec", None, True),
-                ("sam", True, True),
-                ("sam", None, False),
-                ("lei", None, True),
-                ("pudl_ex21_sub", None, False),
+            # P1-2: Uniqueness across ALL orgs within each registry (no Tier-1 SAM shadowing
+            # multiple Tier-2 SAMs!); stem fallback restricted strictly to SEC canonical names!
+            tier_plan: list[tuple[str, bool]] = [
+                ("sec", True),
+                ("sam", False),
+                ("lei", False),
+                ("pudl_ex21_sub", False),
             ]
-            for sys_n, req_t1, allow_stem in tier_plan:
+            for sys_n, allow_stem in tier_plan:
                 if sys_n not in ma_allowed_obj_systems:
                     continue
-                exact = [
-                    h
-                    for h in ck_hits
-                    if h[1] == sys_n and (req_t1 is None or h[3] is req_t1)
-                ]
+                exact = [h for h in ck_hits if h[1] == sys_n]
                 e_oids = {h[0] for h in exact}
                 if len(e_oids) == 1:
                     return exact[0][1], exact[0][2]
                 if len(e_oids) > 1:
                     return None
                 if allow_stem and stem_distinctive:
-                    st_m = [
-                        h
-                        for h in st_hits
-                        if h[1] == sys_n and (req_t1 is None or h[3] is req_t1)
-                    ]
+                    st_m = [h for h in sec_stem_hits if h[1] == sys_n]
                     s_oids = {h[0] for h in st_m}
                     if len(s_oids) == 1:
                         return st_m[0][1], st_m[0][2]
@@ -1716,6 +1853,11 @@ class CmsOwnersConnector:
                 ma_plan_t2_enabled
                 and obj_sys != "org_mention"
                 and is_safe_corporate_match_name(legal_name)
+                and (
+                    CMS_MA_PLAN_SYSTEM,
+                    mention_identifier("cms-ma-entity", legal_ckey or legal_norm),
+                )
+                not in base_held_org_keys
             ):
                 plan_anchor_id = mention_identifier("cms-ma-entity", legal_ckey or legal_norm)
                 subj_sys, subj_id, subj_mention = (

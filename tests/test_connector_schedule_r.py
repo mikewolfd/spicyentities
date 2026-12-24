@@ -1175,3 +1175,47 @@ def test_j0_2_schedule_r_bmf_tier2_unlock_and_negative_controls(
         "Coastal Watershed Alliance",
         "Example Medical Association",
     }
+
+    # P2-1 regression: short BMF name (< 30 raw chars) MUST NOT prefix-match a longer unrelated name!
+    short_bmf = _pin_parquet(
+        tmp_path / "bmf_short.parquet",
+        pa.Table.from_pylist(
+            [
+                {"ein": "311234567", "organization_name": "RIVER VALLEY CHARITABLE FOUNDATION", "state": "OH"},
+                {"ein": "314444444", "organization_name": "FIRST CIVIC TRUST FUND", "state": "OH"},  # 22 chars < 30!
+            ]
+        ),
+    )
+    short_sr = _pin_parquet(
+        tmp_path / "sr_short.parquet",
+        pa.Table.from_pylist(
+            [
+                {
+                    "filing_id": "F-BMF-1",
+                    "ein": "311234567",
+                    "part": "II",
+                    "source_element": "IdRelatedTaxExemptOrgGrp",
+                    "organization_name": "First Civic Trust Fund Foundation",
+                    "related_ein_raw": "314444444",
+                    "related_ein_status": "reported",
+                    "exempt_code_section_raw": "501(c)(3)",
+                    "controlled_organization": False,
+                    "entry_ordinal": 1,
+                    "native_entry_json": oh_native,
+                }
+            ],
+            schema=sr_schema,
+        ),
+    )
+    out_short = conn.extract(
+        ConnectorContext(
+            as_of=AS_OF,
+            base_tables={**base_tables, "source/irs-exempt-organizations-ref": short_bmf.path},
+            scratch_dir=tmp_path / "scratch_short",
+            allow_tier2_mint=True,
+            input_pins={"schedule_r": short_sr, "irs990_filings": fl_pin},
+        )
+    )
+    assert "314444444" not in {r["anchor_identifier"] for r in out_short.entity_obs.to_pylist()}
+    assert out_short.rel_claim.to_pylist()[0]["object_system"] == "org_mention"
+    assert out_short.rel_claim.to_pylist()[0]["audience"] == "internal_evidence_only"

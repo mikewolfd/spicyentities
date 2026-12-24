@@ -1,0 +1,223 @@
+{
+  "schema_version": "wave3.integration_fragment.v1",
+  "stream": "3C",
+  "tickets": [
+    "ss-ff6a",
+    "ss-8lov"
+  ],
+  "owner_worktrees": {
+    "spicy-docs": "feat/3c-sec-adv-dera-990",
+    "spicy-regs": "feat/3c-sec-adv-dera-990",
+    "RefSpec": "feat/3c-sec-adv-schemes",
+    "spicyentities": "feat/3c-sec-capital-sched-r"
+  },
+  "connectors": [
+    {
+      "module": "spicyentities.connectors.sec_capital",
+      "class_name": "SecCapitalConnector",
+      "name": "sec-capital-markets",
+      "version": "1.0.0",
+      "export_tier": "public_clean",
+      "mint_tier": "tier1_minted",
+      "order": 310
+    },
+    {
+      "module": "spicyentities.connectors.schedule_r",
+      "class_name": "ScheduleRConnector",
+      "name": "irs990-schedule-r",
+      "version": "2.0.0",
+      "export_tier": "public_clean",
+      "mint_tier": "tier1_minted",
+      "order": 320
+    }
+  ],
+  "refspec": {
+    "new_definitions": [
+      "sec-crd-number",
+      "sec-adv-file-number"
+    ],
+    "definition_fixtures": [
+      "tests/spicyentities/fixtures/sec-crd-numbers-sample.json",
+      "tests/spicyentities/fixtures/sec-adv-file-numbers-sample.json"
+    ],
+    "definitions_py_additions": {
+      "file": "src/refspec/spicyentities/definitions.py",
+      "EXPECTED_DEFINITION_NAMES_add": [
+        "sec-adv-file-number",
+        "sec-crd-number"
+      ]
+    },
+    "keys_py_additions": [
+      {
+        "constant": "CONCEPT_SEC_CRD_NUMBER",
+        "value": "urn:ddk:corporate:concept:sec-crd-number",
+        "pattern": "^[1-9][0-9]{0,7}$",
+        "class": "SecCrdNumberKey",
+        "definition": "sec-crd-number",
+        "uri_prefix": "urn:sec:crd:"
+      },
+      {
+        "constant": "CONCEPT_SEC_ADV_FILE_NUMBER",
+        "value": "urn:ddk:corporate:concept:sec-adv-file-number",
+        "pattern": "^80[12]-[1-9][0-9]{0,6}$",
+        "class": "SecAdvFileNumberKey",
+        "definition": "sec-adv-file-number",
+        "uri_prefix": "urn:sec:adv-file:"
+      }
+    ]
+  },
+  "guards_py": {
+    "SYSTEM_DEFINITIONS": {
+      "sec_crd": "sec-crd-number",
+      "sec_adv_file": "sec-adv-file-number"
+    },
+    "LOCAL_GRAMMARS": {},
+    "NON_MERGE_KEY_SYSTEMS_verify": [
+      "ein"
+    ],
+    "RELATIONSHIP_TYPES": {
+      "sec_adv_direct_owner_of": [
+        ["sec_crd", "sec", "lei", "org_mention"],
+        ["sec_crd", "sec", "lei"]
+      ],
+      "sec_adv_indirect_owner_of": [
+        ["sec_crd", "sec", "lei", "org_mention"],
+        ["sec_crd", "sec", "lei"]
+      ],
+      "sec_13f_manager_of": [
+        ["sec", "sec_crd", "lei", "org_mention"],
+        ["sec", "sec_crd", "lei", "org_mention"]
+      ],
+      "sec_ncen_adviser_of": [
+        ["sec"],
+        ["sec_crd", "sec", "lei", "org_mention"]
+      ],
+      "fiscally_sponsored_by": [
+        ["sam", "sec", "ipeds_unitid", "ipeds_system", "ror", "fec_committee", "org_mention"],
+        ["sam", "sec", "ipeds_unitid", "ipeds_system", "ror", "fec_committee"]
+      ],
+      "affiliated_exempt_org": [
+        ["sam", "sec", "ipeds_unitid", "ipeds_system", "ror", "fec_committee"],
+        ["sam", "sec", "ipeds_unitid", "ipeds_system", "ror", "fec_committee", "org_mention"]
+      ],
+      "controlled_by_exempt_org": [
+        ["sam", "sec", "ipeds_unitid", "ipeds_system", "ror", "fec_committee", "org_mention"],
+        ["sam", "sec", "ipeds_unitid", "ipeds_system", "ror", "fec_committee"]
+      ],
+      "related_taxable_org": [
+        ["sam", "sec", "ipeds_unitid", "ipeds_system", "ror", "fec_committee"],
+        ["sam", "sec", "ipeds_unitid", "ipeds_system", "ror", "fec_committee", "org_mention"]
+      ]
+    },
+    "RELATIONSHIP_ASSERTERS": {
+      "sec:foia-adv-schedule-ab": "sec_adv_schedule_ab",
+      "sec:dera-13f": "sec_dera_13f_managers",
+      "sec:dera-ncen": "sec_dera_ncen_funds",
+      "sec:forms345": "insider_transactions_form345",
+      "irs990:schedule-r": "irs990_schedule_r"
+    },
+    "LOCATOR_NAMESPACES": {
+      "sec:forms345": "sec-dera"
+    },
+    "RELATIONSHIP_AUDIENCE_RULES": {
+      "sec_adv_direct_owner_of": "PUBLIC_FEDERAL_RECORDS",
+      "sec_adv_indirect_owner_of": "PUBLIC_FEDERAL_RECORDS",
+      "sec_13f_manager_of": "PUBLIC_FEDERAL_RECORDS",
+      "sec_ncen_adviser_of": "PUBLIC_FEDERAL_RECORDS",
+      "fiscally_sponsored_by": "PUBLIC_FEDERAL_RECORDS",
+      "affiliated_exempt_org": "PUBLIC_FEDERAL_RECORDS",
+      "controlled_by_exempt_org": "PUBLIC_FEDERAL_RECORDS",
+      "related_taxable_org": "PUBLIC_FEDERAL_RECORDS"
+    },
+    "sql_guards": [
+      {
+        "name": "guard:sec-adv-individuals-internal",
+        "description": "Natural-person Form ADV Schedule A/B owners (DE/FE/I = 'I') must remain strictly internal_evidence_only across both entity_relationships and projected_relationships (${object}), including 1-hop entity_redirects to people.",
+        "target": "answers/projected-relationships",
+        "mustBe": 0,
+        "query": "WITH person_ids AS (SELECT person_id AS entity_id FROM people UNION SELECT superseded_id AS entity_id FROM entity_redirects WHERE (entity_kind = 'person' AND COALESCE(reason, '') <> 'rekinded') OR current_id IN (SELECT person_id FROM people)) SELECT (SELECT COUNT(*) FROM entity_relationships AS e LEFT JOIN entity_identifiers AS si ON si.source_system = e.subject_system AND si.source_identifier = e.subject_identifier LEFT JOIN entity_redirects AS sr ON sr.superseded_id = COALESCE(si.person_id, si.org_id) LEFT JOIN person_ids AS sp ON sp.entity_id = COALESCE(sr.current_id, si.person_id, si.org_id) LEFT JOIN entity_identifiers AS oi ON oi.source_system = e.object_system AND oi.source_identifier = e.object_identifier LEFT JOIN entity_redirects AS orr ON orr.superseded_id = COALESCE(oi.person_id, oi.org_id) LEFT JOIN person_ids AS op ON op.entity_id = COALESCE(orr.current_id, oi.person_id, oi.org_id) WHERE lower(COALESCE(e.asserted_by, '')) LIKE '%sec:foia-adv-schedule-ab%' AND COALESCE(e.audience, '') <> 'internal_evidence_only' AND (e.subject_kind = 'person' OR e.object_kind = 'person' OR sp.entity_id IS NOT NULL OR op.entity_id IS NOT NULL)) + (SELECT COUNT(*) FROM ${object} AS p LEFT JOIN entity_redirects AS psr ON psr.superseded_id = p.subject_entity_id LEFT JOIN person_ids AS sp ON sp.entity_id = COALESCE(psr.current_id, p.subject_entity_id) LEFT JOIN entity_redirects AS por ON por.superseded_id = p.object_entity_id LEFT JOIN person_ids AS op ON op.entity_id = COALESCE(por.current_id, p.object_entity_id) WHERE lower(COALESCE(p.asserted_by, '')) LIKE '%sec:foia-adv-schedule-ab%' AND COALESCE(p.audience, '') <> 'internal_evidence_only' AND (p.subject_kind = 'person' OR p.object_kind = 'person' OR sp.entity_id IS NOT NULL OR op.entity_id IS NOT NULL)) AS violations"
+      },
+      {
+        "name": "guard:sec-formd-relatedpersons-internal",
+        "description": "SEC Form D RELATEDPERSONS must remain strictly internal_evidence_only across both entity_relationships and projected_relationships (${object}), catching relatedperson, related_person, formd_rp, and sec-formd-rp: markers.",
+        "target": "answers/projected-relationships",
+        "mustBe": 0,
+        "query": "WITH formd_rp_edges AS (SELECT relationship_key FROM entity_relationships WHERE lower(COALESCE(evidence_locator, '')) LIKE '%relatedperson%' OR lower(COALESCE(evidence_locator, '')) LIKE '%related_person%' OR lower(COALESCE(evidence_locator, '')) LIKE '%formd_rp%' OR lower(COALESCE(evidence_locator, '')) LIKE '%sec-formd-rp:%' OR lower(COALESCE(subject_identifier, '')) LIKE 'sec-formd-rp:%' OR lower(COALESCE(object_identifier, '')) LIKE 'sec-formd-rp:%' OR lower(COALESCE(role_detail, '')) LIKE '%related_person%' OR lower(COALESCE(role_detail, '')) LIKE '%relatedperson%') SELECT (SELECT COUNT(*) FROM entity_relationships AS e WHERE COALESCE(e.audience, '') <> 'internal_evidence_only' AND (lower(COALESCE(e.evidence_locator, '')) LIKE '%relatedperson%' OR lower(COALESCE(e.evidence_locator, '')) LIKE '%related_person%' OR lower(COALESCE(e.evidence_locator, '')) LIKE '%formd_rp%' OR lower(COALESCE(e.evidence_locator, '')) LIKE '%sec-formd-rp:%' OR lower(COALESCE(e.subject_identifier, '')) LIKE 'sec-formd-rp:%' OR lower(COALESCE(e.object_identifier, '')) LIKE 'sec-formd-rp:%' OR lower(COALESCE(e.role_detail, '')) LIKE '%related_person%' OR lower(COALESCE(e.role_detail, '')) LIKE '%relatedperson%')) + (SELECT COUNT(*) FROM ${object} AS p LEFT JOIN formd_rp_edges AS f ON f.relationship_key = p.relationship_key WHERE COALESCE(p.audience, '') <> 'internal_evidence_only' AND (f.relationship_key IS NOT NULL OR lower(COALESCE(p.subject_identifier, '')) LIKE 'sec-formd-rp:%' OR lower(COALESCE(p.object_identifier, '')) LIKE 'sec-formd-rp:%' OR lower(COALESCE(p.subject_entity_id, '')) LIKE '%sec-formd-rp:%' OR lower(COALESCE(p.object_entity_id, '')) LIKE '%sec-formd-rp:%' OR lower(COALESCE(p.role_detail, '')) LIKE '%related_person%' OR lower(COALESCE(p.role_detail, '')) LIKE '%relatedperson%')) AS violations"
+      },
+      {
+        "name": "guard:no-ein-merge",
+        "description": "No current positive judgement may merge organizations on bare EIN and no organization may use EIN as a primary entity anchor.",
+        "target": "answers/entity-resolution",
+        "mustBe": 0,
+        "query": "SELECT (SELECT COUNT(*) FROM entity_judgements WHERE retracted_at IS NULL AND judgement = 'positive' AND (left_source_system = 'ein' OR right_source_system = 'ein')) + (SELECT COUNT(*) FROM entity_identifiers WHERE source_system = 'ein' AND is_primary = TRUE) AS violations"
+      }
+    ]
+  },
+  "rulings_py": {
+    "RULINGS": {
+      "sec-adv-individual-owner-held": {
+        "section": 0,
+        "disposition": "held",
+        "text": "SEC Form ADV Schedule A/B natural-person owner (DE/FE/I = 'I') held strictly internal_evidence_only; never minted into publishable people"
+      },
+      "sec-formd-relatedperson-internal": {
+        "section": 0,
+        "disposition": "held",
+        "text": "SEC Form D RELATEDPERSONS row held strictly internal_evidence_only; never minted into publishable people or projected relationships"
+      },
+      "sec-capital-uncorroborated-held": {
+        "section": 0,
+        "disposition": "held",
+        "text": "SEC Form ADV Item 1.D/1.N CIK or LEI claim failed name+state corroboration against active base entity and was held for audit"
+      },
+      "schedule-r-ein-hygiene-held": {
+        "section": 0,
+        "disposition": "held",
+        "text": "IRS Form 990 Schedule R anomalous EIN (same_as_filer, all_zero, all_nines) stripped from EIN resolution and recorded for audit without merging"
+      }
+    },
+    "CATEGORY_RULINGS": {
+      "sec-adv-individual-owner-held": "sec-adv-individual-owner-held",
+      "sec-formd-relatedperson-internal": "sec-formd-relatedperson-internal",
+      "sec-capital-uncorroborated-held": "sec-capital-uncorroborated-held",
+      "schedule-r-ein-hygiene": "schedule-r-ein-hygiene-held",
+      "schedule-r-unsupported-anchor": "schedule-r-ein-hygiene-held"
+    }
+  },
+  "evaluation_lineage_md": [
+    {
+      "anchor": "sec-foia-adv-and-dera-bulk",
+      "pair": "SEC FOIA Form ADV Schedule A/B & SEC DERA 3/4/5, 13F, N-CEN, Form D vs SEC EDGAR/IRS/SAM",
+      "asserting_source": "SEC FOIA monthly Form ADV ZIPs and SEC DERA/DSI quarterly TSV ZIPs",
+      "copies_from": "Same SEC registrant stream as sec_edgar; independent of IRS, CMS, and SAM",
+      "reading": "Advisers (801-* RIA / 802-* ERA) anchor on sec_crd; DE/FE/I='I' and Form D RELATEDPERSONS stay strictly internal_evidence_only; 13F INFOTABLE holdings stay outside spicyentities."
+    },
+    {
+      "anchor": "irs-form990-schedule-r-all-year",
+      "pair": "IRS Form 990 Schedule R all-year (ss-ff6a / ss-8lov) vs IRS EO BMF & Part VII",
+      "asserting_source": "IRS Form 990 Schedule R Parts II-IV across all submission years",
+      "copies_from": "Same IRS agency stream as EO BMF and Part VII; independent of SAM, SEC, and FEC",
+      "reading": "Gaps-and-islands tax-year collapse over corroborated EIN+name+domicile endpoints; strips unusable/placeholder EINs; zero EIN merges and zero Part V dollar flows."
+    }
+  ],
+  "raw_visual_review_refs": [
+    {
+      "connector": "sec-capital-markets",
+      "ticket_id": "ss-ff6a",
+      "review_doc_path": "evaluation/visual-reviews/sec-capital-wave3c-canary.md",
+      "original_path": "raw/sec-capital/ACQ-RL4/rl4_standing_role_edges.parquet",
+      "original_sha256": "26c762739e26d937e63a840c034c70a4a12437959c0357c9ec0aa01a52be1341",
+      "disposition": "valid"
+    },
+    {
+      "connector": "irs990-schedule-r",
+      "ticket_id": "ss-ff6a",
+      "review_doc_path": "evaluation/visual-reviews/irs990-schedule-r-2023-canary.md",
+      "original_path": "raw/irs-form990/2023/2023_TEOS_XML_01A.zip",
+      "original_sha256": "7c23a1be7eca07a7d1c00088369df03fa308fef6f3ba54fae762cc71bed78452",
+      "locator_or_page": "2023_TEOS_XML_01A/202300109349300065_public.xml#index_record=249673",
+      "viewed_image_path": "artifacts/spicyentities-schedule-r-20261220/IdRelatedTaxExemptOrgGrp.png",
+      "disposition": "valid"
+    }
+  ]
+}

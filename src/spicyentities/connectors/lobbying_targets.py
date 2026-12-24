@@ -137,12 +137,12 @@ class LobbyingTargetsConnector:
         default_factory=lambda: RawVisualReviewRef(
             ticket_id="ss-wavec-lobbying-targets",
             review_doc_path="evaluation/visual-reviews/wavec-lobbying-targets.md",
-            original_path="raw/lobbying-filings/lobbying_activities.parquet",
-            original_sha256="2" * 64,
-            locator_or_page="lobbying_activities.parquet#government_entities",
-            viewed_image_path="evaluation/visual-reviews/wavec-lobbying-targets-sample.png",
-            sample_limits="Schema-verified against live data.spicygov.ai publication.v2.json (3.70M activities, 97.5K quarterly profiles, 1.6K conviction rows).",
-            disposition="unresolved_gap",
+            original_path="raw/lobbying-filings/lda_api_v1_filings_20260926_20261026.json",
+            original_sha256="a11b38c0938fdf2aec029ddbc7911eae4a5174ca2245da843bc03ac891735cbf",
+            locator_or_page="results[0..3]#lobbying_activities.government_entities",
+            viewed_image_path="artifacts/spicyentities-wavec-visual-reviews-20261224/plates/wavec-lobbying-targets-sample.png",
+            sample_limits="Bounded visual sample of 3 retained Senate LDA API v1 JSON pages (75 filings, 2026-09-26..2026-10-26); added Army/Navy/Air Force Dept of & President of the U.S. crosswalk mappings; conviction_disclosures array empty on sampled standard quarterly pages (0/75).",
+            disposition="corrected",
         )
     )
     lineage_entry_ref: str = "evaluation/lineage.md#wavec-lobbying-targets"

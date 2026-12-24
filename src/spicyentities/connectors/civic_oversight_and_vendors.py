@@ -182,12 +182,12 @@ class CivicOversightAndVendorsConnector:
         default_factory=lambda: RawVisualReviewRef(
             ticket_id="ss-wavec-civic-oversight-vendors",
             review_doc_path="evaluation/visual-reviews/wavec-civic-oversight-vendors.md",
-            original_path="raw/eavs-clc/election_vendor_checkbooks.parquet",
-            original_sha256="f9bc461b02facbaaef2f21d042d9b7f89305edac20b8612a1d3092d588d85ed1",
-            locator_or_page="election_vendor_checkbooks.parquet#record=1;fcc_filings;gao_decisions",
-            viewed_image_path="evaluation/visual-reviews/wavec-civic-oversight-vendors-sample.png",
-            sample_limits="Live schema-verified against data.spicygov.ai publication.v2.json and dad.spicygov.ai eavs-clc release 04721ecba2ee0c3a.",
-            disposition="unresolved_gap",
+            original_path="raw/house-disbursements/JAN-MAR-2023-SOD-DETAIL-GRID-FINAL.csv",
+            original_sha256="12d39e99c97a62a3c7a0a881846000e3de08e1e9ba509089ebe7dc494464b133",
+            locator_or_page="JAN-MAR-2023-SOD-DETAIL-GRID-FINAL.csv#L1-L6;irs527:B-rows;fcc:000.json;gao:B-415215.4;senate:p120;eavs-clc:113cc741",
+            viewed_image_path="artifacts/spicyentities-wavec-visual-reviews-20261224/plates/wavec-civic-oversight-vendors-sample.png",
+            sample_limits="Bounded visual samples of all 7 sub-sources (House SOD CSV, Senate Disb PDF p.120, IRS 527 B-records only, FCC ECFS JSON, GAO Bid Protest HTML, LCV scorecard HTML, SF Socrata checkbook JSON + local election_vendor_checkbooks.parquet); skipped award_or_paid_usd<=0 rows & preserved award_or_paid_basis.",
+            disposition="corrected",
         )
     )
     lineage_entry_ref: str = "evaluation/lineage.md#wavec-civic-oversight-vendors"
@@ -962,16 +962,18 @@ class CivicOversightAndVendorsConnector:
                 jfips_e = "jurisdiction_fips" if "jurisdiction_fips" in cols else "county_fips_2022"
                 cfips_e = "county_fips_2022" if "county_fips_2022" in cols else "NULL"
                 pcat_e = "product_category" if "product_category" in cols else "''"
+                basis_e = "award_or_paid_basis" if "award_or_paid_basis" in cols else "''"
                 sdate_e = "start_date" if "start_date" in cols else "NULL"
                 edate_e = "end_date" if "end_date" in cols else "NULL"
                 rows = con.execute(
                     f"""
                     SELECT record_uid, {yr_col}, {fy_col}, {st_col}, {jfips_e}, {cfips_e},
                            jurisdiction_name, vendor_canonical, {pcat_e},
-                           award_or_paid_usd, {sdate_e}, {edate_e}
+                           award_or_paid_usd, {basis_e}, {sdate_e}, {edate_e}
                     FROM evc_raw
                     WHERE NULLIF(TRIM(COALESCE(CAST(vendor_canonical AS VARCHAR), '')), '') IS NOT NULL
                       AND NULLIF(TRIM(COALESCE(CAST(jurisdiction_name AS VARCHAR), '')), '') IS NOT NULL
+                      AND COALESCE(TRY_CAST(award_or_paid_usd AS DECIMAL(18,2)), 0) > 0
                     """
                 ).fetchall()
                 evc_agg: dict[tuple[str, str, str, str, int], dict[str, Any]] = {}
@@ -986,9 +988,13 @@ class CivicOversightAndVendorsConnector:
                     vcanon_raw,
                     pcat_raw,
                     usd_raw,
+                    basis_raw,
                     sdate_raw,
                     edate_raw,
                 ) in rows:
+                    usd_dec = _to_decimal(usd_raw)
+                    if usd_dec <= 0:
+                        continue
                     vcanon_code = clean_text(vcanon_raw).upper()
                     vname = ELECTION_VENDOR_CANONICAL_NAMES.get(vcanon_code) or clean_text(vcanon_raw)
                     jname = clean_text(jname_raw)
@@ -1053,22 +1059,26 @@ class CivicOversightAndVendorsConnector:
                     ed = parse_date(edate_raw) or date(yr, 12, 31)
                     sd, ed = clamp_date_range(sd, ed)
                     pcat = clean_text(pcat_raw)
+                    amt_basis = clean_text(basis_raw)
                     ekey = (vsys, vid, gsys, gid, yr)
                     cur = evc_agg.get(ekey)
                     if cur is None:
                         evc_agg[ekey] = {
-                            "total_usd": _to_decimal(usd_raw),
+                            "total_usd": usd_dec,
                             "count": 1,
                             "min_date": sd,
                             "max_date": ed,
                             "primary_uid": uid,
                             "cats": {pcat} if pcat else set(),
+                            "bases": {amt_basis} if amt_basis else set(),
                         }
                     else:
-                        cur["total_usd"] += _to_decimal(usd_raw)
+                        cur["total_usd"] += usd_dec
                         cur["count"] += 1
                         if pcat:
                             cur["cats"].add(pcat)
+                        if amt_basis:
+                            cur["bases"].add(amt_basis)
                         if sd < cur["min_date"]:
                             cur["min_date"] = sd
                         if ed > cur["max_date"]:
@@ -1082,8 +1092,11 @@ class CivicOversightAndVendorsConnector:
                         f"#{compact_json({'fiscal_year': yr, 'jurisdiction': gid, 'record_uid': rec['primary_uid'], 'total_usd': str(rec['total_usd'].quantize(Decimal('0.01')))})}"
                     )
                     cat_str = ",".join(sorted(rec["cats"])[:4])
-                    detail = f"fiscal_year={yr};total_usd={rec['total_usd']:.2f};line_count={rec['count']}" + (
-                        f";product_categories={cat_str}" if cat_str else ""
+                    basis_str = ",".join(sorted(rec["bases"])[:4])
+                    detail = (
+                        f"fiscal_year={yr};total_usd={rec['total_usd']:.2f};line_count={rec['count']}"
+                        + (f";amount_bases={basis_str}" if basis_str else "")
+                        + (f";product_categories={cat_str}" if cat_str else "")
                     )
                     rel_rows.append({
                         "relationship_type": "election_vendor_paid_by",

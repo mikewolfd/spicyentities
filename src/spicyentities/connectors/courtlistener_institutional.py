@@ -174,12 +174,12 @@ class CourtListenerInstitutionalConnector:
         default_factory=lambda: RawVisualReviewRef(
             ticket_id="ss-wavec-courtlistener-institutional",
             review_doc_path="evaluation/visual-reviews/wavec-courtlistener-institutional.md",
-            original_path="raw/courtlistener-reference/court_people_educations.parquet",
-            original_sha256="6" * 64,
-            locator_or_page="court_people_educations.parquet#degree_level=jd",
-            viewed_image_path="evaluation/visual-reviews/wavec-courtlistener-institutional-sample.png",
-            sample_limits="Schema-verified against live data.spicygov.ai publication.v2.json (12.8K educations, 6K schools, 835K panel rows, 11.8K APA dockets).",
-            disposition="unresolved_gap",
+            original_path="raw/courtlistener-bulk/2026-06-30/people-db-educations-2026-06-30.csv.bz2",
+            original_sha256="e84c16d8a0e975cd6b70101aecf2a1338e5efebd7ce60f90c785b7e25156f69d",
+            locator_or_page="people-db-educations-2026-06-30.csv.bz2#L1-L5;schools#L1-L5;panels#L1-L5;dockets-2026-09-30#header",
+            viewed_image_path="artifacts/spicyentities-wavec-visual-reviews-20261224/plates/wavec-courtlistener-institutional-sample.png",
+            sample_limits="Full-file scans + visual row samples on retained CourtListener bulk educations (12,777 rows) & schools (6,011 rows), plus bounded head samples of panels & dockets-2026-09-30 (54 cols); zero 5 U.S.C. 13107 disclosure or bankruptcy files touched.",
+            disposition="valid",
         )
     )
     lineage_entry_ref: str = "evaluation/lineage.md#wavec-courtlistener-institutional"

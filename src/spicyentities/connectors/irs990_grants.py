@@ -136,12 +136,12 @@ class Irs990GrantsConnector:
         default_factory=lambda: RawVisualReviewRef(
             ticket_id="ss-wavec-irs990-grants",
             review_doc_path="evaluation/visual-reviews/wavec-irs990-grants.md",
-            original_path="raw/irs-form990/irs990_grants.parquet",
-            original_sha256="1" * 64,
-            locator_or_page="irs990_grants.parquet#submission_year=2023",
-            viewed_image_path="evaluation/visual-reviews/wavec-irs990-grants-sample.png",
-            sample_limits="Schema-verified against live data.spicygov.ai publication.v2.json (5.38M rows); full raw visual review pinned before seed-v72 cutover.",
-            disposition="unresolved_gap",
+            original_path="raw/irs-form990/2023_TEOS_XML_01A.zip",
+            original_sha256="7c23a1be7eca07a7d1c00088369df03fa308fef6f3ba54fae762cc71bed78452",
+            locator_or_page="2023_TEOS_XML_01A/202300109349300315_public.xml#IRS990ScheduleI;202300109349100005_public.xml#IRS990PF",
+            viewed_image_path="artifacts/spicyentities-wavec-visual-reviews-20261224/plates/wavec-irs990-grants-sample.png",
+            sample_limits="Bounded visual sample of 5 XML filings (2 Form 990 Schedule I + 3 Form 990-PF) inside retained 2023_TEOS_XML_01A.zip (21,513 filings, 123.1 MB); added Form 990-PF 'SEE STATEMENT'/'SEE SCHEDULE ATTACHED' placeholders to exclusion set.",
+            disposition="corrected",
         )
     )
     lineage_entry_ref: str = "evaluation/lineage.md#wavec-irs990-grants"

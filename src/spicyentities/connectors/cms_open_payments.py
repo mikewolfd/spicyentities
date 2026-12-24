@@ -153,12 +153,12 @@ class CmsOpenPaymentsConnector:
         default_factory=lambda: RawVisualReviewRef(
             ticket_id="ss-wavec-cms-open-payments",
             review_doc_path="evaluation/visual-reviews/wavec-cms-open-payments.md",
-            original_path="raw/cms-open-payments/cms_open_payments_summaries.parquet",
-            original_sha256="4" * 64,
-            locator_or_page="cms_open_payments_summaries.parquet#aggregation_level=hospitals",
-            viewed_image_path="evaluation/visual-reviews/wavec-cms-open-payments-sample.png",
-            sample_limits="Schema-verified against live data.spicygov.ai publication.v2.json (1.00M Open Payments summaries, 3.5K Part B associations).",
-            disposition="unresolved_gap",
+            original_path="raw/cms-open-payments/openpayments_teaching_hospitals_217ad1a7.json",
+            original_sha256="4c38e4e3ff1aa44eea91b97e2ecab1c7911e27fce0fc86e24cc0e1deb8de5db9",
+            locator_or_page="results[0..3]#teaching_hospital_ccn;entities:98a4ab5c;partb:57b85ce6,e8dc0b0a",
+            viewed_image_path="artifacts/spicyentities-wavec-visual-reviews-20261224/plates/wavec-cms-open-payments-sample.png",
+            sample_limits="Bounded visual sample of retained CMS Open Payments Teaching Hospitals JSON (500 rows), Reporting Entities JSON (500 rows), Part B Drug Spending JSON (799 rows), and Part B Manufacturers XLSX; zero clinician/physician payloads touched.",
+            disposition="valid",
         )
     )
     lineage_entry_ref: str = "evaluation/lineage.md#wavec-cms-open-payments"

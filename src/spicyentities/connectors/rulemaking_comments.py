@@ -118,12 +118,12 @@ class RulemakingCommentsConnector:
         default_factory=lambda: RawVisualReviewRef(
             ticket_id="ss-wavec-rulemaking-comments",
             review_doc_path="evaluation/visual-reviews/wavec-rulemaking-comments.md",
-            original_path="raw/comments/comments.parquet",
-            original_sha256="3" * 64,
-            locator_or_page="comments.parquet#organization_not_null",
-            viewed_image_path="evaluation/visual-reviews/wavec-rulemaking-comments-sample.png",
-            sample_limits="Schema-verified against live data.spicygov.ai publication.v2.json (27.2M comments, 27.2M attributes, 282K dockets).",
-            disposition="unresolved_gap",
+            original_path="raw/regulations-mirrulations/ACF-2026-0595-36558.json",
+            original_sha256="babc0f388c2efe539deb285f9580c9dd31589e5f9c9f64639cea1a90c4165749",
+            locator_or_page="data.attributes#organization;companions:ACF-2026-0595-37694,ODNI-2009-0003-0002,CFTC-2026-0595-0006",
+            viewed_image_path="artifacts/spicyentities-wavec-visual-reviews-20261224/plates/wavec-rulemaking-comments-sample.png",
+            sample_limits="Bounded visual sample of 6 retained Regulations.gov v4 / Mirrulations raw comment JSONs (3 corporate orgs + 3 blank-org/individual redacted controls); added ODNI agency crosswalk code.",
+            disposition="corrected",
         )
     )
     lineage_entry_ref: str = "evaluation/lineage.md#wavec-rulemaking-comments"

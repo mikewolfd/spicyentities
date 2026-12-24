@@ -352,9 +352,15 @@ def _probe_base_senators(base_tables: dict[str, Path]) -> tuple[dict[str, list[s
                 by_name.setdefault(norm, []).append(bio)
                 toks = norm.split()
                 if len(toks) >= 2:
-                    rev = f"{toks[-1]} {toks[0]}"
-                    if bio not in by_name.setdefault(rev, []):
-                        by_name[rev].append(bio)
+                    rev_variants = [f"{toks[-1]} {toks[0]}"]
+                    if len(toks) >= 3:
+                        # Support real Senate GiftRule OfficeName variants like
+                        # "CAPITO, SHELLEY MOORE" and "RISCH, JAMES E".
+                        rev_variants.append(f"{toks[-1]} {' '.join(toks[:-1])}")
+                        rev_variants.append(f"{toks[-1]} {toks[0]} {toks[1][0]}")
+                    for rev in rev_variants:
+                        if bio not in by_name.setdefault(rev, []):
+                            by_name[rev].append(bio)
         return by_name, senator_bioguides
     finally:
         con.close()
@@ -449,11 +455,11 @@ class StateLobbyingAndTravelConnector:
             ticket_id="ss-wavec-state-lobbying-travel",
             review_doc_path="evaluation/visual-reviews/wavec-state-lobbying-travel.md",
             original_path="raw/senate-travel/giftruledata.zip",
-            original_sha256="8" * 64,
-            locator_or_page="giftrule.xml#GiftRule/dbo.filer;state_lobbying/*.parquet",
-            viewed_image_path="evaluation/visual-reviews/wavec-state-lobbying-travel-sample.png",
-            sample_limits="Contract-verified against spicy_docs.sources.senate_travel GiftRule XML and Frontier 1 6-state lobbying schema.",
-            disposition="unresolved_gap",
+            original_sha256="edff153e26ed2f57b783492884214eb97bfbdcd75e1427f82168e21c758e6000",
+            locator_or_page="giftrule.xml#GiftRule/dbo.filer;7BjNuKvaSUiUS5IUnAYCKw.pdf#p1-p2;state_lobbying:WA,CO,MN,TX,CA,NY",
+            viewed_image_path="artifacts/spicyentities-wavec-visual-reviews-20261224/plates/wavec-state-lobbying-travel-sample.png",
+            sample_limits="Full XML audit of live Senate giftruledata.zip (2,000 docs) + visual inspection of 2-page Member RE-3 PDF 7BjNuKvaSUiUS5IUnAYCKw.pdf + reused Frontier 1 raw visual reviews across 6 states (WA, CO, MN, TX, CA, NY); documented giftrule.xml sponsor-in-PDF structural gap and extended Senator OfficeName middle-name matching.",
+            disposition="corrected",
         )
     )
     lineage_entry_ref: str = "evaluation/lineage.md#wavec-state-lobbying-travel"

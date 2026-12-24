@@ -865,3 +865,91 @@ def test_state_lobbying_refuses_pii_columns_and_travel_refuses_late_lowercase_xx
                 input_pins={"senate_travel_xml": xxe_pin},
             )
         )
+
+
+def test_visual_review_regressions_evc_zero_dollar_and_senate_middle_name_office(tmp_path: Path) -> None:
+    # 1. Election vendor checkbooks: $0.00 rows dropped; amount_bases recorded in role_detail!
+    evc_pin = _pin(
+        tmp_path / "election_vendor_checkbooks.parquet",
+        pa.table({
+            "record_uid": ["SF-ZERO", "SF-PAID", "COOK-CEIL"],
+            "Year": [2013, 2024, 2024],
+            "fiscal_year": [2013, 2024, 2024],
+            "State_Abbr": ["CA", "CA", "IL"],
+            "jurisdiction_fips": ["06075", "06075", "17031"],
+            "county_fips_2022": ["06075", "06075", "17031"],
+            "jurisdiction_name": ["San Francisco", "San Francisco", "Cook County"],
+            "vendor_canonical": ["DOMINION", "DOMINION", "DOMINION"],
+            "award_or_paid_basis": ["cash_disbursement", "cash_disbursement", "contract_ceiling_award"],
+            "award_or_paid_usd": [0.0, 50000.0, 1000000.0],
+        }),
+    )
+    evc_out = CivicOversightAndVendorsConnector().extract(
+        ConnectorContext(
+            as_of=date(2026, 12, 24),
+            base_tables={},
+            scratch_dir=tmp_path / "scratch_evc",
+            input_pins={"election_vendor_checkbooks": evc_pin},
+        )
+    )
+    evc_rels = evc_out.rel_claim.to_pylist()
+    assert len(evc_rels) == 2
+    by_jur = {r["object_identifier"]: r for r in evc_rels}
+    assert "amount_bases=cash_disbursement" in str(by_jur["elec-gov:CA:06075"]["role_detail"])
+    assert by_jur["elec-gov:CA:06075"]["observation_count"] == 1
+    assert "amount_bases=contract_ceiling_award" in str(by_jur["elec-gov:IL:17031"]["role_detail"])
+
+    # 2. Senate travel OfficeName with middle names/initials ("CAPITO, SHELLEY MOORE", "RISCH, JAMES E")!
+    base_dir = tmp_path / "sen_base"
+    base_dir.mkdir(parents=True, exist_ok=True)
+    people_p = base_dir / "people.parquet"
+    ids_p = base_dir / "entity_identifiers.parquet"
+    pq.write_table(
+        pa.table({
+            "person_id": ["p:capito", "p:risch"],
+            "canonical_name": ["Shelley Moore Capito", "James Edward Risch"],
+            "primary_role": ["legislator", "legislator"],
+            "state": ["WV", "ID"],
+            "status": ["active", "active"],
+            "audience": ["publishable", "publishable"],
+        }),
+        people_p,
+    )
+    pq.write_table(
+        pa.table({
+            "entity_kind": ["person", "person", "person", "person"],
+            "person_id": ["p:capito", "p:capito", "p:risch", "p:risch"],
+            "org_id": [None, None, None, None],
+            "source_system": ["bioguide", "lis", "bioguide", "lis"],
+            "source_identifier": ["C001047", "S372", "R000584", "S323"],
+            "is_primary": [True, False, True, False],
+            "audience": ["publishable", "publishable", "publishable", "publishable"],
+        }),
+        ids_p,
+    )
+    travel_pin = _pin(
+        tmp_path / "senate_travel_mid.parquet",
+        pa.table({
+            "document_id": ["T1", "T2"],
+            "reporting_year": [2025, 2025],
+            "begin_travel_date": ["04/10/2025", "05/01/2025"],
+            "end_travel_date": ["04/12/2025", "05/03/2025"],
+            "date_received": ["04/25/2025", "05/15/2025"],
+            "report_title": ["Member Reimbursed Travel", "Member Reimbursed Travel"],
+            "office_name": ["CAPITO, SHELLEY MOORE", "RISCH, JAMES E"],
+            "sponsor_name": ["Aspen Institute", "Aspen Institute"],
+        }),
+    )
+    t_out = StateLobbyingAndTravelConnector().extract(
+        ConnectorContext(
+            as_of=date(2026, 12, 24),
+            base_tables={"linked/people": people_p, "linked/entity-identifiers": ids_p},
+            scratch_dir=tmp_path / "scratch_sen",
+            input_pins={"senate_travel": travel_pin},
+        )
+    )
+    targets = {
+        (r["object_system"], r["object_identifier"])
+        for r in t_out.rel_claim.to_pylist()
+    }
+    assert targets == {("bioguide", "C001047"), ("bioguide", "R000584")}

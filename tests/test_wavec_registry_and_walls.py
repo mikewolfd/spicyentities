@@ -27,6 +27,8 @@ from spicyentities.connectors._wavec_common import (
     iter_sequence,
     match_corroborated_org,
     normalize_ein,
+    probe_agency_crosswalk,
+    resolve_agency_target,
 )
 from spicyentities.connectors.wavec_registry import (
     WAVEC_CANONICAL_SUBFAMILIES,
@@ -445,6 +447,7 @@ def test_zero_private_paths_in_wavec_source_files() -> None:
     repo_root = Path(__file__).resolve().parents[1]
     connectors_dir = repo_root / "src" / "spicyentities" / "connectors"
     tests_dir = repo_root / "tests"
+    reviews_dir = repo_root / "evaluation" / "visual-reviews"
     wavec_files = [
         connectors_dir / "_wavec_common.py",
         connectors_dir / "irs990_grants.py",
@@ -457,6 +460,7 @@ def test_zero_private_paths_in_wavec_source_files() -> None:
         connectors_dir / "state_lobbying_and_travel.py",
         connectors_dir / "wavec_registry.py",
         *sorted(tests_dir.glob("test_wavec_*.py")),
+        *sorted(reviews_dir.glob("wavec-*.md")),
     ]
     forbidden_needles = (
         "/" + "Users/",
@@ -468,3 +472,69 @@ def test_zero_private_paths_in_wavec_source_files() -> None:
         text = path.read_text(encoding="utf-8")
         for needle in forbidden_needles:
             assert needle not in text, f"Private path {needle!r} leaked in {path.name}"
+
+
+def test_wavec_all_eight_connectors_have_real_raw_visual_reviews_and_docs() -> None:
+    repo_root = Path(__file__).resolve().parents[1]
+    seen_docs: set[str] = set()
+    for conn in get_wavec_connectors():
+        vref = conn.raw_visual_review_ref
+        assert vref.disposition in ("valid", "corrected"), (
+            f"{conn.name} still has disposition={vref.disposition!r}"
+        )
+        # Reject placeholder repeated-hex SHA-256 values ("1"*64 .. "8"*64, etc.)
+        assert len(set(vref.original_sha256)) > 4, (
+            f"{conn.name} has placeholder original_sha256={vref.original_sha256!r}"
+        )
+        doc_path = repo_root / vref.review_doc_path
+        assert doc_path.is_file(), f"Missing visual review doc for {conn.name}: {doc_path}"
+        doc_text = doc_path.read_text(encoding="utf-8")
+        assert vref.original_sha256 in doc_text, (
+            f"{conn.name} review doc {vref.review_doc_path} must cite verified original_sha256 {vref.original_sha256}"
+        )
+        seen_docs.add(vref.review_doc_path)
+    assert len(seen_docs) == 8
+
+
+def test_visual_review_regressions_placeholders_and_lda_agency_crosswalk() -> None:
+    for placeholder in (
+        "SEE STATEMENT",
+        "SEE SCHEDULE ATTACHED",
+        "See Attached",
+        "See Attached Schedule",
+    ):
+        assert is_natural_person_or_placeholder_org(placeholder) is True
+
+    by_code, by_name = probe_agency_crosswalk({})
+    assert resolve_agency_target("Army, Dept of (Corps of Engineers)", by_code=by_code, by_name=by_name) == (
+        "federal_agencies",
+        "army-department",
+    )
+    assert resolve_agency_target("Army, Dept of (Other)", by_code=by_code, by_name=by_name) == (
+        "federal_agencies",
+        "army-department",
+    )
+    assert resolve_agency_target("Navy, Dept of", by_code=by_code, by_name=by_name) == (
+        "federal_agencies",
+        "navy-department",
+    )
+    assert resolve_agency_target("Air Force, Dept of", by_code=by_code, by_name=by_name) == (
+        "federal_agencies",
+        "air-force-department",
+    )
+    assert resolve_agency_target("President of the U.S.", by_code=by_code, by_name=by_name) == (
+        "federal_agencies",
+        "executive-office-of-the-president",
+    )
+    assert resolve_agency_target("EOP", by_code=by_code, by_name=by_name) == (
+        "federal_agencies",
+        "executive-office-of-the-president",
+    )
+    assert resolve_agency_target("ODNI", by_code=by_code, by_name=by_name) == (
+        "federal_agencies",
+        "national-intelligence-office-of-the-national-director",
+    )
+    assert resolve_agency_target("EXIM", by_code=by_code, by_name=by_name) == (
+        "federal_agencies",
+        "export-import-bank",
+    )

@@ -141,12 +141,12 @@ class FecInstitutionalConnector:
         default_factory=lambda: RawVisualReviewRef(
             ticket_id="ss-wavec-fec-institutional",
             review_doc_path="evaluation/visual-reviews/wavec-fec-institutional.md",
-            original_path="raw/fec-query/fec_independent_expenditures.parquet",
-            original_sha256="5" * 64,
-            locator_or_page="fec_independent_expenditures.parquet#support_oppose_code",
-            viewed_image_path="evaluation/visual-reviews/wavec-fec-institutional-sample.png",
-            sample_limits="Schema-verified against live data.spicygov.ai publication.v2.json (73.6K IE, 25.7K comm costs, 1.7K EC, 3.5K legal, 14K lobbyist PACs, 1.72M disbursements).",
-            disposition="unresolved_gap",
+            original_path="raw/fec-bulk/2024/independent_expenditure_2024.csv",
+            original_sha256="23ac08e7bbab001eece387ca1d3b7ac7783cede449974c93db82d39065cc6846",
+            locator_or_page="independent_expenditure_2024.csv#L1-L5;oppexp26.zip#L1-L10000;lobbyist.csv#L1-L3",
+            viewed_image_path="artifacts/spicyentities-wavec-visual-reviews-20261224/plates/wavec-fec-institutional-sample.png",
+            sample_limits="Bounded visual sample of retained FEC bulk independent_expenditure_2024.csv (19.5 MB), oppexp26.zip (first 10,000 rows of 45.0 MB), Form 3L lobbyist.csv (2.0 MB), and MUR 4307 PDF; raw CommunicationCosts/ElectioneeringComm bulk CSVs absent locally (documented gap); zero 52 U.S.C. 30111(a)(4) donor tables touched.",
+            disposition="valid",
         )
     )
     lineage_entry_ref: str = "evaluation/lineage.md#wavec-fec-institutional"

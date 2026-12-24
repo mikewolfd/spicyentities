@@ -329,7 +329,7 @@ LOCAL_GRAMMARS: Mapping[str, str] = {
     "fjc_court_label": r"^[0-9a-f]{64}$",
     "pudl_ex21_sub": r"^pudl-ex21-sub:[0-9a-f]{16}$",
     "cisa_dotgov_org": r"^dotgov:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*\.gov$",
-    "epa_tri_org": r"^tri-fac:[0-9]{5}[A-Z0-9]{10}$",
+    "epa_tri_org": r"^tri-fac:[0-9]{4}[0-9A-Z][A-Z0-9]{10}$",
     "opm_plum_appointee": r"^plum:[0-9]{4}:[0-9a-f]{16}$",
 }
 # The entity kind each system keys (guard:system-single-kind holds the index to one kind).

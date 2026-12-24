@@ -97,7 +97,7 @@
       "epa-tri-facility-id": {
         "system": "epa_tri_facility",
         "entity_kind": "organization",
-        "pattern": "^[0-9]{5}[A-Z0-9]{10}$",
+        "pattern": "^[0-9]{4}[0-9A-Z][A-Z0-9]{10}$",
         "multiplicity": "multiple",
         "non_merge_key": true,
         "concept_urn": "urn:ddk:environment:concept:epa-tri-facility-id",
@@ -134,7 +134,7 @@
     },
     "local_grammars": {
       "cisa_dotgov_org": "^dotgov:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*\\.gov$",
-      "epa_tri_org": "^tri-fac:[0-9]{5}[A-Z0-9]{10}$",
+      "epa_tri_org": "^tri-fac:[0-9]{4}[0-9A-Z][A-Z0-9]{10}$",
       "opm_plum_appointee": "^plum:[0-9]{4}:[0-9a-f]{16}$"
     },
     "local_system_kinds": {

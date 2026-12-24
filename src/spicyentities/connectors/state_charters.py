@@ -233,20 +233,28 @@ def _register_parquet_literal(
         con.register(view_name, con.read_parquet(raw, hive_partitioning=False))
 
 
+_MIN_PLAUSIBLE_CHARTER_DATE = date(1700, 1, 1)
+
+
 def _parse_date(raw: object) -> date | None:
     if raw is None:
         return None
+    parsed: date | None = None
     if isinstance(raw, datetime):
-        return raw.date()
-    if isinstance(raw, date):
-        return raw
-    text = _clean_text(raw)
-    if not text:
+        parsed = raw.date()
+    elif isinstance(raw, date):
+        parsed = raw
+    else:
+        text = _clean_text(raw)
+        if not text:
+            return None
+        try:
+            parsed = date.fromisoformat(text[:10])
+        except ValueError:
+            return None
+    if parsed < _MIN_PLAUSIBLE_CHARTER_DATE:
         return None
-    try:
-        return date.fromisoformat(text[:10])
-    except ValueError:
-        return None
+    return parsed
 
 
 def is_strictly_corporate_manager(raw_name: object) -> bool:

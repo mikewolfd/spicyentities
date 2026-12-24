@@ -1416,3 +1416,137 @@ def test_stream_3a_zero_private_paths_in_tracked_files() -> None:
         text = path.read_text(encoding="utf-8")
         for token in forbidden:
             assert token not in text, f"Forbidden token {token!r} found in {path}"
+
+
+def test_cms_owners_skips_type_o_rows_with_blank_or_null_owner_org_name(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """P1 regression: type_owner='O' rows with NULL/blank owner_org_name (14k+ live SNF rows) are never emitted."""
+    _apply_stream_3a_fragment_in_memory(monkeypatch)
+    enr_tbl = pa.Table.from_pylist(
+        [
+            {
+                "enrollment_id": "O-SNF-1",
+                "pac_id": "9436066461",
+                "ccn": "015001",
+                "npi": None,
+                "provider_type": "snf",
+                "legal_name": "SUNRISE SKILLED NURSING LLC",
+                "dba_name": None,
+                "city": "MOBILE",
+                "state": "AL",
+                "zip5": "36601",
+                "incorporation_state": "AL",
+                "incorporation_date": None,
+                "proprietary_nonprofit": "P",
+                "release_date": date(2026, 11, 1),
+                "source_locator_json": "{}",
+            }
+        ]
+    )
+    owners_tbl = pa.Table.from_pylist(
+        [
+            {
+                "ownership_record_id": "sha256:" + "1" * 64,
+                "enrollment_id": "O-SNF-1",
+                "enrollee_pac_id": "9436066461",
+                "owner_pac_id": "2163915406",
+                "type_owner": "O",
+                "owner_org_name": None,
+                "owner_role_code": "40",
+                "owner_role_text": "ADP OF THE SNF",
+                "association_date": date(2024, 1, 1),
+                "percentage_ownership": None,
+                "owner_state": "AL",
+                "is_private_equity": False,
+                "is_reit": False,
+                "is_holding_company": False,
+                "is_investment_firm": False,
+                "is_management_services_co": False,
+                "is_chain_home_office": False,
+                "release_date": date(2026, 11, 1),
+                "source_locator_json": "{}",
+            },
+            {
+                "ownership_record_id": "sha256:" + "2" * 64,
+                "enrollment_id": "O-SNF-1",
+                "enrollee_pac_id": "9436066461",
+                "owner_pac_id": "2365935699",
+                "type_owner": "O",
+                "owner_org_name": "   ",
+                "owner_role_code": "40",
+                "owner_role_text": "ADP OF THE SNF",
+                "association_date": date(2024, 1, 1),
+                "percentage_ownership": None,
+                "owner_state": "AL",
+                "is_private_equity": False,
+                "is_reit": False,
+                "is_holding_company": False,
+                "is_investment_firm": False,
+                "is_management_services_co": False,
+                "is_chain_home_office": False,
+                "release_date": date(2026, 11, 1),
+                "source_locator_json": "{}",
+            },
+            {
+                "ownership_record_id": "sha256:" + "3" * 64,
+                "enrollment_id": "O-SNF-1",
+                "enrollee_pac_id": "9436066461",
+                "owner_pac_id": "3678055001",
+                "type_owner": "O",
+                "owner_org_name": "SUNRISE HOLDINGS GROUP LLC",
+                "owner_role_code": "34",
+                "owner_role_text": "5% OR GREATER DIRECT OWNERSHIP INTEREST",
+                "association_date": date(2024, 1, 1),
+                "percentage_ownership": 100.0,
+                "owner_state": "DE",
+                "is_private_equity": False,
+                "is_reit": False,
+                "is_holding_company": True,
+                "is_investment_firm": False,
+                "is_management_services_co": False,
+                "is_chain_home_office": False,
+                "release_date": date(2026, 11, 1),
+                "source_locator_json": "{}",
+            },
+        ]
+    )
+    pins = {
+        "cms_provider_enrollments": _pin_parquet(
+            tmp_path / "enr_blank.parquet", enr_tbl, system="cms_pac_id"
+        ),
+        "cms_provider_owners": _pin_parquet(
+            tmp_path / "owners_blank.parquet", owners_tbl, system="cms_pac_id"
+        ),
+    }
+    conn = CmsOwnersConnector()
+    out = conn.extract(
+        ConnectorContext(
+            as_of=AS_OF,
+            base_tables={},
+            scratch_dir=tmp_path / "scratch",
+            allow_tier2_mint=True,
+            input_pins=pins,
+        )
+    )
+
+    obs_pacs = {r["anchor_identifier"]: r["canonical_name"] for r in out.entity_obs.to_pylist()}
+    assert obs_pacs == {
+        "9436066461": "SUNRISE SKILLED NURSING LLC",
+        "3678055001": "SUNRISE HOLDINGS GROUP LLC",
+    }
+    assert "2163915406" not in obs_pacs
+    assert "2365935699" not in obs_pacs
+
+    rels = out.rel_claim.to_pylist()
+    assert len(rels) == 1
+    assert rels[0]["subject_identifier"] == "3678055001"
+    assert rels[0]["object_identifier"] == "9436066461"
+
+    connector_engine._validate_connector_output_duckdb(
+        conn,
+        out,
+        allowed_source_shas=frozenset(p.sha256 for p in out.source_pins),
+        allow_tier2_mint=True,
+    )
+    _assert_no_open_held_anchor_collision(out)

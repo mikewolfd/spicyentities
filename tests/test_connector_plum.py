@@ -1017,3 +1017,159 @@ def test_all_5_stream_3d_connectors_full_stage1_to_4_run_connectors_and_sql_guar
         assert attached_dotgov == 2
     finally:
         con.close()
+
+
+def test_plum_historical_vacate_date_sets_valid_through_never_open_ended(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """P0 regression: Historical departed appointees get valid_through=vacate_date (never open-ended None)."""
+    _patch_stream_3d_registries(monkeypatch)
+    conn = OpmPlumConnector()
+
+    plum_pin = _write_pin(
+        tmp_path / "opm_plum_historical.parquet",
+        pa.Table.from_pylist(
+            [
+                # 1. Live OPM pattern: Historical with expiration_date=None and ISO vacate_date in source_locator_json
+                {
+                    "position_record_id": "plum-hist-iso",
+                    "agency_name": "Department of Energy",
+                    "organization_name": "Office of the Secretary",
+                    "position_title": "Assistant Secretary",
+                    "incumbent_name": "Andrew Fois",
+                    "appointment_type": "PAS",
+                    "is_senior_publishable": True,
+                    "incumbent_start_date": "2022-01-15",
+                    "expiration_date": None,
+                    "publication_date": "2026-12-24",
+                    "source_format": "opm_spa_csv",
+                    "source_locator_json": json.dumps(
+                        {"position_status": "Historical", "vacate_date": "2025-01-21"}
+                    ),
+                    "vacate_date": None,
+                },
+                # 2. MM/DD/YYYY vacate_date earlier than statutory expiration_date -> valid_through=vacate_date!
+                {
+                    "position_record_id": "plum-hist-usdate",
+                    "agency_name": "Department of Energy",
+                    "organization_name": "Office of Policy",
+                    "position_title": "Senior Counsel",
+                    "incumbent_name": "Charles Ward",
+                    "appointment_type": "PA",
+                    "is_senior_publishable": True,
+                    "incumbent_start_date": "01/20/2023",
+                    "expiration_date": "2028-01-20",
+                    "publication_date": "2026-12-24",
+                    "source_format": "opm_spa_csv",
+                    "source_locator_json": json.dumps(
+                        {"position_status": "Historical", "vacate_date": "09/25/2025"}
+                    ),
+                    "vacate_date": None,
+                },
+                # 3. Dedicated vacate_date column with NULL start_date -> valid_from=valid_through=vacate_date (never wiped!)
+                {
+                    "position_record_id": "plum-hist-col",
+                    "agency_name": "Department of Energy",
+                    "organization_name": "Office of Science",
+                    "position_title": "Deputy Director",
+                    "incumbent_name": "James Miller",
+                    "appointment_type": "NA",
+                    "is_senior_publishable": True,
+                    "incumbent_start_date": None,
+                    "expiration_date": None,
+                    "publication_date": "2026-12-24",
+                    "source_format": "opm_spa_csv",
+                    "source_locator_json": json.dumps({"position_status": "Historical"}),
+                    "vacate_date": "2025-11-19",
+                },
+                # 4. Historical missing BOTH vacate_date and expiration_date -> NEVER emitted as open-ended!
+                {
+                    "position_record_id": "plum-hist-missing-end",
+                    "agency_name": "Department of Energy",
+                    "organization_name": "Office of Science",
+                    "position_title": "Former Chief of Staff",
+                    "incumbent_name": "Ghost Departed",
+                    "appointment_type": "PAS",
+                    "is_senior_publishable": True,
+                    "incumbent_start_date": "2021-05-01",
+                    "expiration_date": None,
+                    "publication_date": "2026-12-24",
+                    "source_format": "opm_spa_csv",
+                    "source_locator_json": json.dumps(
+                        {"position_status": "Historical", "vacate_date": None}
+                    ),
+                    "vacate_date": None,
+                },
+                # 5. Currently Filled control row -> valid_through=None (is_current == True)
+                {
+                    "position_record_id": "plum-filled-ctrl",
+                    "agency_name": "Department of Energy",
+                    "organization_name": "Office of the Secretary",
+                    "position_title": "Deputy Secretary",
+                    "incumbent_name": "Current Serving",
+                    "appointment_type": "PAS",
+                    "is_senior_publishable": True,
+                    "incumbent_start_date": "2025-02-01",
+                    "expiration_date": None,
+                    "publication_date": "2026-12-24",
+                    "source_format": "opm_spa_csv",
+                    "source_locator_json": json.dumps(
+                        {"position_status": "Filled", "vacate_date": None}
+                    ),
+                    "vacate_date": None,
+                },
+            ]
+        ),
+        "opm_plum_appointee",
+    )
+
+    out = conn.extract(
+        ConnectorContext(
+            as_of=AS_OF,
+            base_tables=_write_base_plum_tables(tmp_path / "base"),
+            scratch_dir=tmp_path / "scratch",
+            input_pins={"opm_plum_positions": plum_pin},
+        )
+    )
+
+    obs_names = {r["canonical_name"] for r in out.entity_obs.to_pylist()}
+    assert "Ghost Departed" not in obs_names
+    assert obs_names == {"Andrew Fois", "Charles Ward", "James Miller", "Current Serving"}
+
+    rels_by_role = {r["role_detail"]: r for r in out.rel_claim.to_pylist()}
+    assert set(rels_by_role) == {
+        "Assistant Secretary [PAS]",
+        "Senior Counsel [PA]",
+        "Deputy Director [NA]",
+        "Deputy Secretary [PAS]",
+    }
+
+    # All Historical rows have closed valid_through < AS_OF (so is_current is False)!
+    fois = rels_by_role["Assistant Secretary [PAS]"]
+    assert fois["valid_from"] == date(2022, 1, 15)
+    assert fois["valid_through"] == date(2025, 1, 21)
+    assert fois["valid_through"] < AS_OF
+    assert fois["validity_basis"] == "stated"
+
+    ward = rels_by_role["Senior Counsel [PA]"]
+    assert ward["valid_from"] == date(2023, 1, 20)
+    assert ward["valid_through"] == date(2025, 9, 25)
+    assert ward["valid_through"] < AS_OF
+
+    miller = rels_by_role["Deputy Director [NA]"]
+    assert miller["valid_from"] == date(2025, 11, 19)
+    assert miller["valid_through"] == date(2025, 11, 19)
+    assert miller["valid_through"] < AS_OF
+
+    # Filled control row remains open-ended (valid_through=None -> currently serving)
+    ctrl = rels_by_role["Deputy Secretary [PAS]"]
+    assert ctrl["valid_from"] == date(2025, 2, 1)
+    assert ctrl["valid_through"] is None
+
+    connector_engine._validate_connector_output_duckdb(
+        conn,
+        out,
+        allowed_source_shas=frozenset(p.sha256 for p in out.source_pins),
+        allow_tier2_mint=True,
+    )
+    _assert_no_open_held_collision(out)

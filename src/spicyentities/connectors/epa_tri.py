@@ -49,7 +49,7 @@ EPA_TRI_METHOD_VERSION = "epa-tri-connector@1.0"
 EPA_TRI_ACTOR = "connector:epa-tri"
 EPA_TRI_RULING_UNCORROBORATED = "epa-tri-parent-uncorroborated-held"
 
-EPA_TRI_FACILITY_RE = re.compile(r"^[0-9]{5}[A-Z0-9]{10}$")
+EPA_TRI_FACILITY_RE = re.compile(r"^[0-9]{4}[0-9A-Z][A-Z0-9]{10}$")
 EPA_FRS_RE = re.compile(r"^1100[0-9]{8}$")
 _DUNS_RE = re.compile(r"^[0-9]{9}$")
 _FORBIDDEN_CHEMICAL_COLS = frozenset(

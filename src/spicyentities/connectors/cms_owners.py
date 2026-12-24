@@ -541,13 +541,15 @@ class CmsOwnersConnector:
                 _register_parquet_glob_safe(
                     con, "raw_owners", pins["cms_provider_owners"].path
                 )
-                # HARD PRIVACY WALL: filter strictly to organization owners ('O') in SQL BEFORE reading into Python!
+                # HARD PRIVACY & HYGIENE WALL: filter strictly to organization owners ('O')
+                # with non-blank owner_org_name in SQL BEFORE reading into Python!
                 owner_rows = (
                     con.execute(
                         """
                         SELECT *
                         FROM raw_owners
                         WHERE upper(trim(coalesce(type_owner::VARCHAR, ''))) = 'O'
+                          AND trim(coalesce(owner_org_name::VARCHAR, '')) <> ''
                         ORDER BY enrollee_pac_id, owner_pac_id, ownership_record_id
                         """
                     )

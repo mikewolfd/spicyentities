@@ -1235,3 +1235,126 @@ def test_full_stage1_to_stage4_run_connectors_and_live_sql_guards(
         assert _exec_datafusion_guard_in_duckdb(proj_con, rel_guard_sql) == 1
     finally:
         proj_con.close()
+
+
+def test_state_charters_coerces_synthetic_0001_placeholder_dates_to_none(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """P1 regression: CT synthetic placeholder dates (< 1700-01-01, e.g. 0001-01-01) never leak into valid_from or obs dates."""
+    _patch_stream_4a_registries(monkeypatch)
+    conn = StateChartersConnector()
+
+    charters_pin = _write_pin(
+        tmp_path / "ct_placeholder_dates.parquet",
+        pa.Table.from_pylist(
+            [
+                # 1. GLEIF-corroborated charter with synthetic 0001-01-01 formation_date -> id_claim.valid_from MUST be None!
+                {
+                    "state_charter_id": "US-CT|0001001",
+                    "jurisdiction": "US-CT",
+                    "charter_number_raw": "0001001",
+                    "legal_name": "Nutmeg Precision Holdings LLC",
+                    "status_norm": "active",
+                    "formation_date": date(1, 1, 1),
+                    "dissolution_date": None,
+                    "principal_address_norm": "120 CHARTER OAK AVE | HARTFORD | CT",
+                    "registered_agent_name_raw": None,
+                    "registered_agent_name_norm": None,
+                    "registered_agent_address_norm": None,
+                    "is_statutory_agent_name": False,
+                    "is_statutory_agent_address": False,
+                    "release_date": AS_OF,
+                    "source_locator_json": "{}",
+                },
+                # 2. Corporate-managed charter with 0001-01-01 formation_date AND 0001-01-01 release_date -> falls back to AS_OF!
+                {
+                    "state_charter_id": "US-CT|2805344",
+                    "jurisdiction": "US-CT",
+                    "charter_number_raw": "2805344",
+                    "legal_name": "Connecticut Placeholder Date LLC",
+                    "status_norm": "active",
+                    "formation_date": date(1, 1, 1),
+                    "dissolution_date": None,
+                    "principal_address_norm": "10 MAIN ST | HARTFORD | CT",
+                    "registered_agent_name_raw": None,
+                    "registered_agent_name_norm": None,
+                    "registered_agent_address_norm": None,
+                    "is_statutory_agent_name": False,
+                    "is_statutory_agent_address": False,
+                    "release_date": date(1, 1, 1),
+                    "source_locator_json": "{}",
+                },
+                # 3. Valid pre-1800 historic charter (1792-05-01) -> preserved verbatim!
+                {
+                    "state_charter_id": "US-CT|0009999",
+                    "jurisdiction": "US-CT",
+                    "charter_number_raw": "0009999",
+                    "legal_name": "Hartford Historic Bank Corp",
+                    "status_norm": "active",
+                    "formation_date": date(1792, 5, 1),
+                    "dissolution_date": None,
+                    "principal_address_norm": "1 HISTORIC SQ | HARTFORD | CT",
+                    "registered_agent_name_raw": None,
+                    "registered_agent_name_norm": None,
+                    "registered_agent_address_norm": None,
+                    "is_statutory_agent_name": False,
+                    "is_statutory_agent_address": False,
+                    "release_date": AS_OF,
+                    "source_locator_json": "{}",
+                },
+            ]
+        ),
+    )
+    managers_pin = _write_pin(
+        tmp_path / "ct_placeholder_managers.parquet",
+        pa.Table.from_pylist(
+            [
+                {
+                    "charter_id": "US-CT|2805344",
+                    "manager_name_raw": "Nutmeg Precision Holdings LLC",
+                    "manager_role_raw": "Managing Member",
+                    "manager_charter_id_optional": None,
+                    "source_locator_json": "{}",
+                },
+                {
+                    "charter_id": "US-CT|0009999",
+                    "manager_name_raw": "Nutmeg Precision Holdings LLC",
+                    "manager_role_raw": "Managing Member",
+                    "manager_charter_id_optional": None,
+                    "source_locator_json": "{}",
+                },
+            ]
+        ),
+    )
+
+    out = conn.extract(
+        ConnectorContext(
+            as_of=AS_OF,
+            base_tables=_write_base_with_gleif_ra(tmp_path / "base"),
+            scratch_dir=tmp_path / "scratch",
+            allow_tier2_mint=True,
+            input_pins={
+                "state_business_charters": charters_pin,
+                "state_corporate_managers": managers_pin,
+            },
+        )
+    )
+
+    id_claims = out.id_claim.to_pylist()
+    assert len(id_claims) == 1
+    assert id_claims[0]["source_identifier"] == "US-CT|0001001"
+    assert id_claims[0]["valid_from"] is None
+
+    rels = {r["object_identifier"]: r for r in out.rel_claim.to_pylist()}
+    assert rels["US-CT|2805344"]["valid_from"] == AS_OF
+    assert rels["US-CT|2805344"]["first_observed_on"] == AS_OF
+    assert rels["US-CT|2805344"]["last_observed_on"] == AS_OF
+    assert rels["US-CT|0009999"]["valid_from"] == date(1792, 5, 1)
+
+    connector_engine._validate_connector_output_duckdb(
+        conn,
+        out,
+        allowed_source_shas=frozenset(p.sha256 for p in out.source_pins),
+        allow_tier2_mint=True,
+    )
+    _assert_no_open_held_collision(out)

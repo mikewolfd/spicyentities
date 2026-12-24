@@ -176,20 +176,47 @@ def _compact_json(payload: Mapping[str, Any]) -> str:
     return json.dumps(payload, separators=(",", ":"), sort_keys=True, ensure_ascii=True)
 
 
+_MIN_PLAUSIBLE_PLUM_DATE = date(1700, 1, 1)
+
+
 def _parse_iso_date(value: object) -> date | None:
     if value is None:
         return None
+    parsed: date | None = None
     if isinstance(value, datetime):
-        return value.date()
-    if isinstance(value, date):
-        return value
-    raw = str(value).strip()
-    if not raw:
+        parsed = value.date()
+    elif isinstance(value, date):
+        parsed = value
+    else:
+        raw = str(value).strip()
+        if not raw:
+            return None
+        try:
+            parsed = date.fromisoformat(raw[:10])
+        except ValueError:
+            head = raw.split(" ", 1)[0]
+            try:
+                parsed = datetime.strptime(head, "%m/%d/%Y").date()
+            except ValueError:
+                return None
+    if parsed < _MIN_PLAUSIBLE_PLUM_DATE:
         return None
+    return parsed
+
+
+def _parse_source_locator(raw: object) -> Mapping[str, Any]:
+    if raw is None:
+        return {}
+    if isinstance(raw, Mapping):
+        return raw
+    text = str(raw).strip()
+    if not text:
+        return {}
     try:
-        return date.fromisoformat(raw[:10])
+        parsed = json.loads(text)
     except ValueError:
-        return None
+        return {}
+    return parsed if isinstance(parsed, Mapping) else {}
 
 
 def _plum_person_anchor(
@@ -407,11 +434,33 @@ class OpmPlumConnector:
         con = _open_duckdb()
         try:
             _register_parquet_literal(con, "plum_raw", Path(pin.path))
+            plum_cols = {
+                str(r[0]).lower(): str(r[0])
+                for r in con.execute("DESCRIBE plum_raw").fetchall()
+            }
+            loc_col_sql = (
+                plum_cols["source_locator_json"]
+                if "source_locator_json" in plum_cols
+                else "NULL::VARCHAR"
+            )
+            vacate_col_sql = (
+                plum_cols["vacate_date"]
+                if "vacate_date" in plum_cols
+                else "NULL::VARCHAR"
+            )
+            pos_status_col_sql = (
+                plum_cols["position_status"]
+                if "position_status" in plum_cols
+                else "NULL::VARCHAR"
+            )
             rows = con.execute(
-                """
+                f"""
                 SELECT position_record_id, agency_name, organization_name, position_title,
                        incumbent_name, appointment_type, incumbent_start_date,
-                       expiration_date, publication_date
+                       expiration_date, publication_date,
+                       {loc_col_sql} AS source_locator_json,
+                       {vacate_col_sql} AS vacate_date,
+                       {pos_status_col_sql} AS position_status
                 FROM plum_raw
                 ORDER BY position_record_id ASC
                 """
@@ -420,9 +469,10 @@ class OpmPlumConnector:
             con.close()
 
         entity_obs_by_anchor: dict[str, dict[str, Any]] = {}
-        rel_claim_rows: list[dict[str, Any]] = []
+        rel_claim_by_key: dict[
+            tuple[str, str, str, str, date], tuple[bool, dict[str, Any]]
+        ] = {}
         jq_rows: list[dict[str, Any]] = []
-        seen_rel_keys: set[tuple[str, str, str, str, date]] = set()
 
         for (
             rec_id,
@@ -434,6 +484,9 @@ class OpmPlumConnector:
             start_raw,
             exp_raw,
             pub_raw,
+            loc_raw,
+            vacate_raw,
+            pos_status_raw,
         ) in rows:
             appt = str(appt_raw or "").strip().upper()
             if appt not in POLITICAL_APPOINTMENT_TYPES:
@@ -451,12 +504,42 @@ class OpmPlumConnector:
             if not agency_name or not title:
                 continue
 
+            loc_meta = _parse_source_locator(loc_raw)
+            pos_status = (
+                str(
+                    pos_status_raw
+                    or loc_meta.get("position_status")
+                    or loc_meta.get("Position Status")
+                    or ""
+                )
+                .strip()
+                .lower()
+            )
+            is_historical = pos_status == "historical"
+            vacate_date = _parse_iso_date(vacate_raw) or _parse_iso_date(
+                loc_meta.get("vacate_date") or loc_meta.get("Vacate Date")
+            )
+
             pub_date = _parse_iso_date(pub_raw) or ctx.as_of
             start_date = _parse_iso_date(start_raw)
             exp_date = _parse_iso_date(exp_raw)
-            eff_from = start_date or pub_date
-            if exp_date is not None and exp_date < eff_from:
-                exp_date = None
+            if vacate_date is not None and exp_date is not None:
+                effective_end: date | None = min(vacate_date, exp_date)
+            else:
+                effective_end = vacate_date or exp_date
+
+            # Hard temporal guard: NEVER emit a departed Historical appointee as an open-ended current incumbent!
+            if is_historical and effective_end is None:
+                continue
+
+            eff_from = start_date or (
+                min(pub_date, effective_end) if effective_end is not None else pub_date
+            )
+            if effective_end is not None and effective_end < eff_from:
+                if is_historical or vacate_date is not None:
+                    eff_from = effective_end
+                else:
+                    effective_end = None
 
             loc = f"spicy-regs:opm_plum_positions@sha256:{pin_sha}#{_compact_json({'position_record_id': str(rec_id), 'appt': appt})}"
 
@@ -631,37 +714,54 @@ class OpmPlumConnector:
             subj_sys, subj_id = resolved_subject
             obj_sys, obj_id = agency_anchor
             rkey = (subj_sys, subj_id, obj_sys, obj_id, eff_from)
-            if rkey in seen_rel_keys:
-                continue
-            seen_rel_keys.add(rkey)
-            # Monotonic date invariant: handle incumbent_start_date > publication_date safely!
-            last_obs = exp_date if exp_date is not None else max(eff_from, pub_date)
-            rel_claim_rows.append(
-                {
-                    "relationship_type": "appointed_to",
-                    "subject_kind": "person",
-                    "subject_system": subj_sys,
-                    "subject_identifier": subj_id,
-                    "subject_mention_text": None,
-                    "object_kind": "organization",
-                    "object_system": obj_sys,
-                    "object_identifier": obj_id,
-                    "object_mention_text": None,
-                    "valid_from": eff_from,
-                    "valid_through": exp_date,
-                    "validity_basis": "snapshot",
-                    "first_observed_on": eff_from,
-                    "last_observed_on": last_obs,
-                    "observation_count": 1,
-                    "role_detail": f"{title} [{appt}]",
-                    "asserted_by": "opm:plum-book",
-                    "method_version": OPM_PLUM_METHOD_VERSION,
-                    "evidence_locator": loc,
-                    "assertion_basis": "publisher_stated",
-                    "audience": "publishable",
-                    "source_sha256": pin_sha,
-                }
+            # Monotonic date invariant: handle incumbent_start_date > publication_date and vacated Historical rows safely!
+            last_obs = (
+                max(eff_from, effective_end)
+                if effective_end is not None
+                else max(eff_from, pub_date)
             )
+            candidate_rel = {
+                "relationship_type": "appointed_to",
+                "subject_kind": "person",
+                "subject_system": subj_sys,
+                "subject_identifier": subj_id,
+                "subject_mention_text": None,
+                "object_kind": "organization",
+                "object_system": obj_sys,
+                "object_identifier": obj_id,
+                "object_mention_text": None,
+                "valid_from": eff_from,
+                "valid_through": effective_end,
+                "validity_basis": "stated" if effective_end is not None else "snapshot",
+                "first_observed_on": eff_from,
+                "last_observed_on": last_obs,
+                "observation_count": 1,
+                "role_detail": f"{title} [{appt}]",
+                "asserted_by": "opm:plum-book",
+                "method_version": OPM_PLUM_METHOD_VERSION,
+                "evidence_locator": loc,
+                "assertion_basis": "publisher_stated",
+                "audience": "publishable",
+                "source_sha256": pin_sha,
+            }
+            cand_is_open = (not is_historical) and (effective_end is None)
+            existing = rel_claim_by_key.get(rkey)
+            if existing is None:
+                rel_claim_by_key[rkey] = (cand_is_open, candidate_rel)
+            else:
+                prev_is_open, prev_rel = existing
+                if cand_is_open and not prev_is_open:
+                    rel_claim_by_key[rkey] = (cand_is_open, candidate_rel)
+                elif (
+                    not cand_is_open
+                    and not prev_is_open
+                    and effective_end is not None
+                    and prev_rel["valid_through"] is not None
+                    and effective_end > prev_rel["valid_through"]
+                ):
+                    rel_claim_by_key[rkey] = (cand_is_open, candidate_rel)
+
+        rel_claim_rows = [row for _, row in rel_claim_by_key.values()]
 
         entity_obs_list = [
             entity_obs_by_anchor[k] for k in sorted(entity_obs_by_anchor)

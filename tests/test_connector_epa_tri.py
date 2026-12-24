@@ -332,3 +332,91 @@ def test_epa_tri_refuses_mv_tri_basic_download_and_chemical_poundage(
                 },
             )
         )
+
+
+def test_epa_tri_accepts_post2009_w_pos5_trifds_end_to_end(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """P0 regression: post-2009 EPA TRI-MEweb 'W'-at-position-5 TRIFDs (e.g. 0096WMLNSDCALLE) pass connector + DuckDB guards."""
+    _patch_stream_3d_registries(monkeypatch)
+    conn = EpaTriConnector()
+
+    fac_pin = _write_pin(
+        tmp_path / "epa_tri_w_pos5.parquet",
+        pa.Table.from_pylist(
+            [
+                {
+                    "facility_year_id": "2025:0096WMLNSDCALLE",
+                    "reporting_year": 2025,
+                    "tri_facility_id": "0096WMLNSDCALLE",
+                    "frs_id": "110010415915",
+                    "frs_status": "valid",
+                    "facility_name": "MOLINOS DE PUERTO RICO",
+                    "city": "SAN JUAN",
+                    "county": "SAN JUAN",
+                    "state": "TX",
+                    "zip5": "00968",
+                    "naics_primary": "311211",
+                    "industry_sector": "Food",
+                    "parent_company_name": "ACME CHEMICAL CORP",
+                    "standardized_parent_company_name": "ACME CHEMICAL CORPORATION",
+                    "parent_company_db_num": None,
+                    "source_locator_json": "{}",
+                },
+                {
+                    "facility_year_id": "2025:3131WLDCST881HD",
+                    "reporting_year": 2025,
+                    "tri_facility_id": "3131WLDCST881HD",
+                    "frs_id": "110071955635",
+                    "frs_status": "valid",
+                    "facility_name": "OLDCASTLE SAVANNAH",
+                    "city": "SAVANNAH",
+                    "county": "CHATHAM",
+                    "state": "GA",
+                    "zip5": "31313",
+                    "naics_primary": "327390",
+                    "industry_sector": "Nonmetallic Mineral Product",
+                    "parent_company_name": "MIDLAND HOLDINGS INC",
+                    "standardized_parent_company_name": "MIDLAND HOLDINGS INC",
+                    "parent_company_db_num": "001316561",
+                    "source_locator_json": "{}",
+                },
+            ]
+        ),
+        "epa_tri_facility",
+        source_url="https://www.epa.gov/system/files/other-files/2026-11/us_2025.zip",
+    )
+
+    out = conn.extract(
+        ConnectorContext(
+            as_of=AS_OF,
+            base_tables=_write_base_parents(tmp_path / "base"),
+            scratch_dir=tmp_path / "scratch",
+            input_pins={"epa_tri_facilities": fac_pin},
+        )
+    )
+
+    assert {r["anchor_identifier"] for r in out.entity_obs.to_pylist()} == {
+        "tri-fac:0096WMLNSDCALLE",
+        "tri-fac:3131WLDCST881HD",
+    }
+    assert {
+        (r["source_system"], r["source_identifier"])
+        for r in out.id_claim.to_pylist()
+        if r["source_system"] == "epa_tri_facility"
+    } == {
+        ("epa_tri_facility", "0096WMLNSDCALLE"),
+        ("epa_tri_facility", "3131WLDCST881HD"),
+    }
+    assert {r["subject_identifier"] for r in out.rel_claim.to_pylist()} == {
+        "tri-fac:0096WMLNSDCALLE",
+        "tri-fac:3131WLDCST881HD",
+    }
+
+    connector_engine._validate_connector_output_duckdb(
+        conn,
+        out,
+        allowed_source_shas=frozenset(p.sha256 for p in out.source_pins),
+        allow_tier2_mint=True,
+    )
+    _assert_no_open_held_collision(out)

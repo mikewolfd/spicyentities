@@ -1,0 +1,129 @@
+{
+  "stream": "4A",
+  "schema_version": "spicyentities.connector_fragment.v1",
+  "description": "Wave 4A declarative integration manifest for 1-state CT canary -> 11-state Tier-2 corporate charters, statutory-agent / mail-drop stoplist, corporate-only manager edges, and optional OpenDataFoundation research enclave.",
+  "connectors": [
+    {
+      "name": "state_charters",
+      "module": "spicyentities.connectors.state_charters",
+      "class": "StateChartersConnector",
+      "export_tier": "public_clean",
+      "mint_tier": "tier2_ref"
+    },
+    {
+      "name": "odf_state_charters_enclave",
+      "module": "spicyentities.connectors.state_charters",
+      "class": "OpenDataFoundationEnclaveConnector",
+      "export_tier": "enclave_only",
+      "mint_tier": "tier2_ref"
+    }
+  ],
+  "shared_modules": {
+    "statutory_agent_stoplist": {
+      "module": "spicyentities.statutory_agent_stoplist",
+      "parquet_table": "state_statutory_agent_stoplist.parquet",
+      "fanout_threshold": 20,
+      "consumer_streams": ["4A", "4B"]
+    }
+  },
+  "refspec": {
+    "expected_definition_names_add": [
+      "state-charter-id"
+    ],
+    "definitions": {
+      "state-charter-id": {
+        "system": "state_charter",
+        "entity_kind": "organization",
+        "pattern": "^US-[A-Z]{2}\\|[A-Za-z0-9._-]{1,64}$",
+        "multiplicity": "once_per_entity",
+        "non_merge_key": false,
+        "concept_urn": "urn:ddk:corporate:concept:state-charter-id",
+        "fixture": "tests/spicyentities/fixtures/state-charter-ids-sample.json"
+      }
+    }
+  },
+  "guards": {
+    "system_definitions": {
+      "state_charter": "state-charter-id"
+    },
+    "system_sources": {
+      "state_charter": [
+        ["bundle-identifier-claims", "source_identifier", false]
+      ]
+    },
+    "local_grammars": {},
+    "local_system_kinds": {},
+    "non_merge_key_systems_add": [],
+    "relationship_types": {
+      "state_corporate_manager_of": [
+        ["state_charter"],
+        ["state_charter"]
+      ]
+    },
+    "relationship_asserters": {
+      "state-charter:corporate-officers": "state_corporate_managers"
+    },
+    "locator_namespaces": {},
+    "relationship_audience_rules": {
+      "state_corporate_manager_of": "PUBLIC_FEDERAL_RECORDS"
+    },
+    "sql_guards": [
+      {
+        "name": "guard:no-registered-agent-merge",
+        "target": "answers/entity-resolution",
+        "type": "sql",
+        "mustBe": 0,
+        "description": "No unretracted positive judgement may merge entities on registered-agent name or shared/statutory-agent address alone, and no E4/E5 state_charter judgement may pass without multi-locator evidence (DataFusion regexp_like dialect).",
+        "query": "SELECT COUNT(*) AS violations FROM entity_judgements AS j WHERE j.retracted_at IS NULL AND j.judgement = 'positive' AND (lower(COALESCE(j.method_version, '')) LIKE '%registered-agent%' OR lower(COALESCE(j.method_version, '')) LIKE '%shared-address%' OR lower(COALESCE(j.rationale, '')) LIKE '%registered_agent_only%' OR lower(COALESCE(j.rationale, '')) LIKE '%statutory_agent_address%' OR lower(COALESCE(j.rationale, '')) LIKE '%is_statutory_agent_address=true%' OR ((j.left_source_system = 'state_charter' OR j.right_source_system = 'state_charter') AND j.evidence_grade IN ('E4', 'E5') AND NOT regexp_like(COALESCE(j.rationale, ''), 'locators=\\[.+,.+\\]')))"
+      },
+      {
+        "name": "guard:state-charter-no-private-individuals",
+        "target": "answers/projected-relationships",
+        "type": "sql",
+        "mustBe": 0,
+        "description": "State business charters must never mint, judge, queue, redirect, or relate natural persons across entity_identifiers, entity_judgements, review_queue, entity_redirects, entity_relationships, or projected_relationships (${object}).",
+        "query": "SELECT (SELECT COUNT(*) FROM entity_identifiers WHERE source_system = 'state_charter' AND (entity_kind <> 'organization' OR person_id IS NOT NULL)) + (SELECT COUNT(*) FROM entity_judgements WHERE entity_kind = 'person' AND (left_source_system = 'state_charter' OR right_source_system = 'state_charter')) + (SELECT COUNT(*) FROM review_queue WHERE entity_kind = 'person' AND (left_source_system = 'state_charter' OR right_source_system = 'state_charter')) + (SELECT COUNT(*) FROM entity_redirects WHERE entity_kind = 'person' AND (superseded_id LIKE 'ref_person:%state_charter%' OR current_id LIKE 'ref_person:%state_charter%')) + (SELECT COUNT(*) FROM entity_relationships WHERE (asserted_by LIKE 'state-charter:%' OR subject_system = 'state_charter' OR object_system = 'state_charter') AND (subject_kind <> 'organization' OR object_kind <> 'organization')) + (SELECT COUNT(*) FROM ${object} WHERE (asserted_by LIKE 'state-charter:%' OR subject_system = 'state_charter' OR object_system = 'state_charter') AND (subject_kind <> 'organization' OR object_kind <> 'organization')) AS violations"
+      }
+    ]
+  },
+  "rulings": {
+    "state-charter-agent-collision-held": {
+      "section": 0,
+      "disposition": "held",
+      "text": "State charter candidate corroboration collided on a statutory registered agent, commercial mail-drop address, or ambiguous GLEIF state-SOS RA match: held without merging"
+    },
+    "state-charter-manager-ambiguous-held": {
+      "section": 0,
+      "disposition": "held",
+      "text": "Corporate manager matched multiple active state charters in the declared jurisdiction: held without bare-name edge guessing"
+    },
+    "state-charter-manager-cycle-held": {
+      "section": 0,
+      "disposition": "held",
+      "text": "Corporate manager edge participates in a directed Tarjan SCC cycle: quarantined from public manager edges while preserving acyclic bridges"
+    }
+  },
+  "category_rulings": {
+    "state-charter-agent-collision": "state-charter-agent-collision-held",
+    "state-charter-manager-ambiguous": "state-charter-manager-ambiguous-held",
+    "state-charter-manager-cycle": "state-charter-manager-cycle-held"
+  },
+  "lineage_entries": [
+    {
+      "anchor": "state-business-charters",
+      "pair": "state_charter <-> gleif_ra_entity / state_corporate_manager_of",
+      "asserting_source": "Free public U.S. State Secretary of State open-data bulk exports starting with CT Socrata canary (data.ct.gov n7gp-d28j / a8g6-r73h) and expanding to NY, FL, WA, CO, IN, OR, NC, PA, TX, WI",
+      "copies_from": "Primary state incorporation registries. GLEIF Level 1 RegistrationAuthorityEntityID copies state SOS filing numbers (e.g. CT RA000600, CO RA000599, FL RA000603, NY RA000628) so state_charter + gleif_ra_entity is one registry-originated identifier stream corroborated only with active status and matching legal name.",
+      "evidence": "Phase 1 CT Socrata canary receipt (n7gp-d28j) + state_statutory_agent_stoplist.parquet (seed commercial RAs + dynamic >20-charter DuckDB fanout brake)",
+      "reading": "Uncorroborated charters reside 100% in Tier-2 ref_org (0 Tier-1 ledger rows); all natural-person LLC members/officers/organizers are stripped at ingest; commercial registered agents and mail-drop/high-fanout addresses are forbidden as blocking, merge, or edge keys."
+    },
+    {
+      "anchor": "odf-state-charters-enclave",
+      "pair": "OpenDataFoundation state charters (CDLA-Permissive-2.0) local research enclave",
+      "asserting_source": "OpenDataFoundation multi-state business entity snapshot",
+      "copies_from": "Derivative aggregation of state Secretary of State bulk records (not independent of direct state SOS exports)",
+      "evidence": "Optional enclave_only ConnectorSpec refused unless include_enclave_sources=True",
+      "reading": "Strictly local research enclave (audience='internal_evidence_only', export_tier='enclave_only'); never exported to public_clean R2."
+    }
+  ]
+}

@@ -37,7 +37,7 @@ import re
 from collections import defaultdict
 from collections.abc import Mapping, Sequence, Set as AbstractSet
 from dataclasses import dataclass, field
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
 from pathlib import Path
 from typing import Any, Literal
 
@@ -45,7 +45,11 @@ import duckdb
 import pyarrow as pa
 import pyarrow.dataset as ds
 
-from spicyentities.connector_engine import ConnectorEngineError, StatutoryWallViolationError
+from spicyentities.connector_engine import (
+    _NON_IDENTITY_HOLD_CATEGORIES,
+    ConnectorEngineError,
+    StatutoryWallViolationError,
+)
 from spicyentities.connector_spec import (
     ENTITY_OBS_SCHEMA,
     ID_CLAIM_SCHEMA,
@@ -1787,6 +1791,519 @@ class SecSection16Connector:
                 )
 
 
+def promote_base_sec_section16(
+    tables_dir: Path,
+    *,
+    as_of: date,
+) -> dict[str, Any]:
+    """Apply the ratified ``stream_2b.json`` ``existing_base_promotion_2int`` pass in-place on ``tables_dir``.
+
+    Promotes qualifying existing ``sec_person`` officers/directors (active/inactive, non-superseded,
+    non-quarantined, non-judicial across raw & redirected IDs, non-internal-witness, PII-clean,
+    holding >= 1 non-self, valid-period ``director_of`` or ``officer_of`` edge from ``sec:forms345``
+    against a ``publishable`` non-trust ``sec`` issuer), their directly owned valid ``sec_person``
+    identifier rows, and their qualifying ``director_of``/``officer_of`` edges to ``publishable``
+    under ``SEC_SECTION16_OFFICERS_DIRECTORS`` (``owner-sec-section16-officers-directors@2026-12-23``).
+
+    Also strips EDGAR trailing ``/ST/`` state codes from promoted ``sec_insider`` ``canonical_name``
+    values in both ``linked/people.parquet`` and current ``canonical`` rows of
+    ``linked/entity-labels.parquet`` (guarding against PK collisions with historical canonical rows)
+    so ``guard:canonical-label-agreement`` remains satisfied while raw ``/ST/`` aliases are preserved.
+
+    Strictly preserves ALL ``sec_person`` ``ten_percent_owner_of`` edges, ``sec_reporting_trust``
+    entities and edges (both subject & object, raw & redirected), ``insider_other_role_of``,
+    ``former_insider_role_of``, and any entity touched by an open identity hold as
+    ``internal_evidence_only`` (verified fail-closed before commit).
+    """
+    import os
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+    from spicyentities.names import normalize_name
+
+    tables_root = Path(tables_dir)
+    people_p = tables_root / "linked/people.parquet"
+    orgs_p = tables_root / "linked/organizations.parquet"
+    ids_p = tables_root / "linked/entity-identifiers.parquet"
+    rels_p = tables_root / "linked/entity-relationships.parquet"
+    labels_p = tables_root / "linked/entity-labels.parquet"
+    redir_p = tables_root / "linked/entity-redirects.parquet"
+    queue_p = tables_root / "linked/review-queue.parquet"
+
+    as_of_iso = as_of.isoformat()
+    non_id_cats_sql = ", ".join("'" + c.replace("'", "''") + "'" for c in sorted(_NON_IDENTITY_HOLD_CATEGORIES))
+    con = _connect_bounded_duckdb()
+    try:
+        _register_parquet_safe(con, "b_people", people_p)
+        _register_parquet_safe(con, "b_orgs", orgs_p)
+        _register_parquet_safe(con, "b_ids", ids_p)
+        _register_parquet_safe(con, "b_rels", rels_p)
+        _register_parquet_safe(con, "b_labels", labels_p)
+        _register_parquet_safe(con, "b_redirects", redir_p)
+        _register_parquet_safe(con, "b_queue", queue_p)
+
+        queue_cols = {str(r[0]).lower() for r in con.execute("DESCRIBE b_queue").fetchall()}
+        right_sys_expr = "right_source_system" if "right_source_system" in queue_cols else "CAST(NULL AS VARCHAR)"
+        right_id_expr = "right_source_identifier" if "right_source_identifier" in queue_cols else "CAST(NULL AS VARCHAR)"
+
+        # 0. Trust org closure (mirrors guard:sec-section16-private-10pct-internal: raw + redirected either direction).
+        con.execute(
+            """
+            CREATE TEMP TABLE trust_orgs AS
+            SELECT o.org_id FROM b_orgs AS o WHERE o.org_kind = 'sec_reporting_trust'
+            UNION
+            SELECT COALESCE(r.current_id, o.org_id) AS org_id
+            FROM b_orgs AS o
+            LEFT JOIN b_redirects AS r ON r.superseded_id = o.org_id
+            WHERE o.org_kind = 'sec_reporting_trust'
+            UNION
+            SELECT r.superseded_id AS org_id
+            FROM b_orgs AS o
+            JOIN b_redirects AS r ON r.current_id = o.org_id
+            WHERE o.org_kind = 'sec_reporting_trust'
+            """
+        )
+
+        # 1. Publishable non-trust SEC issuer CIKs (all valid-at-as_of identifier rows must be publishable).
+        con.execute(
+            """
+            CREATE TEMP TABLE pub_sec_issuers AS
+            SELECT i.source_identifier AS issuer_cik
+            FROM b_ids AS i
+            LEFT JOIN b_redirects AS r ON r.superseded_id = i.org_id
+            JOIN b_orgs AS o ON o.org_id = COALESCE(r.current_id, i.org_id)
+            LEFT JOIN trust_orgs AS tr_raw ON tr_raw.org_id = i.org_id
+            LEFT JOIN trust_orgs AS tr_cur ON tr_cur.org_id = COALESCE(r.current_id, i.org_id)
+            WHERE i.entity_kind = 'organization'
+              AND i.source_system = 'sec'
+              AND (i.valid_from IS NULL OR i.valid_from <= CAST(? AS DATE))
+              AND (i.valid_through IS NULL OR i.valid_through >= CAST(? AS DATE))
+            GROUP BY i.source_identifier
+            HAVING MIN(CASE WHEN i.audience = 'publishable' THEN 1 ELSE 0 END) = 1
+               AND MIN(CASE WHEN o.audience = 'publishable' AND o.status IN ('active', 'inactive') THEN 1 ELSE 0 END) = 1
+               AND MAX(CASE WHEN tr_raw.org_id IS NOT NULL OR tr_cur.org_id IS NOT NULL THEN 1 ELSE 0 END) = 0
+            """,
+            [as_of_iso, as_of_iso],
+        )
+
+        # 2. Judicial person closure (Daniel Anderl: primary_role OR fjc/courtlistener_person/scdb_justice, raw + redirected).
+        con.execute(
+            """
+            CREATE TEMP TABLE judicial_people AS
+            WITH raw_j AS (
+                SELECT person_id FROM b_people
+                WHERE COALESCE(primary_role, '') IN ('judge', 'non_article_iii_judge')
+                UNION
+                SELECT person_id FROM b_ids
+                WHERE entity_kind = 'person'
+                  AND source_system IN ('fjc', 'courtlistener_person', 'scdb_justice')
+                  AND person_id IS NOT NULL
+            )
+            SELECT person_id FROM raw_j
+            UNION
+            SELECT r.current_id AS person_id FROM raw_j AS j JOIN b_redirects AS r ON r.superseded_id = j.person_id
+            UNION
+            SELECT r.superseded_id AS person_id FROM raw_j AS j JOIN b_redirects AS r ON r.current_id = j.person_id
+            """
+        )
+
+        # 3. Internal/quarantined witness person closure (any person holding ct_witness_appearance unless already publishable).
+        con.execute(
+            """
+            CREATE TEMP TABLE internal_witness_people AS
+            WITH raw_w AS (
+                SELECT DISTINCT i.person_id
+                FROM b_ids AS i
+                LEFT JOIN b_redirects AS r ON r.superseded_id = i.person_id
+                JOIN b_people AS p ON p.person_id = COALESCE(r.current_id, i.person_id)
+                WHERE i.entity_kind = 'person'
+                  AND i.source_system = 'ct_witness_appearance'
+                  AND i.person_id IS NOT NULL
+                  AND COALESCE(p.audience, '') <> 'publishable'
+            )
+            SELECT person_id FROM raw_w
+            UNION
+            SELECT r.current_id AS person_id FROM raw_w AS w JOIN b_redirects AS r ON r.superseded_id = w.person_id
+            UNION
+            SELECT r.superseded_id AS person_id FROM raw_w AS w JOIN b_redirects AS r ON r.current_id = w.person_id
+            """
+        )
+
+        # 4. Open identity holds across ALL identity hold categories on EITHER left OR right side!
+        con.execute(
+            f"""
+            CREATE TEMP TABLE held_identity_keys AS
+            SELECT DISTINCT left_source_system AS source_system, left_source_identifier AS source_identifier
+            FROM b_queue
+            WHERE disposition = 'held'
+              AND COALESCE(category, '') NOT IN ({non_id_cats_sql})
+              AND left_source_system IS NOT NULL
+              AND left_source_identifier IS NOT NULL
+            UNION
+            SELECT DISTINCT {right_sys_expr} AS source_system, {right_id_expr} AS source_identifier
+            FROM b_queue
+            WHERE disposition = 'held'
+              AND COALESCE(category, '') NOT IN ({non_id_cats_sql})
+              AND {right_sys_expr} IS NOT NULL
+              AND {right_id_expr} IS NOT NULL
+            """
+        )
+        con.execute(
+            """
+            CREATE TEMP TABLE held_identity_people AS
+            WITH raw_hp AS (
+                SELECT DISTINCT i.person_id
+                FROM b_ids AS i
+                JOIN held_identity_keys AS h
+                  ON h.source_system = i.source_system
+                 AND h.source_identifier = i.source_identifier
+                WHERE i.entity_kind = 'person'
+                  AND i.person_id IS NOT NULL
+            )
+            SELECT person_id FROM raw_hp
+            UNION
+            SELECT r.current_id AS person_id FROM raw_hp AS hp JOIN b_redirects AS r ON r.superseded_id = hp.person_id
+            UNION
+            SELECT r.superseded_id AS person_id FROM raw_hp AS hp JOIN b_redirects AS r ON r.current_id = hp.person_id
+            """
+        )
+
+        # 5. Candidate qualifying sec_person entities: directly owned by active/inactive non-superseded person,
+        #    valid at as_of, non-judicial, non-internal-witness, zero open identity holds, holding >= 1 non-self
+        #    valid-period director_of or officer_of edge against a publishable non-trust SEC issuer.
+        cand_rows = con.execute(
+            """
+            WITH sec_person_ids AS (
+                SELECT DISTINCT
+                    i.source_identifier AS owner_cik,
+                    i.person_id AS person_id,
+                    p.canonical_name AS canonical_name
+                FROM b_ids AS i
+                JOIN b_people AS p ON p.person_id = i.person_id
+                LEFT JOIN b_redirects AS sup ON sup.superseded_id = i.person_id
+                LEFT JOIN judicial_people AS jp ON jp.person_id = i.person_id
+                LEFT JOIN internal_witness_people AS iwp ON iwp.person_id = i.person_id
+                LEFT JOIN held_identity_people AS hp ON hp.person_id = i.person_id
+                LEFT JOIN held_identity_keys AS hk
+                  ON hk.source_system IN ('sec_person', 'sec')
+                 AND hk.source_identifier = i.source_identifier
+                WHERE i.entity_kind = 'person'
+                  AND i.source_system = 'sec_person'
+                  AND sup.superseded_id IS NULL
+                  AND p.status IN ('active', 'inactive')
+                  AND jp.person_id IS NULL
+                  AND iwp.person_id IS NULL
+                  AND hp.person_id IS NULL
+                  AND hk.source_identifier IS NULL
+                  AND (i.valid_from IS NULL OR i.valid_from <= CAST(? AS DATE))
+                  AND (i.valid_through IS NULL OR i.valid_through >= CAST(? AS DATE))
+            ),
+            qual_edges AS (
+                SELECT DISTINCT sp.person_id, sp.owner_cik, sp.canonical_name
+                FROM b_rels AS e
+                JOIN sec_person_ids AS sp ON sp.owner_cik = e.subject_identifier
+                JOIN pub_sec_issuers AS iss ON iss.issuer_cik = e.object_identifier
+                WHERE e.asserted_by = 'sec:forms345'
+                  AND e.relationship_type IN ('director_of', 'officer_of')
+                  AND e.subject_system = 'sec_person'
+                  AND e.object_system = 'sec'
+                  AND e.subject_identifier <> e.object_identifier
+                  AND e.valid_from IS NOT NULL
+                  AND (e.valid_through IS NULL OR e.valid_from <= e.valid_through)
+            )
+            SELECT DISTINCT person_id, owner_cik, canonical_name FROM qual_edges
+            """,
+            [as_of_iso, as_of_iso],
+        ).fetchall()
+
+        # Filter out any person whose canonical_name triggers _PII_FORBIDDEN_TEXT_RE.
+        qual_records = [
+            {"person_id": str(pid), "owner_cik": str(cik)}
+            for pid, cik, cname in cand_rows
+            if cname is not None and not _PII_FORBIDDEN_TEXT_RE.search(str(cname))
+        ]
+        qual_schema = pa.schema([
+            pa.field("person_id", pa.string()),
+            pa.field("owner_cik", pa.string()),
+        ])
+        con.register(
+            "qualifying_sec_people",
+            pa.Table.from_pylist(qual_records, schema=qual_schema)
+            if qual_records
+            else qual_schema.empty_table(),
+        )
+
+        # Compute clean /ST/-stripped canonical names strictly for promoted sec_insider rows,
+        # skipping any rename that would collide with an existing canonical label PK (entity_id, label_kind, label, tenure).
+        slash_rows = con.execute(
+            """
+            SELECT p.person_id, p.canonical_name
+            FROM b_people AS p
+            SEMI JOIN qualifying_sec_people AS q ON q.person_id = p.person_id
+            WHERE p.primary_role = 'sec_insider'
+              AND p.canonical_name LIKE '%/%'
+            """
+        ).fetchall()
+        rename_candidates: list[tuple[str, str, str]] = []
+        for pid, raw_name in slash_rows:
+            cleaned, _raw_suffix = strip_sec_state_suffix(str(raw_name))
+            if cleaned and cleaned != str(raw_name) and not _PII_FORBIDDEN_TEXT_RE.search(cleaned):
+                rename_candidates.append((str(pid), cleaned, normalize_name(cleaned)))
+        rename_records: list[dict[str, str]] = []
+        for pid, cleaned, norm in rename_candidates:
+            # Guard against PK collision with existing/historical canonical label rows at the same tenure.
+            collision = con.execute(
+                """
+                SELECT COUNT(*)
+                FROM b_labels AS cur
+                JOIN b_labels AS other
+                  ON other.entity_id = cur.entity_id
+                 AND other.label_kind = 'canonical'
+                 AND other.tenure = cur.tenure
+                 AND other.label = ?
+                 AND other.label <> cur.label
+                WHERE cur.entity_id = ?
+                  AND cur.entity_kind = 'person'
+                  AND cur.label_kind = 'canonical'
+                  AND (cur.valid_from IS NULL OR cur.valid_from <= CAST(? AS DATE))
+                  AND (cur.valid_through IS NULL OR cur.valid_through >= CAST(? AS DATE))
+                """,
+                [cleaned, pid, as_of_iso, as_of_iso],
+            ).fetchone()[0]
+            if int(collision) == 0:
+                rename_records.append({
+                    "person_id": pid,
+                    "new_canonical": cleaned,
+                    "new_normalized": norm,
+                })
+        rename_schema = pa.schema([
+            pa.field("person_id", pa.string()),
+            pa.field("new_canonical", pa.string()),
+            pa.field("new_normalized", pa.string()),
+        ])
+        con.register(
+            "sec_renames",
+            pa.Table.from_pylist(rename_records, schema=rename_schema)
+            if rename_records
+            else rename_schema.empty_table(),
+        )
+
+        # Build promoted linked/people, linked/entity-identifiers, linked/entity-labels, linked/entity-relationships.
+        con.execute(
+            """
+            CREATE TEMP TABLE promoted_people AS
+            SELECT
+                p.person_id,
+                COALESCE(rn.new_canonical, p.canonical_name) AS canonical_name,
+                COALESCE(rn.new_normalized, p.normalized_name) AS normalized_name,
+                p.birth_year,
+                p.primary_role,
+                p.status,
+                CASE WHEN q.person_id IS NOT NULL THEN 'publishable' ELSE p.audience END AS audience
+            FROM b_people AS p
+            LEFT JOIN (SELECT DISTINCT person_id FROM qualifying_sec_people) AS q ON q.person_id = p.person_id
+            LEFT JOIN sec_renames AS rn ON rn.person_id = p.person_id
+            """
+        )
+
+        # Promote ONLY directly owned, qualifying, valid-at-as_of sec_person identifiers (never superseded/held/expired!).
+        con.execute(
+            """
+            CREATE TEMP TABLE promoted_identifiers AS
+            SELECT
+                i.* EXCLUDE (audience),
+                CASE
+                    WHEN i.entity_kind = 'person'
+                     AND i.source_system = 'sec_person'
+                     AND q.person_id IS NOT NULL
+                     AND (i.valid_from IS NULL OR i.valid_from <= CAST(? AS DATE))
+                     AND (i.valid_through IS NULL OR i.valid_through >= CAST(? AS DATE))
+                    THEN 'publishable'
+                    ELSE i.audience
+                END AS audience
+            FROM b_ids AS i
+            LEFT JOIN qualifying_sec_people AS q
+              ON q.person_id = i.person_id
+             AND q.owner_cik = i.source_identifier
+            """,
+            [as_of_iso, as_of_iso],
+        )
+
+        con.execute(
+            """
+            CREATE TEMP TABLE promoted_labels AS
+            SELECT
+                l.entity_id,
+                l.label_kind,
+                CASE
+                    WHEN l.entity_kind = 'person'
+                     AND l.label_kind = 'canonical'
+                     AND rn.person_id IS NOT NULL
+                     AND (l.valid_from IS NULL OR l.valid_from <= CAST(? AS DATE))
+                     AND (l.valid_through IS NULL OR l.valid_through >= CAST(? AS DATE))
+                    THEN rn.new_canonical
+                    ELSE l.label
+                END AS label,
+                l.tenure,
+                l.entity_kind,
+                l.valid_from,
+                l.valid_through
+            FROM b_labels AS l
+            LEFT JOIN sec_renames AS rn ON rn.person_id = l.entity_id
+            """,
+            [as_of_iso, as_of_iso],
+        )
+
+        # Eligible subject CIKs for relationship promotion: EVERY valid-at-as_of sec_person identifier row
+        # and its owning person (raw + redirected) must be publishable (mirrors guard:relationship-audience).
+        con.execute(
+            """
+            CREATE TEMP TABLE pub_sec_subjects AS
+            SELECT i.source_identifier AS owner_cik
+            FROM promoted_identifiers AS i
+            LEFT JOIN b_redirects AS r ON r.superseded_id = i.person_id
+            JOIN promoted_people AS p ON p.person_id = COALESCE(r.current_id, i.person_id)
+            SEMI JOIN qualifying_sec_people AS q ON q.owner_cik = i.source_identifier
+            WHERE i.entity_kind = 'person'
+              AND i.source_system = 'sec_person'
+              AND (i.valid_from IS NULL OR i.valid_from <= CAST(? AS DATE))
+              AND (i.valid_through IS NULL OR i.valid_through >= CAST(? AS DATE))
+            GROUP BY i.source_identifier
+            HAVING MIN(CASE WHEN i.audience = 'publishable' AND p.audience = 'publishable' THEN 1 ELSE 0 END) = 1
+            """,
+            [as_of_iso, as_of_iso],
+        )
+
+        con.execute(
+            """
+            CREATE TEMP TABLE promoted_relationships AS
+            SELECT
+                e.* EXCLUDE (audience),
+                CASE
+                    WHEN e.asserted_by = 'sec:forms345'
+                     AND e.relationship_type IN ('director_of', 'officer_of')
+                     AND e.subject_system = 'sec_person'
+                     AND e.object_system = 'sec'
+                     AND e.subject_identifier <> e.object_identifier
+                     AND e.valid_from IS NOT NULL
+                     AND (e.valid_through IS NULL OR e.valid_from <= e.valid_through)
+                     AND s.owner_cik IS NOT NULL
+                     AND iss.issuer_cik IS NOT NULL
+                    THEN 'publishable'
+                    ELSE e.audience
+                END AS audience
+            FROM b_rels AS e
+            LEFT JOIN pub_sec_subjects AS s ON s.owner_cik = e.subject_identifier
+            LEFT JOIN pub_sec_issuers AS iss ON iss.issuer_cik = e.object_identifier
+            """
+        )
+
+        # Fail-closed privacy self-audit mirroring guard:sec-section16-private-10pct-internal
+        # (BOTH subject & object sides, raw & redirected!) BEFORE writing a single byte!
+        leaks = con.execute(
+            """
+            SELECT
+                (SELECT COUNT(*) FROM promoted_relationships
+                 WHERE relationship_type = 'ten_percent_owner_of'
+                   AND subject_system = 'sec_person'
+                   AND audience <> 'internal_evidence_only') AS leak_10pct,
+                (SELECT COUNT(*) FROM promoted_relationships
+                 WHERE relationship_type IN ('insider_other_role_of', 'former_insider_role_of')
+                   AND audience <> 'internal_evidence_only') AS leak_other_former,
+                (SELECT COUNT(*) FROM b_orgs
+                 WHERE org_kind = 'sec_reporting_trust'
+                   AND audience <> 'internal_evidence_only') AS leak_trusts,
+                (SELECT COUNT(*) FROM promoted_relationships AS e
+                 LEFT JOIN promoted_identifiers AS si
+                   ON si.entity_kind = 'organization'
+                  AND si.source_system = e.subject_system
+                  AND si.source_identifier = e.subject_identifier
+                 LEFT JOIN b_redirects AS sr ON sr.superseded_id = si.org_id
+                 LEFT JOIN trust_orgs AS st_raw ON st_raw.org_id = si.org_id
+                 LEFT JOIN trust_orgs AS st_cur ON st_cur.org_id = COALESCE(sr.current_id, si.org_id)
+                 LEFT JOIN promoted_identifiers AS oi
+                   ON oi.entity_kind = 'organization'
+                  AND oi.source_system = e.object_system
+                  AND oi.source_identifier = e.object_identifier
+                 LEFT JOIN b_redirects AS orr ON orr.superseded_id = oi.org_id
+                 LEFT JOIN trust_orgs AS ot_raw ON ot_raw.org_id = oi.org_id
+                 LEFT JOIN trust_orgs AS ot_cur ON ot_cur.org_id = COALESCE(orr.current_id, oi.org_id)
+                 WHERE COALESCE(e.audience, '') <> 'internal_evidence_only'
+                   AND (st_raw.org_id IS NOT NULL
+                     OR st_cur.org_id IS NOT NULL
+                     OR ot_raw.org_id IS NOT NULL
+                     OR ot_cur.org_id IS NOT NULL)) AS leak_trust_edges
+            """
+        ).fetchone()
+        if any(int(v) > 0 for v in leaks):
+            raise StatutoryWallViolationError(
+                f"promote_base_sec_section16 privacy self-audit failed: "
+                f"leak_10pct={leaks[0]}, leak_other_former={leaks[1]}, "
+                f"leak_trusts={leaks[2]}, leak_trust_edges={leaks[3]}"
+            )
+
+        stats_row = con.execute(
+            """
+            SELECT
+                (SELECT COUNT(*) FROM b_people AS b JOIN promoted_people AS p USING (person_id)
+                 WHERE b.audience <> 'publishable' AND p.audience = 'publishable') AS promoted_people,
+                (SELECT COUNT(*) FROM promoted_people AS p
+                 SEMI JOIN (SELECT DISTINCT person_id FROM b_ids WHERE source_system = 'sec_person') AS s
+                   ON s.person_id = p.person_id
+                 WHERE p.audience <> 'publishable') AS remaining_internal_sec_people,
+                (SELECT COUNT(*) FROM promoted_identifiers
+                 WHERE source_system = 'sec_person' AND audience = 'publishable') AS promoted_identifiers,
+                (SELECT COUNT(*) FROM promoted_relationships
+                 WHERE asserted_by = 'sec:forms345' AND subject_system = 'sec_person'
+                   AND relationship_type = 'director_of' AND audience = 'publishable') AS promoted_director_of,
+                (SELECT COUNT(*) FROM promoted_relationships
+                 WHERE asserted_by = 'sec:forms345' AND subject_system = 'sec_person'
+                   AND relationship_type = 'officer_of' AND audience = 'publishable') AS promoted_officer_of,
+                (SELECT COUNT(*) FROM promoted_relationships
+                 WHERE asserted_by = 'sec:forms345' AND subject_system = 'sec_person'
+                   AND relationship_type = 'ten_percent_owner_of'
+                   AND audience = 'internal_evidence_only') AS preserved_internal_10pct,
+                (SELECT COUNT(*) FROM b_orgs
+                 WHERE org_kind = 'sec_reporting_trust' AND audience = 'internal_evidence_only') AS preserved_internal_trusts
+            """
+        ).fetchone()
+
+        def _rewrite_atomic(sql_name: str, target_path: Path) -> None:
+            target_schema = pq.read_schema(target_path)
+            tmp_path = target_path.with_name(f".{target_path.name}.s16promo.tmp")
+            reader = con.execute(f"SELECT * FROM {sql_name}").to_arrow_reader(batch_size=65_536)
+            with pq.ParquetWriter(tmp_path, target_schema, compression="zstd") as writer:
+                wrote = False
+                for batch in reader:
+                    tbl = pa.Table.from_batches([batch]).select(target_schema.names).cast(target_schema)
+                    writer.write_table(tbl, row_group_size=65_536)
+                    wrote = True
+                if not wrote:
+                    writer.write_table(target_schema.empty_table())
+            with tmp_path.open("rb") as h:
+                os.fsync(h.fileno())
+            os.replace(tmp_path, target_path)
+
+        _rewrite_atomic("promoted_people", people_p)
+        _rewrite_atomic("promoted_identifiers", ids_p)
+        if rename_records:
+            _rewrite_atomic("promoted_labels", labels_p)
+        _rewrite_atomic("promoted_relationships", rels_p)
+
+        return {
+            "audience_ruling": SEC_SECTION16_OFFICERS_DIRECTORS,
+            "promoted_people": int(stats_row[0]),
+            "remaining_internal_sec_people": int(stats_row[1]),
+            "promoted_identifiers": int(stats_row[2]),
+            "promoted_director_of": int(stats_row[3]),
+            "promoted_officer_of": int(stats_row[4]),
+            "preserved_internal_10pct_sec_person": int(stats_row[5]),
+            "preserved_internal_trusts": int(stats_row[6]),
+            "canonical_slash_renames": len(rename_records),
+        }
+    finally:
+        con.close()
+
+
 __all__ = [
     "SEC_S16_BIO_PIN_KEY",
     "SEC_S16_CROSSLINK_CATEGORY",
@@ -1803,5 +2320,6 @@ __all__ = [
     "middle_and_suffix_compatibility",
     "parse_person_name_western",
     "parse_sec_owner_name_candidates",
+    "promote_base_sec_section16",
     "strip_sec_state_suffix",
 ]

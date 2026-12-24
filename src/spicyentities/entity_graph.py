@@ -910,7 +910,9 @@ class CsrGraphIndex:
         "_off_table",
         "dir_mv",
         "edge_mv",
+        "entity_to_idx",
         "flag_mv",
+        "idx_to_entity",
         "link_deg_mv",
         "num_edges",
         "num_nodes",
@@ -943,6 +945,13 @@ class CsrGraphIndex:
         self.adj_deg_mv = _col_memoryview(off_table["adj_deg"], "i")
         self.strict_deg_mv = _col_memoryview(off_table["strict_degree"], "i")
         self.link_deg_mv = _col_memoryview(off_table["link_degree"], "i")
+        if "entity_id" in off_table.column_names:
+            eids = off_table["entity_id"].to_pylist()
+            self.idx_to_entity: list[str] | None = eids
+            self.entity_to_idx: dict[str, int] | None = {str(eid): idx for idx, eid in enumerate(eids)}
+        else:
+            self.idx_to_entity = None
+            self.entity_to_idx = None
 
     def iter_neighbors(self, u: int, flag_mask: int) -> list[tuple[int, int, int]]:
         """Return deduplicated `(v, min_edge_idx, dir)` neighbors allowed by `flag_mask`."""
@@ -977,9 +986,9 @@ def _graph_signature(con: duckdb.DuckDBPyConnection) -> tuple[int, ...]:
         FROM (
             SELECT
                 count(*)::BIGINT AS n_cnt,
-                coalesce(bit_xor(hash(node_idx, strict_degree, link_degree)), 0)::UBIGINT AS n_xor,
+                coalesce(bit_xor(hash(node_idx, entity_id, strict_degree, link_degree)), 0)::UBIGINT AS n_xor,
                 coalesce(
-                    sum((hash(node_idx, strict_degree, link_degree) & 2147483647::UBIGINT)::HUGEINT), 0
+                    sum((hash(node_idx, entity_id, strict_degree, link_degree) & 2147483647::UBIGINT)::HUGEINT), 0
                 )::HUGEINT AS n_hsum
             FROM graph_nodes
         ) n,
@@ -1038,6 +1047,7 @@ def load_csr_index(con: duckdb.DuckDBPyConnection) -> CsrGraphIndex:
             )
             SELECT
                 n.node_idx::INT AS node_idx,
+                n.entity_id::VARCHAR AS entity_id,
                 (coalesce(sum(d.adj_deg) OVER (ORDER BY n.node_idx), 0) - coalesce(d.adj_deg, 0))::INT AS off,
                 coalesce(d.adj_deg, 0)::INT AS adj_deg,
                 n.strict_degree::INT AS strict_degree,
@@ -1333,6 +1343,11 @@ def _search_single_tier(
 ) -> list[tuple[int, int, float, list[int], list[int], list[int]]]:
     """Run dynamic smaller-frontier BiBFS for one tier (`hub_cap`)."""
     adj_deg = index.adj_deg_mv
+    off_mv = index.off_mv
+    v_mv = index.v_mv
+    e_mv = index.edge_mv
+    d_mv = index.dir_mv
+    f_mv = index.flag_mv
 
     # Stage 1: Visited-pruned node-only dynamic smaller-frontier BiBFS to find shortest distance L*.
     fwd_dist: dict[int, int] = {s_idx: 0}
@@ -1359,14 +1374,22 @@ def _search_single_tier(
             nxt_layer: set[int] = set()
             pmap: dict[int, list[tuple[int, int, int]]] = defaultdict(list)
             for u in f_exp:
-                for nb, e_idx, direction in index.iter_neighbors(u, flag_mask):
-                    prev_d = fwd_dist.get(nb)
-                    if prev_d is not None and prev_d < next_depth:
-                        continue
-                    if prev_d is None:
-                        fwd_dist[nb] = next_depth
-                        nxt_layer.add(nb)
-                    pmap[nb].append((u, e_idx, direction))
+                start = off_mv[u]
+                end = start + adj_deg[u]
+                last_v = -1
+                for idx in range(start, end):
+                    if f_mv[idx] & flag_mask:
+                        nb = v_mv[idx]
+                        if nb == last_v:
+                            continue
+                        last_v = nb
+                        prev_d = fwd_dist.get(nb)
+                        if prev_d is not None and prev_d < next_depth:
+                            continue
+                        if prev_d is None:
+                            fwd_dist[nb] = next_depth
+                            nxt_layer.add(nb)
+                        pmap[nb].append((u, e_mv[idx], d_mv[idx]))
             if not nxt_layer:
                 return []
             fwd_layers.append(nxt_layer)
@@ -1384,15 +1407,23 @@ def _search_single_tier(
             nxt_layer = set()
             pmap = defaultdict(list)
             for u in b_exp:
-                for nb, e_idx, direction in index.iter_neighbors(u, flag_mask):
-                    prev_d = bwd_dist.get(nb)
-                    if prev_d is not None and prev_d < next_depth:
-                        continue
-                    if prev_d is None:
-                        bwd_dist[nb] = next_depth
-                        nxt_layer.add(nb)
-                    # Direction relative to s -> t is opposite of walking from t -> s.
-                    pmap[nb].append((u, e_idx, -direction))
+                start = off_mv[u]
+                end = start + adj_deg[u]
+                last_v = -1
+                for idx in range(start, end):
+                    if f_mv[idx] & flag_mask:
+                        nb = v_mv[idx]
+                        if nb == last_v:
+                            continue
+                        last_v = nb
+                        prev_d = bwd_dist.get(nb)
+                        if prev_d is not None and prev_d < next_depth:
+                            continue
+                        if prev_d is None:
+                            bwd_dist[nb] = next_depth
+                            nxt_layer.add(nb)
+                        # Direction relative to s -> t is opposite of walking from t -> s.
+                        pmap[nb].append((u, e_mv[idx], -d_mv[idx]))
             if not nxt_layer:
                 return []
             bwd_layers.append(nxt_layer)
@@ -1468,15 +1499,23 @@ def find_shortest_paths(
     """
     if max_hops < 0 or max_paths <= 0:
         return []
-    rows = con.execute(
-        "SELECT entity_id, node_idx FROM graph_nodes WHERE entity_id IN (?, ?)",
-        [src_entity_id, dst_entity_id],
-    ).fetchall()
-    ep_map = {str(eid): int(nidx) for eid, nidx in rows}
-    if src_entity_id not in ep_map or dst_entity_id not in ep_map:
-        return []
-    s_idx = ep_map[src_entity_id]
-    t_idx = ep_map[dst_entity_id]
+    csr = index if index is not None else load_csr_index(con)
+    if csr.entity_to_idx is not None:
+        s_idx_opt = csr.entity_to_idx.get(src_entity_id)
+        t_idx_opt = csr.entity_to_idx.get(dst_entity_id)
+        if s_idx_opt is None or t_idx_opt is None:
+            return []
+        s_idx, t_idx = s_idx_opt, t_idx_opt
+    else:
+        rows = con.execute(
+            "SELECT entity_id, node_idx FROM graph_nodes WHERE entity_id IN (?, ?)",
+            [src_entity_id, dst_entity_id],
+        ).fetchall()
+        ep_map = {str(eid): int(nidx) for eid, nidx in rows}
+        if src_entity_id not in ep_map or dst_entity_id not in ep_map:
+            return []
+        s_idx = ep_map[src_entity_id]
+        t_idx = ep_map[dst_entity_id]
 
     if s_idx == t_idx:
         return [
@@ -1493,7 +1532,6 @@ def find_shortest_paths(
     if max_hops == 0:
         return []
 
-    csr = index if index is not None else load_csr_index(con)
     flag_mask = FLAG_IS_LINK if include_assumed_open else FLAG_IS_STRICT_LINK
     node_deg = csr.link_deg_mv if include_assumed_open else csr.strict_deg_mv
 
@@ -1522,6 +1560,21 @@ def find_shortest_paths(
         )
     if not results:
         return []
+
+    if csr.idx_to_entity is not None:
+        idx_to_entity = csr.idx_to_entity
+        return [
+            {
+                "tier": tier,
+                "hops": hops,
+                "path_weight": weight,
+                "node_indices": nodes,
+                "edge_indices": edges,
+                "edge_dirs": dirs,
+                "entity_ids": [idx_to_entity[n] for n in nodes],
+            }
+            for tier, hops, weight, nodes, edges, dirs in results
+        ]
 
     unique_nodes = sorted({n for _, _, _, nodes, _, _ in results for n in nodes})
     id_rows = con.execute(

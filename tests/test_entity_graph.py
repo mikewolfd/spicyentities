@@ -699,3 +699,44 @@ def test_cli_legacy_and_subcommands(tmp_path: Path, capsys: pytest.CaptureFixtur
     assert py_out["paths"][0]["edge_indices"] == sql_out["paths"][0]["edge_indices"]
     assert py_out["paths"][0]["edge_dirs"] == sql_out["paths"][0]["edge_dirs"]
 
+
+def test_csr_cache_invalidates_when_graph_nodes_entity_id_changes(tmp_path: Path) -> None:
+    """Blind-review P1 regression: mutating graph_nodes.entity_id (keeping node_idx & degrees identical)
+    MUST invalidate load_csr_index(con) cache and return the new entity_ids."""
+    _, v2_root, _ = _build_v2_multipart_export(tmp_path)
+    csr_dir = tmp_path / "csr_cache_inv"
+    graph.export_csr_parquet(v2_root, csr_dir)
+
+    nodes_tbl = pq.read_table(csr_dir / "graph_nodes.parquet")
+    topo_tbl = pq.read_table(csr_dir / "graph_topology.parquet")
+    src_old = f"org:{1:016x}"
+    dst_old = f"org:{4:016x}"
+    src_new = f"org:{101:016x}"
+    dst_new = f"org:{104:016x}"
+
+    con = duckdb.connect(":memory:", config={"threads": 2, "enable_external_access": False})
+    try:
+        con.register("graph_nodes", nodes_tbl)
+        con.register("graph_topology", topo_tbl)
+        idx1 = graph.load_csr_index(con)
+        paths1 = graph.find_shortest_paths(con, src_old, dst_old, max_hops=6)
+        assert len(paths1) == 1 and paths1[0]["entity_ids"][0] == src_old and paths1[0]["entity_ids"][-1] == dst_old
+
+        # Replace entity_id values while keeping node_idx, strict_degree, link_degree identical!
+        renamed_eids = [
+            src_new if eid == src_old else (dst_new if eid == dst_old else eid)
+            for eid in nodes_tbl["entity_id"].to_pylist()
+        ]
+        eid_col_idx = nodes_tbl.schema.get_field_index("entity_id")
+        nodes_tbl2 = nodes_tbl.set_column(eid_col_idx, "entity_id", pa.array(renamed_eids, type=pa.string()))
+        con.register("graph_nodes", nodes_tbl2)
+
+        idx2 = graph.load_csr_index(con)
+        assert idx2 is not idx1
+        assert idx2.signature != idx1.signature
+        assert graph.find_shortest_paths(con, src_old, dst_old, max_hops=6) == []
+        paths2 = graph.find_shortest_paths(con, src_new, dst_new, max_hops=6)
+        assert len(paths2) == 1 and paths2[0]["entity_ids"][0] == src_new and paths2[0]["entity_ids"][-1] == dst_new
+    finally:
+        con.close()
+

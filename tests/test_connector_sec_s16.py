@@ -804,3 +804,359 @@ def test_sec_s16_full_stage4_connector_engine_integration(
         assert held_rows == [("person_mention", None, "held")]
     finally:
         con.close()
+
+
+def test_promote_base_sec_section16_enforces_privacy_wall(tmp_path: Path) -> None:
+    """Verify promote_base_sec_section16 promotes qualifying officers/directors & director_of/officer_of edges
+    while keeping 10%-owner edges, trusts, and held sec-owner-kind rows strictly internal_evidence_only."""
+    from datetime import date as _date
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+    from spicyentities.connectors.sec_s16 import promote_base_sec_section16
+
+    linked = tmp_path / "linked"
+    linked.mkdir(parents=True)
+
+    pq.write_table(
+        pa.table({
+            "person_id": ["person:0000000000000001", "person:0000000000000002", "person:0000000000000003"],
+            "canonical_name": ["JONES DAVID A /WI", "TEN PERCENT ONLY", "HELD OWNER"],
+            "normalized_name": ["jones david a wi", "ten percent only", "held owner"],
+            "birth_year": pa.array([None, None, None], type=pa.int64()),
+            "primary_role": ["sec_insider", "sec_insider", "sec_insider"],
+            "status": ["active", "active", "active"],
+            "audience": ["internal_evidence_only", "internal_evidence_only", "internal_evidence_only"],
+        }),
+        linked / "people.parquet",
+    )
+    pq.write_table(
+        pa.table({
+            "org_id": ["org:0000000000000001", "org:0000000000000002"],
+            "canonical_name": ["ACME CORP", "FAMILY TRUST"],
+            "org_kind": ["sec_registrant", "sec_reporting_trust"],
+            "status": ["active", "active"],
+            "audience": ["publishable", "internal_evidence_only"],
+        }),
+        linked / "organizations.parquet",
+    )
+    pq.write_table(
+        pa.table({
+            "entity_kind": ["person", "person", "person", "organization", "organization"],
+            "person_id": ["person:0000000000000001", "person:0000000000000002", "person:0000000000000003", None, None],
+            "org_id": [None, None, None, "org:0000000000000001", "org:0000000000000002"],
+            "source_system": ["sec_person", "sec_person", "sec_person", "sec", "sec"],
+            "source_identifier": ["0000905631", "0000905632", "0000905633", "0000320193", "0000999999"],
+            "valid_from": pa.array([None, None, None, None, None], type=pa.date32()),
+            "valid_through": pa.array([None, None, None, None, None], type=pa.date32()),
+            "audience": ["internal_evidence_only", "internal_evidence_only", "internal_evidence_only", "publishable", "internal_evidence_only"],
+        }),
+        linked / "entity-identifiers.parquet",
+    )
+    pq.write_table(
+        pa.table({
+            "entity_id": ["person:0000000000000001"],
+            "label_kind": ["canonical"],
+            "label": ["JONES DAVID A /WI"],
+            "tenure": pa.array([0], type=pa.int64()),
+            "entity_kind": ["person"],
+            "valid_from": pa.array([None], type=pa.date32()),
+            "valid_through": pa.array([None], type=pa.date32()),
+        }),
+        linked / "entity-labels.parquet",
+    )
+    pq.write_table(
+        pa.table({
+            "superseded_id": pa.array([], type=pa.string()),
+            "current_id": pa.array([], type=pa.string()),
+        }),
+        linked / "entity-redirects.parquet",
+    )
+    pq.write_table(
+        pa.table({
+            "category": ["sec-owner-kind"],
+            "disposition": ["held"],
+            "left_source_system": ["sec_person"],
+            "left_source_identifier": ["0000905633"],
+        }),
+        linked / "review-queue.parquet",
+    )
+    pq.write_table(
+        pa.table({
+            "relationship_id": ["r1", "r2", "r3", "r4", "r5"],
+            "relationship_type": ["director_of", "ten_percent_owner_of", "ten_percent_owner_of", "officer_of", "ten_percent_owner_of"],
+            "subject_system": ["sec_person", "sec_person", "sec_person", "sec_person", "sec"],
+            "subject_identifier": ["0000905631", "0000905631", "0000905632", "0000905633", "0000999999"],
+            "object_system": ["sec", "sec", "sec", "sec", "sec"],
+            "object_identifier": ["0000320193", "0000320193", "0000320193", "0000320193", "0000320193"],
+            "valid_from": pa.array([_date(2025, 1, 1)] * 5, type=pa.date32()),
+            "valid_through": pa.array([None] * 5, type=pa.date32()),
+            "asserted_by": ["sec:forms345"] * 5,
+            "audience": ["internal_evidence_only"] * 5,
+        }),
+        linked / "entity-relationships.parquet",
+    )
+
+    stats = promote_base_sec_section16(tmp_path, as_of=_date(2026, 11, 22))
+    assert stats["audience_ruling"] == SEC_SECTION16_OFFICERS_DIRECTORS
+    assert stats["promoted_people"] == 1
+    assert stats["remaining_internal_sec_people"] == 2
+    assert stats["promoted_director_of"] == 1
+    assert stats["promoted_officer_of"] == 0
+    assert stats["preserved_internal_10pct_sec_person"] == 2
+    assert stats["preserved_internal_trusts"] == 1
+    assert stats["canonical_slash_renames"] == 1
+
+    ppl = pq.read_table(linked / "people.parquet").to_pylist()
+    assert ppl[0]["audience"] == "publishable" and ppl[0]["canonical_name"] == "JONES DAVID A"
+    assert ppl[1]["audience"] == "internal_evidence_only"
+    assert ppl[2]["audience"] == "internal_evidence_only"
+    lbl = pq.read_table(linked / "entity-labels.parquet").to_pylist()
+    assert lbl[0]["label"] == "JONES DAVID A"
+    rels = {r["relationship_id"]: r["audience"] for r in pq.read_table(linked / "entity-relationships.parquet").to_pylist()}
+    assert rels == {
+        "r1": "publishable",
+        "r2": "internal_evidence_only",
+        "r3": "internal_evidence_only",
+        "r4": "internal_evidence_only",
+        "r5": "internal_evidence_only",
+    }
+
+
+def test_promote_base_sec_section16_guards_redirected_witness_judicial_holds_and_type_hints(tmp_path: Path) -> None:
+    """Blind-review P0 regressions for promote_base_sec_section16():
+    1. typing.get_type_hints(promote_base_sec_section16) resolves cleanly (date imported at module scope);
+    2. Redirected superseded P_old (internal_evidence_only, merged) -> P_cur never leaks publishable
+       identifiers or edges on superseded P_old;
+    3. Internal/quarantined ct_witness_appearance holder P_wit never promotes via Section 16;
+    4. Judicial person P_jdg (primary_role='legislator' + secondary fjc ID) never promotes;
+    5. Open identity hold on right_source_identifier (non-sec-owner-kind category) and PII canonical_name
+       both block promotion;
+    6. /ST/ rename applies only to primary_role='sec_insider' and skips historical label PK collisions.
+    """
+    import typing
+    from datetime import date as _date
+
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+    from spicyentities.connectors.sec_s16 import promote_base_sec_section16
+
+    hints = typing.get_type_hints(promote_base_sec_section16)
+    assert hints["as_of"] is _date
+
+    linked = tmp_path / "linked"
+    linked.mkdir(parents=True)
+
+    # People:
+    # - P_old -> merged into P_cur (superseded row stays internal_evidence_only!)
+    # - P_wit -> internal_evidence_only witness holding ct_witness_appearance
+    # - P_jdg -> primary_role='legislator' holding secondary fjc ID (Daniel Anderl wall!)
+    # - P_hold -> named on right_source_identifier of an open identifier-conflict hold
+    # - P_pii -> canonical_name embeds an email address (_PII_FORBIDDEN_TEXT_RE)
+    # - P_pkcol -> qualifying sec_insider with /CA suffix whose stripped name collides with historical canonical label
+    pq.write_table(
+        pa.table({
+            "person_id": [
+                "person:0000000000000010",  # P_old (superseded)
+                "person:0000000000000011",  # P_cur (redirect target)
+                "person:0000000000000012",  # P_wit (internal witness)
+                "person:0000000000000013",  # P_jdg (legislator + fjc)
+                "person:0000000000000014",  # P_hold (right-side identity hold)
+                "person:0000000000000015",  # P_pii (embedded email)
+                "person:0000000000000016",  # P_pkcol (qualifying, label PK collision guarded)
+            ],
+            "canonical_name": [
+                "OLD MERGED INSIDER",
+                "CURRENT MERGED TARGET",
+                "QUARANTINED WITNESS",
+                "SENATE JUDGE PERSON",
+                "HELD RIGHT SIDE",
+                "BOB SMITH bob@example.com",
+                "COLLISION SMITH /CA",
+            ],
+            "normalized_name": [
+                "old merged insider",
+                "current merged target",
+                "quarantined witness",
+                "senate judge person",
+                "held right side",
+                "bob smith",
+                "collision smith ca",
+            ],
+            "birth_year": pa.array([None] * 7, type=pa.int64()),
+            "primary_role": [
+                "sec_insider",
+                "sec_insider",
+                "hearing_witness",
+                "legislator",
+                "sec_insider",
+                "sec_insider",
+                "sec_insider",
+            ],
+            "status": ["merged", "active", "active", "active", "active", "active", "active"],
+            "audience": ["internal_evidence_only"] * 7,
+        }),
+        linked / "people.parquet",
+    )
+    pq.write_table(
+        pa.table({
+            "org_id": ["org:0000000000000001"],
+            "canonical_name": ["ACME CORP"],
+            "org_kind": ["sec_registrant"],
+            "status": ["active"],
+            "audience": ["publishable"],
+        }),
+        linked / "organizations.parquet",
+    )
+    pq.write_table(
+        pa.table({
+            "entity_kind": [
+                "person",
+                "person",
+                "person",
+                "person",
+                "person",
+                "person",
+                "person",
+                "person",
+                "organization",
+            ],
+            "person_id": [
+                "person:0000000000000010",  # P_old owns CIK 10
+                "person:0000000000000012",  # P_wit owns CIK 12
+                "person:0000000000000012",  # P_wit holds ct_witness_appearance
+                "person:0000000000000013",  # P_jdg owns CIK 13
+                "person:0000000000000013",  # P_jdg holds fjc ID
+                "person:0000000000000014",  # P_hold owns CIK 14
+                "person:0000000000000015",  # P_pii owns CIK 15
+                "person:0000000000000016",  # P_pkcol owns CIK 16
+                None,
+            ],
+            "org_id": [None] * 8 + ["org:0000000000000001"],
+            "source_system": [
+                "sec_person",
+                "sec_person",
+                "ct_witness_appearance",
+                "sec_person",
+                "fjc",
+                "sec_person",
+                "sec_person",
+                "sec_person",
+                "sec",
+            ],
+            "source_identifier": [
+                "0000900010",
+                "0000900012",
+                "abcdef0123456789",
+                "0000900013",
+                "1381234",
+                "0000900014",
+                "0000900015",
+                "0000900016",
+                "0000320193",
+            ],
+            "valid_from": pa.array([None] * 9, type=pa.date32()),
+            "valid_through": pa.array([None] * 9, type=pa.date32()),
+            "audience": ["internal_evidence_only"] * 8 + ["publishable"],
+        }),
+        linked / "entity-identifiers.parquet",
+    )
+    # Historical canonical label already occupies ("person:...16", "canonical", "COLLISION SMITH", tenure=0)
+    pq.write_table(
+        pa.table({
+            "entity_id": ["person:0000000000000016", "person:0000000000000016"],
+            "label_kind": ["canonical", "canonical"],
+            "label": ["COLLISION SMITH", "COLLISION SMITH /CA"],
+            "tenure": pa.array([0, 0], type=pa.int64()),
+            "entity_kind": ["person", "person"],
+            "valid_from": pa.array([_date(2020, 1, 1), _date(2025, 1, 1)], type=pa.date32()),
+            "valid_through": pa.array([_date(2024, 12, 31), None], type=pa.date32()),
+        }),
+        linked / "entity-labels.parquet",
+    )
+    pq.write_table(
+        pa.table({
+            "superseded_id": ["person:0000000000000010"],
+            "current_id": ["person:0000000000000011"],
+        }),
+        linked / "entity-redirects.parquet",
+    )
+    pq.write_table(
+        pa.table({
+            "category": ["identifier-conflict"],
+            "disposition": ["held"],
+            "left_source_system": ["bioguide"],
+            "left_source_identifier": ["A000001"],
+            "right_source_system": ["sec_person"],
+            "right_source_identifier": ["0000900014"],
+        }),
+        linked / "review-queue.parquet",
+    )
+    pq.write_table(
+        pa.table({
+            "relationship_id": ["r10", "r12", "r13", "r14", "r15", "r16"],
+            "relationship_type": ["director_of"] * 6,
+            "subject_system": ["sec_person"] * 6,
+            "subject_identifier": [
+                "0000900010",
+                "0000900012",
+                "0000900013",
+                "0000900014",
+                "0000900015",
+                "0000900016",
+            ],
+            "object_system": ["sec"] * 6,
+            "object_identifier": ["0000320193"] * 6,
+            "valid_from": pa.array([_date(2025, 1, 1)] * 6, type=pa.date32()),
+            "valid_through": pa.array([None] * 6, type=pa.date32()),
+            "asserted_by": ["sec:forms345"] * 6,
+            "audience": ["internal_evidence_only"] * 6,
+        }),
+        linked / "entity-relationships.parquet",
+    )
+
+    stats = promote_base_sec_section16(tmp_path, as_of=_date(2026, 11, 22))
+    assert stats["audience_ruling"] == SEC_SECTION16_OFFICERS_DIRECTORS
+    # ONLY P_pkcol promotes; all 5 guarded cases stay strictly internal_evidence_only!
+    assert stats["promoted_people"] == 1
+    assert stats["promoted_identifiers"] == 1
+    assert stats["promoted_director_of"] == 1
+    assert stats["canonical_slash_renames"] == 0  # PK collision skipped safely!
+
+    ppl_by_id = {r["person_id"]: r for r in pq.read_table(linked / "people.parquet").to_pylist()}
+    for blocked_pid in (
+        "person:0000000000000010",
+        "person:0000000000000011",
+        "person:0000000000000012",
+        "person:0000000000000013",
+        "person:0000000000000014",
+        "person:0000000000000015",
+    ):
+        assert ppl_by_id[blocked_pid]["audience"] == "internal_evidence_only", blocked_pid
+    assert ppl_by_id["person:0000000000000016"]["audience"] == "publishable"
+    assert ppl_by_id["person:0000000000000016"]["canonical_name"] == "COLLISION SMITH /CA"
+
+    ids_by_cik = {
+        r["source_identifier"]: r["audience"]
+        for r in pq.read_table(linked / "entity-identifiers.parquet").to_pylist()
+        if r["source_system"] == "sec_person"
+    }
+    assert ids_by_cik == {
+        "0000900010": "internal_evidence_only",
+        "0000900012": "internal_evidence_only",
+        "0000900013": "internal_evidence_only",
+        "0000900014": "internal_evidence_only",
+        "0000900015": "internal_evidence_only",
+        "0000900016": "publishable",
+    }
+    rels_by_id = {
+        r["relationship_id"]: r["audience"]
+        for r in pq.read_table(linked / "entity-relationships.parquet").to_pylist()
+    }
+    assert rels_by_id == {
+        "r10": "internal_evidence_only",
+        "r12": "internal_evidence_only",
+        "r13": "internal_evidence_only",
+        "r14": "internal_evidence_only",
+        "r15": "internal_evidence_only",
+        "r16": "publishable",
+    }

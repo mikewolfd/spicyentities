@@ -2689,3 +2689,1165 @@ def test_p2_1_and_p2_2_hardening_options_locators_dedup_mentions_and_rulings(
             ledger=ledger,
             options=EngineOptions(as_of=AS_OF),
         )
+
+
+def test_statutory_wall_locator_fragment_digits_no_false_positive(
+    frozen_fixture_env: dict[str, Any],
+    tmp_path: Path,
+) -> None:
+    """Real-corpus regression (seed-v69): '#owner_cik=0001188727' fragment must not trip '%8872%',
+    while forbidden Form 8872 tables/paths remain strictly refused."""
+    base = frozen_fixture_env["base"]
+    ledger = load_ledger(frozen_fixture_env["ledger_tail"])
+    target_a = frozen_fixture_env["pub_orgs"][0]
+    pin = _make_pin(tmp_path / "pins", "rl4.parquet", b"rl4-ok\n", system="sec")
+
+    def _extract_ok_fragment(_ctx: ConnectorContext) -> ConnectorOutput:
+        return ConnectorOutput(
+            entity_obs=ENTITY_OBS_SCHEMA.empty_table(),
+            id_claim=pa.Table.from_pylist(
+                [
+                    {
+                        "entity_kind": "organization",
+                        "anchor_system": target_a[2],
+                        "anchor_identifier": target_a[3],
+                        "source_system": "lei",
+                        "source_identifier": "54930011223344556677",
+                        "is_primary": False,
+                        "valid_from": None,
+                        "valid_through": None,
+                        "audience": "publishable",
+                        "evidence_grade": "E2",
+                        "method_version": "rl4-frag@v1",
+                        "source_sha256": pin.sha256,
+                        "evidence_locator": "rl4_standing_role_edges.parquet#owner_cik=0001188727;audience_ruling=owner-sec-section16-officers-directors@2026-12-23",
+                    }
+                ],
+                schema=ID_CLAIM_SCHEMA,
+            ),
+            rel_claim=REL_CLAIM_SCHEMA.empty_table(),
+            label_claim=LABEL_CLAIM_SCHEMA.empty_table(),
+            judgement_or_queue=JUDGEMENT_OR_QUEUE_SCHEMA.empty_table(),
+            source_pins=(pin,),
+        )
+
+    res = run_connectors(
+        base,
+        (_CustomConnector(output_fn=_extract_ok_fragment, name="rl4-frag-ok"),),
+        output_dir=tmp_path / "ok-frag-8872",
+        ledger=ledger,
+        options=EngineOptions(as_of=AS_OF),
+    )
+    assert (res.tables_dir / "linked/entity-identifiers.parquet").is_file()
+
+    # All 4 statutory-wall bypass locator shapes MUST still be refused fail-closed!
+    for idx, (bad_loc, expected_match) in enumerate(
+        (
+            ("file:/data/irs527_form8872/part-0.parquet#row=1", "52 U.S.C. 30111"),
+            ("https://user@host/fec_receipts.parquet#1", "52 U.S.C. 30111"),
+            ("dir@v1/fec_receipts.parquet#1", "52 U.S.C. 30111"),
+            ("/data/fec_receipts/part-0.parquet#1", "52 U.S.C. 30111"),
+            ("https://host/api?table=fec_receipts#1", "52 U.S.C. 30111"),
+            ("https://host/api?source=house_disclosure#1", "5 U.S.C. 13107"),
+        ),
+        start=1,
+    ):
+        def _make_bad_extract(locator_str: str) -> Any:
+            def _extract(_ctx: ConnectorContext) -> ConnectorOutput:
+                return ConnectorOutput(
+                    entity_obs=ENTITY_OBS_SCHEMA.empty_table(),
+                    id_claim=pa.Table.from_pylist(
+                        [
+                            {
+                                "entity_kind": "organization",
+                                "anchor_system": target_a[2],
+                                "anchor_identifier": target_a[3],
+                                "source_system": "lei",
+                                "source_identifier": "54930011223344556677",
+                                "is_primary": False,
+                                "valid_from": None,
+                                "valid_through": None,
+                                "audience": "publishable",
+                                "evidence_grade": "E2",
+                                "method_version": "badloc@v1",
+                                "source_sha256": pin.sha256,
+                                "evidence_locator": locator_str,
+                            }
+                        ],
+                        schema=ID_CLAIM_SCHEMA,
+                    ),
+                    rel_claim=REL_CLAIM_SCHEMA.empty_table(),
+                    label_claim=LABEL_CLAIM_SCHEMA.empty_table(),
+                    judgement_or_queue=JUDGEMENT_OR_QUEUE_SCHEMA.empty_table(),
+                    source_pins=(pin,),
+                )
+            return _extract
+
+        with pytest.raises(StatutoryWallViolationError, match=expected_match):
+            run_connectors(
+                base,
+                (_CustomConnector(output_fn=_make_bad_extract(bad_loc), name=f"bad-loc-{idx}"),),
+                output_dir=tmp_path / f"fail-bad-loc-{idx}",
+                ledger=ledger,
+                options=EngineOptions(as_of=AS_OF),
+            )
+
+
+def test_cross_connector_org_kind_dedup_and_trust_conflict_refusal(
+    frozen_fixture_env: dict[str, Any],
+    tmp_path: Path,
+) -> None:
+    """Real-corpus regression (seed-v69): shared tier2 org observed by sam_excl and usaspending-raw-parents
+    with identical mint_tier & canonical_name deduplicates deterministically (preferring regulatory org_kind),
+    while mint_tier/canonical_name/sec_reporting_trust conflicts still refuse fail-closed."""
+    base = frozen_fixture_env["base"]
+    ledger = load_ledger(frozen_fixture_env["ledger_tail"])
+    pin = _make_pin(tmp_path / "pins", "shared_uei.json", b'{"uei": "W37AA8ZG6TN8"}\n', system="sam")
+
+    def _obs_row(obs_key: str, role_or_kind: str, canonical_name: str = "TARGET CORPORATION") -> dict[str, Any]:
+        return {
+            "obs_key": obs_key,
+            "entity_kind": "organization",
+            "anchor_system": "sam",
+            "anchor_identifier": "W37AA8ZG6TN8",
+            "canonical_name": canonical_name,
+            "normalized_name": "target",
+            "role_or_kind": role_or_kind,
+            "parent_anchor_system": None,
+            "parent_anchor_identifier": None,
+            "state": "MN",
+            "country": "US",
+            "birth_year": None,
+            "status": "active",
+            "audience": "publishable",
+            "mint_tier": "tier2_ref",
+            "source_sha256": pin.sha256,
+            "evidence_locator": f"spicy-regs:sam_exclusion_observations@sha256:{pin.sha256}#{obs_key}",
+        }
+
+    c_sam = _CustomConnector(
+        name="sam-excl-dup",
+        mint_tier="tier2_ref",
+        output_fn=lambda _ctx: ConnectorOutput(
+            entity_obs=pa.Table.from_pylist([_obs_row("obs-sam", "excluded_organization")], schema=ENTITY_OBS_SCHEMA),
+            id_claim=ID_CLAIM_SCHEMA.empty_table(),
+            rel_claim=REL_CLAIM_SCHEMA.empty_table(),
+            label_claim=LABEL_CLAIM_SCHEMA.empty_table(),
+            judgement_or_queue=JUDGEMENT_OR_QUEUE_SCHEMA.empty_table(),
+            source_pins=(pin,),
+        ),
+    )
+    c_usa = _CustomConnector(
+        name="usaspending-dup",
+        mint_tier="tier2_ref",
+        output_fn=lambda _ctx: ConnectorOutput(
+            entity_obs=pa.Table.from_pylist(
+                [_obs_row("obs-usa", "usaspending_parent_unregistered")], schema=ENTITY_OBS_SCHEMA
+            ),
+            id_claim=ID_CLAIM_SCHEMA.empty_table(),
+            rel_claim=REL_CLAIM_SCHEMA.empty_table(),
+            label_claim=LABEL_CLAIM_SCHEMA.empty_table(),
+            judgement_or_queue=JUDGEMENT_OR_QUEUE_SCHEMA.empty_table(),
+            source_pins=(pin,),
+        ),
+    )
+    res = run_connectors(
+        base,
+        (c_usa, c_sam),
+        output_dir=tmp_path / "ok-shared-org-kind",
+        ledger=ledger,
+        options=EngineOptions(as_of=AS_OF),
+    )
+    con = duckdb.connect(":memory:")
+    try:
+        kind = con.execute(
+            "SELECT o.org_kind FROM read_parquet(?) o JOIN read_parquet(?) i ON i.org_id = o.org_id "
+            "WHERE i.source_system = 'sam' AND i.source_identifier = 'W37AA8ZG6TN8'",
+            [str(res.tables_dir / "linked/organizations.parquet"), str(res.tables_dir / "linked/entity-identifiers.parquet")],
+        ).fetchone()[0]
+        assert kind == "excluded_organization"
+    finally:
+        con.close()
+
+    # sec_reporting_trust disagreement MUST still refuse fail-closed.
+    c_trust = _CustomConnector(
+        name="trust-conflict",
+        mint_tier="tier2_ref",
+        output_fn=lambda _ctx: ConnectorOutput(
+            entity_obs=pa.Table.from_pylist([_obs_row("obs-trust", "sec_reporting_trust")], schema=ENTITY_OBS_SCHEMA),
+            id_claim=ID_CLAIM_SCHEMA.empty_table(),
+            rel_claim=REL_CLAIM_SCHEMA.empty_table(),
+            label_claim=LABEL_CLAIM_SCHEMA.empty_table(),
+            judgement_or_queue=JUDGEMENT_OR_QUEUE_SCHEMA.empty_table(),
+            source_pins=(pin,),
+        ),
+    )
+    with pytest.raises(ConnectorEngineError, match="Conflicting entity_obs definitions"):
+        run_connectors(
+            base,
+            (c_sam, c_trust),
+            output_dir=tmp_path / "fail-trust-conflict",
+            ledger=ledger,
+            options=EngineOptions(as_of=AS_OF),
+        )
+
+    # Effective-audience disagreement (internal_evidence_only or enclave_only vs publishable) MUST refuse fail-closed!
+    c_internal = _CustomConnector(
+        name="internal-org-obs",
+        mint_tier="tier2_ref",
+        output_fn=lambda _ctx: ConnectorOutput(
+            entity_obs=pa.Table.from_pylist(
+                [{**_obs_row("obs-int", "usaspending_parent_unregistered"), "audience": "internal_evidence_only"}],
+                schema=ENTITY_OBS_SCHEMA,
+            ),
+            id_claim=ID_CLAIM_SCHEMA.empty_table(),
+            rel_claim=REL_CLAIM_SCHEMA.empty_table(),
+            label_claim=LABEL_CLAIM_SCHEMA.empty_table(),
+            judgement_or_queue=JUDGEMENT_OR_QUEUE_SCHEMA.empty_table(),
+            source_pins=(pin,),
+        ),
+    )
+    with pytest.raises(ConnectorEngineError, match="Conflicting entity_obs definitions"):
+        run_connectors(
+            base,
+            (c_sam, c_internal),
+            output_dir=tmp_path / "fail-audience-conflict",
+            ledger=ledger,
+            options=EngineOptions(as_of=AS_OF),
+        )
+
+    c_enclave = _CustomConnector(
+        name="enclave-org-obs",
+        export_tier="enclave_only",
+        mint_tier="tier2_ref",
+        output_fn=lambda _ctx: ConnectorOutput(
+            entity_obs=pa.Table.from_pylist(
+                [_obs_row("obs-enc", "usaspending_parent_unregistered")],
+                schema=ENTITY_OBS_SCHEMA,
+            ),
+            id_claim=ID_CLAIM_SCHEMA.empty_table(),
+            rel_claim=REL_CLAIM_SCHEMA.empty_table(),
+            label_claim=LABEL_CLAIM_SCHEMA.empty_table(),
+            judgement_or_queue=JUDGEMENT_OR_QUEUE_SCHEMA.empty_table(),
+            source_pins=(pin,),
+        ),
+    )
+    with pytest.raises(ConnectorEngineError, match="Conflicting entity_obs definitions"):
+        run_connectors(
+            base,
+            (c_sam, c_enclave),
+            output_dir=tmp_path / "fail-enclave-audience-conflict",
+            ledger=ledger,
+            options=EngineOptions(as_of=AS_OF, include_enclave_sources=True),
+        )
+
+
+def test_relationship_holds_do_not_block_entity_obs_and_quarantined_obs_labels_skip_cleanly(
+    frozen_fixture_env: dict[str, Any],
+    tmp_path: Path,
+) -> None:
+    """Real-corpus regression: edge holds (relationship-source-conflict) do not block entity_obs
+    minting (while still blocking cross-entity id_claim merges), and labels attached to a legitimately
+    identity-held entity_obs skip cleanly rather than raising unresolved-anchor errors.
+    """
+    base = frozen_fixture_env["base"]
+    ledger = load_ledger(frozen_fixture_env["ledger_tail"])
+    target_a = frozen_fixture_env["pub_orgs"][0]
+    pin = _make_pin(tmp_path / "pins", "rel-hold-obs.json", b'{"rel_hold": true}\n', system="sam")
+    rel_held_uei = "R1E2L3H4E5L6"
+    id_held_uei = "I1D2H3E4L5D6"
+
+    def _extract(_ctx: ConnectorContext) -> ConnectorOutput:
+        obs = pa.Table.from_pylist(
+            [
+                {
+                    "obs_key": "obs-rel-held",
+                    "entity_kind": "organization",
+                    "anchor_system": "sam",
+                    "anchor_identifier": rel_held_uei,
+                    "canonical_name": "TARGET EDGE HELD CORP",
+                    "normalized_name": "target edge held corp",
+                    "role_or_kind": "excluded_organization",
+                    "parent_anchor_system": None,
+                    "parent_anchor_identifier": None,
+                    "state": "MN",
+                    "country": "US",
+                    "birth_year": None,
+                    "status": "active",
+                    "audience": "publishable",
+                    "mint_tier": "tier2_ref",
+                    "source_sha256": pin.sha256,
+                    "evidence_locator": f"spicy-regs:sam_exclusion_observations@sha256:{pin.sha256}#rel",
+                },
+                {
+                    "obs_key": "obs-id-held",
+                    "entity_kind": "organization",
+                    "anchor_system": "sam",
+                    "anchor_identifier": id_held_uei,
+                    "canonical_name": "IDENTITY HELD CORP",
+                    "normalized_name": "identity held corp",
+                    "role_or_kind": "excluded_organization",
+                    "parent_anchor_system": None,
+                    "parent_anchor_identifier": None,
+                    "state": "VA",
+                    "country": "US",
+                    "birth_year": None,
+                    "status": "active",
+                    "audience": "publishable",
+                    "mint_tier": "tier2_ref",
+                    "source_sha256": pin.sha256,
+                    "evidence_locator": f"spicy-regs:sam_exclusion_observations@sha256:{pin.sha256}#id",
+                },
+            ],
+            schema=ENTITY_OBS_SCHEMA,
+        )
+        # Companion label_claims for both anchors.
+        lbl = pa.Table.from_pylist(
+            [
+                {
+                    "entity_kind": "organization",
+                    "anchor_system": "sam",
+                    "anchor_identifier": rel_held_uei,
+                    "label_kind": "alias",
+                    "label": "TARGET EDGE HELD ALIAS",
+                    "tenure": 0,
+                    "valid_from": None,
+                    "valid_through": None,
+                    "source_sha256": pin.sha256,
+                },
+                {
+                    "entity_kind": "organization",
+                    "anchor_system": "sam",
+                    "anchor_identifier": id_held_uei,
+                    "label_kind": "alias",
+                    "label": "IDENTITY HELD ALIAS",
+                    "tenure": 0,
+                    "valid_from": None,
+                    "valid_through": None,
+                    "source_sha256": pin.sha256,
+                },
+            ],
+            schema=LABEL_CLAIM_SCHEMA,
+        )
+        # Attempt to auto-merge rel_held_uei onto target_a via id_claim AND positive judgement MUST
+        # BOTH be quarantined under relationship-source-conflict (`e3-s3-same-name-reconciler`) even
+        # though entity_obs mints!
+        id_claims = pa.Table.from_pylist(
+            [
+                {
+                    "entity_kind": "organization",
+                    "anchor_system": target_a[2],
+                    "anchor_identifier": target_a[3],
+                    "source_system": "sam",
+                    "source_identifier": rel_held_uei,
+                    "is_primary": False,
+                    "valid_from": None,
+                    "valid_through": None,
+                    "audience": "publishable",
+                    "evidence_grade": "E3",
+                    "method_version": "rl5-merge-attempt@v1",
+                    "source_sha256": pin.sha256,
+                    "evidence_locator": f"spicy-regs:rl5@sha256:{pin.sha256}#idclaim",
+                }
+            ],
+            schema=ID_CLAIM_SCHEMA,
+        )
+        jq = pa.Table.from_pylist(
+            [
+                {
+                    "record_kind": "judgement",
+                    "entity_kind": "organization",
+                    "left_source_system": target_a[2],
+                    "left_source_identifier": target_a[3],
+                    "right_source_system": "sam",
+                    "right_source_identifier": rel_held_uei,
+                    "verdict_or_proposed": "positive",
+                    "evidence_grade": "E3",
+                    "method_version": "rl5-pos-attempt@v1",
+                    "actor": "connector:rl5",
+                    "created_at": datetime(2026, 12, 23, 0, 0, tzinfo=UTC),
+                    "retracted_at": None,
+                    "rationale_or_detail": "Attempted auto-merge across held same-name pair",
+                    "audience": "publishable",
+                    "category": None,
+                    "reason": None,
+                    "locator": f"spicy-regs:rl5@sha256:{pin.sha256}#pos",
+                    "disposition": None,
+                    "ruling": None,
+                    "source_sha256": pin.sha256,
+                },
+                {
+                    "record_kind": "review_queue",
+                    "entity_kind": "organization",
+                    "left_source_system": "sam",
+                    "left_source_identifier": target_a[3],
+                    "right_source_system": "sam",
+                    "right_source_identifier": rel_held_uei,
+                    "verdict_or_proposed": "hold",
+                    "evidence_grade": None,
+                    "method_version": "rl5-test@v1",
+                    "actor": "connector:rl5",
+                    "created_at": datetime(2026, 12, 23, 0, 0, tzinfo=UTC),
+                    "retracted_at": None,
+                    "rationale_or_detail": "[held-same-name] parent edge conflict",
+                    "audience": "internal_evidence_only",
+                    "category": "relationship-source-conflict",
+                    "reason": "same-name parent edge held",
+                    "locator": f"spicy-regs:rl5@sha256:{pin.sha256}#1",
+                    "disposition": "held",
+                    "ruling": "e3-s3-same-name-reconciler",
+                    "source_sha256": pin.sha256,
+                },
+                {
+                    "record_kind": "review_queue",
+                    "entity_kind": "organization",
+                    "left_source_system": "sam",
+                    "left_source_identifier": id_held_uei,
+                    "right_source_system": None,
+                    "right_source_identifier": None,
+                    "verdict_or_proposed": "relationship",
+                    "evidence_grade": None,
+                    "method_version": "id-test@v1",
+                    "actor": "connector:id",
+                    "created_at": datetime(2026, 12, 23, 0, 0, tzinfo=UTC),
+                    "retracted_at": None,
+                    "rationale_or_detail": "identity hold on UEI (proposed='relationship' MUST NOT bypass!)",
+                    "audience": "internal_evidence_only",
+                    "category": "identifier-conflict",
+                    "reason": "existing identity conflict",
+                    "locator": f"spicy-regs:id@sha256:{pin.sha256}#2",
+                    "disposition": "held",
+                    "ruling": "e3-s13-held",
+                    "source_sha256": pin.sha256,
+                },
+            ],
+            schema=JUDGEMENT_OR_QUEUE_SCHEMA,
+        )
+        return ConnectorOutput(
+            entity_obs=obs,
+            id_claim=id_claims,
+            rel_claim=REL_CLAIM_SCHEMA.empty_table(),
+            label_claim=lbl,
+            judgement_or_queue=jq,
+            source_pins=(pin,),
+        )
+
+    res = run_connectors(
+        base,
+        (_CustomConnector(output_fn=_extract, name="rel-hold-obs-test", mint_tier="tier2_ref"),),
+        output_dir=tmp_path / "rel-hold-obs-out",
+        ledger=ledger,
+        options=EngineOptions(as_of=AS_OF),
+    )
+    con = duckdb.connect(":memory:")
+    try:
+        orgs_p = str(res.tables_dir / "linked/organizations.parquet")
+        ids_p = str(res.tables_dir / "linked/entity-identifiers.parquet")
+        lbls_p = str(res.tables_dir / "linked/entity-labels.parquet")
+        jdgs_p = str(res.tables_dir / "linked/entity-judgements.parquet")
+        rq_p = str(res.tables_dir / "linked/review-queue.parquet")
+        rel_id = mint_reference_id("organization", "sam", rel_held_uei)
+        id_id = mint_reference_id("organization", "sam", id_held_uei)
+        # Note: rel_held_uei was BOTH observed AND targeted by a competing id_claim onto target_a,
+        # so P1-3(b) quarantines BOTH the contested obs & id_claim + positive judgement under held queue!
+        # Let's also verify a clean rel_held_uei WITHOUT competing id_claim mints while positive judgement quarantines.
+        assert con.execute("SELECT COUNT(*) FROM read_parquet(?) WHERE org_id = ?", [orgs_p, id_id]).fetchone()[0] == 0
+        assert con.execute(
+            "SELECT COUNT(*) FROM read_parquet(?) WHERE label = 'IDENTITY HELD ALIAS'", [lbls_p]
+        ).fetchone()[0] == 0
+        # Cross-entity id_claim onto target_a MUST NOT land!
+        assert con.execute(
+            "SELECT COUNT(*) FROM read_parquet(?) WHERE source_system = 'sam' AND source_identifier = ? AND org_id = ?",
+            [ids_p, rel_held_uei, target_a[0]],
+        ).fetchone()[0] == 0
+        # Positive judgement across held same-name pair MUST NOT land and MUST be quarantined!
+        assert con.execute(
+            "SELECT COUNT(*) FROM read_parquet(?) WHERE method_version = 'rl5-pos-attempt@v1'", [jdgs_p]
+        ).fetchone()[0] == 0
+        assert con.execute(
+            "SELECT COUNT(*) FROM read_parquet(?) WHERE method_version = 'rl5-pos-attempt@v1' AND disposition = 'held'",
+            [rq_p],
+        ).fetchone()[0] == 1
+        assert con.execute(
+            "SELECT COUNT(*) FROM read_parquet(?) WHERE method_version = 'rl5-merge-attempt@v1' AND disposition = 'held'",
+            [rq_p],
+        ).fetchone()[0] == 1
+    finally:
+        con.close()
+
+    # Clean companion check: rel_held_uei WITH relationship-source-conflict (and NO competing id_claim)
+    # mints its own ref_org + label cleanly while positive judgement across the held pair still quarantines!
+    def _extract_rel_only(_ctx: ConnectorContext) -> ConnectorOutput:
+        obs2 = pa.Table.from_pylist(
+            [
+                {
+                    "obs_key": "obs-rel-held",
+                    "entity_kind": "organization",
+                    "anchor_system": "sam",
+                    "anchor_identifier": rel_held_uei,
+                    "canonical_name": "TARGET EDGE HELD CORP",
+                    "normalized_name": "target edge held corp",
+                    "role_or_kind": "excluded_organization",
+                    "parent_anchor_system": None,
+                    "parent_anchor_identifier": None,
+                    "state": "MN",
+                    "country": "US",
+                    "birth_year": None,
+                    "status": "active",
+                    "audience": "publishable",
+                    "mint_tier": "tier2_ref",
+                    "source_sha256": pin.sha256,
+                    "evidence_locator": f"spicy-regs:sam_exclusion_observations@sha256:{pin.sha256}#rel2",
+                }
+            ],
+            schema=ENTITY_OBS_SCHEMA,
+        )
+        lbl2 = pa.Table.from_pylist(
+            [
+                {
+                    "entity_kind": "organization",
+                    "anchor_system": "sam",
+                    "anchor_identifier": rel_held_uei,
+                    "label_kind": "alias",
+                    "label": "TARGET EDGE HELD ALIAS",
+                    "tenure": 0,
+                    "valid_from": None,
+                    "valid_through": None,
+                    "source_sha256": pin.sha256,
+                }
+            ],
+            schema=LABEL_CLAIM_SCHEMA,
+        )
+        jq2 = pa.Table.from_pylist(
+            [
+                {
+                    "record_kind": "review_queue",
+                    "entity_kind": "organization",
+                    "left_source_system": "sam",
+                    "left_source_identifier": target_a[3],
+                    "right_source_system": "sam",
+                    "right_source_identifier": rel_held_uei,
+                    "verdict_or_proposed": "hold",
+                    "evidence_grade": None,
+                    "method_version": "rl5-test@v1",
+                    "actor": "connector:rl5",
+                    "created_at": datetime(2026, 12, 23, 0, 0, tzinfo=UTC),
+                    "retracted_at": None,
+                    "rationale_or_detail": "[held-same-name] parent edge conflict",
+                    "audience": "internal_evidence_only",
+                    "category": "relationship-source-conflict",
+                    "reason": "same-name parent edge held",
+                    "locator": f"spicy-regs:rl5@sha256:{pin.sha256}#1",
+                    "disposition": "held",
+                    "ruling": "e3-s3-same-name-reconciler",
+                    "source_sha256": pin.sha256,
+                }
+            ],
+            schema=JUDGEMENT_OR_QUEUE_SCHEMA,
+        )
+        return ConnectorOutput(
+            entity_obs=obs2,
+            id_claim=ID_CLAIM_SCHEMA.empty_table(),
+            rel_claim=REL_CLAIM_SCHEMA.empty_table(),
+            label_claim=lbl2,
+            judgement_or_queue=jq2,
+            source_pins=(pin,),
+        )
+
+    res2 = run_connectors(
+        base,
+        (_CustomConnector(output_fn=_extract_rel_only, name="rel-hold-clean-mint", mint_tier="tier2_ref"),),
+        output_dir=tmp_path / "rel-hold-clean-out",
+        ledger=ledger,
+        options=EngineOptions(as_of=AS_OF),
+    )
+    con2 = duckdb.connect(":memory:")
+    try:
+        rel_id = mint_reference_id("organization", "sam", rel_held_uei)
+        assert con2.execute(
+            "SELECT COUNT(*) FROM read_parquet(?) WHERE org_id = ?",
+            [str(res2.tables_dir / "linked/organizations.parquet"), rel_id],
+        ).fetchone()[0] == 1
+        assert con2.execute(
+            "SELECT COUNT(*) FROM read_parquet(?) WHERE entity_id = ? AND label = 'TARGET EDGE HELD ALIAS'",
+            [str(res2.tables_dir / "linked/entity-labels.parquet"), rel_id],
+        ).fetchone()[0] == 1
+    finally:
+        con2.close()
+
+    # Truly dangling label_claim (never in base, never in obs_blocked_new) MUST still fail closed!
+    def _extract_dangling(_ctx: ConnectorContext) -> ConnectorOutput:
+        return ConnectorOutput(
+            entity_obs=ENTITY_OBS_SCHEMA.empty_table(),
+            id_claim=ID_CLAIM_SCHEMA.empty_table(),
+            rel_claim=REL_CLAIM_SCHEMA.empty_table(),
+            label_claim=pa.Table.from_pylist(
+                [
+                    {
+                        "entity_kind": "organization",
+                        "anchor_system": "sam",
+                        "anchor_identifier": "N0E1V2E3R4S5",
+                        "label_kind": "alias",
+                        "label": "DANGLING LABEL",
+                        "tenure": 0,
+                        "valid_from": None,
+                        "valid_through": None,
+                        "source_sha256": pin.sha256,
+                    }
+                ],
+                schema=LABEL_CLAIM_SCHEMA,
+            ),
+            judgement_or_queue=JUDGEMENT_OR_QUEUE_SCHEMA.empty_table(),
+            source_pins=(pin,),
+        )
+
+    with pytest.raises(ConnectorEngineError, match="label_claim row\\(s\\) reference an unresolved anchor"):
+        run_connectors(
+            base,
+            (_CustomConnector(output_fn=_extract_dangling, name="dangling-lbl-test", mint_tier="tier2_ref"),),
+            output_dir=tmp_path / "dangling-lbl-out",
+            ledger=ledger,
+            options=EngineOptions(as_of=AS_OF),
+        )
+
+
+def test_base_internal_relationship_promotes_when_connector_anchors_both_endpoints(
+    frozen_fixture_env: dict[str, Any],
+    tmp_path: Path,
+) -> None:
+    """Real-corpus regression (seed-v69): when an existing base_relationships row was
+    internal_evidence_only because an endpoint org was unminted, a public_clean connector
+    minting the endpoint and re-emitting the same (relationship_key, asserted_by, valid_from)
+    with audience='publishable' promotes the base row to publishable without duplicating it.
+    """
+    base = frozen_fixture_env["base"]
+    ledger = load_ledger(frozen_fixture_env["ledger_tail"])
+    sam_child = frozen_fixture_env["sam_pub_orgs"][0]
+    pin = _make_pin(tmp_path / "pins", "rel-promo.json", b'{"promo": true}\n', system="sam")
+    new_parent_uei = "P1R2O3M4O5U6"
+
+    # First pass: emit the edge WITHOUT minting new_parent_uei -> lands as internal_evidence_only.
+    def _edge_row(audience: str, loc: str) -> dict[str, Any]:
+        return {
+            "relationship_type": "ultimate_parent",
+            "subject_kind": "organization",
+            "subject_system": "sam",
+            "subject_identifier": sam_child[3],
+            "subject_mention_text": None,
+            "object_kind": "organization",
+            "object_system": "sam",
+            "object_identifier": new_parent_uei,
+            "object_mention_text": None,
+            "valid_from": date(2025, 1, 1),
+            "valid_through": None,
+            "validity_basis": "snapshot",
+            "first_observed_on": date(2025, 1, 1),
+            "last_observed_on": date(2025, 1, 1),
+            "observation_count": 1,
+            "role_detail": None,
+            "asserted_by": "usaspending:recipient-profile",
+            "method_version": "promo-test@v1",
+            "evidence_locator": loc,
+            "assertion_basis": "publisher_stated",
+            "audience": audience,
+            "source_sha256": pin.sha256,
+        }
+
+    # Verify by mutating a copy of base_relationships? Easier: run a single pass with an internal
+    # base relationship? Use an existing internal_evidence_only ultimate_parent OR construct a fresh
+    # snapshot from pass 1! Even cleaner: verify directly against a 1-row internal base copy!
+    import dataclasses
+    import shutil
+    snap_copy = tmp_path / "base-with-internal-rel"
+    shutil.copytree(base.snapshot_dir, snap_copy)
+    base_rel_p = snap_copy / "tables/linked/entity-relationships.parquet"
+    orig_rel = pq.read_table(base_rel_p)
+    rkey = f"sam:{sam_child[3]}|ultimate_parent|sam:{new_parent_uei}"
+    extra_row = pa.Table.from_pylist(
+        [
+            {
+                "relationship_id": "rel-deadbeef00001234",
+                "relationship_key": rkey,
+                "relationship_type": "ultimate_parent",
+                "subject_kind": "organization",
+                "subject_system": "sam",
+                "subject_identifier": sam_child[3],
+                "object_kind": "organization",
+                "object_system": "sam",
+                "object_identifier": new_parent_uei,
+                "valid_from": date(2025, 1, 1),
+                "valid_through": None,
+                "validity_basis": "snapshot",
+                "first_observed_on": date(2025, 1, 1),
+                "last_observed_on": date(2025, 1, 1),
+                "observation_count": 1,
+                "role_detail": None,
+                "asserted_by": "usaspending:recipient-profile",
+                "method_version": "seed-v68@v1",
+                "evidence_locator": f"usaspending:recipient_profile@sha256:{pin.sha256}#old",
+                "assertion_basis": "publisher_stated",
+                "audience": "internal_evidence_only",
+                "source_sha256": pin.sha256,
+            }
+        ],
+        schema=orig_rel.schema,
+    )
+    pq.write_table(pa.concat_tables([orig_rel, extra_row]), base_rel_p)
+    patched_tables = dict(base.tables)
+    patched_tables["linked/entity-relationships"] = base_rel_p
+    patched_base = dataclasses.replace(base, tables=patched_tables)
+
+    def _extract_promote(_ctx: ConnectorContext) -> ConnectorOutput:
+        return ConnectorOutput(
+            entity_obs=pa.Table.from_pylist(
+                [
+                    {
+                        "obs_key": "obs-parent",
+                        "entity_kind": "organization",
+                        "anchor_system": "sam",
+                        "anchor_identifier": new_parent_uei,
+                        "canonical_name": "NEWLY MINTED PARENT CORP",
+                        "normalized_name": "newly minted parent corp",
+                        "role_or_kind": "usaspending_parent_unregistered",
+                        "parent_anchor_system": None,
+                        "parent_anchor_identifier": None,
+                        "state": "VA",
+                        "country": "US",
+                        "birth_year": None,
+                        "status": "active",
+                        "audience": "publishable",
+                        "mint_tier": "tier2_ref",
+                        "source_sha256": pin.sha256,
+                        "evidence_locator": f"usaspending:recipient_profile@sha256:{pin.sha256}#obs",
+                    }
+                ],
+                schema=ENTITY_OBS_SCHEMA,
+            ),
+            id_claim=ID_CLAIM_SCHEMA.empty_table(),
+            rel_claim=pa.Table.from_pylist(
+                [_edge_row("publishable", f"usaspending:recipient_profile@sha256:{pin.sha256}#new")],
+                schema=REL_CLAIM_SCHEMA,
+            ),
+            label_claim=LABEL_CLAIM_SCHEMA.empty_table(),
+            judgement_or_queue=JUDGEMENT_OR_QUEUE_SCHEMA.empty_table(),
+            source_pins=(pin,),
+        )
+
+    res = run_connectors(
+        patched_base,
+        (_CustomConnector(output_fn=_extract_promote, name="rel-promo-test", mint_tier="tier2_ref"),),
+        output_dir=tmp_path / "rel-promo-out",
+        ledger=ledger,
+        options=EngineOptions(as_of=AS_OF),
+    )
+    con = duckdb.connect(":memory:")
+    try:
+        rows = con.execute(
+            "SELECT relationship_id, audience, evidence_locator FROM read_parquet(?) WHERE relationship_key = ?",
+            [str(res.tables_dir / "linked/entity-relationships.parquet"), rkey],
+        ).fetchall()
+        assert len(rows) == 1, f"Expected 1 promoted row (no duplicate!), got {rows}"
+        assert rows[0][0] == "rel-deadbeef00001234"
+        assert rows[0][1] == "publishable"
+        assert rows[0][2].endswith("#new")
+    finally:
+        con.close()
+
+    # Negative controls (Finding 8.4): sec_person ten_percent_owner_of, enclave_only, disputed_hearing_target,
+    # and insider_other_role_of base edges MUST NEVER promote to publishable even when BOTH endpoints are publishable!
+    from spicyentities.guards import DISPUTED_HEARING_UEIS
+
+    disputed_uei = sorted(DISPUTED_HEARING_UEIS)[0]
+    neg_sec_issuer = "0000111222"
+    neg_sec_owner_org = "0000333444"
+    neg_sec_person = "0000905631"
+    neg_witness_key = "abcdef0123456789"
+    neg_snap = tmp_path / "base-with-neg-rels"
+    shutil.copytree(base.snapshot_dir, neg_snap)
+    neg_rel_p = neg_snap / "tables/linked/entity-relationships.parquet"
+    neg_orig_rel = pq.read_table(neg_rel_p)
+    neg_rows = [
+        {
+            "relationship_id": "rel-neg0000000000001",
+            "relationship_key": f"sec_person:{neg_sec_person}|ten_percent_owner_of|sec:{neg_sec_issuer}",
+            "relationship_type": "ten_percent_owner_of",
+            "subject_kind": "person",
+            "subject_system": "sec_person",
+            "subject_identifier": neg_sec_person,
+            "object_kind": "organization",
+            "object_system": "sec",
+            "object_identifier": neg_sec_issuer,
+            "valid_from": date(2025, 1, 1),
+            "valid_through": None,
+            "validity_basis": "observed_span",
+            "first_observed_on": date(2025, 1, 1),
+            "last_observed_on": date(2025, 1, 1),
+            "observation_count": 1,
+            "role_detail": None,
+            "asserted_by": "sec:forms345",
+            "method_version": "seed-v68@v1",
+            "evidence_locator": f"sec-dera:insider_transactions_form345@sha256:{pin.sha256}#10pct",
+            "assertion_basis": "publisher_stated",
+            "audience": "internal_evidence_only",
+            "source_sha256": pin.sha256,
+        },
+        {
+            "relationship_id": "rel-neg0000000000002",
+            "relationship_key": f"sec:{neg_sec_owner_org}|insider_other_role_of|sec:{neg_sec_issuer}",
+            "relationship_type": "insider_other_role_of",
+            "subject_kind": "organization",
+            "subject_system": "sec",
+            "subject_identifier": neg_sec_owner_org,
+            "object_kind": "organization",
+            "object_system": "sec",
+            "object_identifier": neg_sec_issuer,
+            "valid_from": date(2025, 1, 1),
+            "valid_through": None,
+            "validity_basis": "observed_span",
+            "first_observed_on": date(2025, 1, 1),
+            "last_observed_on": date(2025, 1, 1),
+            "observation_count": 1,
+            "role_detail": "Other",
+            "asserted_by": "sec:forms345",
+            "method_version": "seed-v68@v1",
+            "evidence_locator": f"sec-dera:insider_transactions_form345@sha256:{pin.sha256}#other",
+            "assertion_basis": "publisher_stated",
+            "audience": "internal_evidence_only",
+            "source_sha256": pin.sha256,
+        },
+        {
+            "relationship_id": "rel-neg0000000000003",
+            "relationship_key": f"ct_witness_appearance:{neg_witness_key}|testified_representing|sam:{disputed_uei}",
+            "relationship_type": "testified_representing",
+            "subject_kind": "person",
+            "subject_system": "ct_witness_appearance",
+            "subject_identifier": neg_witness_key,
+            "object_kind": "organization",
+            "object_system": "sam",
+            "object_identifier": disputed_uei,
+            "valid_from": date(2025, 1, 1),
+            "valid_through": None,
+            "validity_basis": "stated",
+            "first_observed_on": date(2025, 1, 1),
+            "last_observed_on": date(2025, 1, 1),
+            "observation_count": 1,
+            "role_detail": None,
+            "asserted_by": "usaspending:recipient-profile",
+            "method_version": "seed-v68@v1",
+            "evidence_locator": f"usaspending:recipient_profile@sha256:{pin.sha256}#disp",
+            "assertion_basis": "publisher_stated",
+            "audience": "internal_evidence_only",
+            "source_sha256": pin.sha256,
+        },
+        {
+            "relationship_id": "rel-neg0000000000004",
+            "relationship_key": f"sam:{sam_child[3]}|ultimate_parent|sam:{new_parent_uei}",
+            "relationship_type": "ultimate_parent",
+            "subject_kind": "organization",
+            "subject_system": "sam",
+            "subject_identifier": sam_child[3],
+            "object_kind": "organization",
+            "object_system": "sam",
+            "object_identifier": new_parent_uei,
+            "valid_from": date(2025, 2, 1),
+            "valid_through": None,
+            "validity_basis": "snapshot",
+            "first_observed_on": date(2025, 2, 1),
+            "last_observed_on": date(2025, 2, 1),
+            "observation_count": 1,
+            "role_detail": None,
+            "asserted_by": "usaspending:recipient-profile",
+            "method_version": "seed-v68@v1",
+            "evidence_locator": f"usaspending:recipient_profile@sha256:{pin.sha256}#enc",
+            "assertion_basis": "publisher_stated",
+            "audience": "internal_evidence_only",
+            "source_sha256": pin.sha256,
+        },
+    ]
+    pq.write_table(pa.concat_tables([neg_orig_rel, pa.Table.from_pylist(neg_rows, schema=neg_orig_rel.schema)]), neg_rel_p)
+    neg_tables = dict(base.tables)
+    neg_tables["linked/entity-relationships"] = neg_rel_p
+    neg_base = dataclasses.replace(base, tables=neg_tables)
+
+    def _extract_neg_public(_ctx: ConnectorContext) -> ConnectorOutput:
+        obs_neg = pa.Table.from_pylist(
+            [
+                {
+                    "obs_key": "obs-p",
+                    "entity_kind": "organization",
+                    "anchor_system": "sam",
+                    "anchor_identifier": new_parent_uei,
+                    "canonical_name": "NEWLY MINTED PARENT CORP",
+                    "normalized_name": "newly minted parent corp",
+                    "role_or_kind": "usaspending_parent_unregistered",
+                    "parent_anchor_system": None,
+                    "parent_anchor_identifier": None,
+                    "state": "VA",
+                    "country": "US",
+                    "birth_year": None,
+                    "status": "active",
+                    "audience": "publishable",
+                    "mint_tier": "tier2_ref",
+                    "source_sha256": pin.sha256,
+                    "evidence_locator": f"usaspending:recipient_profile@sha256:{pin.sha256}#obs-p",
+                },
+                {
+                    "obs_key": "obs-d",
+                    "entity_kind": "organization",
+                    "anchor_system": "sam",
+                    "anchor_identifier": disputed_uei,
+                    "canonical_name": "DISPUTED HEARING ORG",
+                    "normalized_name": "disputed hearing org",
+                    "role_or_kind": "sam_registrant",
+                    "parent_anchor_system": None,
+                    "parent_anchor_identifier": None,
+                    "state": "VA",
+                    "country": "US",
+                    "birth_year": None,
+                    "status": "active",
+                    "audience": "publishable",
+                    "mint_tier": "tier2_ref",
+                    "source_sha256": pin.sha256,
+                    "evidence_locator": f"usaspending:recipient_profile@sha256:{pin.sha256}#obs-d",
+                },
+                {
+                    "obs_key": "obs-sec-iss",
+                    "entity_kind": "organization",
+                    "anchor_system": "sec",
+                    "anchor_identifier": neg_sec_issuer,
+                    "canonical_name": "NEG SEC ISSUER CORP",
+                    "normalized_name": "neg sec issuer corp",
+                    "role_or_kind": "sec_registrant",
+                    "parent_anchor_system": None,
+                    "parent_anchor_identifier": None,
+                    "state": "DE",
+                    "country": "US",
+                    "birth_year": None,
+                    "status": "active",
+                    "audience": "publishable",
+                    "mint_tier": "tier2_ref",
+                    "source_sha256": pin.sha256,
+                    "evidence_locator": f"sec-dera:rl4@sha256:{pin.sha256}#obs-iss",
+                },
+                {
+                    "obs_key": "obs-sec-own",
+                    "entity_kind": "organization",
+                    "anchor_system": "sec",
+                    "anchor_identifier": neg_sec_owner_org,
+                    "canonical_name": "NEG SEC OWNER CORP",
+                    "normalized_name": "neg sec owner corp",
+                    "role_or_kind": "sec_registrant",
+                    "parent_anchor_system": None,
+                    "parent_anchor_identifier": None,
+                    "state": "DE",
+                    "country": "US",
+                    "birth_year": None,
+                    "status": "active",
+                    "audience": "publishable",
+                    "mint_tier": "tier2_ref",
+                    "source_sha256": pin.sha256,
+                    "evidence_locator": f"sec-dera:rl4@sha256:{pin.sha256}#obs-own",
+                },
+                {
+                    "obs_key": "obs-sec-per",
+                    "entity_kind": "person",
+                    "anchor_system": "sec_person",
+                    "anchor_identifier": neg_sec_person,
+                    "canonical_name": "PUBLIC SEC INSIDER",
+                    "normalized_name": "public sec insider",
+                    "role_or_kind": "sec_insider",
+                    "parent_anchor_system": None,
+                    "parent_anchor_identifier": None,
+                    "state": None,
+                    "country": "US",
+                    "birth_year": None,
+                    "status": "active",
+                    "audience": "publishable",
+                    "mint_tier": "tier2_ref",
+                    "source_sha256": pin.sha256,
+                    "evidence_locator": f"sec-dera:rl4@sha256:{pin.sha256}#obs-per",
+                },
+                {
+                    "obs_key": "obs-wit",
+                    "entity_kind": "person",
+                    "anchor_system": "ct_witness_appearance",
+                    "anchor_identifier": neg_witness_key,
+                    "canonical_name": "PUBLIC WITNESS PERSON",
+                    "normalized_name": "public witness person",
+                    "role_or_kind": "hearing_witness",
+                    "parent_anchor_system": None,
+                    "parent_anchor_identifier": None,
+                    "state": None,
+                    "country": "US",
+                    "birth_year": None,
+                    "status": "active",
+                    "audience": "publishable",
+                    "mint_tier": "tier2_ref",
+                    "source_sha256": pin.sha256,
+                    "evidence_locator": f"usaspending:recipient_profile@sha256:{pin.sha256}#obs-wit",
+                },
+            ],
+            schema=ENTITY_OBS_SCHEMA,
+        )
+        rels_neg = pa.Table.from_pylist(
+            [
+                {
+                    "relationship_type": "ten_percent_owner_of",
+                    "subject_kind": "person",
+                    "subject_system": "sec_person",
+                    "subject_identifier": neg_sec_person,
+                    "subject_mention_text": None,
+                    "object_kind": "organization",
+                    "object_system": "sec",
+                    "object_identifier": neg_sec_issuer,
+                    "object_mention_text": None,
+                    "valid_from": date(2025, 1, 1),
+                    "valid_through": None,
+                    "validity_basis": "observed_span",
+                    "first_observed_on": date(2025, 1, 1),
+                    "last_observed_on": date(2025, 1, 1),
+                    "observation_count": 1,
+                    "role_detail": None,
+                    "asserted_by": "sec:forms345",
+                    "method_version": "neg@v1",
+                    "evidence_locator": f"sec-dera:insider_transactions_form345@sha256:{pin.sha256}#10pct-new",
+                    "assertion_basis": "publisher_stated",
+                    "audience": "publishable",
+                    "source_sha256": pin.sha256,
+                },
+                {
+                    "relationship_type": "insider_other_role_of",
+                    "subject_kind": "organization",
+                    "subject_system": "sec",
+                    "subject_identifier": neg_sec_owner_org,
+                    "subject_mention_text": None,
+                    "object_kind": "organization",
+                    "object_system": "sec",
+                    "object_identifier": neg_sec_issuer,
+                    "object_mention_text": None,
+                    "valid_from": date(2025, 1, 1),
+                    "valid_through": None,
+                    "validity_basis": "observed_span",
+                    "first_observed_on": date(2025, 1, 1),
+                    "last_observed_on": date(2025, 1, 1),
+                    "observation_count": 1,
+                    "role_detail": "Other",
+                    "asserted_by": "sec:forms345",
+                    "method_version": "neg@v1",
+                    "evidence_locator": f"sec-dera:insider_transactions_form345@sha256:{pin.sha256}#other-new",
+                    "assertion_basis": "publisher_stated",
+                    "audience": "publishable",
+                    "source_sha256": pin.sha256,
+                },
+                {
+                    "relationship_type": "testified_representing",
+                    "subject_kind": "person",
+                    "subject_system": "ct_witness_appearance",
+                    "subject_identifier": neg_witness_key,
+                    "subject_mention_text": None,
+                    "object_kind": "organization",
+                    "object_system": "sam",
+                    "object_identifier": disputed_uei,
+                    "object_mention_text": None,
+                    "valid_from": date(2025, 1, 1),
+                    "valid_through": None,
+                    "validity_basis": "stated",
+                    "first_observed_on": date(2025, 1, 1),
+                    "last_observed_on": date(2025, 1, 1),
+                    "observation_count": 1,
+                    "role_detail": None,
+                    "asserted_by": "usaspending:recipient-profile",
+                    "method_version": "neg@v1",
+                    "evidence_locator": f"usaspending:recipient_profile@sha256:{pin.sha256}#disp-new",
+                    "assertion_basis": "publisher_stated",
+                    "audience": "publishable",
+                    "source_sha256": pin.sha256,
+                },
+            ],
+            schema=REL_CLAIM_SCHEMA,
+        )
+        return ConnectorOutput(
+            entity_obs=obs_neg,
+            id_claim=ID_CLAIM_SCHEMA.empty_table(),
+            rel_claim=rels_neg,
+            label_claim=LABEL_CLAIM_SCHEMA.empty_table(),
+            judgement_or_queue=JUDGEMENT_OR_QUEUE_SCHEMA.empty_table(),
+            source_pins=(pin,),
+        )
+
+    def _extract_neg_enclave(_ctx: ConnectorContext) -> ConnectorOutput:
+        return ConnectorOutput(
+            entity_obs=ENTITY_OBS_SCHEMA.empty_table(),
+            id_claim=ID_CLAIM_SCHEMA.empty_table(),
+            rel_claim=pa.Table.from_pylist(
+                [
+                    {
+                        "relationship_type": "ultimate_parent",
+                        "subject_kind": "organization",
+                        "subject_system": "sam",
+                        "subject_identifier": sam_child[3],
+                        "subject_mention_text": None,
+                        "object_kind": "organization",
+                        "object_system": "sam",
+                        "object_identifier": new_parent_uei,
+                        "object_mention_text": None,
+                        "valid_from": date(2025, 2, 1),
+                        "valid_through": None,
+                        "validity_basis": "snapshot",
+                        "first_observed_on": date(2025, 2, 1),
+                        "last_observed_on": date(2025, 2, 1),
+                        "observation_count": 1,
+                        "role_detail": None,
+                        "asserted_by": "usaspending:recipient-profile",
+                        "method_version": "neg-enc@v1",
+                        "evidence_locator": f"usaspending:recipient_profile@sha256:{pin.sha256}#enc-new",
+                        "assertion_basis": "publisher_stated",
+                        "audience": "publishable",
+                        "source_sha256": pin.sha256,
+                    }
+                ],
+                schema=REL_CLAIM_SCHEMA,
+            ),
+            label_claim=LABEL_CLAIM_SCHEMA.empty_table(),
+            judgement_or_queue=JUDGEMENT_OR_QUEUE_SCHEMA.empty_table(),
+            source_pins=(pin,),
+        )
+
+    res_neg = run_connectors(
+        neg_base,
+        (
+            _CustomConnector(
+                output_fn=_extract_neg_public,
+                name="neg-promo-pub",
+                mint_tier="tier2_ref",
+                identifier_systems=("sam", "sec", "sec_person", "ct_witness_appearance"),
+                relationship_types=("ten_percent_owner_of", "insider_other_role_of", "testified_representing"),
+            ),
+            _CustomConnector(
+                output_fn=_extract_neg_enclave,
+                name="neg-promo-enc",
+                export_tier="enclave_only",
+                mint_tier="tier2_ref",
+            ),
+        ),
+        output_dir=tmp_path / "neg-promo-out",
+        ledger=ledger,
+        options=EngineOptions(as_of=AS_OF, include_enclave_sources=True),
+    )
+    con_neg = duckdb.connect(":memory:")
+    try:
+        neg_auds = dict(
+            con_neg.execute(
+                "SELECT relationship_id, audience FROM read_parquet(?) "
+                "WHERE relationship_id IN ('rel-neg0000000000001','rel-neg0000000000002','rel-neg0000000000003','rel-neg0000000000004')",
+                [str(res_neg.tables_dir / "linked/entity-relationships.parquet")],
+            ).fetchall()
+        )
+        assert neg_auds == {
+            "rel-neg0000000000001": "internal_evidence_only",
+            "rel-neg0000000000002": "internal_evidence_only",
+            "rel-neg0000000000003": "internal_evidence_only",
+            "rel-neg0000000000004": "internal_evidence_only",
+        }
+    finally:
+        con_neg.close()

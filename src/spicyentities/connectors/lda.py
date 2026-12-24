@@ -84,8 +84,8 @@ from spicyentities.names import normalized_sql
 # ---------------------------------------------------------------------------
 
 DUCKDB_LIMITS_SQL = (
-    "SET memory_limit = '2GB'; "
-    "SET threads = 3; "
+    "SET memory_limit = '900MB'; "
+    "SET threads = 2; "
     "SET preserve_insertion_order = false; "
     "SET TimeZone = 'UTC';"
 )
@@ -825,9 +825,12 @@ class LdaLobbyingConnector:
         cutoff_iso = future_typo_cutoff(ctx.as_of).isoformat()
         created_at_iso = datetime(ctx.as_of.year, ctx.as_of.month, ctx.as_of.day, 0, 0, tzinfo=UTC).isoformat()
 
-        con = duckdb.connect(":memory:", config={"threads": 3})
+        con = duckdb.connect(":memory:", config={"threads": 2})
         try:
             con.execute(DUCKDB_LIMITS_SQL)
+            duck_tmp = ctx.scratch_dir / "lda_duckdb_tmp"
+            duck_tmp.mkdir(parents=True, exist_ok=True)
+            con.execute(f"SET temp_directory = '{str(duck_tmp).replace(chr(39), chr(39)*2)}'")
             _register_parquet_safe(con, "in_registrants", Path(reg_pin.path))
             _register_parquet_safe(con, "in_clients", Path(cli_pin.path))
             _register_parquet_safe(con, "in_rl_edges", Path(edges_pin.path))

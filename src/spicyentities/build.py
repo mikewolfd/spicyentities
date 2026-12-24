@@ -68,7 +68,7 @@ from spicyentities.precision import precision_gate
 from spicyentities.spine_brake import check_spine_churn
 from spicyentities.guards import DISCRIMINATED_SOURCES, SYSTEM_SOURCES, anchor_recovery_systems, witness_guards
 from spicyentities import irs_roster
-from spicyentities.ledger import Ledger, load_ledger
+from spicyentities.ledger import LEDGER_PATH, Ledger, load_ledger
 from spicyentities.paths import CATALOG_PROJECT_PATH, DATAMAP_ROOT, FIXTURES_DIR, REPO_ROOT
 
 load_fixture_ledger = build_fixture_ledger
@@ -325,7 +325,9 @@ MATERIALIZED_RECIPE_IDS: frozenset[str] = frozenset({
 # adds relationship_episodes, committee_member deduplication, multi-ID crosswalk arrays,
 # pre-DocSpec entity_identifiers.audience holds, coverage_ledger.json, selective Parquet
 # dictionaries with page indexes, origin CAS, and custody/history/ledger hardening.
-SEED_VERSION = "seed-v68"
+# seed-v69 lands the 16 visually verified Wave 2 connectors (2A-2D) over frozen seed-v68
+# plus ratified SEC_SECTION16_OFFICERS_DIRECTORS promotion, publication.v2 sharding, and CSR graph.
+SEED_VERSION = "seed-v69"
 # Pinned inputs that decide rows of a linked dataset without being any identifier's L1 record (R8).
 DECIDING_INPUTS: dict[str, tuple[str, ...]] = {
     "linked/organization-history": ("zz-organization-history",),
@@ -551,9 +553,13 @@ class SeedCatalogBackend(Protocol):
 # SEC insider relationships. DocSpec assigns half the budget to the pool.
 # Dated source references in v54 exhausted the 1.5 GiB pool in per_asserter.
 # Concurrent per-partition accumulators also exhausted a 3 GiB pool on
-# repeated full builds. Avoid holding both partitions while grouping.
+# repeated full builds. Wave 2 (seed-v69) expands entity_relationships 5.5x
+# (to ~1.3M rows via LDA/SEC/SAM/FARA/USAspending/OFAC), exceeding the old
+# 1 GiB scratch spill cap during relationship_episodes ordering; 4 GiB memory
+# (2 GiB DataFusion fair pool) + 4 GiB ephemeral scratch keeps peak RSS < 2.5 GiB
+# while spilling cleanly.
 SEED_JOB_LIMITS: dict[str, int] = {
-    **DEFAULT_DOCSPEC_LIMITS, "compute_threads": 1, "memory_bytes": 6 << 30, "scratch_bytes": 1 << 30,
+    **DEFAULT_DOCSPEC_LIMITS, "compute_threads": 1, "memory_bytes": 4 << 30, "scratch_bytes": 4 << 30,
 }
 SEED_JOB_TIMEOUT = 600
 
@@ -1291,6 +1297,8 @@ def build_seed_release(
     max_spine_churn_pct: float | None = None,
     base_snapshot: Path | str | None = None,
     connectors: Sequence[Any] | None = None,
+    connector_input_pins: Mapping[str, Mapping[str, Any]] | None = None,
+    promote_sec_section16: bool = False,
     include_enclave_sources: bool = False,
     ledger_path: Path | str | None = None,
 ) -> SeedReleaseResult:
@@ -1313,6 +1321,10 @@ def build_seed_release(
     """
     import pyarrow as pa
 
+    if not isinstance(promote_sec_section16, bool):
+        raise ValueError(
+            f"promote_sec_section16 must be a bool, got {type(promote_sec_section16).__name__}"
+        )
     if connectors and base_snapshot is None:
         raise ValueError("--connectors requires --base-snapshot")
     if base_snapshot is not None and (
@@ -1407,6 +1419,8 @@ def build_seed_release(
                     recipes,
                     backend,
                     docspec_bin,
+                    connector_input_pins=connector_input_pins,
+                    promote_sec_section16=promote_sec_section16,
                     include_enclave_sources=include_enclave_sources,
                     ledger_path=ledger_path,
                     first_release=first_release,
@@ -1788,6 +1802,8 @@ def _materialize_from_base_snapshot(
     backend: SeedCatalogBackend,
     docspec_bin: str,
     *,
+    connector_input_pins: Mapping[str, Mapping[str, Any]] | None = None,
+    promote_sec_section16: bool = False,
     include_enclave_sources: bool = False,
     ledger_path: Path | str | None = None,
     first_release: bool = False,
@@ -1823,7 +1839,7 @@ def _materialize_from_base_snapshot(
     elif is_fixture_snapshot:
         ledger_arg = load_fixture_ledger()
     else:
-        ledger_arg = load_ledger()
+        ledger_arg = LEDGER_PATH
 
     backing_dir.mkdir(parents=True)
     evidence_dir = backing_dir / "evidence"
@@ -1839,6 +1855,7 @@ def _materialize_from_base_snapshot(
             as_of=as_of_date,
             include_enclave_sources=include_enclave_sources,
             run_precision_gate=not is_fixture_snapshot,
+            connector_input_pins=connector_input_pins,
         ),
     )
 
@@ -1851,11 +1868,33 @@ def _materialize_from_base_snapshot(
     os.replace(engine_res.l1_holder_index_path, l1_holder_path)
     shutil.rmtree(engine_dir, ignore_errors=True)
 
+    s16_promo_stats: dict[str, Any] | None = None
+    if not isinstance(promote_sec_section16, bool):
+        raise ValueError(
+            f"promote_sec_section16 must be a bool, got {type(promote_sec_section16).__name__}"
+        )
+    if promote_sec_section16:
+        from spicyentities.connectors.sec_s16 import promote_base_sec_section16
+
+        s16_promo_stats = promote_base_sec_section16(tables_dir, as_of=as_of_date)
+
     parquet_paths: dict[str, Path] = {}
     input_digests: dict[str, str] = {}
     row_counts: dict[str, int] = {}
+    tables_root_resolved = tables_dir.resolve()
     for alias in sorted(base.tables):
         pq_path = tables_dir / f"{alias}.parquet"
+        if alias in recipes:
+            # Derived tables frozen in BASE_LAYERS (e.g. extracted/normalized-entity-names)
+            # are regenerated fresh by DocSpec, which refuses pre-existing output paths.
+            if pq_path.is_symlink():
+                raise ValueError(f"Refusing to unlink symlinked derived table path: {pq_path}")
+            if pq_path.exists():
+                resolved_pq = pq_path.resolve()
+                if not resolved_pq.is_relative_to(tables_root_resolved):
+                    raise ValueError(f"Derived table path escapes tables_dir: {pq_path}")
+                pq_path.unlink()
+            continue
         parquet_paths[alias] = pq_path
         input_digests[str(pq_path)] = stream_digest(pq_path)
         row_counts[alias] = pq.read_metadata(pq_path).num_rows
@@ -1941,6 +1980,7 @@ def _materialize_from_base_snapshot(
                 "lockSha256": base.manifest.lock_sha256,
                 "asOf": base.manifest.as_of,
                 "connectors": list(engine_res.connector_summaries),
+                **({"secSection16Promotion": s16_promo_stats} if s16_promo_stats is not None else {}),
             },
             "scope": manifest_scope,
             "matchCoverage": match_coverage,

@@ -42,6 +42,7 @@ from spicyentities.er_cascade.features import (
     SeedStoplistProvider,
     StoplistProvider,
     deduplicate_lineage_channels,
+    is_address_or_agent_field,
 )
 
 HARD_MAX_PAIRS_PER_RUN: int = 2000
@@ -109,6 +110,35 @@ class LLMResidualConfig:
     cache_path: Path | None = None
 
     def __post_init__(self) -> None:
+        if not isinstance(self.canary_mode, bool):
+            raise ValueError(
+                f"LLMResidualConfig.canary_mode must be bool, got {type(self.canary_mode).__name__}"
+            )
+        for field_name, val in (
+            ("max_pairs_per_run", self.max_pairs_per_run),
+            ("batch_size", self.batch_size),
+            ("max_input_tokens", self.max_input_tokens),
+            ("max_output_tokens", self.max_output_tokens),
+            ("min_hub_link_degree", self.min_hub_link_degree),
+        ):
+            if isinstance(val, bool) or not isinstance(val, int):
+                raise ValueError(
+                    f"LLMResidualConfig.{field_name} must be int (not {type(val).__name__}), got {val!r}"
+                )
+        for field_name, val in (
+            ("max_usd_cost", self.max_usd_cost),
+            ("input_cost_per_1m_tokens", self.input_cost_per_1m_tokens),
+            ("output_cost_per_1m_tokens", self.output_cost_per_1m_tokens),
+            ("min_match_confidence", self.min_match_confidence),
+        ):
+            if (
+                isinstance(val, bool)
+                or not isinstance(val, (int, float))
+                or not math.isfinite(float(val))
+            ):
+                raise ValueError(
+                    f"LLMResidualConfig.{field_name} must be a finite number, got {val!r}"
+                )
         if (
             self.max_pairs_per_run < 0
             or self.max_pairs_per_run > HARD_MAX_PAIRS_PER_RUN
@@ -123,11 +153,15 @@ class LLMResidualConfig:
             )
         if self.max_input_tokens < 0 or self.max_output_tokens < 0:
             raise ValueError("Token caps must be non-negative")
+        if self.min_hub_link_degree < 0:
+            raise ValueError("min_hub_link_degree must be non-negative")
         if self.max_usd_cost < 0.0 or self.max_usd_cost > HARD_MAX_USD_COST:
             raise ValueError(
                 f"LLMResidualConfig.max_usd_cost must be in [0.0, {HARD_MAX_USD_COST}], "
                 f"got {self.max_usd_cost}"
             )
+        if self.input_cost_per_1m_tokens < 0.0 or self.output_cost_per_1m_tokens < 0.0:
+            raise ValueError("Token cost rates must be non-negative")
         if not (0.0 <= self.min_match_confidence <= 1.0):
             raise ValueError("min_match_confidence must be in [0.0, 1.0]")
 
@@ -348,16 +382,29 @@ def build_pair_packet(
     left_summary = _card_summary_payload(left, stop)
     right_summary = _card_summary_payload(right, stop)
     allowed_ids = frozenset(locator_map.keys())
+    canonical_locators = {
+        lid: {
+            "field_name": ev.field_name,
+            "source_system": ev.source_system,
+            "source_sha256": ev.source_sha256,
+            "evidence_locator": ev.evidence_locator,
+            "value": ev.value,
+            "registrant_scope": ev.registrant_scope,
+        }
+        for lid, ev in sorted(locator_map.items())
+    }
     cache_payload = {
         "schema": "er_llm_v1",
+        "pair_id": pair_id,
         "model_id": config.model_id,
         "prompt_version": config.prompt_version,
         "left": left_summary,
         "right": right_summary,
         "allowed_locator_ids": sorted(allowed_ids),
+        "locator_map": canonical_locators,
     }
     canonical_bytes = json.dumps(
-        cache_payload, sort_keys=True, separators=(",", ":")
+        cache_payload, sort_keys=True, separators=(",", ":"), allow_nan=False
     ).encode("utf-8")
     cache_key = sha256(canonical_bytes).hexdigest()
 
@@ -529,6 +576,19 @@ def validate_llm_response(
         )
 
     if raw_verdict == "non_match":
+        # P2-4: Require high confidence and grounded >= 2 primary-source locators for non_match;
+        # low-confidence or ungrounded non_match downgrades to abstain -> review_queue instead of silent drop.
+        if (
+            confidence < config.min_match_confidence
+            or len(cited_ids) < 2
+            or not expanded_locs
+        ):
+            return _abstain(
+                "ungrounded_or_low_confidence_non_match",
+                raw_verdict=raw_verdict,
+                confidence=confidence,
+                conflict_flags=conflict_flags,
+            )
         return LLMValidatedDecision(
             pair_id=packet.pair_id,
             left_id=packet.left_id,
@@ -566,17 +626,14 @@ def validate_llm_response(
             conflict_flags=conflict_flags,
         )
 
-    # Filter out any cited evidence relying on stoplisted statutory agent or mail-drop address.
+    # Filter out any cited evidence relying on stoplisted statutory agent or mail-drop address
+    # (matching Stream 4A address/agent field names like principal_address_norm, registered_agent_name_raw).
     clean_ids: list[str] = []
     clean_evs: list[FieldEvidence] = []
     saw_stoplisted = False
     for lid in cited_ids:
         ev = packet.locator_map[lid]
-        is_stop = ev.field_name in {
-            "address",
-            "registered_agent",
-            "building_address_key",
-        } and (
+        is_stop = is_address_or_agent_field(ev.field_name) and (
             stop.is_statutory_agent_address(ev.value)
             or stop.is_statutory_agent_name(ev.value)
         )
@@ -884,7 +941,9 @@ def run_stage5_llm_residual(
 
             for pkt in batch:
                 raw_resp = by_pid.get(pkt.pair_id)
-                cache.put(pkt.cache_key, raw_resp)
+                # Never poison the replay cache with transient omitted (None) responses!
+                if raw_resp is not None:
+                    cache.put(pkt.cache_key, raw_resp)
                 decisions.append(
                     validate_llm_response(
                         pkt, raw_resp, config=cfg, stoplist=stop, from_cache=False

@@ -416,11 +416,15 @@ def stratified_group_kfold(
             f"Only {len(groups)} disconnected entity component(s) available for n_splits={n_splits} GroupKFold"
         )
 
-    # Total stratum targets per fold.
+    # Total stratum & label targets per fold (precomputed once: O(N + G*k) instead of O(N*G*k)).
     total_strata: Counter[tuple[str, str, int]] = Counter(
         (ex.entity_kind, ex.system_pair_family, ex.label) for ex in examples
     )
     target_per_fold = {k: v / float(n_splits) for k, v in total_strata.items()}
+    total_labels: Counter[int] = Counter(ex.label for ex in examples)
+    target_label_per_fold = {
+        lbl: cnt / float(n_splits) for lbl, cnt in total_labels.items()
+    }
 
     fold_counts: list[Counter[tuple[str, str, int]]] = [
         Counter() for _ in range(n_splits)
@@ -449,7 +453,7 @@ def stratified_group_kfold(
                 cost += (after - tgt) ** 2 - (before - tgt) ** 2
             # Also lightly penalize label imbalance.
             for lbl, cnt in g_labels.items():
-                lbl_tgt = sum(1 for ex in examples if ex.label == lbl) / float(n_splits)
+                lbl_tgt = target_label_per_fold[lbl]
                 cost += 0.25 * (
                     (fold_label_counts[f][lbl] + cnt - lbl_tgt) ** 2
                     - (fold_label_counts[f][lbl] - lbl_tgt) ** 2
@@ -1073,7 +1077,10 @@ class CalibrationArtifact:
 
     def recompute_sha256(self) -> str:
         raw = json.dumps(
-            self.canonical_payload(), sort_keys=True, separators=(",", ":")
+            self.canonical_payload(),
+            sort_keys=True,
+            separators=(",", ":"),
+            allow_nan=False,
         ).encode("utf-8")
         return sha256(raw).hexdigest()
 
@@ -1081,8 +1088,76 @@ class CalibrationArtifact:
 def verify_calibration_artifact(
     artifact: CalibrationArtifact, *, max_ece: float = DEFAULT_MAX_ECE
 ) -> None:
-    """Verify integrity digest and hard ``ECE <= 0.03`` gate on a Stage 3 artifact."""
-    expected_sha = artifact.recompute_sha256()
+    """Verify integrity digest, finite metrics/temperature, and hard ``ECE <= 0.03`` gate."""
+    if (
+        isinstance(max_ece, bool)
+        or not isinstance(max_ece, (int, float))
+        or not math.isfinite(float(max_ece))
+        or float(max_ece) < 0.0
+    ):
+        raise CalibrationGateError(
+            ece=artifact.metrics.ece,
+            threshold=DEFAULT_MAX_ECE,
+            message=f"Invalid max_ece threshold: {max_ece!r}",
+        )
+    if (
+        isinstance(artifact.metrics.n_samples, bool)
+        or not isinstance(artifact.metrics.n_samples, int)
+        or artifact.metrics.n_samples <= 0
+    ):
+        raise CalibrationGateError(
+            ece=artifact.metrics.ece,
+            threshold=max_ece,
+            message=f"Stage 3 calibration artifact has invalid n_samples={artifact.metrics.n_samples!r}",
+        )
+    if (
+        isinstance(artifact.metrics.ece, bool)
+        or not isinstance(artifact.metrics.ece, (int, float))
+        or not math.isfinite(float(artifact.metrics.ece))
+        or float(artifact.metrics.ece) < 0.0
+    ):
+        raise CalibrationGateError(
+            ece=float("nan"),
+            threshold=max_ece,
+            message=f"Stage 3 calibration artifact has non-finite or negative ECE={artifact.metrics.ece!r}",
+        )
+    if (
+        isinstance(artifact.model.temperature, bool)
+        or not isinstance(artifact.model.temperature, (int, float))
+        or not math.isfinite(float(artifact.model.temperature))
+        or not (TEMP_MIN <= float(artifact.model.temperature) <= TEMP_MAX)
+    ):
+        raise CalibrationGateError(
+            ece=artifact.metrics.ece,
+            threshold=max_ece,
+            message=(
+                f"Stage 3 calibration artifact temperature={artifact.model.temperature!r} "
+                f"outside valid finite range [{TEMP_MIN}, {TEMP_MAX}]"
+            ),
+        )
+    for mname, mval in (
+        ("nll_uncalibrated", artifact.metrics.nll_uncalibrated),
+        ("nll_calibrated", artifact.metrics.nll_calibrated),
+        ("brier_calibrated", artifact.metrics.brier_calibrated),
+    ):
+        if (
+            isinstance(mval, bool)
+            or not isinstance(mval, (int, float))
+            or not math.isfinite(float(mval))
+        ):
+            raise CalibrationGateError(
+                ece=artifact.metrics.ece,
+                threshold=max_ece,
+                message=f"Stage 3 calibration artifact has non-finite {mname}={mval!r}",
+            )
+    try:
+        expected_sha = artifact.recompute_sha256()
+    except ValueError as exc:
+        raise CalibrationGateError(
+            ece=artifact.metrics.ece,
+            threshold=max_ece,
+            message=f"Stage 3 calibration artifact contains non-finite JSON values: {exc}",
+        ) from exc
     if artifact.artifact_sha256 != expected_sha:
         raise CalibrationGateError(
             ece=artifact.metrics.ece,
@@ -1092,8 +1167,10 @@ def verify_calibration_artifact(
                 f"(recorded={artifact.artifact_sha256[:12]}, recomputed={expected_sha[:12]})"
             ),
         )
-    if not artifact.gate_passed or artifact.metrics.ece > max_ece:
-        raise CalibrationGateError(ece=artifact.metrics.ece, threshold=max_ece)
+    if not artifact.gate_passed or float(artifact.metrics.ece) > float(max_ece):
+        raise CalibrationGateError(
+            ece=float(artifact.metrics.ece), threshold=float(max_ece)
+        )
 
 
 def train_and_calibrate_stage3(
@@ -1199,7 +1276,7 @@ def train_and_calibrate_stage3(
         brier_calibrated=brier_cal,
         bins=bins,
     )
-    gate_passed = ece <= cfg.max_ece
+    gate_passed = math.isfinite(ece) and 0.0 <= ece <= cfg.max_ece
 
     placeholder = CalibrationArtifact(
         model=model,

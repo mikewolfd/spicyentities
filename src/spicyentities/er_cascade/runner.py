@@ -13,13 +13,19 @@ Commit Boundary Invariants:
 2. Defaults to ``emit_mode = "review_queue"`` (``disposition = 'held'``,
    ``ruling = 'er-cascade-residual-held'`` or ``'er-cascade-budget-deferred-held'``).
 3. Opt-in ``emit_mode = "judgement"`` raises ``CascadeGateError`` unless ALL FOUR pass:
-   (a) Verified Stage 3 ``CalibrationArtifact`` with ``ECE <= 0.03`` and valid SHA-256;
-   (b) ``0`` regressions across ALL 367 items in ``evaluation/challenge.jsonl``;
-   (c) Digest-pinned ``BlindAuditReceipt`` mathematically clearing ``>= 0.99`` 95% LB;
-   (d) Combined Stage 4 + Stage 5 Guarded Union-Find + iterative Tarjan anti-chaining
-       confirms ``0`` ``once_per_entity``, ``0`` transitive negative, and ``0`` CorpFam violations.
-4. NEVER persists LLM free-text rationale prose; all provenance uses structured
-   ``locators=[...]`` pointing to verbatim primary-source ``(source_sha256, evidence_locator)`` pairs.
+   (a) Verified Stage 3 ``CalibrationArtifact`` with finite ``ECE <= 0.03`` and valid SHA-256;
+   (b) ``0`` regressions across ALL 367 items in ``evaluation/challenge.jsonl`` plus
+       ``DISPUTED_HEARING_UEIS``, ``WITNESS_REVISION_HOLDS``, and ``hearing_representation.HELD``;
+   (c) Per-stratum digest-pinned ``BlindAuditReceipt`` (with verified on-disk file & SHA-256)
+       covering EVERY emitted positive stratum and mathematically clearing ``>= 0.99`` 95% LB;
+   (d) Stage 4 locked Guarded Union-Find + incremental Stage 5 compatibility & Tarjan
+       anti-chaining confirming ``0`` ``once_per_entity``, ``0`` transitive negative, and
+       ``0`` CorpFam violations, with zero silently dropped pairs.
+4. Stage 4C alignment (``guard:positive-judgement-applied``): emits ``record_kind='judgement'``
+   ONLY for Stage 4C-admissible pairs (mention-to-entity or same-entity confirmation);
+   cross-entity spine merge proposals route cleanly to ``review_queue`` (``disposition='held'``)
+   and ``CascadeResult.cross_entity_merge_proposals`` for offline Phase B ledger closure.
+5. Positive structured-grammar provenance ONLY (``STRUCTURED_RATIONALE_RE``): ZERO LLM prose!
 """
 
 from __future__ import annotations
@@ -27,13 +33,15 @@ from __future__ import annotations
 import json
 import math
 import re
-from collections.abc import Sequence
+from collections import Counter, defaultdict
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Literal
 
 import pyarrow as pa
+import pyarrow.parquet as pq
 
 from spicyentities.connector_spec import (
     ENTITY_OBS_SCHEMA,
@@ -66,6 +74,9 @@ from spicyentities.er_cascade.evilink_abstain import (
     RoutedPair,
     Stage4Result,
     Stage4Thresholds,
+    _canonical_edge,
+    _connected_components,
+    _find_bridges_iterative,
     compute_evidential_scores,
     route_stage4_pairs,
     verify_partition_invariants,
@@ -78,6 +89,7 @@ from spicyentities.er_cascade.features import (
     PairFeatureRow,
     SeedStoplistProvider,
     StoplistProvider,
+    check_pair_hard_exclusions,
     contract_alpha_core_cliques,
     extract_stage2_features,
     load_parent_subsidiary_pairs_from_parquet,
@@ -87,11 +99,19 @@ from spicyentities.er_cascade.features import (
 from spicyentities.er_cascade.llm_residual import (
     LLMClient,
     LLMResidualConfig,
+    LLMValidatedDecision,
     ReplayCache,
     Stage5Result,
+    Stage5Stats,
     run_stage5_llm_residual,
 )
-from spicyentities.guards import DISPUTED_HEARING_UEIS, WITNESS_REVISION_HOLDS
+from spicyentities.guards import (
+    DISPUTED_HEARING_UEIS,
+    MENTION_SYSTEMS,
+    WITNESS_REVISION_HOLDS,
+    once_per_entity_systems,
+)
+from spicyentities.hearing_representation import HELD as REPRESENTATION_HOLDS
 from spicyentities.precision import ALPHA, THRESHOLD, beta_ppf
 
 EmitMode = Literal["review_queue", "judgement"]
@@ -111,26 +131,60 @@ MIN_AUDIT_SAMPLE_FLOOR: int = 200
 _Z_ONE_SIDED_95: float = 1.6448536269514722
 _Z_TWO_SIDED_95: float = 1.959963984540054
 
-# Matches disallowed free-text prose markers mirrored by guard:er-cascade-no-prose-rationale.
-_PROSE_RATIONALE_RE = re.compile(
-    r"(?i)(explanation\s*=|llm_rationale\s*=|free_text\s*=|reasoning\s*=|"
-    r"\bbecause\b|\btherefore\b|\bthe two entities\b|\bthis appears to be\b)"
+# Positive structured-grammar allowlist mirrored by guard:er-cascade-no-prose-rationale!
+# Disallows ANY arbitrary prose sentences outside structured key=value;locators=[...] tokens,
+# while permitting legitimate primary-source locator text (e.g. 'because-foundation') inside [...].
+STRUCTURED_RATIONALE_PATTERN: str = (
+    r"^stage=stage[45];[A-Za-z0-9_.,:;=@|/~+-]+;locators=\[[^\]]*\]$"
 )
+STRUCTURED_POSITIVE_RATIONALE_PATTERN: str = (
+    r"^stage=stage[45];[A-Za-z0-9_.,:;=@|/~+-]+;locators=\[[^\]]+\]$"
+)
+STRUCTURED_RATIONALE_RE = re.compile(STRUCTURED_RATIONALE_PATTERN)
+STRUCTURED_POSITIVE_RATIONALE_RE = re.compile(STRUCTURED_POSITIVE_RATIONALE_PATTERN)
 
+# Pinned SHA-256 of evaluation/challenge.jsonl (367 items) with honest unresolved_gap disposition
+# until Phase B / 4-INT links the human raw visual-review sign-off before judgement promotion.
+CHALLENGE_JSONL_SHA256 = (
+    "4397f92573b3b37dcb96756ba5bf65372f014292ab9b7deca4177b04544fede2"
+)
 _DEFAULT_VISUAL_REVIEW_REF = RawVisualReviewRef(
     ticket_id="ss-wave4b-er-cascade",
-    review_doc_path="evaluation/visual-reviews/er-cascade-wave4b-review.md",
+    review_doc_path="evaluation/lineage.md",
     original_path="evaluation/challenge.jsonl",
-    original_sha256="0" * 64,
+    original_sha256=CHALLENGE_JSONL_SHA256,
     locator_or_page="challenge.jsonl#1-367",
-    viewed_image_path="evaluation/visual-reviews/er-cascade-wave4b-calibration.png",
-    sample_limits="Bounded review of Stage 3 calibration bins, Stage 4 abstention margins, and Stage 5 locator-only receipts.",
-    disposition="valid",
+    viewed_image_path="pending:wave4-int-visual-review",
+    sample_limits=(
+        "Pending human raw visual review sign-off prior to 4-INT judgement promotion; "
+        "connector defaults to emit_mode='review_queue'."
+    ),
+    disposition="unresolved_gap",
 )
 
 
 class CascadeGateError(ValueError):
     """Raised when ``emit_mode='judgement'`` fails any of the four commit-boundary gates."""
+
+
+def _require_strict_int(value: Any, name: str) -> int:
+    """Reject ``bool`` and non-``int`` values cleanly (prevents True==1 / False==0 bypasses)."""
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise TypeError(
+            f"{name} must be an int (not {type(value).__name__}): {value!r}"
+        )
+    return value
+
+
+def stratum_key_for_pair(
+    entity_kind: str,
+    left_source_system: str,
+    right_source_system: str,
+    method_version: str,
+) -> str:
+    """Canonical precision-gate stratum key ``<kind>:<sysA>~<sysB>@<method_version>``."""
+    a, b = sorted((left_source_system, right_source_system))
+    return f"{entity_kind}:{a}~{b}@{method_version}"
 
 
 # ---------------------------------------------------------------------------
@@ -143,6 +197,8 @@ def clopper_pearson_one_sided_95_lb(successes: int, n: int) -> float:
 
     At 0 errors: ``200/200 -> 0.98513 < 0.99`` (fails); ``299/299 -> 0.99003 >= 0.99`` (passes).
     """
+    _require_strict_int(successes, "successes")
+    _require_strict_int(n, "n")
     if n <= 0 or successes < 0 or successes > n:
         raise ValueError(f"Invalid binomial counts: successes={successes}, n={n}")
     if successes == 0:
@@ -158,13 +214,23 @@ def wilson_lower_bound(successes: int, n: int, *, z: float = _Z_ONE_SIDED_95) ->
       ``268/268 -> 0.99001 >= 0.99`` (passes).
     - Two-sided 95% (``z=1.9599640...``): ``381/381 -> 0.99002 >= 0.99`` (passes).
     """
+    _require_strict_int(successes, "successes")
+    _require_strict_int(n, "n")
+    if (
+        isinstance(z, bool)
+        or not isinstance(z, (int, float))
+        or not math.isfinite(float(z))
+        or float(z) <= 0.0
+    ):
+        raise ValueError(f"Invalid Wilson critical value z={z!r}")
     if n <= 0 or successes < 0 or successes > n:
         raise ValueError(f"Invalid binomial counts: successes={successes}, n={n}")
     p_hat = successes / float(n)
-    z2 = z * z
+    zf = float(z)
+    z2 = zf * zf
     denom = 1.0 + z2 / float(n)
     center = p_hat + z2 / (2.0 * n)
-    rad = z * math.sqrt((p_hat * (1.0 - p_hat) + z2 / (4.0 * n)) / float(n))
+    rad = zf * math.sqrt((p_hat * (1.0 - p_hat) + z2 / (4.0 * n)) / float(n))
     return max(0.0, min(1.0, (center - rad) / denom))
 
 
@@ -192,12 +258,24 @@ class BlindAuditReceipt:
     bound_method: BoundMethod = "clopper_pearson_one_sided_95"
     receipt_path: Path | None = None
 
+    def __post_init__(self) -> None:
+        _require_strict_int(
+            self.frame_N_h, f"BlindAuditReceipt({self.stratum!r}).frame_N_h"
+        )
+        _require_strict_int(
+            self.sample_n, f"BlindAuditReceipt({self.stratum!r}).sample_n"
+        )
+        _require_strict_int(
+            self.successes, f"BlindAuditReceipt({self.stratum!r}).successes"
+        )
+
 
 @dataclass(frozen=True, slots=True)
 class BlindAuditVerification:
     """Verified statistical lower bounds from a digest-pinned ``BlindAuditReceipt``."""
 
     stratum: str
+    method_version: str
     sample_n: int
     successes: int
     frame_N_h: int
@@ -214,12 +292,36 @@ def verify_blind_audit_receipt(
     receipt: BlindAuditReceipt | None,
     *,
     emitted_positive_count: int,
+    expected_stratum: str | None = None,
     threshold: float = THRESHOLD,
 ) -> BlindAuditVerification:
-    """Fail closed unless ``receipt`` is digest-verified, non-circular, and clears ``>= 0.99`` 95% LB."""
+    """Fail closed unless ``receipt`` is file+SHA-256 verified, stratum-matched, and clears ``>= 0.99`` 95% LB."""
     if receipt is None:
         raise CascadeGateError(
             "emit_mode='judgement' refused: missing digest-pinned BlindAuditReceipt clearing >= 0.99 95% LB"
+        )
+    _require_strict_int(emitted_positive_count, "emitted_positive_count")
+    if emitted_positive_count < 0:
+        raise CascadeGateError(
+            f"emitted_positive_count must be >= 0, got {emitted_positive_count}"
+        )
+    if not isinstance(receipt.stratum, str) or not receipt.stratum.strip():
+        raise CascadeGateError("BlindAuditReceipt.stratum must be a non-empty string")
+    if expected_stratum is not None and receipt.stratum != expected_stratum:
+        raise CascadeGateError(
+            f"BlindAuditReceipt stratum mismatch: receipt={receipt.stratum!r} != expected={expected_stratum!r}"
+        )
+    if (
+        not isinstance(receipt.method_version, str)
+        or not receipt.method_version.strip()
+    ):
+        raise CascadeGateError(
+            "BlindAuditReceipt.method_version must be a non-empty string"
+        )
+    if f"@{receipt.method_version}" not in receipt.stratum:
+        raise CascadeGateError(
+            f"BlindAuditReceipt.stratum ({receipt.stratum!r}) does not match "
+            f"method_version ({receipt.method_version!r})"
         )
     if not is_hex64(receipt.expected_sha256):
         raise CascadeGateError(
@@ -229,6 +331,10 @@ def verify_blind_audit_receipt(
     if not rev_low or any(marker in rev_low for marker in CIRCULAR_AUDIT_MARKERS):
         raise CascadeGateError(
             f"BlindAuditReceipt refused: circular or blank reviewer_family {receipt.reviewer_family!r}"
+        )
+    if receipt.receipt_path is None:
+        raise CascadeGateError(
+            f"BlindAuditReceipt({receipt.stratum!r}) refused: receipt_path is required for on-disk SHA-256 verification"
         )
     if receipt.sample_n < MIN_AUDIT_SAMPLE_FLOOR:
         raise CascadeGateError(
@@ -249,28 +355,54 @@ def verify_blind_audit_receipt(
             f"BlindAuditReceipt({receipt.stratum!r}) invalid successes={receipt.successes} for sample_n={receipt.sample_n}"
         )
 
-    if receipt.receipt_path is not None:
-        rpath = Path(receipt.receipt_path)
-        if not rpath.is_file():
-            raise CascadeGateError(f"BlindAuditReceipt file missing: {rpath}")
-        actual_sha, _ = stream_file_sha256_and_size(rpath)
-        if actual_sha != receipt.expected_sha256:
-            raise CascadeGateError(
-                f"BlindAuditReceipt SHA-256 mismatch for {rpath}: "
-                f"expected {receipt.expected_sha256[:12]}, got {actual_sha[:12]}"
-            )
+    # Mandatory on-disk file existence, exact SHA-256 digest, and ALL 7 schema fields!
+    rpath = Path(receipt.receipt_path)
+    if not rpath.is_file():
+        raise CascadeGateError(f"BlindAuditReceipt file missing: {rpath}")
+    actual_sha, _ = stream_file_sha256_and_size(rpath)
+    if actual_sha != receipt.expected_sha256:
+        raise CascadeGateError(
+            f"BlindAuditReceipt SHA-256 mismatch for {rpath}: "
+            f"expected {receipt.expected_sha256[:12]}, got {actual_sha[:12]}"
+        )
+    try:
         payload = json.loads(rpath.read_text(encoding="utf-8"))
-        for field_name, expected_val in (
-            ("stratum", receipt.stratum),
-            ("frame_N_h", receipt.frame_N_h),
-            ("sample_n", receipt.sample_n),
-            ("successes", receipt.successes),
+    except json.JSONDecodeError as exc:
+        raise CascadeGateError(
+            f"BlindAuditReceipt file is not valid JSON: {rpath}"
+        ) from exc
+    if not isinstance(payload, Mapping):
+        raise CascadeGateError(
+            f"BlindAuditReceipt JSON root must be an object: {rpath}"
+        )
+
+    for str_field, expected_val in (
+        ("stratum", receipt.stratum),
+        ("method_version", receipt.method_version),
+        ("reviewer_family", receipt.reviewer_family),
+        ("bound_method", receipt.bound_method),
+    ):
+        file_val = payload.get(str_field)
+        if not isinstance(file_val, str) or file_val != expected_val:
+            raise CascadeGateError(
+                f"BlindAuditReceipt file field mismatch on {str_field!r}: "
+                f"file={file_val!r} != receipt={expected_val!r}"
+            )
+    for int_field, expected_int in (
+        ("frame_N_h", receipt.frame_N_h),
+        ("sample_n", receipt.sample_n),
+        ("successes", receipt.successes),
+    ):
+        file_val = payload.get(int_field)
+        if (
+            isinstance(file_val, bool)
+            or not isinstance(file_val, int)
+            or file_val != expected_int
         ):
-            if payload.get(field_name) != expected_val:
-                raise CascadeGateError(
-                    f"BlindAuditReceipt file field mismatch on {field_name!r}: "
-                    f"file={payload.get(field_name)!r} != receipt={expected_val!r}"
-                )
+            raise CascadeGateError(
+                f"BlindAuditReceipt file field mismatch on {int_field!r}: "
+                f"file={file_val!r} ({type(file_val).__name__}) != receipt={expected_int!r}"
+            )
 
     cp_lb = clopper_pearson_one_sided_95_lb(receipt.successes, receipt.sample_n)
     w1_lb = wilson_one_sided_95_lb(receipt.successes, receipt.sample_n)
@@ -295,6 +427,7 @@ def verify_blind_audit_receipt(
 
     return BlindAuditVerification(
         stratum=receipt.stratum,
+        method_version=receipt.method_version,
         sample_n=receipt.sample_n,
         successes=receipt.successes,
         frame_N_h=receipt.frame_N_h,
@@ -309,7 +442,7 @@ def verify_blind_audit_receipt(
 
 
 # ---------------------------------------------------------------------------
-# Gate 2: Challenge Benchmark Zero-Regression Check (All 367 Items)
+# Gate 2: Challenge Benchmark Zero-Regression Check (All 367 Items + Holds)
 # ---------------------------------------------------------------------------
 
 
@@ -334,7 +467,8 @@ def verify_challenge_zero_regressions(
     *,
     challenge_path: Path | None = None,
 ) -> ChallengeRegressionReport:
-    """Check proposed cascade positives (including transitive closure!) & negatives against ``challenge.jsonl``."""
+    """Check proposed cascade positives (including transitive closure!) & negatives against ``challenge.jsonl``
+    plus ``DISPUTED_HEARING_UEIS``, ``WITNESS_REVISION_HOLDS``, and ``hearing_representation.HELD`` (1,713 keys)."""
     path = (
         default_challenge_jsonl_path()
         if challenge_path is None
@@ -363,6 +497,12 @@ def verify_challenge_zero_regressions(
     regressions: list[str] = []
     disputed_ueis = set(DISPUTED_HEARING_UEIS)
     witness_holds = set(WITNESS_REVISION_HOLDS)
+    repr_holds = set(REPRESENTATION_HOLDS)
+
+    def _extract_witness_hex16(ident: str) -> str:
+        # ct_witness_appearance identifiers are either 16-hex directly or carry a 16-hex suffix/token.
+        m = re.search(r"([0-9a-f]{16})", ident.lower())
+        return m.group(1) if m else ident.lower()
 
     for left, right in proposed_positive_pairs:
         l_keys = [
@@ -380,10 +520,14 @@ def verify_challenge_zero_regressions(
             parent.setdefault(k, k)
             if k[1] == "sam" and k[2] in disputed_ueis:
                 regressions.append(f"hearing-namesakes:disputed_uei:{k[2]}")
-            if k[1] == "ct_witness_appearance" and any(
-                h in k[2] for h in witness_holds
-            ):
-                regressions.append(f"hearing-representation:witness_hold:{k[2]}")
+            if k[1] == "ct_witness_appearance":
+                w_hex = _extract_witness_hex16(k[2])
+                if w_hex in witness_holds or any(h in k[2] for h in witness_holds):
+                    regressions.append(
+                        f"hearing-representation:witness_revision_hold:{k[2]}"
+                    )
+                if w_hex in repr_holds:
+                    regressions.append(f"hearing-representation:held:{k[2]}")
         for k in all_keys[1:]:
             _union(all_keys[0], k)
 
@@ -439,7 +583,376 @@ def verify_challenge_zero_regressions(
 
 
 # ---------------------------------------------------------------------------
-# Combined Stage 4 + Stage 5 Final Partition Safety Check & Cascade Orchestration
+# Stage 4C Entity-Index Loading & Cross-Entity Merge Proposals
+# ---------------------------------------------------------------------------
+
+
+def load_entity_identifier_index(path: Path) -> dict[tuple[str, str, str], str]:
+    """Load ``linked/entity-identifiers.parquet`` into ``(entity_kind, source_system, source_identifier) -> entity_id``."""
+    tbl = pq.read_table(Path(path))
+    index: dict[tuple[str, str, str], str] = {}
+    for row in tbl.to_pylist():
+        kind = str(row.get("entity_kind") or "")
+        sys_name = str(row.get("source_system") or "")
+        ident = str(row.get("source_identifier") or "")
+        eid = row.get("org_id") or row.get("person_id")
+        if kind and sys_name and ident and eid:
+            index[(kind, sys_name, ident)] = str(eid)
+    return index
+
+
+@dataclass(frozen=True, slots=True)
+class CrossEntityMergeProposal:
+    """Verified cross-entity merge proposal routed for offline Phase B ledger/redirect closure."""
+
+    pair_id: str
+    stage: str
+    entity_kind: str
+    left_source_system: str
+    left_source_identifier: str
+    left_entity_id: str
+    right_source_system: str
+    right_source_identifier: str
+    right_entity_id: str
+    evidence_grade: str
+    method_version: str
+    structured_detail: str
+    locator: str
+    source_sha256: str
+
+
+# ---------------------------------------------------------------------------
+# Locked Stage 4 + Incremental Stage 5 Partition Integration (Zero Evictions!)
+# ---------------------------------------------------------------------------
+
+
+def _merge_locked_stage4_with_stage5(
+    stage4_res: Stage4Result,
+    stage5_decisions: Sequence[LLMValidatedDecision],
+    stage4_by_pid: Mapping[str, RoutedPair],
+    cards: Mapping[str, EntityCard],
+    *,
+    thresholds: Stage4Thresholds,
+    prior_negatives: frozenset[tuple[str, str, str, str, str]] = frozenset(),
+    parent_subsidiary_pairs: frozenset[tuple[str, str]] = frozenset(),
+    calibration_passed: bool = True,
+) -> tuple[
+    tuple[tuple[str, str, EvidentialScore], ...],
+    dict[str, str],
+    tuple[tuple[str, ...], ...],
+    int,
+    int,
+]:
+    """Lock calibrated Stage 4 ``auto_positive`` edges first, then incrementally admit compatible Stage 5 matches.
+
+    Guarantees:
+    - Uncalibrated Stage 5 LLM ``confidence`` NEVER outranks or evicts a locked calibrated Stage 4 ``auto_positive``.
+    - Every Stage 5 match that would create a transitive ``once_per_entity``, negative, CorpFam,
+      or weak Tarjan bridge conflict is demoted to ``demoted_reasons`` (and routed to ``review_queue``).
+    """
+    ope_set = frozenset(once_per_entity_systems())
+    parent_uf: dict[str, str] = {}
+    members_uf: dict[str, set[str]] = {}
+
+    def _find(x: str) -> str:
+        if x not in parent_uf:
+            parent_uf[x] = x
+            members_uf[x] = {x}
+        while parent_uf[x] != x:
+            parent_uf[x] = parent_uf[parent_uf[x]]
+            x = parent_uf[x]
+        return x
+
+    def _union_roots(ra: str, rb: str) -> None:
+        if ra == rb:
+            return
+        if (len(members_uf[ra]), rb) < (len(members_uf[rb]), ra):
+            ra, rb = rb, ra
+        parent_uf[rb] = ra
+        members_uf[ra] |= members_uf[rb]
+        del members_uf[rb]
+
+    def _can_merge_roots(ra: str, rb: str) -> str | None:
+        for na in members_uf[ra]:
+            ca = cards.get(na)
+            if ca is None:
+                continue
+            for nb in members_uf[rb]:
+                cb = cards.get(nb)
+                if cb is None:
+                    continue
+                excl = check_pair_hard_exclusions(
+                    ca,
+                    cb,
+                    prior_negatives=prior_negatives,
+                    parent_subsidiary_pairs=parent_subsidiary_pairs,
+                    once_per_entity_set=ope_set,
+                )
+                if excl is not None:
+                    return f"locked_stage4_uf_{excl}"
+        return None
+
+    admitted_edges: dict[tuple[str, str], tuple[str, EvidentialScore]] = {}
+    demoted_reasons: dict[str, str] = {}
+    uf_cuts = 0
+    bridge_cuts = 0
+
+    # 1. Lock calibrated Stage 4 auto_positives first (already UF + Tarjan verified!).
+    for rp in sorted(stage4_res.auto_positives, key=lambda r: r.score.pair_id):
+        sc = rp.score
+        ek = _canonical_edge(sc.left_id, sc.right_id)
+        ru, rv = _find(sc.left_id), _find(sc.right_id)
+        if ru != rv:
+            _union_roots(ru, rv)
+        admitted_edges[ek] = ("stage4", sc)
+
+    # 2. Incrementally evaluate Stage 5 verified matches without ever evicting Stage 4 edges!
+    s5_matches = sorted(
+        (d for d in stage5_decisions if d.final_verdict == "match"),
+        key=lambda d: (-d.confidence, d.pair_id),
+    )
+    for dec in s5_matches:
+        if not calibration_passed:
+            demoted_reasons[dec.pair_id] = "calibration_gate_failed_fallback"
+            continue
+        orig_sc = stage4_by_pid[dec.pair_id].score
+        ek = _canonical_edge(orig_sc.left_id, orig_sc.right_id)
+        if ek in admitted_edges:
+            continue
+        ru, rv = _find(orig_sc.left_id), _find(orig_sc.right_id)
+        if ru != rv:
+            conflict = _can_merge_roots(ru, rv)
+            if conflict is not None:
+                uf_cuts += 1
+                demoted_reasons[dec.pair_id] = conflict
+                continue
+
+        # Check if adding this Stage 5 match creates a weak Tarjan bridge in a |V| >= 3 component.
+        promoted_sc = EvidentialScore(
+            pair_id=orig_sc.pair_id,
+            left_id=orig_sc.left_id,
+            right_id=orig_sc.right_id,
+            entity_kind=orig_sc.entity_kind,
+            raw_logit=orig_sc.raw_logit,
+            p_cal=max(orig_sc.p_cal, dec.confidence),
+            alpha_match=orig_sc.alpha_match,
+            alpha_non=orig_sc.alpha_non,
+            belief_match=orig_sc.belief_match,
+            belief_non=orig_sc.belief_non,
+            uncertainty_u=min(orig_sc.uncertainty_u, thresholds.u_max),
+            rival_margin=orig_sc.rival_margin,
+            left_rival_prob=orig_sc.left_rival_prob,
+            right_rival_prob=orig_sc.right_rival_prob,
+            independent_channel_count=max(
+                orig_sc.independent_channel_count, len(dec.independent_channels)
+            ),
+            independent_channels=dec.independent_channels,
+            has_e1_e2_anchor=orig_sc.has_e1_e2_anchor,
+            blocking_group=orig_sc.blocking_group,
+        )
+        trial_edges = {k: sc for k, (_, sc) in admitted_edges.items()}
+        trial_edges[ek] = promoted_sc
+        trial_nodes = sorted({n for pair in trial_edges for n in pair})
+        comp_of_edge = next(
+            (c for c in _connected_components(trial_nodes, trial_edges) if ek[0] in c),
+            [],
+        )
+        if len(comp_of_edge) >= 3:
+            cset = set(comp_of_edge)
+            sub_adj: dict[str, list[str]] = {n: [] for n in comp_of_edge}
+            for u, v in trial_edges:
+                if u in cset and v in cset:
+                    sub_adj[u].append(v)
+                    sub_adj[v].append(u)
+            bridges = _find_bridges_iterative(comp_of_edge, sub_adj)
+            if ek in bridges and (
+                dec.confidence < thresholds.bridge_min_p_cal
+                or orig_sc.rival_margin < thresholds.bridge_min_margin
+            ):
+                bridge_cuts += 1
+                demoted_reasons[dec.pair_id] = (
+                    "stage5_match_cut_by_tarjan_anti_chaining"
+                )
+                continue
+
+        if ru != rv:
+            _union_roots(ru, rv)
+        admitted_edges[ek] = ("stage5", promoted_sc)
+
+    final_pos = tuple(
+        (sc.pair_id, origin, sc)
+        for _, (origin, sc) in sorted(
+            admitted_edges.items(), key=lambda kv: kv[1][1].pair_id
+        )
+    )
+    edge_map = {k: sc for k, (_, sc) in admitted_edges.items()}
+    active_nodes = sorted({n for ek in edge_map for n in ek})
+    clusters = tuple(
+        tuple(c) for c in _connected_components(active_nodes, edge_map) if len(c) >= 2
+    )
+    return final_pos, demoted_reasons, clusters, uf_cuts, bridge_cuts
+
+
+# ---------------------------------------------------------------------------
+# P2-1: Clique Contraction Stage 5 De-duplication Helper
+# ---------------------------------------------------------------------------
+
+
+def _run_stage5_with_clique_dedup(
+    residual_pairs: Sequence[RoutedPair],
+    cards: Mapping[str, EntityCard],
+    clique_res: CliqueContractionResult | None,
+    *,
+    llm_client: LLMClient | None,
+    config: LLMResidualConfig,
+    replay_cache: ReplayCache | None,
+    stoplist: StoplistProvider,
+) -> tuple[Stage5Result, int]:
+    """Use ``alpha-Core-Clique`` medoid super-records to avoid redundant Stage 5 LLM calls on clique peers."""
+    if clique_res is None or clique_res.clique_count == 0 or not residual_pairs:
+        return (
+            run_stage5_llm_residual(
+                residual_pairs,
+                cards,
+                llm_client=llm_client,
+                config=config,
+                replay_cache=replay_cache,
+                stoplist=stoplist,
+            ),
+            0,
+        )
+
+    c2s = clique_res.card_to_super_id
+    super_by_id = {sr.super_id: sr for sr in clique_res.super_records}
+
+    by_super_pair: dict[tuple[str, str], list[RoutedPair]] = defaultdict(list)
+    reps: list[RoutedPair] = []
+    for rp in residual_pairs:
+        sl = c2s.get(rp.score.left_id, rp.score.left_id)
+        sr = c2s.get(rp.score.right_id, rp.score.right_id)
+        if sl == sr:
+            # Intra-clique pair was NOT auto-accepted by Stage 4 (e.g. single D7 lineage channel),
+            # so keep it eligible for Stage 5 adjudication rather than dropping it from LLM review.
+            reps.append(rp)
+        else:
+            spk = (sl, sr) if sl <= sr else (sr, sl)
+            by_super_pair[spk].append(rp)
+
+    peers_by_rep_pid: dict[str, list[RoutedPair]] = {}
+    deduped_count = 0
+
+    for spk in sorted(by_super_pair):
+        group = by_super_pair[spk]
+        med_a = super_by_id[spk[0]].medoid_card_id if spk[0] in super_by_id else spk[0]
+        med_b = super_by_id[spk[1]].medoid_card_id if spk[1] in super_by_id else spk[1]
+        med_edge = _canonical_edge(med_a, med_b)
+        group_sorted = sorted(
+            group,
+            key=lambda r: (
+                0
+                if _canonical_edge(r.score.left_id, r.score.right_id) == med_edge
+                else 1,
+                -r.score.p_cal,
+                r.score.pair_id,
+            ),
+        )
+        rep = group_sorted[0]
+        reps.append(rep)
+        if len(group_sorted) > 1:
+            peers_by_rep_pid[rep.score.pair_id] = group_sorted[1:]
+            deduped_count += len(group_sorted) - 1
+
+    base_s5 = run_stage5_llm_residual(
+        reps,
+        cards,
+        llm_client=llm_client,
+        config=config,
+        replay_cache=replay_cache,
+        stoplist=stoplist,
+    )
+    rep_dec_by_pid = {d.pair_id: d for d in base_s5.decisions}
+    all_decisions: list[LLMValidatedDecision] = list(base_s5.decisions)
+
+    # Propagate representative outcomes safely to skipped inter-clique peers (never auto-promoting peers
+    # without their own verified locators: peers inherit non_match/abstain or route to review_queue).
+    for rep_pid, peers in peers_by_rep_pid.items():
+        rep_dec = rep_dec_by_pid[rep_pid]
+        for peer in peers:
+            if rep_dec.final_verdict == "non_match":
+                all_decisions.append(
+                    LLMValidatedDecision(
+                        pair_id=peer.score.pair_id,
+                        left_id=peer.score.left_id,
+                        right_id=peer.score.right_id,
+                        entity_kind=peer.score.entity_kind,
+                        raw_verdict="clique_medoid_propagated_non_match",
+                        final_verdict="non_match",
+                        confidence=rep_dec.confidence,
+                        abstain_reason=None,
+                        verified_locator_ids=rep_dec.verified_locator_ids,
+                        expanded_locators=rep_dec.expanded_locators,
+                        independent_channels=rep_dec.independent_channels,
+                        conflict_flags=rep_dec.conflict_flags,
+                        hallucinated_locator_ids=(),
+                        from_cache=True,
+                        cache_key=rep_dec.cache_key,
+                    )
+                )
+            else:
+                all_decisions.append(
+                    LLMValidatedDecision(
+                        pair_id=peer.score.pair_id,
+                        left_id=peer.score.left_id,
+                        right_id=peer.score.right_id,
+                        entity_kind=peer.score.entity_kind,
+                        raw_verdict="clique_medoid_deduped",
+                        final_verdict="abstain",
+                        confidence=rep_dec.confidence,
+                        abstain_reason=f"clique_medoid_deduped:{rep_dec.final_verdict}",
+                        verified_locator_ids=(),
+                        expanded_locators=rep_dec.expanded_locators,
+                        independent_channels=rep_dec.independent_channels,
+                        conflict_flags=rep_dec.conflict_flags,
+                        hallucinated_locator_ids=(),
+                        from_cache=True,
+                        cache_key=rep_dec.cache_key,
+                        deferred_budget=rep_dec.deferred_budget,
+                    )
+                )
+
+    all_decisions.sort(key=lambda d: d.pair_id)
+    st = base_s5.stats
+    merged_stats = Stage5Stats(
+        eligible_pairs=st.eligible_pairs,
+        ineligible_pairs=st.ineligible_pairs,
+        cache_hits=st.cache_hits,
+        llm_pairs_called=st.llm_pairs_called,
+        llm_batches_called=st.llm_batches_called,
+        budget_deferred_pairs=sum(1 for d in all_decisions if d.deferred_budget),
+        verified_matches=sum(1 for d in all_decisions if d.final_verdict == "match"),
+        verified_non_matches=sum(
+            1 for d in all_decisions if d.final_verdict == "non_match"
+        ),
+        abstained_pairs=sum(1 for d in all_decisions if d.final_verdict == "abstain"),
+        schema_violation_rejections=st.schema_violation_rejections,
+        hallucinated_locator_rejections=st.hallucinated_locator_rejections,
+        missing_two_sided_rejections=st.missing_two_sided_rejections,
+        conflict_flag_rejections=st.conflict_flag_rejections,
+        stoplist_evidence_rejections=st.stoplist_evidence_rejections,
+        single_lineage_rejections=st.single_lineage_rejections,
+        low_confidence_rejections=st.low_confidence_rejections,
+        input_tokens_used=st.input_tokens_used,
+        output_tokens_used=st.output_tokens_used,
+        usd_cost_spent=st.usd_cost_spent,
+        stop_reason=st.stop_reason,
+    )
+    return Stage5Result(
+        decisions=tuple(all_decisions), stats=merged_stats
+    ), deduped_count
+
+
+# ---------------------------------------------------------------------------
+# Top-Level Config, Result & Orchestrator
 # ---------------------------------------------------------------------------
 
 
@@ -478,31 +991,82 @@ class CascadeResult:
     final_positive_pairs: tuple[
         tuple[str, str, str, str], ...
     ]  # (pair_id, stage, left_id, right_id)
+    cross_entity_merge_proposals: tuple[CrossEntityMergeProposal, ...]
     final_partition_audit: PartitionAuditStats
     challenge_report: ChallengeRegressionReport
     blind_audit_verification: BlindAuditVerification | None
+    blind_audit_verifications: Mapping[str, BlindAuditVerification]
+    clique_deduped_stage5_pairs: int
     emit_mode: EmitMode
     judgement_or_queue: pa.Table
 
 
+def _sanitize_locator_for_brackets(loc: str) -> str:
+    return (
+        loc.replace("]", "%5D")
+        .replace("[", "%5B")
+        .replace("\n", " ")
+        .replace("\r", " ")
+    )
+
+
+def _sanitize_kv_token(val: str) -> str:
+    # Restrict structured kv tokens strictly to the allowlist alphabet (no spaces or prose!).
+    cleaned = re.sub(r"[^A-Za-z0-9_.,:=@|/~+-]", "_", (val or "").strip())
+    return cleaned or "none"
+
+
 def _structured_stage4_detail(
-    rp: RoutedPair, left: EntityCard, right: EntityCard
+    rp: RoutedPair,
+    left: EntityCard,
+    right: EntityCard,
+    *,
+    cross_entity_merge_proposal: bool = False,
 ) -> str:
     sc = rp.score
     locs: list[str] = []
     for card in (left, right):
         for ev in card.all_evidence():
             if ev.source_sha256 and ev.evidence_locator:
-                locs.append(f"{ev.source_sha256[:12]}:{ev.evidence_locator}")
+                locs.append(
+                    f"{ev.source_sha256[:12]}:{_sanitize_locator_for_brackets(ev.evidence_locator)}"
+                )
     loc_str = ",".join(sorted(set(locs)))
+    extra = ";cross_entity_merge_proposal=1" if cross_entity_merge_proposal else ""
     detail = (
-        f"stage=stage4;route={rp.route};reason={rp.route_reason};p_cal={sc.p_cal:.4f};"
-        f"u={sc.uncertainty_u:.4f};margin={sc.rival_margin:.4f};"
-        f"ind_channels={sc.independent_channel_count};locators=[{loc_str}]"
+        f"stage=stage4;route={_sanitize_kv_token(rp.route)};reason={_sanitize_kv_token(rp.route_reason)};"
+        f"p_cal={sc.p_cal:.4f};u={sc.uncertainty_u:.4f};margin={sc.rival_margin:.4f};"
+        f"ind_channels={sc.independent_channel_count}{extra};locators=[{loc_str}]"
     )
-    if _PROSE_RATIONALE_RE.search(detail):
+    if not STRUCTURED_RATIONALE_RE.fullmatch(detail):
         raise CascadeGateError(
-            f"Disallowed prose marker detected in Stage 4 rationale: {detail!r}"
+            f"Structured provenance grammar violation on Stage 4 detail: {detail!r}"
+        )
+    return detail
+
+
+def _structured_stage5_detail(
+    dec: LLMValidatedDecision,
+    *,
+    cross_entity_merge_proposal: bool = False,
+) -> str:
+    loc_str = ",".join(
+        f"{sha[:12]}:{_sanitize_locator_for_brackets(loc)}"
+        for sha, loc in dec.expanded_locators
+    )
+    reason_part = (
+        f";abstain_reason={_sanitize_kv_token(dec.abstain_reason)}"
+        if dec.abstain_reason
+        else ""
+    )
+    extra = ";cross_entity_merge_proposal=1" if cross_entity_merge_proposal else ""
+    detail = (
+        f"stage=stage5;verdict={_sanitize_kv_token(dec.final_verdict)};conf={dec.confidence:.4f};"
+        f"ind_channels={len(dec.independent_channels)}{reason_part}{extra};locators=[{loc_str}]"
+    )
+    if not STRUCTURED_RATIONALE_RE.fullmatch(detail):
+        raise CascadeGateError(
+            f"Structured provenance grammar violation on Stage 5 detail: {detail!r}"
         )
     return detail
 
@@ -531,6 +1095,77 @@ def _first_primary_locator(
     )
 
 
+def _normalize_receipt_map(
+    receipts: BlindAuditReceipt
+    | Mapping[str, BlindAuditReceipt]
+    | Sequence[BlindAuditReceipt]
+    | None,
+) -> dict[str, BlindAuditReceipt]:
+    if receipts is None:
+        return {}
+    if isinstance(receipts, BlindAuditReceipt):
+        return {receipts.stratum: receipts}
+    if isinstance(receipts, Mapping):
+        out: dict[str, BlindAuditReceipt] = {}
+        for k, v in receipts.items():
+            if not isinstance(v, BlindAuditReceipt):
+                raise CascadeGateError(
+                    f"Invalid BlindAuditReceipt for stratum {k!r}: {type(v).__name__}"
+                )
+            out[v.stratum] = v
+        return out
+    out_seq: dict[str, BlindAuditReceipt] = {}
+    for item in receipts:
+        if not isinstance(item, BlindAuditReceipt):
+            raise CascadeGateError(
+                f"Invalid BlindAuditReceipt entry: {type(item).__name__}"
+            )
+        out_seq[item.stratum] = item
+    return out_seq
+
+
+def _classify_stage4c_admission(
+    left: EntityCard,
+    right: EntityCard,
+    indexed_entity_ids: Mapping[tuple[str, str, str], str] | None,
+) -> tuple[
+    Literal["admit_judgement", "cross_entity_merge_proposal", "unindexed_endpoint"],
+    str | None,
+    str | None,
+]:
+    """Determine whether Stage 4C ``connector_engine`` can admit a positive judgement without quarantine."""
+    l_is_mention = left.source_system in MENTION_SYSTEMS
+    r_is_mention = right.source_system in MENTION_SYSTEMS
+
+    def _resolve_eid(card: EntityCard) -> str | None:
+        if indexed_entity_ids is not None:
+            return indexed_entity_ids.get(
+                (card.entity_kind, card.source_system, card.source_identifier)
+            )
+        return card.entity_id
+
+    l_eid = None if l_is_mention else _resolve_eid(left)
+    r_eid = None if r_is_mention else _resolve_eid(right)
+
+    if l_is_mention and r_is_mention:
+        return "unindexed_endpoint", None, None
+    if l_is_mention != r_is_mention:
+        target_eid = r_eid if l_is_mention else l_eid
+        if indexed_entity_ids is not None and target_eid is None:
+            return "unindexed_endpoint", l_eid, r_eid
+        return "admit_judgement", l_eid, r_eid
+
+    # Both non-mention sides:
+    if l_eid is not None and r_eid is not None:
+        if l_eid == r_eid:
+            return "admit_judgement", l_eid, r_eid
+        return "cross_entity_merge_proposal", l_eid, r_eid
+    if indexed_entity_ids is not None:
+        return "unindexed_endpoint", l_eid, r_eid
+    # Standalone call without base entity index or entity_id annotations:
+    return "admit_judgement", l_eid, r_eid
+
+
 def run_er_cascade(
     cards: Sequence[EntityCard],
     *,
@@ -539,9 +1174,13 @@ def run_er_cascade(
     stoplist: StoplistProvider | None = None,
     prior_negatives: frozenset[tuple[str, str, str, str, str]] = frozenset(),
     parent_subsidiary_pairs: frozenset[tuple[str, str]] = frozenset(),
+    indexed_entity_ids: Mapping[tuple[str, str, str], str] | None = None,
     llm_client: LLMClient | None = None,
     replay_cache: ReplayCache | None = None,
-    blind_audit_receipt: BlindAuditReceipt | None = None,
+    blind_audit_receipt: BlindAuditReceipt
+    | Mapping[str, BlindAuditReceipt]
+    | Sequence[BlindAuditReceipt]
+    | None = None,
     created_at: datetime | None = None,
     fallback_source_sha256: str = "",
 ) -> CascadeResult:
@@ -550,7 +1189,7 @@ def run_er_cascade(
     stop: StoplistProvider = SeedStoplistProvider() if stoplist is None else stoplist
     ts_utc = datetime.now(UTC) if created_at is None else created_at.astimezone(UTC)
 
-    # Check Stage 3 calibration status (review_queue mode degrades safely; judgement mode fails closed!).
+    # Gate 1: Stage 3 calibration check (review_queue mode degrades safely; judgement mode fails closed!).
     calibration_ok = True
     try:
         verify_calibration_artifact(calibration_artifact, max_ece=cfg.max_ece)
@@ -606,118 +1245,72 @@ def run_er_cascade(
         calibration_passed=calibration_ok,
     )
 
-    # Stage 5: Bounded batched LLM residual ER over Stage 4 residual_ambiguous pairs.
-    stage5_res = run_stage5_llm_residual(
+    # Stage 5: Bounded batched LLM residual ER with P2-1 alpha-Core-Clique medoid de-duplication!
+    stage5_res, clique_deduped_s5 = _run_stage5_with_clique_dedup(
         stage4_res.residual_ambiguous,
         blocking_res.admitted_cards,
+        clique_res,
         llm_client=llm_client,
         config=cfg.llm_residual,
         replay_cache=replay_cache,
         stoplist=stop,
     )
 
-    # Combined Final Partition Verification (Stage 4 auto_positive U Stage 5 verified match):
-    # Re-run Guarded UF + Tarjan anti-chaining over the union so Stage 5 matches can NEVER
-    # introduce transitive once_per_entity, negative-judgement, or CorpFam violations!
+    # P0-3: Lock calibrated Stage 4 auto_positives FIRST, then incrementally merge compatible Stage 5 matches!
     stage4_by_pid = {rp.score.pair_id: rp for rp in stage4_res.routed_pairs}
     stage5_by_pid = {d.pair_id: d for d in stage5_res.decisions}
 
-    combined_scores: list[EvidentialScore] = []
-    pair_origin: dict[str, str] = {}
-    for rp in stage4_res.auto_positives:
-        combined_scores.append(rp.score)
-        pair_origin[rp.score.pair_id] = "stage4"
-
-    for dec in stage5_res.decisions:
-        if dec.final_verdict == "match":
-            orig_sc = stage4_by_pid[dec.pair_id].score
-            # Elevate verified Stage 5 match with its locator-verified independent channels.
-            promoted_sc = EvidentialScore(
-                pair_id=orig_sc.pair_id,
-                left_id=orig_sc.left_id,
-                right_id=orig_sc.right_id,
-                entity_kind=orig_sc.entity_kind,
-                raw_logit=orig_sc.raw_logit,
-                p_cal=max(orig_sc.p_cal, dec.confidence),
-                alpha_match=orig_sc.alpha_match,
-                alpha_non=orig_sc.alpha_non,
-                belief_match=orig_sc.belief_match,
-                belief_non=orig_sc.belief_non,
-                uncertainty_u=min(orig_sc.uncertainty_u, cfg.stage4_thresholds.u_max),
-                rival_margin=max(orig_sc.rival_margin, cfg.stage4_thresholds.delta_min),
-                left_rival_prob=orig_sc.left_rival_prob,
-                right_rival_prob=orig_sc.right_rival_prob,
-                independent_channel_count=max(
-                    orig_sc.independent_channel_count, len(dec.independent_channels)
-                ),
-                independent_channels=dec.independent_channels,
-                has_e1_e2_anchor=orig_sc.has_e1_e2_anchor,
-                blocking_group=orig_sc.blocking_group,
-            )
-            combined_scores.append(promoted_sc)
-            pair_origin[dec.pair_id] = "stage5"
-
-    combined_thr = Stage4Thresholds(
-        tau_pos=min(
-            cfg.stage4_thresholds.tau_pos, cfg.llm_residual.min_match_confidence
-        ),
-        tau_neg=cfg.stage4_thresholds.tau_neg,
-        u_max=cfg.stage4_thresholds.u_max,
-        delta_min=cfg.stage4_thresholds.delta_min,
-        min_independent_channels=2,
-        bridge_min_p_cal=cfg.stage4_thresholds.bridge_min_p_cal,
-        bridge_min_margin=cfg.stage4_thresholds.bridge_min_margin,
-        bridge_max_u=cfg.stage4_thresholds.bridge_max_u,
-    )
-    final_partition = route_stage4_pairs(
-        combined_scores,
+    (
+        final_pos_entries,
+        demoted_s5_reasons,
+        final_clusters,
+        extra_uf_cuts,
+        extra_bridge_cuts,
+    ) = _merge_locked_stage4_with_stage5(
+        stage4_res,
+        stage5_res.decisions,
+        stage4_by_pid,
         blocking_res.admitted_cards,
-        thresholds=combined_thr,
+        thresholds=cfg.stage4_thresholds,
         prior_negatives=prior_negatives,
         parent_subsidiary_pairs=parent_subsidiary_pairs,
         calibration_passed=calibration_ok,
     )
-    final_pos_pids = {rp.score.pair_id for rp in final_partition.auto_positives}
-    demoted_stage5_pids = {
-        rp.score.pair_id
-        for rp in final_partition.residual_ambiguous
-        if rp.cut_by_partitioner
-    }
+    final_pos_pids = {pid for pid, _, _ in final_pos_entries}
 
-    # Verify Gate 4 invariant explicitly on final clusters.
+    # Gate 4 invariant audit on final clusters.
     ope_v, neg_v, corp_v = verify_partition_invariants(
-        final_partition.clusters,
+        final_clusters,
         blocking_res.admitted_cards,
         prior_negatives=prior_negatives,
         parent_subsidiary_pairs=parent_subsidiary_pairs,
     )
+    verified_neg_pids = {rp.score.pair_id for rp in stage4_res.auto_negatives} | {
+        d.pair_id for d in stage5_res.decisions if d.final_verdict == "non_match"
+    }
     final_audit = PartitionAuditStats(
         total_pairs=len(feature_rows),
         auto_positive_count=len(final_pos_pids),
-        auto_negative_count=len(stage4_res.auto_negatives)
-        + sum(1 for d in stage5_res.decisions if d.final_verdict == "non_match"),
+        auto_negative_count=len(verified_neg_pids),
         residual_ambiguous_count=len(feature_rows)
         - len(final_pos_pids)
-        - len(stage4_res.auto_negatives)
-        - sum(1 for d in stage5_res.decisions if d.final_verdict == "non_match"),
-        uf_conflict_cuts=stage4_res.audit.uf_conflict_cuts
-        + final_partition.audit.uf_conflict_cuts,
-        tarjan_bridge_cuts=stage4_res.audit.tarjan_bridge_cuts
-        + final_partition.audit.tarjan_bridge_cuts,
-        cluster_count=final_partition.audit.cluster_count,
-        max_cluster_size=final_partition.audit.max_cluster_size,
+        - len(verified_neg_pids),
+        uf_conflict_cuts=stage4_res.audit.uf_conflict_cuts + extra_uf_cuts,
+        tarjan_bridge_cuts=stage4_res.audit.tarjan_bridge_cuts + extra_bridge_cuts,
+        cluster_count=len(final_clusters),
+        max_cluster_size=max((len(c) for c in final_clusters), default=0),
         once_per_entity_violations=ope_v,
         transitive_negative_violations=neg_v,
         corpfam_violations=corp_v,
     )
 
-    # Gate 2: Check ALL 367 items in evaluation/challenge.jsonl!
+    # Gate 2: Check ALL 367 items in evaluation/challenge.jsonl + DISPUTED_HEARING_UEIS + WITNESS_REVISION_HOLDS + REPRESENTATION_HOLDS!
     pos_card_pairs = [
         (
-            blocking_res.admitted_cards[rp.score.left_id],
-            blocking_res.admitted_cards[rp.score.right_id],
+            blocking_res.admitted_cards[sc.left_id],
+            blocking_res.admitted_cards[sc.right_id],
         )
-        for rp in final_partition.auto_positives
+        for _, _, sc in final_pos_entries
     ]
     neg_card_pairs = [
         (
@@ -739,36 +1332,73 @@ def run_er_cascade(
         challenge_path=cfg.challenge_path,
     )
 
+    # Compute exact per-stratum positive counts for Gate 3 verification!
+    emitted_strata_counts: Counter[str] = Counter()
+    for _pid, origin, sc in final_pos_entries:
+        left = blocking_res.admitted_cards[sc.left_id]
+        right = blocking_res.admitted_cards[sc.right_id]
+        method_v = (
+            CASCADE_STAGE5_METHOD_VERSION
+            if origin == "stage5"
+            else CASCADE_STAGE4_METHOD_VERSION
+        )
+        skey = stratum_key_for_pair(
+            left.entity_kind, left.source_system, right.source_system, method_v
+        )
+        emitted_strata_counts[skey] += 1
+
     # Enforce ALL FOUR Commit-Boundary Gates when emit_mode == "judgement"!
-    blind_verification: BlindAuditVerification | None = None
+    blind_verifications: dict[str, BlindAuditVerification] = {}
     if cfg.emit_mode == "judgement":
-        # Gate 1 already checked above (and re-asserted here).
         if not calibration_ok:
             raise CascadeGateError(
                 "Gate 1 failed: Stage 3 calibration artifact did not clear ECE <= 0.03"
             )
-        # Gate 2: Zero regressions across evaluation/challenge.jsonl.
         if not challenge_report.passed:
             raise CascadeGateError(
                 f"Gate 2 failed: {len(challenge_report.regressions)} challenge regression(s): "
                 f"{challenge_report.regressions[:5]}"
             )
-        # Gate 3: Digest-pinned blind audit clearing >= 0.99 95% LB.
-        blind_verification = verify_blind_audit_receipt(
-            blind_audit_receipt,
-            emitted_positive_count=len(final_pos_pids),
-            threshold=cfg.precision_threshold,
-        )
-        # Gate 4: Zero once_per_entity, zero transitive negative, zero CorpFam violations.
+        # Gate 3 (P0-2): Per-stratum digest-pinned blind audit clearing >= 0.99 95% LB!
+        receipt_map = _normalize_receipt_map(blind_audit_receipt)
+        if not receipt_map:
+            raise CascadeGateError(
+                "Gate 3 failed: emit_mode='judgement' requires digest-pinned BlindAuditReceipt(s) "
+                "covering every emitted positive stratum and clearing >= 0.99 95% LB"
+            )
+        if emitted_strata_counts:
+            for skey, cnt in sorted(emitted_strata_counts.items()):
+                rec = receipt_map.get(skey)
+                if rec is None:
+                    raise CascadeGateError(
+                        f"Gate 3 failed: emitted positive stratum {skey!r} ({cnt} row(s)) "
+                        f"has no matching digest-pinned BlindAuditReceipt "
+                        f"(supplied strata: {sorted(receipt_map.keys())})"
+                    )
+                blind_verifications[skey] = verify_blind_audit_receipt(
+                    rec,
+                    emitted_positive_count=cnt,
+                    expected_stratum=skey,
+                    threshold=cfg.precision_threshold,
+                )
+        else:
+            for skey, rec in sorted(receipt_map.items()):
+                blind_verifications[skey] = verify_blind_audit_receipt(
+                    rec,
+                    emitted_positive_count=0,
+                    expected_stratum=skey,
+                    threshold=cfg.precision_threshold,
+                )
         if ope_v > 0 or neg_v > 0 or corp_v > 0:
             raise CascadeGateError(
                 f"Gate 4 failed: partition audit violations "
                 f"(once_per_entity={ope_v}, transitive_negative={neg_v}, corpfam={corp_v})"
             )
 
-    # Build strictly typed JUDGEMENT_OR_QUEUE_SCHEMA Arrow table (zero LLM prose!).
+    # Build strictly typed JUDGEMENT_OR_QUEUE_SCHEMA Arrow table (positive structured grammar ONLY!).
     rows: list[dict[str, Any]] = []
     final_positive_tuples: list[tuple[str, str, str, str]] = []
+    cross_entity_proposals: list[CrossEntityMergeProposal] = []
 
     def _append_row(
         *,
@@ -787,10 +1417,16 @@ def run_er_cascade(
         ruling: str | None,
         source_sha256: str,
     ) -> None:
-        if _PROSE_RATIONALE_RE.search(rationale_or_detail):
+        if not STRUCTURED_RATIONALE_RE.fullmatch(rationale_or_detail):
             raise CascadeGateError(
-                f"VLDB 2026 anti-prose gate refused rationale_or_detail: {rationale_or_detail!r}"
+                f"VLDB 2026 structured-grammar gate refused rationale_or_detail: {rationale_or_detail!r}"
             )
+        if record_kind == "judgement" and verdict_or_proposed == "positive":
+            if not STRUCTURED_POSITIVE_RATIONALE_RE.fullmatch(rationale_or_detail):
+                raise CascadeGateError(
+                    "Active positive judgement MUST carry non-empty primary-source locators=[.+]: "
+                    f"{rationale_or_detail!r}"
+                )
         # Canonical deterministic left/right ordering matching connector_engine pair normalization.
         a = (left.source_system, left.source_identifier)
         b = (right.source_system, right.source_identifier)
@@ -798,6 +1434,12 @@ def run_er_cascade(
             ls, li, rs, ri = a[0], a[1], b[0], b[1]
         else:
             ls, li, rs, ri = b[0], b[1], a[0], a[1]
+        has_mention = (ls in MENTION_SYSTEMS) or (rs in MENTION_SYSTEMS)
+        row_audience = (
+            "internal_evidence_only"
+            if (record_kind == "judgement" and has_mention)
+            else "publishable"
+        )
         rows.append(
             {
                 "record_kind": record_kind,
@@ -813,7 +1455,7 @@ def run_er_cascade(
                 "created_at": ts_utc,
                 "retracted_at": None,
                 "rationale_or_detail": rationale_or_detail,
-                "audience": "publishable",
+                "audience": row_audience,
                 "category": category,
                 "reason": reason,
                 "locator": locator,
@@ -823,12 +1465,10 @@ def run_er_cascade(
             }
         )
 
-    # 1. Emit final verified positives (Stage 4 auto_positive + Stage 5 verified matches).
-    for rp in sorted(final_partition.auto_positives, key=lambda r: r.score.pair_id):
-        pid = rp.score.pair_id
-        origin = pair_origin[pid]
-        left = blocking_res.admitted_cards[rp.score.left_id]
-        right = blocking_res.admitted_cards[rp.score.right_id]
+    # 1. Emit final verified positives (Stage 4 locked auto_positives + compatible Stage 5 matches).
+    for pid, origin, sc in final_pos_entries:
+        left = blocking_res.admitted_cards[sc.left_id]
+        right = blocking_res.admitted_cards[sc.right_id]
         final_positive_tuples.append((pid, origin, left.card_id, right.card_id))
 
         if origin == "stage5":
@@ -836,35 +1476,118 @@ def run_er_cascade(
             sha, loc = _first_primary_locator(
                 left, right, dec.expanded_locators, fallback_source_sha256
             )
-            detail = dec.structured_provenance()
             method_v = CASCADE_STAGE5_METHOD_VERSION
             actor = cfg.actor_stage5
             grade = "E4"
         else:
             sha, loc = _first_primary_locator(left, right, (), fallback_source_sha256)
-            detail = _structured_stage4_detail(stage4_by_pid[pid], left, right)
             method_v = CASCADE_STAGE4_METHOD_VERSION
             actor = cfg.actor_stage4
-            grade = "E3" if rp.score.has_e1_e2_anchor else "E4"
+            grade = "E3" if sc.has_e1_e2_anchor else "E4"
 
         if cfg.emit_mode == "judgement":
-            _append_row(
-                record_kind="judgement",
-                left=left,
-                right=right,
-                verdict_or_proposed="positive",
-                evidence_grade=grade,
-                method_version=method_v,
-                actor=actor,
-                rationale_or_detail=detail,
-                category=None,
-                reason=None,
-                locator=loc,
-                disposition=None,
-                ruling=None,
-                source_sha256=sha,
+            # P0-1: Align with connector_engine Stage 4C (guard:positive-judgement-applied)!
+            admit_status, l_eid, r_eid = _classify_stage4c_admission(
+                left, right, indexed_entity_ids
             )
+            if admit_status == "admit_judgement":
+                detail = (
+                    _structured_stage5_detail(stage5_by_pid[pid])
+                    if origin == "stage5"
+                    else _structured_stage4_detail(stage4_by_pid[pid], left, right)
+                )
+                _append_row(
+                    record_kind="judgement",
+                    left=left,
+                    right=right,
+                    verdict_or_proposed="positive",
+                    evidence_grade=grade,
+                    method_version=method_v,
+                    actor=actor,
+                    rationale_or_detail=detail,
+                    category=None,
+                    reason=None,
+                    locator=loc,
+                    disposition=None,
+                    ruling=None,
+                    source_sha256=sha,
+                )
+            elif admit_status == "cross_entity_merge_proposal":
+                assert l_eid is not None and r_eid is not None
+                detail = (
+                    _structured_stage5_detail(
+                        stage5_by_pid[pid], cross_entity_merge_proposal=True
+                    )
+                    if origin == "stage5"
+                    else _structured_stage4_detail(
+                        stage4_by_pid[pid],
+                        left,
+                        right,
+                        cross_entity_merge_proposal=True,
+                    )
+                )
+                cross_entity_proposals.append(
+                    CrossEntityMergeProposal(
+                        pair_id=pid,
+                        stage=origin,
+                        entity_kind=left.entity_kind,
+                        left_source_system=left.source_system,
+                        left_source_identifier=left.source_identifier,
+                        left_entity_id=l_eid,
+                        right_source_system=right.source_system,
+                        right_source_identifier=right.source_identifier,
+                        right_entity_id=r_eid,
+                        evidence_grade=grade,
+                        method_version=method_v,
+                        structured_detail=detail,
+                        locator=loc,
+                        source_sha256=sha,
+                    )
+                )
+                _append_row(
+                    record_kind="review_queue",
+                    left=left,
+                    right=right,
+                    verdict_or_proposed="positive",
+                    evidence_grade=grade,
+                    method_version=method_v,
+                    actor=actor,
+                    rationale_or_detail=detail,
+                    category=RULING_RESIDUAL_HELD,
+                    reason="cross_entity_merge_proposal_for_ledger_closure",
+                    locator=loc,
+                    disposition="held",
+                    ruling=RULING_RESIDUAL_HELD,
+                    source_sha256=sha,
+                )
+            else:
+                detail = (
+                    _structured_stage5_detail(stage5_by_pid[pid])
+                    if origin == "stage5"
+                    else _structured_stage4_detail(stage4_by_pid[pid], left, right)
+                )
+                _append_row(
+                    record_kind="review_queue",
+                    left=left,
+                    right=right,
+                    verdict_or_proposed="positive",
+                    evidence_grade=grade,
+                    method_version=method_v,
+                    actor=actor,
+                    rationale_or_detail=detail,
+                    category=RULING_RESIDUAL_HELD,
+                    reason="unindexed_endpoint_held_for_review",
+                    locator=loc,
+                    disposition="held",
+                    ruling=RULING_RESIDUAL_HELD,
+                    source_sha256=sha,
+                )
         else:
+            detail = (
+                _structured_stage5_detail(stage5_by_pid[pid])
+                if origin == "stage5"
+                else _structured_stage4_detail(stage4_by_pid[pid], left, right)
+            )
             _append_row(
                 record_kind="review_queue",
                 left=left,
@@ -882,12 +1605,10 @@ def run_er_cascade(
                 source_sha256=sha,
             )
 
-    # 2. Emit Stage 5 residual abstains, budget deferrals, and anti-chaining cuts as review_queue (held).
+    # 2. Emit EVERY Stage 5 non-positive/non-negative (abstains, budget deferrals, demoted matches) to review_queue.
     emitted_pids = set(final_pos_pids)
     for dec in stage5_res.decisions:
-        if dec.pair_id in emitted_pids:
-            continue
-        if dec.final_verdict == "non_match":
+        if dec.pair_id in emitted_pids or dec.final_verdict == "non_match":
             continue
         left = blocking_res.admitted_cards[dec.left_id]
         right = blocking_res.admitted_cards[dec.right_id]
@@ -901,11 +1622,11 @@ def run_er_cascade(
         else:
             cat = RULING_RESIDUAL_HELD
             ruling = RULING_RESIDUAL_HELD
-            if dec.pair_id in demoted_stage5_pids:
-                reason = "stage5_match_cut_by_partition_anti_chaining"
+            if dec.pair_id in demoted_s5_reasons:
+                reason = demoted_s5_reasons[dec.pair_id]
             else:
                 reason = dec.abstain_reason or stage4_by_pid[dec.pair_id].route_reason
-        detail = dec.structured_provenance()
+        detail = _structured_stage5_detail(dec)
         _append_row(
             record_kind="review_queue",
             left=left,
@@ -924,12 +1645,13 @@ def run_er_cascade(
         )
         emitted_pids.add(dec.pair_id)
 
-    # 3. Any residual pair not in stage5 (should be empty, defensive guard).
-    for rp in stage4_res.residual_ambiguous:
-        if rp.score.pair_id in emitted_pids:
+    # 3. Zero-vanish safety net: emit ANY remaining non-negative candidate pair to review_queue!
+    for frow in feature_rows:
+        if frow.pair_id in emitted_pids or frow.pair_id in verified_neg_pids:
             continue
-        left = blocking_res.admitted_cards[rp.score.left_id]
-        right = blocking_res.admitted_cards[rp.score.right_id]
+        rp = stage4_by_pid[frow.pair_id]
+        left = blocking_res.admitted_cards[frow.left_id]
+        right = blocking_res.admitted_cards[frow.right_id]
         sha, loc = _first_primary_locator(left, right, (), fallback_source_sha256)
         _append_row(
             record_kind="review_queue",
@@ -947,13 +1669,14 @@ def run_er_cascade(
             ruling=RULING_RESIDUAL_HELD,
             source_sha256=sha,
         )
-        emitted_pids.add(rp.score.pair_id)
+        emitted_pids.add(frow.pair_id)
 
     jq_table = (
         pa.Table.from_pylist(rows, schema=JUDGEMENT_OR_QUEUE_SCHEMA)
         if rows
         else JUDGEMENT_OR_QUEUE_SCHEMA.empty_table()
     )
+    first_ver = next(iter(blind_verifications.values()), None)
 
     return CascadeResult(
         blocking=blocking_res,
@@ -963,9 +1686,12 @@ def run_er_cascade(
         stage4=stage4_res,
         stage5=stage5_res,
         final_positive_pairs=tuple(final_positive_tuples),
+        cross_entity_merge_proposals=tuple(cross_entity_proposals),
         final_partition_audit=final_audit,
         challenge_report=challenge_report,
-        blind_audit_verification=blind_verification,
+        blind_audit_verification=first_ver,
+        blind_audit_verifications=blind_verifications,
+        clique_deduped_stage5_pairs=clique_deduped_s5,
         emit_mode=cfg.emit_mode,
         judgement_or_queue=jq_table,
     )
@@ -993,7 +1719,12 @@ class ErCascadeConnector:
     parent_subsidiary_pairs: frozenset[tuple[str, str]] = frozenset()
     llm_client: LLMClient | None = None
     replay_cache: ReplayCache | None = None
-    blind_audit_receipt: BlindAuditReceipt | None = None
+    blind_audit_receipt: (
+        BlindAuditReceipt
+        | Mapping[str, BlindAuditReceipt]
+        | Sequence[BlindAuditReceipt]
+        | None
+    ) = None
     source_pins: tuple[ConnectorInputPin, ...] = ()
     last_result: CascadeResult | None = field(default=None, init=False, repr=False)
 
@@ -1036,19 +1767,31 @@ class ErCascadeConnector:
             if stoplist_pin not in active_pins:
                 active_pins.append(stoplist_pin)
 
-        # Load prior negative judgements from base snapshot if available and not explicitly overridden.
+        # Load prior negative judgements from base snapshot if present.
         negatives = set(self.prior_negatives)
         prior_j_path = ctx.base_tables.get("linked/entity-judgements")
         if prior_j_path is not None and Path(prior_j_path).is_file():
             negatives |= load_prior_negatives_from_parquet(Path(prior_j_path))
 
-        # Load CorpFam parent-subsidiary pairs from projected_relationships if present in base tables.
+        # Load base entity identifier index for Stage 4C alignment (P0-1) & CorpFam entity resolution (P0-4).
+        ent_id_path = ctx.base_tables.get("linked/entity-identifiers")
+        indexed_eids: dict[tuple[str, str, str], str] | None = None
+        if ent_id_path is not None and Path(ent_id_path).is_file():
+            indexed_eids = load_entity_identifier_index(Path(ent_id_path))
+
+        # P0-4: Load CorpFam parent-subsidiary pairs from BOTH linked/entity-relationships
+        # (guaranteed in VerifiedBaseSnapshot) AND answers/projected-relationships if present!
         parent_subs = set(self.parent_subsidiary_pairs)
-        proj_rel_path = ctx.base_tables.get("answers/projected-relationships")
-        if proj_rel_path is not None and Path(proj_rel_path).is_file():
-            parent_subs |= load_parent_subsidiary_pairs_from_parquet(
-                Path(proj_rel_path)
-            )
+        for rel_alias in (
+            "answers/projected-relationships",
+            "linked/entity-relationships",
+        ):
+            rel_path = ctx.base_tables.get(rel_alias)
+            if rel_path is not None and Path(rel_path).is_file():
+                parent_subs |= load_parent_subsidiary_pairs_from_parquet(
+                    Path(rel_path),
+                    entity_identifiers_path=Path(ent_id_path) if ent_id_path else None,
+                )
 
         fallback_sha = active_pins[0].sha256 if active_pins else ""
         created_dt = datetime(
@@ -1062,6 +1805,7 @@ class ErCascadeConnector:
             stoplist=stop,
             prior_negatives=frozenset(negatives),
             parent_subsidiary_pairs=frozenset(parent_subs),
+            indexed_entity_ids=indexed_eids,
             llm_client=self.llm_client,
             replay_cache=self.replay_cache,
             blind_audit_receipt=self.blind_audit_receipt,
@@ -1085,9 +1829,14 @@ __all__ = [
     "CASCADE_METHOD_VERSION",
     "CASCADE_STAGE4_METHOD_VERSION",
     "CASCADE_STAGE5_METHOD_VERSION",
+    "CHALLENGE_JSONL_SHA256",
     "MIN_AUDIT_SAMPLE_FLOOR",
     "RULING_BUDGET_DEFERRED_HELD",
     "RULING_RESIDUAL_HELD",
+    "STRUCTURED_POSITIVE_RATIONALE_PATTERN",
+    "STRUCTURED_POSITIVE_RATIONALE_RE",
+    "STRUCTURED_RATIONALE_PATTERN",
+    "STRUCTURED_RATIONALE_RE",
     "BlindAuditReceipt",
     "BlindAuditVerification",
     "BoundMethod",
@@ -1095,10 +1844,13 @@ __all__ = [
     "CascadeGateError",
     "CascadeResult",
     "ChallengeRegressionReport",
+    "CrossEntityMergeProposal",
     "EmitMode",
     "ErCascadeConnector",
     "clopper_pearson_one_sided_95_lb",
+    "load_entity_identifier_index",
     "run_er_cascade",
+    "stratum_key_for_pair",
     "verify_blind_audit_receipt",
     "verify_challenge_zero_regressions",
     "wilson_lower_bound",

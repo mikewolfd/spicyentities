@@ -64,6 +64,8 @@ from spicyentities.er_cascade import (
     FEATURE_NAMES,
     RULING_BUDGET_DEFERRED_HELD,
     RULING_RESIDUAL_HELD,
+    STRUCTURED_POSITIVE_RATIONALE_RE,
+    STRUCTURED_RATIONALE_RE,
     BlindAuditReceipt,
     BlockingConfig,
     CalibrationArtifact,
@@ -95,6 +97,7 @@ from spicyentities.er_cascade import (
     run_stage1_blocking,
     run_stage5_llm_residual,
     stratified_group_kfold,
+    stratum_key_for_pair,
     train_and_calibrate_stage3,
     validate_llm_response,
     verify_blind_audit_receipt,
@@ -104,6 +107,7 @@ from spicyentities.er_cascade import (
     wilson_two_sided_95_lb,
 )
 from spicyentities.er_cascade.calibration import (
+    CalibrationMetrics,
     InterpretableDecisionModel,
     compute_adaptive_ece,
     default_challenge_jsonl_path,
@@ -114,6 +118,8 @@ from spicyentities.er_cascade.features import (
     load_prior_negatives_from_parquet,
 )
 from spicyentities.fixtures import write_fixture_ledger
+from spicyentities.hearing_representation import HELD as REPRESENTATION_HOLDS
+from spicyentities.relationships import mention_identifier
 from spicyentities.rulings import Ruling
 
 AS_OF = date(2026, 12, 24)
@@ -1944,6 +1950,44 @@ def test_stage5_budget_caps_canary_limit_and_replay_cache(tmp_path: Path) -> Non
 # ---------------------------------------------------------------------------
 
 
+def _write_receipt_file(
+    tmp_path: Path,
+    filename: str,
+    *,
+    stratum: str,
+    method_version: str = "er-cascade-stage4@1.0.0",
+    frame_N_h: int = 500,
+    sample_n: int = 299,
+    successes: int = 299,
+    reviewer_family: str = "independent-blind-human-audit",
+    bound_method: Any = "clopper_pearson_one_sided_95",
+) -> BlindAuditReceipt:
+    """Write a canonical digest-pinned blind-audit receipt JSON file and return ``BlindAuditReceipt``."""
+    p = tmp_path / filename
+    payload = {
+        "stratum": stratum,
+        "method_version": method_version,
+        "reviewer_family": reviewer_family,
+        "bound_method": bound_method,
+        "frame_N_h": frame_N_h,
+        "sample_n": sample_n,
+        "successes": successes,
+    }
+    raw = json.dumps(payload, sort_keys=True).encode("utf-8")
+    p.write_bytes(raw)
+    return BlindAuditReceipt(
+        stratum=stratum,
+        method_version=method_version,
+        expected_sha256=sha256(raw).hexdigest(),
+        frame_N_h=frame_N_h,
+        sample_n=sample_n,
+        successes=successes,
+        reviewer_family=reviewer_family,
+        bound_method=bound_method,
+        receipt_path=p,
+    )
+
+
 def test_commit_boundary_exact_precision_bounds_and_four_gates(
     tmp_path: Path,
     calibrated_stage3_artifact: CalibrationArtifact,
@@ -1963,91 +2007,66 @@ def test_commit_boundary_exact_precision_bounds_and_four_gates(
     assert wilson_two_sided_95_lb(380, 380) < 0.99
     assert wilson_two_sided_95_lb(381, 381) >= 0.99
 
-    # 200/200 MUST FAIL CLOSED under BOTH Wilson 1s and Clopper-Pearson 1s!
+    # 200/200 MUST FAIL CLOSED under BOTH Wilson 1s and Clopper-Pearson 1s (with real digest-pinned files)!
+    rec_200_w1 = _write_receipt_file(
+        tmp_path,
+        "audit_200_w1.json",
+        stratum="organization:sam~sec@er-cascade-stage4@1.0.0",
+        sample_n=200,
+        successes=200,
+        bound_method="wilson_one_sided_95",
+    )
     with pytest.raises(CascadeGateError, match="0.99"):
-        verify_blind_audit_receipt(
-            BlindAuditReceipt(
-                stratum="organization:sam~sec@er-cascade-stage4@1.0.0",
-                method_version="er-cascade-stage4@1.0.0",
-                expected_sha256=SHA_A,
-                frame_N_h=500,
-                sample_n=200,
-                successes=200,
-                bound_method="wilson_one_sided_95",
-            ),
-            emitted_positive_count=10,
-        )
+        verify_blind_audit_receipt(rec_200_w1, emitted_positive_count=10)
+
+    rec_200_cp = _write_receipt_file(
+        tmp_path,
+        "audit_200_cp.json",
+        stratum="organization:sam~sec@er-cascade-stage4@1.0.0",
+        sample_n=200,
+        successes=200,
+        bound_method="clopper_pearson_one_sided_95",
+    )
     with pytest.raises(CascadeGateError, match="0.99"):
-        verify_blind_audit_receipt(
-            BlindAuditReceipt(
-                stratum="organization:sam~sec@er-cascade-stage4@1.0.0",
-                method_version="er-cascade-stage4@1.0.0",
-                expected_sha256=SHA_A,
-                frame_N_h=500,
-                sample_n=200,
-                successes=200,
-                bound_method="clopper_pearson_one_sided_95",
-            ),
-            emitted_positive_count=10,
-        )
+        verify_blind_audit_receipt(rec_200_cp, emitted_positive_count=10)
 
     # 299/299 Clopper-Pearson with verified digest file CLEARS >= 0.99!
-    receipt_file = tmp_path / "blind_audit_299.json"
-    receipt_payload = {
-        "stratum": "organization:sam~sec@er-cascade-stage4@1.0.0",
-        "frame_N_h": 500,
-        "sample_n": 299,
-        "successes": 299,
-    }
-    receipt_bytes = json.dumps(receipt_payload, sort_keys=True).encode("utf-8")
-    receipt_file.write_bytes(receipt_bytes)
-    receipt_sha = sha256(receipt_bytes).hexdigest()
-
-    ver_cp = verify_blind_audit_receipt(
-        BlindAuditReceipt(
-            stratum="organization:sam~sec@er-cascade-stage4@1.0.0",
-            method_version="er-cascade-stage4@1.0.0",
-            expected_sha256=receipt_sha,
-            frame_N_h=500,
-            sample_n=299,
-            successes=299,
-            bound_method="clopper_pearson_one_sided_95",
-            receipt_path=receipt_file,
-        ),
-        emitted_positive_count=10,
+    rec_299 = _write_receipt_file(
+        tmp_path,
+        "blind_audit_299.json",
+        stratum="organization:sam~sec@er-cascade-stage4@1.0.0",
+        sample_n=299,
+        successes=299,
+        bound_method="clopper_pearson_one_sided_95",
     )
+    ver_cp = verify_blind_audit_receipt(rec_299, emitted_positive_count=10)
     assert ver_cp.clopper_pearson_1s_lb >= 0.99
     assert ver_cp.wilson_1s_lb >= 0.99
 
-    # 268/268 one-sided Wilson CLEARS >= 0.99!
-    ver_w1 = verify_blind_audit_receipt(
-        BlindAuditReceipt(
-            stratum="organization:sam~sec@er-cascade-stage4@1.0.0",
-            method_version="er-cascade-stage4@1.0.0",
-            expected_sha256=SHA_C,
-            frame_N_h=400,
-            sample_n=268,
-            successes=268,
-            bound_method="wilson_one_sided_95",
-        ),
-        emitted_positive_count=10,
+    # 268/268 one-sided Wilson with verified digest file CLEARS >= 0.99!
+    rec_268 = _write_receipt_file(
+        tmp_path,
+        "blind_audit_268_w1.json",
+        stratum="organization:sam~sec@er-cascade-stage4@1.0.0",
+        frame_N_h=400,
+        sample_n=268,
+        successes=268,
+        bound_method="wilson_one_sided_95",
     )
+    ver_w1 = verify_blind_audit_receipt(rec_268, emitted_positive_count=10)
     assert ver_w1.governing_lower_bound >= 0.99
 
     # Circular reviewer_family (blind-neon-review-v2) MUST FAIL CLOSED!
+    rec_circ = _write_receipt_file(
+        tmp_path,
+        "blind_audit_circular.json",
+        stratum="organization:sam~sec@er-cascade-stage4@1.0.0",
+        sample_n=300,
+        successes=300,
+        reviewer_family="blind-neon-review-v2",
+    )
     with pytest.raises(CascadeGateError, match="circular"):
-        verify_blind_audit_receipt(
-            BlindAuditReceipt(
-                stratum="organization:sam~sec@er-cascade-stage4@1.0.0",
-                method_version="er-cascade-stage4@1.0.0",
-                expected_sha256=SHA_C,
-                frame_N_h=500,
-                sample_n=300,
-                successes=300,
-                reviewer_family="blind-neon-review-v2",
-            ),
-            emitted_positive_count=5,
-        )
+        verify_blind_audit_receipt(rec_circ, emitted_positive_count=5)
 
     # Real evaluation/challenge.jsonl (ALL 367 items!) Gate 2 verification:
     clean_ch = verify_challenge_zero_regressions([], [])
@@ -2426,31 +2445,79 @@ def test_connector_engine_full_integration_open_held_keys_and_sql_guard(
     finally:
         gcon.close()
 
-    # 3. Also verify opt-in emit_mode="judgement" passes ALL 4 gates + _validate_connector_output_duckdb!
-    receipt_path = tmp_path / "er_cascade_299_audit.json"
-    receipt_body = json.dumps(
-        {
-            "stratum": "organization:sam~sec@er-cascade-stage4@1.0.0",
-            "frame_N_h": 500,
-            "sample_n": 299,
-            "successes": 299,
-        },
-        sort_keys=True,
-    ).encode("utf-8")
-    receipt_path.write_bytes(receipt_body)
-    receipt_299 = BlindAuditReceipt(
-        stratum="organization:sam~sec@er-cascade-stage4@1.0.0",
+    # 3. Verify opt-in emit_mode="judgement" end-to-end through REAL connector_engine.run_connectors()!
+    #    (a) Stage 4C-admissible mention -> base org pair lands directly in linked/entity-judgements.parquet!
+    #    (b) Cross-entity distinct-entity_id pair routes cleanly to review_queue + cross_entity_merge_proposals
+    #        with ZERO bogus `identifier-conflict` quarantines!
+    mention_id = mention_identifier("er-test", "Aurora Precision Systems")
+    card_mention = _make_org_card(
+        "e2e_mention",
+        source_system="org_mention",
+        source_identifier=mention_id,
+        canonical_name="Aurora Precision Systems LLC",
+        state="VA",
+        city="Reston",
+        street_address="1200 Sunrise Valley Dr",
+        zip5="20191",
+        web_domain="aurora-precision-test.org",
+        sha=stoplist_sha,
+    )
+    card_2_sys = org2_sys if org2_sys != org1_sys else "sec"
+    card_2_ident = org2_ident if org2_sys != org1_sys else "0001234567"
+    card_org_cross_a = _make_org_card(
+        "e2e_cross_a",
+        entity_id=org1_id,
+        source_system=org1_sys,
+        source_identifier=org1_ident,
+        canonical_name="Solstice Quantum Photonics LLC",
+        state="CO",
+        city="Boulder",
+        street_address="900 Pearl St",
+        zip5="80302",
+        web_domain="solstice-photonics-test.org",
+        sha=stoplist_sha,
+    )
+    card_org_cross_b = _make_org_card(
+        "e2e_cross_b",
+        entity_id=org2_id,
+        source_system=card_2_sys,
+        source_identifier=card_2_ident,
+        canonical_name="Solstice Quantum Photonics Inc",
+        state="CO",
+        city="Boulder",
+        street_address="900 Pearl Street Suite 10",
+        zip5="80302",
+        web_domain="solstice-photonics-test.org",
+        sha=stoplist_sha,
+    )
+    stratum_mention = stratum_key_for_pair(
+        "organization", "org_mention", org1_sys, "er-cascade-stage4@1.0.0"
+    )
+    stratum_cross = stratum_key_for_pair(
+        "organization", org1_sys, card_2_sys, "er-cascade-stage4@1.0.0"
+    )
+    rec_mention = _write_receipt_file(
+        tmp_path,
+        "er_cascade_299_mention.json",
+        stratum=stratum_mention,
         method_version="er-cascade-stage4@1.0.0",
-        expected_sha256=sha256(receipt_body).hexdigest(),
         frame_N_h=500,
         sample_n=299,
         successes=299,
-        bound_method="clopper_pearson_one_sided_95",
-        receipt_path=receipt_path,
+    )
+    rec_cross = _write_receipt_file(
+        tmp_path,
+        "er_cascade_299_cross.json",
+        stratum=stratum_cross,
+        method_version="er-cascade-stage4@1.0.0",
+        frame_N_h=500,
+        sample_n=299,
+        successes=299,
     )
 
-    judgement_connector = ErCascadeConnector(
-        cards=[card_1, card_2],
+    # Run 3a: Mention-to-org positive admitted cleanly into linked/entity-judgements.parquet!
+    judgement_mention_conn = ErCascadeConnector(
+        cards=[card_1, card_mention],
         calibration_artifact=calibrated_stage3_artifact,
         config=CascadeConfig(
             emit_mode="judgement",
@@ -2458,34 +2525,79 @@ def test_connector_engine_full_integration_open_held_keys_and_sql_guard(
                 tau_pos=0.80, u_max=0.35, delta_min=0.10
             ),
         ),
-        blind_audit_receipt=receipt_299,
+        blind_audit_receipt=rec_mention,
         source_pins=(stoplist_pin,),
     )
-    out_j = judgement_connector.extract(ctx)
-    assert out_j.entity_obs.num_rows == 0
-    assert out_j.id_claim.num_rows == 0
-    assert out_j.rel_claim.num_rows == 0
-    assert out_j.label_claim.num_rows == 0
-    j_emitted = out_j.judgement_or_queue.to_pylist()
-    assert len(j_emitted) == 1
-    assert j_emitted[0]["record_kind"] == "judgement"
-    assert j_emitted[0]["verdict_or_proposed"] == "positive"
-    assert "locators=[" in j_emitted[0]["rationale_or_detail"]
-    assert judgement_connector.last_result is not None
-    assert judgement_connector.last_result.challenge_report.total_items_checked == 367
-    assert judgement_connector.last_result.challenge_report.passed is True
-    assert judgement_connector.last_result.blind_audit_verification is not None
-    assert (
-        judgement_connector.last_result.blind_audit_verification.clopper_pearson_1s_lb
-        >= 0.99
+    out_j_dir = tmp_path / "engine_out_judgement_admit"
+    eng_j_res = run_connectors(
+        base,
+        [judgement_mention_conn],
+        output_dir=out_j_dir,
+        ledger=ledger_tail,
+        options=EngineOptions(
+            as_of=AS_OF,
+            input_pins={"statutory_agent_stoplist": stoplist_pin},
+        ),
     )
+    j_admitted = [
+        r
+        for r in pq.read_table(
+            eng_j_res.tables_dir / "linked/entity-judgements.parquet"
+        ).to_pylist()
+        if r.get("method_version") == "er-cascade-stage4@1.0.0"
+    ]
+    q_conflicts = [
+        r
+        for r in pq.read_table(
+            eng_j_res.tables_dir / "linked/review-queue.parquet"
+        ).to_pylist()
+        if r.get("method_version") == "er-cascade-stage4@1.0.0"
+        and r.get("category") == "identifier-conflict"
+    ]
+    assert len(j_admitted) == 1
+    assert j_admitted[0]["judgement"] == "positive"
+    assert STRUCTURED_POSITIVE_RATIONALE_RE.fullmatch(j_admitted[0]["rationale"])
+    assert len(q_conflicts) == 0  # ZERO Stage 4C quarantines!
 
-    _validate_connector_output_duckdb(
-        judgement_connector,
-        out_j,
-        allowed_source_shas=frozenset({stoplist_sha}),
-        allow_tier2_mint=True,
+    # Run 3b: Cross-entity distinct entity_ids routed cleanly as cross_entity_merge_proposal (0 identifier-conflict!).
+    judgement_cross_conn = ErCascadeConnector(
+        cards=[card_org_cross_a, card_org_cross_b],
+        calibration_artifact=calibrated_stage3_artifact,
+        config=CascadeConfig(
+            emit_mode="judgement",
+            stage4_thresholds=Stage4Thresholds(
+                tau_pos=0.80, u_max=0.35, delta_min=0.10
+            ),
+        ),
+        blind_audit_receipt=rec_cross,
+        source_pins=(stoplist_pin,),
     )
+    out_cross_dir = tmp_path / "engine_out_judgement_cross"
+    eng_cross_res = run_connectors(
+        base,
+        [judgement_cross_conn],
+        output_dir=out_cross_dir,
+        ledger=ledger_tail,
+        options=EngineOptions(
+            as_of=AS_OF,
+            input_pins={"statutory_agent_stoplist": stoplist_pin},
+        ),
+    )
+    assert judgement_cross_conn.last_result is not None
+    assert len(judgement_cross_conn.last_result.cross_entity_merge_proposals) == 1
+    q_cross_rows = [
+        r
+        for r in pq.read_table(
+            eng_cross_res.tables_dir / "linked/review-queue.parquet"
+        ).to_pylist()
+        if r.get("method_version") == "er-cascade-stage4@1.0.0"
+    ]
+    assert len(q_cross_rows) == 1
+    assert q_cross_rows[0]["category"] == RULING_RESIDUAL_HELD
+    assert q_cross_rows[0]["ruling"] == RULING_RESIDUAL_HELD
+    assert q_cross_rows[0]["reason"] == "cross_entity_merge_proposal_for_ledger_closure"
+    assert "cross_entity_merge_proposal=1" in q_cross_rows[0]["detail"]
+    assert not any(r["category"] == "identifier-conflict" for r in q_cross_rows)
 
 
 def test_statutory_wall_8872_fragment_no_false_positive_and_stage5_transitive_cut(
@@ -2591,3 +2703,895 @@ def test_statutory_wall_8872_fragment_no_false_positive_and_stage5_transitive_cu
     assert res.final_partition_audit.transitive_negative_violations == 0
     # At most one of (a,b) or (b,c) may be in final_positive_pairs — NEVER both!
     assert len(res.final_positive_pairs) <= 1
+
+
+# ---------------------------------------------------------------------------
+# 8. Round-1 Blind-Review Regression Suite (ALL P0, P1 & P2 Findings!)
+# ---------------------------------------------------------------------------
+
+
+def test_p0_2_gate3_wrong_stratum_missing_path_and_bool_counts_rejected(
+    tmp_path: Path,
+    calibrated_stage3_artifact: CalibrationArtifact,
+) -> None:
+    # 1. Bool counts MUST fail TypeError everywhere (True != 1!).
+    with pytest.raises(TypeError):
+        clopper_pearson_one_sided_95_lb(True, 300)  # type: ignore[arg-type]
+    with pytest.raises(TypeError):
+        wilson_one_sided_95_lb(300, True)  # type: ignore[arg-type]
+    with pytest.raises(TypeError):
+        BlindAuditReceipt(
+            stratum="organization:sam~sec@er-cascade-stage4@1.0.0",
+            method_version="er-cascade-stage4@1.0.0",
+            expected_sha256=SHA_A,
+            frame_N_h=500,
+            sample_n=True,  # type: ignore[arg-type]
+            successes=299,
+        )
+
+    # 2. receipt_path=None MUST fail closed!
+    with pytest.raises(CascadeGateError, match="receipt_path is required"):
+        verify_blind_audit_receipt(
+            BlindAuditReceipt(
+                stratum="organization:sam~sec@er-cascade-stage4@1.0.0",
+                method_version="er-cascade-stage4@1.0.0",
+                expected_sha256=SHA_A,
+                frame_N_h=500,
+                sample_n=299,
+                successes=299,
+                receipt_path=None,
+            ),
+            emitted_positive_count=1,
+        )
+
+    # 3. JSON file tampering/mismatch on reviewer_family / bound_method / method_version / bool MUST fail closed!
+    bad_json = tmp_path / "bad_reviewer.json"
+    bad_raw = json.dumps(
+        {
+            "stratum": "organization:sam~sec@er-cascade-stage4@1.0.0",
+            "method_version": "er-cascade-stage4@1.0.0",
+            "reviewer_family": "different-reviewer",
+            "bound_method": "clopper_pearson_one_sided_95",
+            "frame_N_h": 500,
+            "sample_n": 299,
+            "successes": 299,
+        },
+        sort_keys=True,
+    ).encode("utf-8")
+    bad_json.write_bytes(bad_raw)
+    with pytest.raises(CascadeGateError, match="reviewer_family"):
+        verify_blind_audit_receipt(
+            BlindAuditReceipt(
+                stratum="organization:sam~sec@er-cascade-stage4@1.0.0",
+                method_version="er-cascade-stage4@1.0.0",
+                expected_sha256=sha256(bad_raw).hexdigest(),
+                frame_N_h=500,
+                sample_n=299,
+                successes=299,
+                reviewer_family="independent-blind-human-audit",
+                receipt_path=bad_json,
+            ),
+            emitted_positive_count=1,
+        )
+
+    # 4. Wrong-stratum receipt in run_er_cascade(emit_mode='judgement') MUST fail closed!
+    wrong_rec = _write_receipt_file(
+        tmp_path,
+        "wrong_stratum.json",
+        stratum="organization:lei~sec@er-cascade-stage4@1.0.0",
+        method_version="er-cascade-stage4@1.0.0",
+    )
+    c1 = _make_org_card(
+        "g3_a",
+        source_system="sam",
+        source_identifier="G3UEI0000001",
+        canonical_name="Meridian Optical Labs LLC",
+        state="CO",
+        web_domain="meridian-opt.io",
+        sha=SHA_A,
+    )
+    c2 = _make_org_card(
+        "g3_b",
+        source_system="sec",
+        source_identifier="0001239876",
+        canonical_name="Meridian Optical Labs Inc",
+        state="CO",
+        web_domain="meridian-opt.io",
+        sha=SHA_B,
+    )
+    with pytest.raises(
+        CascadeGateError, match="no matching digest-pinned BlindAuditReceipt"
+    ):
+        run_er_cascade(
+            [c1, c2],
+            calibration_artifact=calibrated_stage3_artifact,
+            config=CascadeConfig(
+                emit_mode="judgement",
+                stage4_thresholds=Stage4Thresholds(
+                    tau_pos=0.80, u_max=0.35, delta_min=0.10
+                ),
+            ),
+            blind_audit_receipt=wrong_rec,
+        )
+
+
+def test_p0_3_stage4_locked_priority_and_zero_silently_dropped_pairs(
+    calibrated_stage3_artifact: CalibrationArtifact,
+) -> None:
+    # Reproduce exact 3-node case:
+    # p_a (sam:1) ~ p_b (sec:1) is a strong calibrated Stage 4 auto_positive (~0.99+),
+    # while p_b (sec:1) ~ p_c (sam:2) lands in Stage 4 residual -> Stage 5 LLM returns confidence=0.9999!
+    # Uncalibrated Stage 5 confidence=0.9999 MUST NOT evict locked Stage 4 p_a~p_b,
+    # AND demoted p_b~p_c MUST appear in review_queue (ZERO silently vanished pairs!).
+    p_a = _make_org_card(
+        "p_a",
+        source_system="sam",
+        source_identifier="LOCKUEI00001",
+        canonical_name="Vanguard Quantum Sensors LLC",
+        state="VA",
+        city="McLean",
+        street_address="1500 Tysons Blvd",
+        zip5="22102",
+        web_domain="vanguard-qsensors.io",
+        publishable_parents=frozenset({"org:par_lock"}),
+        publishable_hubs=frozenset({"sec_crd:7777"}),
+        sha=SHA_A,
+    )
+    p_b = _make_org_card(
+        "p_b",
+        source_system="sec",
+        source_identifier="0007778889",
+        canonical_name="Vanguard Quantum Sensors Inc",
+        state="VA",
+        city="McLean",
+        street_address="1500 Tysons Boulevard Suite 400",
+        zip5="22102",
+        web_domain="vanguard-qsensors.io",
+        publishable_parents=frozenset({"org:par_lock"}),
+        publishable_hubs=frozenset({"sec_crd:7777"}),
+        sha=SHA_B,
+    )
+    p_c = _make_org_card(
+        "p_c",
+        source_system="sam",
+        source_identifier="LOCKUEI00002",
+        canonical_name="Vanguard Quantum Sensors LLC",
+        state="VA",
+        city="Reston",
+        street_address="8800 Leesburg Pike",
+        zip5="20190",
+        web_domain=None,
+        sha=SHA_C,
+    )
+
+    def _overconfident_llm(pkt: PairPacket) -> dict[str, Any]:
+        nl = next(
+            k
+            for k, v in pkt.locator_map.items()
+            if k.startswith("L") and v.field_name == "canonical_name"
+        )
+        nr = next(
+            k
+            for k, v in pkt.locator_map.items()
+            if k.startswith("R") and v.field_name == "canonical_name"
+        )
+        return {
+            "pair_id": pkt.pair_id,
+            "verdict": "match",
+            "confidence": 0.9999,
+            "evidence_locator_ids": [nl, nr],
+            "conflict_flags": [],
+        }
+
+    # Ensure p_a~p_b scores above tau_pos (Stage 4 auto_positive) while p_b~p_c scores below tau_pos (Stage 4 residual -> Stage 5)!
+    f_blk = run_stage1_blocking([p_a, p_b, p_c])
+    f_rows = extract_stage2_features(f_blk)
+    p_map = {
+        r.pair_id: calibrated_stage3_artifact.model.predict_proba(r.features)
+        for r in f_rows
+    }
+    assert p_map["p_a__p_b"] > p_map["p_b__p_c"]
+    midpoint_tau = 0.5 * (p_map["p_a__p_b"] + p_map["p_b__p_c"])
+
+    res = run_er_cascade(
+        [p_a, p_b, p_c],
+        calibration_artifact=calibrated_stage3_artifact,
+        config=CascadeConfig(
+            emit_mode="review_queue",
+            stage4_thresholds=Stage4Thresholds(
+                tau_pos=midpoint_tau, u_max=0.35, delta_min=-1.0
+            ),
+            enable_clique_contraction=False,
+        ),
+        llm_client=MockLLMClient(_overconfident_llm),
+    )
+    # 1. Stage 4 auto_positive p_a__p_b MUST stay locked in final_positive_pairs!
+    assert [(pid, origin) for pid, origin, _, _ in res.final_positive_pairs] == [
+        ("p_a__p_b", "stage4")
+    ]
+    assert res.final_partition_audit.once_per_entity_violations == 0
+    # 2. ZERO silently dropped pairs: BOTH p_a__p_b (positive) and p_b__p_c (demoted Stage 5 -> review_queue) emitted!
+    jq_rows = res.judgement_or_queue.to_pylist()
+    assert len(jq_rows) == 2
+    demoted_row = next(r for r in jq_rows if r["verdict_or_proposed"] == "review")
+    assert demoted_row["disposition"] == "held"
+    assert demoted_row["ruling"] == RULING_RESIDUAL_HELD
+    assert "once_per_entity_collision:sam" in demoted_row["reason"]
+
+
+def test_p0_4_corpfam_autoloaded_from_linked_entity_relationships(
+    tmp_path: Path,
+    calibrated_stage3_artifact: CalibrationArtifact,
+) -> None:
+    # Build a real frozen DDK base snapshot (which carries linked/entity-relationships, NOT answers/projected-relationships).
+    project = write_catalog_declarations(tmp_path / "datamap")
+    ledger_tail = write_fixture_ledger(tmp_path / "ledger")
+    fake_docspec = tmp_path / "mock-docspec"
+    fake_docspec.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    fake_docspec.chmod(0o700)
+    seed_res = build_seed_release(
+        tmp_path / "catalog",
+        backend=_OfflineDdkBackend(),
+        docspec=fake_docspec,
+        project_path=project,
+        first_release=True,
+        fixture_only=True,
+    )
+    snap_dir = tmp_path / "base-snapshot"
+    manifest = freeze_base_snapshot(
+        catalog_dir=seed_res.catalog_dir,
+        data_dir=seed_res.data_dir,
+        output_dir=snap_dir,
+        ledger_path=ledger_tail,
+    )
+    base = load_base_snapshot(snap_dir, expected_lock_sha256=manifest.lock_sha256)
+    assert "answers/projected-relationships" not in base.tables
+    assert "linked/entity-relationships" in base.tables
+
+    # Append a synthetic pudl_ex21_subsidiary_of edge to a temporary copy of linked/entity-relationships!
+    rel_copy = tmp_path / "entity-relationships-with-corpfam.parquet"
+    rel_schema = pq.read_schema(base.tables["linked/entity-relationships"])
+    existing_rels = pq.read_table(
+        base.tables["linked/entity-relationships"]
+    ).to_pylist()
+    existing_rels.append(
+        {
+            "relationship_id": "rel-0123456789abcdef",
+            "relationship_key": "sec:0005554443|pudl_ex21_subsidiary_of|sam:PARCORP00001",
+            "relationship_type": "pudl_ex21_subsidiary_of",
+            "subject_kind": "organization",
+            "subject_system": "sec",
+            "subject_identifier": "0005554443",
+            "object_kind": "organization",
+            "object_system": "sam",
+            "object_identifier": "PARCORP00001",
+            "valid_from": date(2023, 1, 1),
+            "valid_through": date(2023, 12, 31),
+            "validity_basis": "filing_period",
+            "first_observed_on": date(2023, 12, 31),
+            "last_observed_on": date(2023, 12, 31),
+            "observation_count": 1,
+            "role_detail": "subsidiary",
+            "asserted_by": "sec:pudl-exhibit21",
+            "method_version": "pudl-ex21@v1",
+            "evidence_locator": f"spicy-regs:pudl_ex21_subsidiaries@sha256:{SHA_A}#1",
+            "assertion_basis": "primary_source",
+            "audience": "publishable",
+            "source_sha256": SHA_A,
+        }
+    )
+    pq.write_table(pa.Table.from_pylist(existing_rels, schema=rel_schema), rel_copy)
+
+    base_tables_patched = {**base.tables, "linked/entity-relationships": rel_copy}
+    par_card = _make_org_card(
+        "cf_auto_par",
+        source_system="sam",
+        source_identifier="PARCORP00001",
+        canonical_name="Helios Holding Group",
+        state="DE",
+        web_domain="helios-group-test.io",
+        sha=SHA_A,
+    )
+    sub_card = _make_org_card(
+        "cf_auto_sub",
+        source_system="sec",
+        source_identifier="0005554443",
+        canonical_name="Helios Holding Group",
+        state="DE",
+        web_domain="helios-group-test.io",
+        sha=SHA_B,
+    )
+    conn = ErCascadeConnector(
+        cards=[par_card, sub_card],
+        calibration_artifact=calibrated_stage3_artifact,
+        # NOTE: ZERO manual parent_subsidiary_pairs passed — MUST auto-load from linked/entity-relationships!
+    )
+    ctx = ConnectorContext(
+        as_of=AS_OF,
+        base_tables=base_tables_patched,
+        scratch_dir=tmp_path / "scratch_cf",
+    )
+    out = conn.extract(ctx)
+    assert out.judgement_or_queue.num_rows == 0
+    assert conn.last_result is not None
+    assert len(conn.last_result.blocking.candidates) == 0
+    assert any(
+        e.reason == "corpfam_parent_subsidiary"
+        for e in conn.last_result.blocking.excluded_pairs
+    )
+
+
+def test_p1_1_lineage_d7_no_pseudo_channel_inflation() -> None:
+    # 1. ROR + Wikidata sharing identical non-stoplist address + web domain + state + name
+    #    MUST remain independent_channel_count == 1.0 (NO artificial channel:* inflation!).
+    ror_c = _make_org_card(
+        "d7_ror",
+        source_system="ror",
+        source_identifier="https://ror.org/012345678",
+        canonical_name="Pacific Marine Institute",
+        state="CA",
+        city="Monterey",
+        street_address="886 Cannery Row",
+        zip5="93940",
+        web_domain="pacific-marine-inst.org",
+        sha=SHA_A,
+    )
+    wd_c = _make_org_card(
+        "d7_wd",
+        source_system="wikidata_org",
+        source_identifier="Q55443322",
+        canonical_name="Pacific Marine Institute",
+        state="CA",
+        city="Monterey",
+        street_address="886 Cannery Row",
+        zip5="93940",
+        web_domain="pacific-marine-inst.org",
+        sha=SHA_B,
+    )
+    f_same_lineage = extract_pair_features(ror_c, wd_c, pair_id="d7_ror__d7_wd")
+    assert f_same_lineage.feature_map["non_stoplist_addr_match"] == 1.0
+    assert f_same_lineage.feature_map["domain_match"] == 1.0
+    assert f_same_lineage.feature_map["independent_channel_count"] == 1.0
+
+    # 2. SAM + SEC with conflicting states & differing addresses and ZERO corroborating signals
+    #    MUST NOT inflate to independent_channel_count == 2.0 from bare name participation!
+    sam_c = _make_org_card(
+        "d7_sam",
+        source_system="sam",
+        source_identifier="D7UEI0000001",
+        canonical_name="Granite Peak Services LLC",
+        state="TX",
+        city="Austin",
+        street_address="100 Congress Ave",
+        zip5="78701",
+        web_domain=None,
+        sha=SHA_A,
+    )
+    sec_c = _make_org_card(
+        "d7_sec",
+        source_system="sec",
+        source_identifier="0009911223",
+        canonical_name="Granite Peak Services Inc",
+        state="CA",
+        city="San Diego",
+        street_address="500 Broadway",
+        zip5="92101",
+        web_domain=None,
+        sha=SHA_B,
+    )
+    f_conflict = extract_pair_features(sam_c, sec_c, pair_id="d7_sam__d7_sec")
+    assert f_conflict.feature_map["state_match"] == -1.0
+    assert f_conflict.feature_map["independent_channel_count"] <= 1.0
+
+    # 3. Truly corroborated SAM + SEC (same state + non-stoplist addr/domain) gets 2.0!
+    sec_ok = _make_org_card(
+        "d7_sec_ok",
+        source_system="sec",
+        source_identifier="0009911224",
+        canonical_name="Granite Peak Services Inc",
+        state="TX",
+        city="Austin",
+        street_address="100 Congress Ave",
+        zip5="78701",
+        web_domain="granitepeak-test.com",
+        sha=SHA_B,
+    )
+    f_ok = extract_pair_features(sam_c, sec_ok, pair_id="d7_sam__d7_sec_ok")
+    assert f_ok.feature_map["independent_channel_count"] == 2.0
+
+
+def test_p1_2_stage5_nan_bool_cache_collision_none_poison_and_4a_fields() -> None:
+    # 1. NaN / Inf / bool / negative / string configs MUST raise ValueError!
+    with pytest.raises(ValueError, match="finite"):
+        LLMResidualConfig(max_usd_cost=float("nan"))
+    with pytest.raises(ValueError, match="finite"):
+        LLMResidualConfig(max_usd_cost=float("inf"))
+    with pytest.raises(ValueError, match="finite"):
+        LLMResidualConfig(min_match_confidence=float("nan"))
+    with pytest.raises(ValueError, match="bool"):
+        LLMResidualConfig(canary_mode="yes")  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="int"):
+        LLMResidualConfig(max_pairs_per_run=True)  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="non-negative"):
+        LLMResidualConfig(input_cost_per_1m_tokens=-0.5)
+
+    cfg = LLMResidualConfig(min_match_confidence=0.85)
+    l1 = _make_org_card(
+        "c_l",
+        source_system="sam",
+        source_identifier="CKUEI0000001",
+        canonical_name="Polaris Labs",
+        evidence=(
+            _ev(
+                "canonical_name",
+                "sam",
+                f"spicy-regs:sam@sha256:{SHA_A}#1",
+                "Polaris Labs",
+                sha=SHA_A,
+            ),
+        ),
+    )
+    r1 = _make_org_card(
+        "c_r",
+        source_system="sec",
+        source_identifier="0004455661",
+        canonical_name="Polaris Labs",
+        evidence=(
+            _ev(
+                "canonical_name",
+                "sec",
+                f"spicy-regs:sec@sha256:{SHA_B}#1",
+                "Polaris Labs",
+                sha=SHA_B,
+            ),
+        ),
+    )
+    r1_mut = _make_org_card(
+        "c_r",
+        source_system="sec",
+        source_identifier="0004455661",
+        canonical_name="Polaris Labs",
+        evidence=(
+            _ev(
+                "canonical_name",
+                "sec",
+                f"spicy-regs:sec@sha256:{SHA_C}#999",
+                "Polaris Labs UPDATED",
+                sha=SHA_C,
+            ),
+        ),
+    )
+    # 2. Mutating FieldEvidence or pair_id MUST change cache_key (zero stale cache collision!).
+    p_orig = build_pair_packet("pair_1", l1, r1, blocking_group="g", config=cfg)
+    p_mut = build_pair_packet("pair_1", l1, r1_mut, blocking_group="g", config=cfg)
+    p_pid = build_pair_packet("pair_2", l1, r1, blocking_group="g", config=cfg)
+    assert p_orig.cache_key != p_mut.cache_key
+    assert p_orig.cache_key != p_pid.cache_key
+
+    # 3. Transient omitted (None) response MUST NOT poison ReplayCache!
+    cache = ReplayCache()
+    frow = extract_pair_features(l1, r1, pair_id="c_l__c_r", blocking_group="g")
+    st4 = route_stage4_pairs(
+        compute_evidential_scores([frow], [1.0], [0.73]), {"c_l": l1, "c_r": r1}
+    )
+    omit_client = MockLLMClient(lambda _p: None)
+    # Return empty batch so by_pid.get(pkt.pair_id) is None!
+    omit_client.adjudicate_batch = lambda _pkts: []  # type: ignore[method-assign]
+    r_omit = run_stage5_llm_residual(
+        st4.residual_ambiguous,
+        {"c_l": l1, "c_r": r1},
+        llm_client=omit_client,
+        config=cfg,
+        replay_cache=cache,
+    )
+    assert r_omit.decisions[0].abstain_reason == "schema_violation"
+    assert len(cache.entries) == 0  # Cache was NOT poisoned with None!
+
+    # 4. Stream 4A field names (principal_address_norm, registered_agent_name_raw) caught as stoplisted!
+    s4a_l = _make_org_card(
+        "s4a_l",
+        source_system="state_charter",
+        source_identifier="US-CT|0001234",
+        canonical_name="Harbor View LLC",
+        evidence=(
+            _ev(
+                "principal_address_norm",
+                "state_charter",
+                f"spicy-regs:sc@sha256:{SHA_A}#1",
+                "1209 ORANGE ST | WILMINGTON | DE",
+                sha=SHA_A,
+            ),
+        ),
+    )
+    s4a_r = _make_org_card(
+        "s4a_r",
+        source_system="sam",
+        source_identifier="HVUEI0000001",
+        canonical_name="Harbor View LLC",
+        evidence=(
+            _ev(
+                "registered_agent_name_raw",
+                "sam",
+                f"spicy-regs:sam@sha256:{SHA_B}#1",
+                "NRAI Corporate Services",
+                sha=SHA_B,
+            ),
+        ),
+    )
+    pkt_4a = build_pair_packet(
+        "s4a_l__s4a_r", s4a_l, s4a_r, blocking_group="g", config=cfg
+    )
+    d_4a = validate_llm_response(
+        pkt_4a,
+        {
+            "pair_id": pkt_4a.pair_id,
+            "verdict": "match",
+            "confidence": 0.95,
+            "evidence_locator_ids": ["L1", "R1"],
+            "conflict_flags": [],
+        },
+        config=cfg,
+    )
+    assert d_4a.final_verdict == "abstain"
+    assert d_4a.abstain_reason == "stoplisted_evidence_only"
+
+
+def test_p1_3_stage3_nan_ece_and_temperature_fail_closed(
+    calibrated_stage3_artifact: CalibrationArtifact,
+) -> None:
+    nan_metrics = CalibrationMetrics(
+        n_samples=600,
+        n_bins=15,
+        ece=float("nan"),
+        nll_uncalibrated=0.2,
+        nll_calibrated=0.2,
+        brier_calibrated=0.05,
+        bins=(),
+    )
+    nan_art = CalibrationArtifact(
+        model=calibrated_stage3_artifact.model,
+        metrics=nan_metrics,
+        quarantine_report=calibrated_stage3_artifact.quarantine_report,
+        fold_assignments=calibrated_stage3_artifact.fold_assignments,
+        oof_logits=calibrated_stage3_artifact.oof_logits,
+        oof_calibrated_probs=calibrated_stage3_artifact.oof_calibrated_probs,
+        oof_labels=calibrated_stage3_artifact.oof_labels,
+        max_ece_threshold=0.03,
+        gate_passed=True,
+        artifact_sha256=SHA_A,
+    )
+    with pytest.raises(ValueError):
+        nan_art.recompute_sha256()
+    with pytest.raises(CalibrationGateError, match="non-finite"):
+        verify_calibration_artifact(nan_art, max_ece=0.03)
+
+    zero_n_art = CalibrationArtifact(
+        model=calibrated_stage3_artifact.model,
+        metrics=CalibrationMetrics(0, 0, 0.0, 0.0, 0.0, 0.0, ()),
+        quarantine_report=calibrated_stage3_artifact.quarantine_report,
+        fold_assignments=(),
+        oof_logits=(),
+        oof_calibrated_probs=(),
+        oof_labels=(),
+        max_ece_threshold=0.03,
+        gate_passed=True,
+        artifact_sha256=SHA_A,
+    )
+    with pytest.raises(CalibrationGateError, match="n_samples"):
+        verify_calibration_artifact(zero_n_art, max_ece=0.03)
+
+
+def test_p1_4_statutory_source_system_judicial_anchor_alias_and_one_sided_ra() -> None:
+    # 1. Statutory wall checks card.source_system & ev.source_system!
+    c_sys_contrib = _make_org_card(
+        "sys_contrib",
+        source_system="fec_receipts",
+        source_table="generic_table",
+        evidence=(
+            _ev(
+                "canonical_name",
+                "fec_receipts",
+                f"spicy-regs:clean@sha256:{SHA_A}#1",
+                "Org",
+            ),
+        ),
+    )
+    c_ev_discl = _make_org_card(
+        "ev_discl",
+        source_system="sam",
+        source_table="sam_entities",
+        evidence=(
+            _ev(
+                "canonical_name",
+                "house_disclosure",
+                f"spicy-regs:clean@sha256:{SHA_A}#2",
+                "Org",
+            ),
+        ),
+    )
+    # 2. Judicial PII via non_sensitive_anchors={"fjc": ...} AND via alias_names!
+    c_jud_anchor = EntityCard(
+        card_id="jud_anchor_pii",
+        entity_kind="person",
+        source_system="bioguide",
+        source_identifier="J000001",
+        canonical_name="John Smith",
+        non_sensitive_anchors={"fjc": frozenset({"998877"})},
+        street_address="42 Residential Rd",
+        audience="publishable",
+        source_sha256=SHA_A,
+        evidence_locator=f"spicy-regs:bio@sha256:{SHA_A}#1",
+    )
+    c_jud_alias = EntityCard(
+        card_id="jud_alias_pii",
+        entity_kind="person",
+        source_system="fjc",
+        source_identifier="998878",
+        canonical_name="Hon. Mary Jones",
+        alias_names=("home address 99 Elm St",),
+        audience="publishable",
+        source_sha256=SHA_A,
+        evidence_locator=f"spicy-regs:fjc@sha256:{SHA_A}#2",
+    )
+    blk = run_stage1_blocking([c_sys_contrib, c_ev_discl, c_jud_anchor, c_jud_alias])
+    assert len(blk.admitted_cards) == 0
+    excl = {e.item_key: e.reason for e in blk.excluded_cards}
+    assert excl["sys_contrib"] == "statutory_wall_52_usc_30111_a_4"
+    assert excl["ev_discl"] == "statutory_wall_5_usc_13107"
+    assert excl["jud_anchor_pii"] == "daniel_anderl_judicial_pii"
+    assert excl["jud_alias_pii"] == "daniel_anderl_judicial_pii"
+
+    # 3. One-sided registered_agent_name suppresses Stage 2 non_stoplist_addr_match (matching Stage 1 `or`!)
+    one_ra_l = _make_org_card(
+        "ra_one_l",
+        source_system="sam",
+        source_identifier="RAONE0000001",
+        canonical_name="Harbor Photonics",
+        state="CT",
+        city="New Haven",
+        street_address="55 Church St",
+        zip5="06510",
+        registered_agent_name="CT Corporation System",
+    )
+    one_ra_r = _make_org_card(
+        "ra_one_r",
+        source_system="sec",
+        source_identifier="0007788991",
+        canonical_name="Harbor Photonics",
+        state="CT",
+        city="New Haven",
+        street_address="55 Church St",
+        zip5="06510",
+        registered_agent_name=None,
+    )
+    frow = extract_pair_features(one_ra_l, one_ra_r, pair_id="ra_one_l__ra_one_r")
+    assert frow.is_stoplist_addr_suppressed is True
+    assert frow.feature_map["non_stoplist_addr_match"] == 0.0
+    assert frow.feature_map["zip5_match"] == 0.0
+
+
+def test_p1_5_hearing_representation_held_1713_keys_blocked() -> None:
+    assert len(REPRESENTATION_HOLDS) == 1713
+    held_key = REPRESENTATION_HOLDS[0]
+    w_card = EntityCard(
+        card_id="wit_held",
+        entity_kind="person",
+        source_system="ct_witness_appearance",
+        source_identifier=f"ct:{held_key}",
+        canonical_name="Test Witness",
+        audience="publishable",
+        source_sha256=SHA_A,
+        evidence_locator=f"spicy-regs:ct@sha256:{SHA_A}#1",
+    )
+    other = EntityCard(
+        card_id="wit_other",
+        entity_kind="person",
+        source_system="lda_lobbyist",
+        source_identifier="55501",
+        canonical_name="Test Witness",
+        audience="publishable",
+        source_sha256=SHA_B,
+        evidence_locator=f"spicy-regs:lda@sha256:{SHA_B}#1",
+    )
+    rep = verify_challenge_zero_regressions([(w_card, other)])
+    assert rep.passed is False
+    assert any(
+        f"hearing-representation:held:ct:{held_key}" in r for r in rep.regressions
+    )
+
+
+def test_p1_6_positive_structured_grammar_sql_guard() -> None:
+    frag = json.loads(FRAGMENT_PATH.read_text(encoding="utf-8"))
+    sql_guard = frag["guards"]["sql_guards"][0]["query"].replace(
+        "regexp_like(", "regexp_matches("
+    )
+    con = duckdb.connect(":memory:")
+    try:
+        # 1. Legitimate locator containing 'because-foundation' -> 0 violations!
+        good_rat = (
+            f"stage=stage4;route=auto_positive;reason=calibrated_evidential_partition_verified;"
+            f"p_cal=0.9850;u=0.0800;margin=0.4000;ind_channels=2;"
+            f"locators=[{SHA_A[:12]}:spicy-regs:sam@sha256:{SHA_A}#org=because-foundation]"
+        )
+        assert STRUCTURED_POSITIVE_RATIONALE_RE.fullmatch(good_rat)
+        con.execute(
+            "CREATE TEMP TABLE entity_judgements (method_version VARCHAR, retracted_at TIMESTAMPTZ, "
+            "judgement VARCHAR, rationale VARCHAR);"
+            "CREATE TEMP TABLE review_queue (method_version VARCHAR, detail VARCHAR);"
+            "INSERT INTO entity_judgements VALUES ('er-cascade-stage4@1.0.0', NULL, 'positive', ?);",
+            [good_rat],
+        )
+        assert int(con.execute(sql_guard).fetchone()[0]) == 0
+
+        # 2. Arbitrary LLM prose WITHOUT any old blocklisted words -> CAUGHT (violations == 1)!
+        con.execute("DELETE FROM entity_judgements;")
+        con.execute(
+            "INSERT INTO entity_judgements VALUES ('er-cascade-stage5@1.0.0', NULL, 'positive', "
+            "'Confirmed same corporate entity via address match.');"
+        )
+        assert int(con.execute(sql_guard).fetchone()[0]) == 1
+
+        # 3. Active positive judgement with empty locators=[] -> CAUGHT (violations == 1)!
+        con.execute("DELETE FROM entity_judgements;")
+        con.execute(
+            "INSERT INTO entity_judgements VALUES ('er-cascade-stage4@1.0.0', NULL, 'positive', "
+            "'stage=stage4;route=auto_positive;locators=[]');"
+        )
+        assert int(con.execute(sql_guard).fetchone()[0]) == 1
+
+        # 4. Arbitrary prose in review_queue.detail -> CAUGHT (violations == 1)!
+        con.execute("DELETE FROM entity_judgements;")
+        con.execute(
+            "INSERT INTO review_queue VALUES ('er-cascade-stage5@1.0.0', 'Needs human review of similar names');"
+        )
+        assert int(con.execute(sql_guard).fetchone()[0]) == 1
+    finally:
+        con.close()
+
+
+def test_p2_polish_clique_stage5_dedup_visual_ref_non_match_floor_and_ra_acronyms(
+    calibrated_stage3_artifact: CalibrationArtifact,
+) -> None:
+    # P2-5: Short RA acronym word-boundary matches!
+    stop = SeedStoplistProvider()
+    assert stop.is_statutory_agent_name("NRAI Corporate Services") is True
+    assert stop.is_statutory_agent_name("RASI Registered Agent LLC") is True
+    assert stop.is_statutory_agent_name("Bizee Formation Services") is True
+    assert stop.is_statutory_agent_name("Unraised Capital LLC") is False
+
+    # P2-3: Honest RawVisualReviewRef with real challenge.jsonl SHA-256 and unresolved_gap disposition!
+    real_ch_sha = sha256(default_challenge_jsonl_path().read_bytes()).hexdigest()
+    conn_ref = ErCascadeConnector(
+        cards=[], calibration_artifact=calibrated_stage3_artifact
+    ).raw_visual_review_ref
+    assert conn_ref.original_sha256 == real_ch_sha
+    assert conn_ref.disposition == "unresolved_gap"
+
+    # P2-4: Low-confidence or < 2 locator non_match downgrades to abstain -> review_queue instead of silent drop!
+    cfg5 = LLMResidualConfig(min_match_confidence=0.85)
+    l_nm = _make_org_card(
+        "nm_l",
+        source_system="sam",
+        source_identifier="NMUEI0000001",
+        canonical_name="Cascade Bio",
+    )
+    r_nm = _make_org_card(
+        "nm_r",
+        source_system="sec",
+        source_identifier="0003216549",
+        canonical_name="Cascade Bio",
+        sha=SHA_B,
+    )
+    pkt_nm = build_pair_packet(
+        "nm_l__nm_r", l_nm, r_nm, blocking_group="g_nm", config=cfg5
+    )
+    d_low_nm = validate_llm_response(
+        pkt_nm,
+        {
+            "pair_id": pkt_nm.pair_id,
+            "verdict": "non_match",
+            "confidence": 0.55,
+            "evidence_locator_ids": ["L1", "R1"],
+            "conflict_flags": [],
+        },
+        config=cfg5,
+    )
+    assert d_low_nm.final_verdict == "abstain"
+    assert d_low_nm.abstain_reason == "ungrounded_or_low_confidence_non_match"
+
+    d_1loc_nm = validate_llm_response(
+        pkt_nm,
+        {
+            "pair_id": pkt_nm.pair_id,
+            "verdict": "non_match",
+            "confidence": 0.95,
+            "evidence_locator_ids": ["L1"],
+            "conflict_flags": [],
+        },
+        config=cfg5,
+    )
+    assert d_1loc_nm.final_verdict == "abstain"
+    assert d_1loc_nm.abstain_reason == "ungrounded_or_low_confidence_non_match"
+
+    d_ok_nm = validate_llm_response(
+        pkt_nm,
+        {
+            "pair_id": pkt_nm.pair_id,
+            "verdict": "non_match",
+            "confidence": 0.92,
+            "evidence_locator_ids": ["L1", "R1"],
+            "conflict_flags": ["distinct_hq"],
+        },
+        config=cfg5,
+    )
+    assert d_ok_nm.final_verdict == "non_match"
+
+    # P2-1: CliqueContractionResult deduplicates redundant Stage 5 LLM calls on clique peers!
+    # Build a 2-node clique (c_a, c_b) + a residual node c_c that shares name+state with BOTH c_a and c_b!
+    # Without clique dedup, Stage 5 would call LLM twice (c_a~c_c and c_b~c_c); WITH clique dedup, ONLY ONCE!
+    c_a = _make_org_card(
+        "clq_a",
+        source_system="sam",
+        source_identifier="CLQUEI000001",
+        canonical_name="Aurora Telemetry Systems LLC",
+        state="VA",
+        city="Herndon",
+        street_address="100 Sunrise Dr",
+        zip5="20170",
+        web_domain="aurora-telemetry-clq.io",
+        sha=SHA_A,
+    )
+    c_b = _make_org_card(
+        "clq_b",
+        source_system="sec",
+        source_identifier="0005432109",
+        canonical_name="Aurora Telemetry Systems Inc",
+        state="VA",
+        city="Herndon",
+        street_address="100 Sunrise Drive Suite 5",
+        zip5="20170",
+        web_domain="aurora-telemetry-clq.io",
+        sha=SHA_B,
+    )
+    c_c = _make_org_card(
+        "clq_c",
+        source_system="lei",
+        source_identifier="5493001KJTIIGC8Y1R12",
+        canonical_name="Aurora Telemetry",
+        state="MD",
+        city="Bethesda",
+        street_address="900 King St",
+        zip5="20814",
+        web_domain="aurora-telemetry-clq.io",
+        sha=SHA_C,
+    )
+    dedup_client = MockLLMClient(
+        lambda p: {
+            "pair_id": p.pair_id,
+            "verdict": "abstain",
+            "confidence": 0.60,
+            "evidence_locator_ids": [],
+            "conflict_flags": [],
+        }
+    )
+    res_clq = run_er_cascade(
+        [c_a, c_b, c_c],
+        calibration_artifact=calibrated_stage3_artifact,
+        config=CascadeConfig(
+            emit_mode="review_queue",
+            stage4_thresholds=Stage4Thresholds(tau_pos=0.9999, u_max=0.05),
+            enable_clique_contraction=True,
+        ),
+        llm_client=dedup_client,
+    )
+    assert res_clq.clique_contraction is not None
+    assert res_clq.clique_contraction.clique_count >= 1
+    assert res_clq.clique_deduped_stage5_pairs >= 1
+    assert res_clq.stage5.stats.llm_pairs_called < len(
+        res_clq.stage4.residual_ambiguous
+    )
+    # Zero silently dropped pairs: every non-negative pair in feature_rows is present in judgement_or_queue!
+    assert res_clq.judgement_or_queue.num_rows == len(res_clq.feature_rows)
+    assert STRUCTURED_RATIONALE_RE.fullmatch(
+        res_clq.judgement_or_queue.to_pylist()[0]["rationale_or_detail"]
+    )

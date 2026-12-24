@@ -513,6 +513,15 @@ class StoplistProvider(Protocol):
     def is_stoplisted_blocking_key(self, block_key: str) -> bool: ...
 
 
+_SHORT_RA_ACRONYM_RE = re.compile(r"\b(?:nrai|rasi|bizee)\b")
+
+
+def is_address_or_agent_field(field_name: str | None) -> bool:
+    """Return True iff ``field_name`` is an address or registered-agent field (covering Stream 4A columns)."""
+    fn = (field_name or "").strip().lower()
+    return "addr" in fn or "agent" in fn
+
+
 @dataclass(frozen=True, slots=True)
 class SeedStoplistProvider:
     """Default ``StoplistProvider`` combining Wave 4 seed RAs/addresses with optional mined Parquet entries."""
@@ -547,6 +556,8 @@ class SeedStoplistProvider:
             return True
         stripped = strip_legal_suffixes(norm)
         if stripped in self.agent_names:
+            return True
+        if _SHORT_RA_ACRONYM_RE.search(norm):
             return True
         for seed in self.agent_names:
             if len(seed) >= 6 and (seed == norm or f" {seed} " in f" {norm} "):
@@ -1177,10 +1188,12 @@ def check_card_exclusions(card: EntityCard) -> str | None:
     if card.audience != "publishable":
         return "internal_evidence_only"
 
-    # 2. Layer 1 & 2 statutory walls on source_table, evidence_locator, and all FieldEvidence.
+    # 2. Layer 1 & 2 statutory walls on source_system, source_table, evidence_locator, and all FieldEvidence.
     for loc in (
+        card.source_system,
         card.source_table,
         card.evidence_locator,
+        *(ev.source_system for ev in card.evidence),
         *(ev.evidence_locator for ev in card.evidence),
     ):
         wall = matches_statutory_wall_locator(loc)
@@ -1191,6 +1204,7 @@ def check_card_exclusions(card: EntityCard) -> str | None:
     is_judicial = (
         card.source_system in JUDICIAL_SYSTEMS
         or card.primary_role_or_kind.strip().lower() in JUDICIAL_ROLES
+        or bool(set(card.non_sensitive_anchors.keys()) & JUDICIAL_SYSTEMS)
     )
     if is_judicial:
         has_residential_field = bool(
@@ -1203,6 +1217,7 @@ def check_card_exclusions(card: EntityCard) -> str | None:
         for text in (
             card.canonical_name,
             card.evidence_locator,
+            *card.alias_names,
             *(ev.evidence_locator for ev in card.evidence),
             *(ev.value for ev in card.evidence),
         ):
@@ -1311,8 +1326,16 @@ def check_pair_hard_exclusions(
                 return "once_per_entity_collision:state_charter"
 
     # 5. CorpFam anti-subsidiary rule (arXiv:2609.04269v1): NEVER merge parent and subsidiary!
-    left_refs = {left.card_id, *([left.entity_id] if left.entity_id else [])}
-    right_refs = {right.card_id, *([right.entity_id] if right.entity_id else [])}
+    left_refs = {
+        left.card_id,
+        *([left.entity_id] if left.entity_id else []),
+        *(f"{s}:{v}" for s, vals in left_anchors.items() for v in vals),
+    }
+    right_refs = {
+        right.card_id,
+        *([right.entity_id] if right.entity_id else []),
+        *(f"{s}:{v}" for s, vals in right_anchors.items() for v in vals),
+    }
     if (left.publishable_parents & right_refs) or (
         right.publishable_parents & left_refs
     ):
@@ -1379,8 +1402,22 @@ def load_prior_negatives_from_parquet(
     return frozenset(negatives)
 
 
-def load_parent_subsidiary_pairs_from_parquet(path: Path) -> frozenset[tuple[str, str]]:
-    """Load ownership/parent-subsidiary pairs from ``projected_relationships.parquet`` for CorpFam exclusion."""
+def load_parent_subsidiary_pairs_from_parquet(
+    path: Path,
+    *,
+    entity_identifiers_path: Path | None = None,
+) -> frozenset[tuple[str, str]]:
+    """Load ownership/parent-subsidiary pairs from ``entity-relationships`` or ``projected_relationships``."""
+    id_to_eid: dict[tuple[str, str], str] = {}
+    if entity_identifiers_path is not None and Path(entity_identifiers_path).is_file():
+        id_tbl = pq.read_table(Path(entity_identifiers_path))
+        for irow in id_tbl.to_pylist():
+            sys_name = str(irow.get("source_system") or "")
+            ident = str(irow.get("source_identifier") or "")
+            eid = irow.get("org_id") or irow.get("person_id")
+            if sys_name and ident and eid:
+                id_to_eid[(sys_name, ident)] = str(eid)
+
     tbl = pq.read_table(Path(path))
     pairs: set[tuple[str, str]] = set()
     for row in tbl.to_pylist():
@@ -1391,12 +1428,16 @@ def load_parent_subsidiary_pairs_from_parquet(path: Path) -> frozenset[tuple[str
             continue
         s_eid = row.get("subject_entity_id")
         o_eid = row.get("object_entity_id")
-        if s_eid and o_eid and s_eid != o_eid:
-            pairs.add(_canonical_unordered(str(s_eid), str(o_eid)))
         s_sys, s_id = row.get("subject_system"), row.get("subject_identifier")
         o_sys, o_id = row.get("object_system"), row.get("object_identifier")
         if s_sys and s_id and o_sys and o_id:
             pairs.add(_canonical_unordered(f"{s_sys}:{s_id}", f"{o_sys}:{o_id}"))
+            if not s_eid:
+                s_eid = id_to_eid.get((str(s_sys), str(s_id)))
+            if not o_eid:
+                o_eid = id_to_eid.get((str(o_sys), str(o_id)))
+        if s_eid and o_eid and str(s_eid) != str(o_eid):
+            pairs.add(_canonical_unordered(str(s_eid), str(o_eid)))
     return frozenset(pairs)
 
 
@@ -1784,20 +1825,32 @@ def _collect_pair_independent_channels(
     left: EntityCard,
     right: EntityCard,
     *,
+    name_idf_cosine: float,
+    name_exact_norm: float,
+    legal_form_compat: float,
+    state_match: float,
+    zip5_match: float,
     non_stoplist_addr_match: float,
     domain_match: float,
+    alias_memory_match: float,
     shared_parents: int,
     shared_hubs: int,
+    has_e1_e2_anchor: bool,
     stoplist: StoplistProvider,
 ) -> tuple[str, ...]:
-    """Deduplicate agreeing evidence sources per ``evaluation/lineage.md`` D7."""
+    """Deduplicate agreeing evidence sources strictly per ``evaluation/lineage.md`` D7.
+
+    Never mints synthetic ``channel:*`` pseudo-sources that bypass D7 deduplication on
+    single-lineage pairs (e.g. ``ror + wikidata_org`` sharing an address stays ``1``),
+    and requires non-contradictory corroborating attribute agreement before counting
+    cross-source issuers as multiple independent corroborating channels.
+    """
     raw_sources: list[str] = []
-    # Collect evidence sources from both cards, excluding stoplisted address/agent evidence.
     for card in (left, right):
         evs = card.all_evidence()
         if evs:
             for ev in evs:
-                if ev.field_name in {"address", "registered_agent"}:
+                if is_address_or_agent_field(ev.field_name):
                     if stoplist.is_statutory_agent_address(
                         ev.value
                     ) or stoplist.is_statutory_agent_name(ev.value):
@@ -1806,18 +1859,45 @@ def _collect_pair_independent_channels(
         else:
             raw_sources.append(card.source_system)
 
-    # Independent non-registry corroborating channels (corporate domain, non-stoplist address,
-    # verified publishable parent/hub) count as distinct corroboration channels when present.
-    if domain_match >= 1.0:
-        raw_sources.append("channel:corporate_web_domain")
-    if non_stoplist_addr_match >= 1.0:
-        raw_sources.append("channel:verified_physical_address")
-    if shared_parents > 0:
-        raw_sources.append("channel:publishable_parent_graph")
-    if shared_hubs > 0:
-        raw_sources.append("channel:publishable_regulator_hub")
+    deduped = deduplicate_lineage_channels(raw_sources)
+    if not deduped:
+        return ()
 
-    return deduplicate_lineage_channels(raw_sources)
+    has_strong_corroboration = (
+        has_e1_e2_anchor
+        or non_stoplist_addr_match >= 1.0
+        or domain_match >= 1.0
+        or shared_parents > 0
+        or shared_hubs > 0
+    )
+    has_explicit_conflict = (
+        state_match < 0.0 or legal_form_compat < 0.0
+    ) and not has_strong_corroboration
+    if has_explicit_conflict:
+        # Conflicting state/legal-form without strong corroboration cannot claim 2 independent channels.
+        return (
+            deduped[:1] if (name_exact_norm >= 1.0 or name_idf_cosine >= 0.85) else ()
+        )
+
+    has_corroboration = (
+        has_strong_corroboration
+        or zip5_match >= 1.0
+        or (
+            state_match >= 1.0
+            and (
+                name_exact_norm >= 1.0
+                or name_idf_cosine >= 0.75
+                or alias_memory_match >= 1.0
+            )
+        )
+    )
+    if not has_corroboration:
+        # Bare name-only participation without corroborating signals counts as at most 1 channel.
+        return (
+            deduped[:1] if (name_exact_norm >= 1.0 or name_idf_cosine >= 0.75) else ()
+        )
+
+    return deduped
 
 
 def compute_neighbor_degrees(cards: Mapping[str, EntityCard]) -> dict[str, int]:
@@ -1868,7 +1948,7 @@ def extract_pair_features(
     else:
         state_match = 0.0
 
-    # Non-stoplist physical address & zip5 features (FORCED 0.0 on stoplist or PO Box!).
+    # Non-stoplist physical address & zip5 features (FORCED 0.0 on stoplist, PO Box, or either side stoplisted RA!).
     l_addr = left.resolved_building_address_key()
     r_addr = right.resolved_building_address_key()
     addr_stoplisted = (
@@ -1876,12 +1956,8 @@ def extract_pair_features(
         or is_po_box_or_cmra(right.street_address)
         or stop.is_statutory_agent_address(l_addr)
         or stop.is_statutory_agent_address(r_addr)
-        or (
-            bool(left.registered_agent_name)
-            and stop.is_statutory_agent_name(left.registered_agent_name)
-            and bool(right.registered_agent_name)
-            and stop.is_statutory_agent_name(right.registered_agent_name)
-        )
+        or stop.is_statutory_agent_name(left.registered_agent_name)
+        or stop.is_statutory_agent_name(right.registered_agent_name)
     )
     if addr_stoplisted:
         non_stoplist_addr_match = 0.0
@@ -1929,10 +2005,17 @@ def extract_pair_features(
     ind_channels = _collect_pair_independent_channels(
         left,
         right,
+        name_idf_cosine=name_idf_cosine,
+        name_exact_norm=name_exact_norm,
+        legal_form_compat=legal_compat,
+        state_match=state_match,
+        zip5_match=zip5_match,
         non_stoplist_addr_match=non_stoplist_addr_match,
         domain_match=domain_match,
+        alias_memory_match=alias_match,
         shared_parents=shared_parents,
         shared_hubs=shared_hubs,
+        has_e1_e2_anchor=has_e1_e2_anchor,
         stoplist=stop,
     )
 
@@ -2253,6 +2336,7 @@ __all__ = [
     "extract_pair_features",
     "extract_stage2_features",
     "infer_legal_form",
+    "is_address_or_agent_field",
     "is_po_box_or_cmra",
     "jaro_winkler",
     "legal_form_compatibility",

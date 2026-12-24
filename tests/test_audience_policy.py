@@ -311,6 +311,26 @@ def test_audience_policy_constants_and_discovery_classification() -> None:
         "affiliated_exempt_org",
         "controlled_by_exempt_org",
         "related_taxable_org",
+        # Wave 3A
+        "cms_direct_owner_of",
+        "cms_indirect_owner_of",
+        "cms_managing_control_of",
+        "cms_chow_successor_of",
+        "cms_ma_parent_of",
+        # Wave 3B
+        "gleif_direct_parent",
+        "gleif_ultimate_parent",
+        "pudl_ex21_subsidiary_of",
+        # Wave 3C
+        "sec_adv_direct_owner_of",
+        "sec_adv_indirect_owner_of",
+        "sec_13f_manager_of",
+        "sec_ncen_adviser_of",
+        "fiscally_sponsored_by",
+        # Wave 3D
+        "state_legislator_in",
+        "state_chamber_of",
+        "epa_tri_parent_of",
     }
     assert set(RELATIONSHIP_AUDIENCE_RULES) == expected_types
     assert set(RELATIONSHIP_AUDIENCE_RULES) <= set(RELATIONSHIP_TYPES)

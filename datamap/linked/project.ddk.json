@@ -3297,6 +3297,672 @@
         "meaning": "Discriminated sam_exclusion_id identifier join to an L1 record in source/bundle-identifier-claims that carries it."
       },
       {
+        "id": "urn:spicyentities:relationship:entity-identifiers-cms-pac-id",
+        "source": {
+          "dataset": "entity-identifiers",
+          "paths": [
+            [
+              {
+                "field": "source_identifier"
+              }
+            ]
+          ],
+          "when": {
+            "field": "source_system",
+            "equals": "cms_pac_id"
+          }
+        },
+        "target": {
+          "dataset": "/source/bundle-identifier-claims",
+          "paths": [
+            [
+              {
+                "field": "source_identifier"
+              }
+            ]
+          ],
+          "when": {
+            "field": "source_system",
+            "equals": "cms_pac_id"
+          }
+        },
+        "match": "equal",
+        "cardinality": "many_to_many",
+        "scope": "version_pair",
+        "resolution": "unresolved_allowed",
+        "nulls": "reject",
+        "meaning": "Discriminated cms_pac_id identifier join to an L1 record in source/bundle-identifier-claims that carries it."
+      },
+      {
+        "id": "urn:spicyentities:relationship:entity-identifiers-cms-ccn",
+        "source": {
+          "dataset": "entity-identifiers",
+          "paths": [
+            [
+              {
+                "field": "source_identifier"
+              }
+            ]
+          ],
+          "when": {
+            "field": "source_system",
+            "equals": "cms_ccn"
+          }
+        },
+        "target": {
+          "dataset": "/source/bundle-identifier-claims",
+          "paths": [
+            [
+              {
+                "field": "source_identifier"
+              }
+            ]
+          ],
+          "when": {
+            "field": "source_system",
+            "equals": "cms_ccn"
+          }
+        },
+        "match": "equal",
+        "cardinality": "many_to_many",
+        "scope": "version_pair",
+        "resolution": "unresolved_allowed",
+        "nulls": "reject",
+        "meaning": "Discriminated cms_ccn identifier join to an L1 record in source/bundle-identifier-claims that carries it."
+      },
+      {
+        "id": "urn:spicyentities:relationship:entity-identifiers-npi",
+        "source": {
+          "dataset": "entity-identifiers",
+          "paths": [
+            [
+              {
+                "field": "source_identifier"
+              }
+            ]
+          ],
+          "when": {
+            "field": "source_system",
+            "equals": "npi"
+          }
+        },
+        "target": {
+          "dataset": "/source/bundle-identifier-claims",
+          "paths": [
+            [
+              {
+                "field": "source_identifier"
+              }
+            ]
+          ],
+          "when": {
+            "field": "source_system",
+            "equals": "npi"
+          }
+        },
+        "match": "equal",
+        "cardinality": "many_to_many",
+        "scope": "version_pair",
+        "resolution": "unresolved_allowed",
+        "nulls": "reject",
+        "meaning": "Discriminated npi identifier join to an L1 record in source/bundle-identifier-claims that carries it."
+      },
+      {
+        "id": "urn:spicyentities:relationship:entity-identifiers-gleif-ra-entity",
+        "source": {
+          "dataset": "entity-identifiers",
+          "paths": [
+            [
+              {
+                "field": "source_identifier"
+              }
+            ]
+          ],
+          "when": {
+            "field": "source_system",
+            "equals": "gleif_ra_entity"
+          }
+        },
+        "target": {
+          "dataset": "/source/bundle-identifier-claims",
+          "paths": [
+            [
+              {
+                "field": "source_identifier"
+              }
+            ]
+          ],
+          "when": {
+            "field": "source_system",
+            "equals": "gleif_ra_entity"
+          }
+        },
+        "match": "equal",
+        "cardinality": "many_to_many",
+        "scope": "version_pair",
+        "resolution": "unresolved_allowed",
+        "nulls": "reject",
+        "meaning": "Discriminated gleif_ra_entity identifier join to an L1 record in source/bundle-identifier-claims that carries it."
+      },
+      {
+        "id": "urn:spicyentities:relationship:entity-identifiers-bic",
+        "source": {
+          "dataset": "entity-identifiers",
+          "paths": [
+            [
+              {
+                "field": "source_identifier"
+              }
+            ]
+          ],
+          "when": {
+            "field": "source_system",
+            "equals": "bic"
+          }
+        },
+        "target": {
+          "dataset": "/source/bundle-identifier-claims",
+          "paths": [
+            [
+              {
+                "field": "source_identifier"
+              }
+            ]
+          ],
+          "when": {
+            "field": "source_system",
+            "equals": "bic"
+          }
+        },
+        "match": "equal",
+        "cardinality": "many_to_many",
+        "scope": "version_pair",
+        "resolution": "unresolved_allowed",
+        "nulls": "reject",
+        "meaning": "Discriminated bic identifier join to an L1 record in source/bundle-identifier-claims that carries it."
+      },
+      {
+        "id": "urn:spicyentities:relationship:entity-identifiers-mic",
+        "source": {
+          "dataset": "entity-identifiers",
+          "paths": [
+            [
+              {
+                "field": "source_identifier"
+              }
+            ]
+          ],
+          "when": {
+            "field": "source_system",
+            "equals": "mic"
+          }
+        },
+        "target": {
+          "dataset": "/source/bundle-identifier-claims",
+          "paths": [
+            [
+              {
+                "field": "source_identifier"
+              }
+            ]
+          ],
+          "when": {
+            "field": "source_system",
+            "equals": "mic"
+          }
+        },
+        "match": "equal",
+        "cardinality": "many_to_many",
+        "scope": "version_pair",
+        "resolution": "unresolved_allowed",
+        "nulls": "reject",
+        "meaning": "Discriminated mic identifier join to an L1 record in source/bundle-identifier-claims that carries it."
+      },
+      {
+        "id": "urn:spicyentities:relationship:entity-identifiers-pudl-ex21-sub",
+        "source": {
+          "dataset": "entity-identifiers",
+          "paths": [
+            [
+              {
+                "field": "source_identifier"
+              }
+            ]
+          ],
+          "when": {
+            "field": "source_system",
+            "equals": "pudl_ex21_sub"
+          }
+        },
+        "target": {
+          "dataset": "/source/bundle-identifier-claims",
+          "paths": [
+            [
+              {
+                "field": "source_identifier"
+              }
+            ]
+          ],
+          "when": {
+            "field": "source_system",
+            "equals": "pudl_ex21_sub"
+          }
+        },
+        "match": "equal",
+        "cardinality": "many_to_many",
+        "scope": "version_pair",
+        "resolution": "unresolved_allowed",
+        "nulls": "reject",
+        "meaning": "Discriminated pudl_ex21_sub identifier join to an L1 record in source/bundle-identifier-claims that carries it."
+      },
+      {
+        "id": "urn:spicyentities:relationship:entity-identifiers-sec-crd",
+        "source": {
+          "dataset": "entity-identifiers",
+          "paths": [
+            [
+              {
+                "field": "source_identifier"
+              }
+            ]
+          ],
+          "when": {
+            "field": "source_system",
+            "equals": "sec_crd"
+          }
+        },
+        "target": {
+          "dataset": "/source/bundle-identifier-claims",
+          "paths": [
+            [
+              {
+                "field": "source_identifier"
+              }
+            ]
+          ],
+          "when": {
+            "field": "source_system",
+            "equals": "sec_crd"
+          }
+        },
+        "match": "equal",
+        "cardinality": "many_to_many",
+        "scope": "version_pair",
+        "resolution": "unresolved_allowed",
+        "nulls": "reject",
+        "meaning": "Discriminated sec_crd identifier join to an L1 record in source/bundle-identifier-claims that carries it."
+      },
+      {
+        "id": "urn:spicyentities:relationship:entity-identifiers-sec-adv-file",
+        "source": {
+          "dataset": "entity-identifiers",
+          "paths": [
+            [
+              {
+                "field": "source_identifier"
+              }
+            ]
+          ],
+          "when": {
+            "field": "source_system",
+            "equals": "sec_adv_file"
+          }
+        },
+        "target": {
+          "dataset": "/source/bundle-identifier-claims",
+          "paths": [
+            [
+              {
+                "field": "source_identifier"
+              }
+            ]
+          ],
+          "when": {
+            "field": "source_system",
+            "equals": "sec_adv_file"
+          }
+        },
+        "match": "equal",
+        "cardinality": "many_to_many",
+        "scope": "version_pair",
+        "resolution": "unresolved_allowed",
+        "nulls": "reject",
+        "meaning": "Discriminated sec_adv_file identifier join to an L1 record in source/bundle-identifier-claims that carries it."
+      },
+      {
+        "id": "urn:spicyentities:relationship:entity-identifiers-dotgov-domain",
+        "source": {
+          "dataset": "entity-identifiers",
+          "paths": [
+            [
+              {
+                "field": "source_identifier"
+              }
+            ]
+          ],
+          "when": {
+            "field": "source_system",
+            "equals": "dotgov_domain"
+          }
+        },
+        "target": {
+          "dataset": "/source/bundle-identifier-claims",
+          "paths": [
+            [
+              {
+                "field": "source_identifier"
+              }
+            ]
+          ],
+          "when": {
+            "field": "source_system",
+            "equals": "dotgov_domain"
+          }
+        },
+        "match": "equal",
+        "cardinality": "many_to_many",
+        "scope": "version_pair",
+        "resolution": "unresolved_allowed",
+        "nulls": "reject",
+        "meaning": "Discriminated dotgov_domain identifier join to an L1 record in source/bundle-identifier-claims that carries it."
+      },
+      {
+        "id": "urn:spicyentities:relationship:entity-identifiers-ocd-person",
+        "source": {
+          "dataset": "entity-identifiers",
+          "paths": [
+            [
+              {
+                "field": "source_identifier"
+              }
+            ]
+          ],
+          "when": {
+            "field": "source_system",
+            "equals": "ocd_person"
+          }
+        },
+        "target": {
+          "dataset": "/source/bundle-identifier-claims",
+          "paths": [
+            [
+              {
+                "field": "source_identifier"
+              }
+            ]
+          ],
+          "when": {
+            "field": "source_system",
+            "equals": "ocd_person"
+          }
+        },
+        "match": "equal",
+        "cardinality": "many_to_many",
+        "scope": "version_pair",
+        "resolution": "unresolved_allowed",
+        "nulls": "reject",
+        "meaning": "Discriminated ocd_person identifier join to an L1 record in source/bundle-identifier-claims that carries it."
+      },
+      {
+        "id": "urn:spicyentities:relationship:entity-identifiers-ocd-organization",
+        "source": {
+          "dataset": "entity-identifiers",
+          "paths": [
+            [
+              {
+                "field": "source_identifier"
+              }
+            ]
+          ],
+          "when": {
+            "field": "source_system",
+            "equals": "ocd_organization"
+          }
+        },
+        "target": {
+          "dataset": "/source/bundle-identifier-claims",
+          "paths": [
+            [
+              {
+                "field": "source_identifier"
+              }
+            ]
+          ],
+          "when": {
+            "field": "source_system",
+            "equals": "ocd_organization"
+          }
+        },
+        "match": "equal",
+        "cardinality": "many_to_many",
+        "scope": "version_pair",
+        "resolution": "unresolved_allowed",
+        "nulls": "reject",
+        "meaning": "Discriminated ocd_organization identifier join to an L1 record in source/bundle-identifier-claims that carries it."
+      },
+      {
+        "id": "urn:spicyentities:relationship:entity-identifiers-fcc-frn",
+        "source": {
+          "dataset": "entity-identifiers",
+          "paths": [
+            [
+              {
+                "field": "source_identifier"
+              }
+            ]
+          ],
+          "when": {
+            "field": "source_system",
+            "equals": "fcc_frn"
+          }
+        },
+        "target": {
+          "dataset": "/source/bundle-identifier-claims",
+          "paths": [
+            [
+              {
+                "field": "source_identifier"
+              }
+            ]
+          ],
+          "when": {
+            "field": "source_system",
+            "equals": "fcc_frn"
+          }
+        },
+        "match": "equal",
+        "cardinality": "many_to_many",
+        "scope": "version_pair",
+        "resolution": "unresolved_allowed",
+        "nulls": "reject",
+        "meaning": "Discriminated fcc_frn identifier join to an L1 record in source/bundle-identifier-claims that carries it."
+      },
+      {
+        "id": "urn:spicyentities:relationship:entity-identifiers-epa-frs",
+        "source": {
+          "dataset": "entity-identifiers",
+          "paths": [
+            [
+              {
+                "field": "source_identifier"
+              }
+            ]
+          ],
+          "when": {
+            "field": "source_system",
+            "equals": "epa_frs"
+          }
+        },
+        "target": {
+          "dataset": "/source/bundle-identifier-claims",
+          "paths": [
+            [
+              {
+                "field": "source_identifier"
+              }
+            ]
+          ],
+          "when": {
+            "field": "source_system",
+            "equals": "epa_frs"
+          }
+        },
+        "match": "equal",
+        "cardinality": "many_to_many",
+        "scope": "version_pair",
+        "resolution": "unresolved_allowed",
+        "nulls": "reject",
+        "meaning": "Discriminated epa_frs identifier join to an L1 record in source/bundle-identifier-claims that carries it."
+      },
+      {
+        "id": "urn:spicyentities:relationship:entity-identifiers-epa-tri-facility",
+        "source": {
+          "dataset": "entity-identifiers",
+          "paths": [
+            [
+              {
+                "field": "source_identifier"
+              }
+            ]
+          ],
+          "when": {
+            "field": "source_system",
+            "equals": "epa_tri_facility"
+          }
+        },
+        "target": {
+          "dataset": "/source/bundle-identifier-claims",
+          "paths": [
+            [
+              {
+                "field": "source_identifier"
+              }
+            ]
+          ],
+          "when": {
+            "field": "source_system",
+            "equals": "epa_tri_facility"
+          }
+        },
+        "match": "equal",
+        "cardinality": "many_to_many",
+        "scope": "version_pair",
+        "resolution": "unresolved_allowed",
+        "nulls": "reject",
+        "meaning": "Discriminated epa_tri_facility identifier join to an L1 record in source/bundle-identifier-claims that carries it."
+      },
+      {
+        "id": "urn:spicyentities:relationship:entity-identifiers-cisa-dotgov-org",
+        "source": {
+          "dataset": "entity-identifiers",
+          "paths": [
+            [
+              {
+                "field": "source_identifier"
+              }
+            ]
+          ],
+          "when": {
+            "field": "source_system",
+            "equals": "cisa_dotgov_org"
+          }
+        },
+        "target": {
+          "dataset": "/source/bundle-identifier-claims",
+          "paths": [
+            [
+              {
+                "field": "source_identifier"
+              }
+            ]
+          ],
+          "when": {
+            "field": "source_system",
+            "equals": "cisa_dotgov_org"
+          }
+        },
+        "match": "equal",
+        "cardinality": "many_to_many",
+        "scope": "version_pair",
+        "resolution": "unresolved_allowed",
+        "nulls": "reject",
+        "meaning": "Discriminated cisa_dotgov_org identifier join to an L1 record in source/bundle-identifier-claims that carries it."
+      },
+      {
+        "id": "urn:spicyentities:relationship:entity-identifiers-epa-tri-org",
+        "source": {
+          "dataset": "entity-identifiers",
+          "paths": [
+            [
+              {
+                "field": "source_identifier"
+              }
+            ]
+          ],
+          "when": {
+            "field": "source_system",
+            "equals": "epa_tri_org"
+          }
+        },
+        "target": {
+          "dataset": "/source/bundle-identifier-claims",
+          "paths": [
+            [
+              {
+                "field": "source_identifier"
+              }
+            ]
+          ],
+          "when": {
+            "field": "source_system",
+            "equals": "epa_tri_org"
+          }
+        },
+        "match": "equal",
+        "cardinality": "many_to_many",
+        "scope": "version_pair",
+        "resolution": "unresolved_allowed",
+        "nulls": "reject",
+        "meaning": "Discriminated epa_tri_org identifier join to an L1 record in source/bundle-identifier-claims that carries it."
+      },
+      {
+        "id": "urn:spicyentities:relationship:entity-identifiers-opm-plum-appointee",
+        "source": {
+          "dataset": "entity-identifiers",
+          "paths": [
+            [
+              {
+                "field": "source_identifier"
+              }
+            ]
+          ],
+          "when": {
+            "field": "source_system",
+            "equals": "opm_plum_appointee"
+          }
+        },
+        "target": {
+          "dataset": "/source/bundle-identifier-claims",
+          "paths": [
+            [
+              {
+                "field": "source_identifier"
+              }
+            ]
+          ],
+          "when": {
+            "field": "source_system",
+            "equals": "opm_plum_appointee"
+          }
+        },
+        "match": "equal",
+        "cardinality": "many_to_many",
+        "scope": "version_pair",
+        "resolution": "unresolved_allowed",
+        "nulls": "reject",
+        "meaning": "Discriminated opm_plum_appointee identifier join to an L1 record in source/bundle-identifier-claims that carries it."
+      },
+      {
         "id": "urn:spicyentities:relationship:entity-judgements-left",
         "source": {
           "dataset": "entity-judgements",

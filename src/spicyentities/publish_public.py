@@ -69,6 +69,9 @@ ALWAYS_PARTITIONED_V2_TABLES: frozenset[str] = frozenset(
     {"projected_relationships", "relationship_episodes", "organization_crosswalk"}
 )
 GRAPH_ARTIFACT_FILENAMES: frozenset[str] = frozenset({"graph_topology.parquet", "graph_nodes.parquet"})
+DERIVED_TABLE_FILENAMES: Mapping[str, str] = {
+    "ultimate_controllers": "derived_ultimate_controllers.parquet",
+}
 _SAFE_PARTITION_VAL_RE = re.compile(r"^[A-Za-z0-9._-]{1,128}$")
 _SHARD_BUCKET_DIR_RE = re.compile(r"^shard_bucket=([0-9]{2,6})$")
 COVERAGE_LEDGER_SCHEMA_VERSION = "spicyentities.coverage_ledger.v1"
@@ -3072,6 +3075,7 @@ def _run_audit_export_dir(
     v2_table_shards: dict[str, list[tuple[str, str, str, Path]]] = {}
     v2_search_shards: list[tuple[str, str, Path]] = []
     graph_artifact_files: dict[str, Path] = {}
+    derived_table_files: dict[str, Path] = {}
     for path in parquet_files:
         rel = path.relative_to(root)
         rel_posix = rel.as_posix()
@@ -3082,6 +3086,9 @@ def _run_audit_export_dir(
             continue
         if len(rel.parts) == 1 and rel.parts[0] in GRAPH_ARTIFACT_FILENAMES:
             graph_artifact_files[rel.parts[0]] = path
+            continue
+        if len(rel.parts) == 1 and rel.parts[0] in DERIVED_TABLE_FILENAMES.values():
+            derived_table_files[rel.parts[0]] = path
             continue
         if len(rel.parts) == 2 and rel.parts[0] == SEARCH_ENTITIES_DIR:
             search_parquet_files.append(path)
@@ -3638,6 +3645,70 @@ def _run_audit_export_dir(
                     if pc.any(bad_idx).as_py():
                         violations.append(f"graph_topology.parquet.{idx_col} out of range [0, {gn_num_rows - 1}]")
 
+    # Audit derived analytical tables (strict schema, assertion_basis='derived', audience='publishable',
+    # publishable entity containment; strictly isolated from projected_relationships and CSR graph).
+    if "derived_ultimate_controllers.parquet" in derived_table_files:
+        from spicyentities.derived.alpha_icon import (
+            ALPHA_ICON_METHOD_VERSION,
+            CONSTANT_ASSERTION_BASIS,
+            CONTROL_STATUSES,
+            DERIVED_ULTIMATE_CONTROLLERS_SCHEMA,
+        )
+
+        duc_tbl = pq.read_table(derived_table_files["derived_ultimate_controllers.parquet"])
+        if duc_tbl.schema.remove_metadata() != DERIVED_ULTIMATE_CONTROLLERS_SCHEMA:
+            violations.append(
+                "derived_ultimate_controllers.parquet schema disagrees with alpha_icon.DERIVED_ULTIMATE_CONTROLLERS_SCHEMA"
+            )
+        else:
+            check_id_col("derived_ultimate_controllers", duc_tbl, "subject_entity_id", pub_entities_arr, allow_null=False)
+            check_id_col(
+                "derived_ultimate_controllers",
+                duc_tbl,
+                "ultimate_controller_entity_id",
+                pub_entities_arr,
+                allow_null=True,
+            )
+            if duc_tbl.num_rows > 0:
+                if pc.any(
+                    pc.or_kleene(
+                        pc.is_null(duc_tbl["assertion_basis"]),
+                        pc.not_equal(duc_tbl["assertion_basis"], CONSTANT_ASSERTION_BASIS),
+                    )
+                ).as_py():
+                    violations.append("derived_ultimate_controllers.parquet contains assertion_basis != 'derived'")
+                if pc.any(
+                    pc.or_kleene(
+                        pc.is_null(duc_tbl["audience"]),
+                        pc.not_equal(duc_tbl["audience"], "publishable"),
+                    )
+                ).as_py():
+                    violations.append("derived_ultimate_controllers.parquet contains audience != 'publishable'")
+                if pc.any(
+                    pc.or_kleene(
+                        pc.is_null(duc_tbl["method_version"]),
+                        pc.not_equal(duc_tbl["method_version"], ALPHA_ICON_METHOD_VERSION),
+                    )
+                ).as_py():
+                    violations.append("derived_ultimate_controllers.parquet contains unexpected method_version")
+                if pc.any(
+                    pc.or_kleene(
+                        pc.is_null(duc_tbl["control_status"]),
+                        pc.invert(pc.is_in(duc_tbl["control_status"], value_set=pa.array(sorted(CONTROL_STATUSES)))),
+                    )
+                ).as_py():
+                    violations.append("derived_ultimate_controllers.parquet contains invalid control_status")
+                conduits_flat = pc.list_flatten(duc_tbl["conduit_entity_ids"])
+                if len(conduits_flat) > 0 and pc.any(
+                    pc.or_kleene(
+                        pc.is_null(conduits_flat),
+                        pc.invert(pc.is_in(conduits_flat, value_set=pub_entities_arr)),
+                    )
+                ).as_py():
+                    violations.append(
+                        "derived_ultimate_controllers.parquet.conduit_entity_ids references non-publishable entity"
+                    )
+
     people_rows = people_tbl.num_rows
     labels_rows = tables["entity_labels"].num_rows if "entity_labels" in tables else None
     identifiers_rows = tables["entity_identifiers"].num_rows if "entity_identifiers" in tables else None
@@ -3916,9 +3987,10 @@ def _emit_publication_v2(
     clean_base: str,
     shard_max_bytes: int | None,
     emit_graph_artifacts: bool,
+    emit_derived_tables: bool = False,
     written_hashes: dict[Path, str],
 ) -> dict[str, Any]:
-    """Emit additive `publication.v2.json` with composite `(key, shard_bucket)` shards and optional CSR graph artifacts."""
+    """Emit additive `publication.v2.json` with composite `(key, shard_bucket)` shards, optional CSR graph artifacts, and optional derived tables."""
     v2_tables: dict[str, dict[str, Any]] = {}
     for tname, v1_entry in v1_manifest["tables"].items():
         dom_col = SHARDED_TABLE_PARTITION_COLUMNS.get(tname)
@@ -4085,6 +4157,46 @@ def _emit_publication_v2(
         }
         staged_v2.write_text(json.dumps(v2_manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8")
         os.replace(staged_v2, v2_path)
+
+    if emit_derived_tables:
+        from spicyentities.derived.alpha_icon import (
+            ALPHA_ICON_METHOD_VERSION,
+            CONSTANT_ASSERTION_BASIS,
+            compute_alpha_icon,
+        )
+
+        pr_src = release_dir / PUBLIC_TABLE_MAP["projected_relationships"].output_filename
+        duc_filename = DERIVED_TABLE_FILENAMES["ultimate_controllers"]
+        duc_path = release_dir / duc_filename
+        try:
+            _, alpha_stats = compute_alpha_icon(
+                pr_src,
+                output_path=duc_path,
+                return_table=False,
+            )
+        except BaseException:
+            v2_path.unlink(missing_ok=True)
+            raise
+        duc_sha = _sha256_file(duc_path)
+        duc_bytes = duc_path.stat().st_size
+        duc_rows = pq.ParquetFile(duc_path).metadata.num_rows
+        duc_rel = f"{rel_prefix}/{duc_filename}"
+        written_hashes[duc_path.resolve()] = duc_sha
+        v2_manifest["derivedTables"] = {
+            "audience": "publishable",
+            "ultimate_controllers": {
+                "assertionBasis": CONSTANT_ASSERTION_BASIS,
+                "methodVersion": ALPHA_ICON_METHOD_VERSION,
+                "path": duc_rel,
+                "url": f"{clean_base}/{duc_rel}",
+                "sha256": duc_sha,
+                "bytes": int(duc_bytes),
+                "rows": int(duc_rows),
+                "stats": alpha_stats,
+            },
+        }
+        staged_v2.write_text(json.dumps(v2_manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        os.replace(staged_v2, v2_path)
     return v2_manifest
 
 
@@ -4102,6 +4214,7 @@ def export_public_release(
     emit_v2: bool = False,
     shard_max_bytes: int | None = None,
     emit_graph_artifacts: bool = False,
+    emit_derived_tables: bool = False,
 ) -> dict[str, Any]:
     """Export a compiled catalog's `publishable`-only tables, run fail-closed audit, and write `publication.v1.json` (plus optional `publication.v2.json`)."""
     verified = verify_compiled_catalog(
@@ -4589,7 +4702,7 @@ def export_public_release(
     staged_manifest.write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8")
     os.replace(staged_manifest, manifest_path)
 
-    if emit_v2 or shard_max_bytes is not None or emit_graph_artifacts:
+    if emit_v2 or shard_max_bytes is not None or emit_graph_artifacts or emit_derived_tables:
         _emit_publication_v2(
             v1_manifest=manifest,
             out_root=out_root,
@@ -4598,6 +4711,7 @@ def export_public_release(
             clean_base=clean_base,
             shard_max_bytes=shard_max_bytes,
             emit_graph_artifacts=emit_graph_artifacts,
+            emit_derived_tables=emit_derived_tables,
             written_hashes=written_hashes,
         )
         # Re-audit release_dir fail-closed including all newly written v2 shards & graph artifacts.
@@ -4968,6 +5082,50 @@ def verify_export_dir(export_dir: Path) -> dict[str, Any]:
                 verified_hashes[g_path] = g_dig
                 if pq.ParquetFile(g_path).metadata.num_rows != gitem["rows"]:
                     raise ValueError(f"publication.v2.json graphArtifacts.{gkey} row count mismatch")
+        v2_dt = v2_manifest.get("derivedTables")
+        if v2_dt is not None:
+            if not isinstance(v2_dt, Mapping) or v2_dt.get("audience") != "publishable":
+                raise PrivacyAuditError("publication.v2.json derivedTables audience != 'publishable'")
+            allowed_dt_keys = {"audience", *DERIVED_TABLE_FILENAMES.keys()}
+            unknown_dt = sorted(set(v2_dt) - allowed_dt_keys)
+            if unknown_dt:
+                raise PrivacyAuditError(
+                    "publication.v2.json derivedTables contains disallowed key(s): " + ", ".join(unknown_dt)
+                )
+            for dkey, dfile in DERIVED_TABLE_FILENAMES.items():
+                ditem = v2_dt.get(dkey)
+                if ditem is None:
+                    continue
+                if not isinstance(ditem, Mapping):
+                    raise ValueError(f"publication.v2.json derivedTables.{dkey} must be an object")
+                if ditem.get("assertionBasis") != "derived":
+                    raise PrivacyAuditError(
+                        f"publication.v2.json derivedTables.{dkey}.assertionBasis != 'derived'"
+                    )
+                if not isinstance(ditem.get("methodVersion"), str) or not ditem["methodVersion"].strip():
+                    raise ValueError(f"publication.v2.json derivedTables.{dkey}.methodVersion missing")
+                d_rel = _validate_manifest_rel_path(f"derivedTables.{dkey}", ditem.get("path"))
+                if not d_rel.endswith(f"/{dfile}"):
+                    raise ValueError(
+                        f"publication.v2.json derivedTables.{dkey}.path {d_rel!r} must end with '/{dfile}'"
+                    )
+                expected_durl = f"{v2_base}/{d_rel}"
+                if ditem.get("url") != expected_durl:
+                    raise ValueError(
+                        f"publication.v2.json derivedTables.{dkey}.url {ditem.get('url')!r} != {expected_durl!r}"
+                    )
+                d_path = (root / d_rel).resolve()
+                d_path.relative_to(release_dir)
+                if not d_path.is_file():
+                    raise FileNotFoundError(f"publication.v2.json derived table missing: {d_rel}")
+                manifest_paths.add(d_path)
+                d_size = d_path.stat().st_size
+                d_dig = verified_hashes.get(d_path) or _sha256_file(d_path)
+                if d_size != ditem["bytes"] or d_dig != ditem["sha256"]:
+                    raise ValueError(f"publication.v2.json derivedTables.{dkey} digest/size mismatch")
+                verified_hashes[d_path] = d_dig
+                if pq.ParquetFile(d_path).metadata.num_rows != ditem["rows"]:
+                    raise ValueError(f"publication.v2.json derivedTables.{dkey} row count mismatch")
 
     extra_files = sorted(p.resolve() for p in release_dir.rglob("*.parquet") if p.resolve() not in manifest_paths)
     if extra_files:
@@ -5429,6 +5587,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     exp.add_argument("--emit-v2", action="store_true", help="Also emit multi-part publication.v2.json")
     exp.add_argument("--shard-max-bytes", type=int, default=None, help="Max compressed shard size in bytes for v2 composite sharding")
     exp.add_argument("--emit-graph-artifacts", action="store_true", help="Also emit CSR graph_topology.parquet and graph_nodes.parquet in publication.v2.json")
+    exp.add_argument("--emit-derived-tables", action="store_true", help="Also emit isolated derived_ultimate_controllers.parquet (alpha-ICON) in publication.v2.json")
 
     aud = sub.add_parser("audit", help="Run fail-closed privacy & statutory audit on an export directory")
     aud.add_argument("--export-dir", type=Path, required=True, help="Export directory or release subdirectory")
@@ -5460,6 +5619,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             emit_v2=args.emit_v2,
             shard_max_bytes=args.shard_max_bytes,
             emit_graph_artifacts=args.emit_graph_artifacts,
+            emit_derived_tables=args.emit_derived_tables,
         )
         print(json.dumps(manifest, indent=2, sort_keys=True))
         return 0

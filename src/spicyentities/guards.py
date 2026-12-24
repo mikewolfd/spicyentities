@@ -39,6 +39,7 @@ ENTITY_KINDS = ("person", "organization")
 # `lobbyist`, `federal_candidate`, `witness`).
 PERSON_PRIMARY_ROLES = (
     "legislator",
+    "state_legislator",
     "judge",
     "non_article_iii_judge",
     "executive_official",
@@ -293,6 +294,26 @@ SYSTEM_DEFINITIONS: Mapping[str, str | None] = {
     "fara_reg": "fara-reg-id",
     "ofac_uid": "ofac-uid",
     "sam_exclusion_id": "sam-exclusion-id",
+    # Wave 3 multi-sector ownership, capital markets, and 50-state/gov-infra registries (RefSpec 3-INT):
+    "cms_pac_id": "cms-pac-id",
+    "cms_ccn": "cms-ccn",
+    # Organization Type-2 NPI (entity_kind='organization'); clinician Type-1 NPIs stay on 'nppes' (person).
+    "npi": "npi",
+    "gleif_ra_entity": "gleif-ra-entity-id",
+    "bic": "iso-bic",
+    "mic": "iso-mic",
+    "pudl_ex21_sub": None,
+    "sec_crd": "sec-crd-number",
+    "sec_adv_file": "sec-adv-file-number",
+    "dotgov_domain": "dotgov-domain",
+    "ocd_person": "ocd-person-id",
+    "ocd_organization": "ocd-organization-id",
+    "fcc_frn": "fcc-frn",
+    "epa_frs": "epa-frs-id",
+    "epa_tri_facility": "epa-tri-facility-id",
+    "cisa_dotgov_org": None,
+    "epa_tri_org": None,
+    "opm_plum_appointee": None,
 }
 # Grammars for registered systems with no RefSpec definition; the landing,
 # the relationship extraction and guard:relationship-endpoint-registered read them with the definitions'.
@@ -301,13 +322,17 @@ LOCAL_GRAMMARS: Mapping[str, str] = {
     "ecfr_agency": r"^[a-z0-9]+(-[a-z0-9]+)*$",
     "opm_subelement": r"^[A-Z0-9]{2,4}$",
     "fjc_court_label": r"^[0-9a-f]{64}$",
+    "pudl_ex21_sub": r"^pudl-ex21-sub:[0-9a-f]{16}$",
+    "cisa_dotgov_org": r"^dotgov:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*\.gov$",
+    "epa_tri_org": r"^tri-fac:[0-9]{5}[A-Z0-9]{10}$",
+    "opm_plum_appointee": r"^plum:[0-9]{4}:[0-9a-f]{16}$",
 }
 # The entity kind each system keys (guard:system-single-kind holds the index to one kind).
 PERSON_SYSTEMS = (
     "bioguide", "fjc", "fec_candidate", "nppes", "bioguide_previous", "ballotpedia", "bonica_rid", "cspan",
     "google_entity_id", "govtrack", "house_history", "icpsr", "lis", "maplight", "opensecrets", "pictorial",
     "thomas", "votesmart", "wikidata", "wikipedia", "lda_lobbyist", "sec_person", "ct_witness_appearance",
-    "courtlistener_person", "scdb_justice", "senate_nomination",
+    "courtlistener_person", "scdb_justice", "senate_nomination", "ocd_person", "opm_plum_appointee",
 )
 # Name-only relationship endpoints (plans/relationships.md "mention keys"): `<family>:<sha16 of the
 # normalized text>`. Never anchors, never merge keys, never in the identifier index; a mention resolves
@@ -379,8 +404,9 @@ def _grade_rank_sql(alias: str) -> str:
     whens = " ".join(f"WHEN '{grade}' THEN {rank}" for grade, rank in EVIDENCE_GRADE_RANK.items())
     return f"CASE {alias}.evidence_grade {whens} END"
 # The EIN definition's usageNote: shared across related filers (a sponsor and its
-# PAC); a crosswalk attribute, never a merge key.
-NON_MERGE_KEY_SYSTEMS = ("ein",)
+# PAC); a crosswalk attribute, never a merge key. Wave 3 adds facility/domain keys
+# (cms_ccn, dotgov_domain, epa_frs, epa_tri_facility) that never merge legal operators.
+NON_MERGE_KEY_SYSTEMS = ("ein", "cms_ccn", "dotgov_domain", "epa_frs", "epa_tri_facility")
 
 
 # Owner contract changes (E3, queue-pass/SHEETS.md sections 6 and 14, approved 2026-12-05): systems this catalog
@@ -453,6 +479,9 @@ RECOVERY_OVERRIDES: Mapping[str, str] = {
         "non-colliding Senate-era corporate registrant passing the 5-condition fail-closed filter; "
         "excludes the 4 colliding House-era IDs (8 registrant IDs) and solo-lobbyist individuals "
         "while keeping lda_registrant multiplicity='multiple'"
+    ),
+    "opm_plum_appointee": (
+        "one confirmed senior political appointee (PAS/PA/NA) per deterministic OPM Plum Book anchor (Wave 3D)"
     ),
 }
 
@@ -1282,6 +1311,104 @@ WHERE retracted_at IS NULL AND judgement = 'positive'
   AND left_source_system = 'ror' AND right_source_system = 'ror'
 """,
     ))
+    # Wave 3 entity-resolution guards (3A, 3B, 3C, 3D)
+    rules.append(_rule(
+        "guard:cms-pac-id-10-digits",
+        "Every indexed cms_pac_id is a 10-digit zero-padded numeric string and never the all-zero placeholder 0000000000.",
+        """
+SELECT COUNT(*) AS violations FROM entity_identifiers
+WHERE source_system = 'cms_pac_id'
+  AND (NOT regexp_like(source_identifier, '^[0-9]{10}$') OR source_identifier = '0000000000')
+""",
+    ))
+    rules.append(_rule(
+        "guard:no-ccn-merge",
+        "cms_ccn identifies a facility certification slot, never a legal operator: zero unretracted positive merge judgements and zero primary anchors on cms_ccn.",
+        """
+SELECT
+  (SELECT COUNT(*) FROM entity_judgements
+   WHERE retracted_at IS NULL AND judgement = 'positive'
+     AND (left_source_system = 'cms_ccn' OR right_source_system = 'cms_ccn'))
+  + (SELECT COUNT(*) FROM entity_identifiers
+     WHERE source_system = 'cms_ccn' AND is_primary)
+  AS violations
+""",
+    ))
+    rules.append(_rule(
+        "guard:gleif-ra-namespaced",
+        "Every gleif_ra_entity identifier must be non-null, match mandatory composite '<ra_code>|<jurisdiction>|<native_id>' format, and exclude sentinel codes RA888888 and RA999999.",
+        r"""
+SELECT COUNT(*) AS violations FROM entity_identifiers
+WHERE source_system = 'gleif_ra_entity'
+  AND (source_identifier IS NULL
+    OR NOT regexp_like(source_identifier, '^RA[0-9]{6}\|[A-Z]{2}(?:-[A-Z0-9]{1,3})?\|[^ \t\n\r\f\v\|]{1,64}$')
+    OR starts_with(source_identifier, 'RA888888|')
+    OR starts_with(source_identifier, 'RA999999|'))
+""",
+    ))
+    rules.append(_rule(
+        "guard:no-ein-merge",
+        "No current positive judgement may merge organizations on bare EIN and no Tier-2 ref_org may use EIN as a primary entity anchor.",
+        """
+SELECT
+  (SELECT COUNT(*) FROM entity_judgements
+   WHERE retracted_at IS NULL AND judgement = 'positive'
+     AND (left_source_system = 'ein' OR right_source_system = 'ein'))
+  + (SELECT COUNT(*) FROM entity_identifiers
+     WHERE source_system = 'ein' AND is_primary = TRUE
+       AND COALESCE(org_id, '') LIKE 'ref_org:%')
+  AS violations
+""",
+    ))
+    rules.append(_rule(
+        "guard:cisa-no-dhs-fr-227",
+        "CISA (org:fed4a8fb97e99821) MUST NEVER receive DHS Federal Register agency ID 227 or homeland-security-department (raw or via redirect), cisa.gov / *.cisa.gov MUST resolve only to org:fed4a8fb97e99821, and no unretracted positive judgement may merge CISA with DHS FR 227 / homeland-security-department (ss-dr3d).",
+        """
+SELECT
+  (SELECT COUNT(*) FROM entity_identifiers AS i
+   LEFT JOIN entity_redirects AS r ON r.superseded_id = i.org_id
+   WHERE (i.org_id = 'org:fed4a8fb97e99821' OR COALESCE(r.current_id, i.org_id) = 'org:fed4a8fb97e99821')
+     AND i.source_system IN ('federal_register_agency', 'federal_agencies')
+     AND i.source_identifier IN ('227', 'homeland-security-department'))
+  + (SELECT COUNT(*) FROM entity_identifiers AS i
+     LEFT JOIN entity_redirects AS r ON r.superseded_id = i.org_id
+     WHERE i.source_system = 'dotgov_domain'
+       AND (i.source_identifier = 'cisa.gov' OR i.source_identifier LIKE '%.cisa.gov')
+       AND COALESCE(r.current_id, i.org_id, '') <> 'org:fed4a8fb97e99821')
+  + (SELECT COUNT(*) FROM entity_judgements AS j
+     WHERE j.retracted_at IS NULL AND j.judgement = 'positive'
+       AND ((((j.left_source_system = 'federal_hierarchy_org' AND j.left_source_identifier = '500044551')
+              OR (j.left_source_system = 'regulations_gov_agency' AND j.left_source_identifier = 'CISA'))
+             AND ((j.right_source_system = 'federal_register_agency' AND j.right_source_identifier = '227')
+                  OR (j.right_source_system = 'federal_agencies' AND j.right_source_identifier = 'homeland-security-department')))
+         OR (((j.right_source_system = 'federal_hierarchy_org' AND j.right_source_identifier = '500044551')
+              OR (j.right_source_system = 'regulations_gov_agency' AND j.right_source_identifier = 'CISA'))
+             AND ((j.left_source_system = 'federal_register_agency' AND j.left_source_identifier = '227')
+                  OR (j.left_source_system = 'federal_agencies' AND j.left_source_identifier = 'homeland-security-department')))))
+  AS violations
+""",
+    ))
+    rules.append(_rule(
+        "guard:fcc-frn-ten-digit-text",
+        "Every fcc_frn identifier must be a 10-digit leading-zero-preserving TEXT string excluding the all-zero sentinel 0000000000 (DataFusion regexp_like dialect).",
+        """
+SELECT COUNT(*) AS violations FROM entity_identifiers
+WHERE source_system = 'fcc_frn'
+  AND (NOT regexp_like(COALESCE(source_identifier, ''), '^[0-9]{10}$') OR source_identifier = '0000000000')
+""",
+    ))
+    rules.append(_rule(
+        "guard:epa-tri-no-tier1-factories",
+        "EPA TRI facilities (organizations and epa_tri_org identifiers) must never be minted as Tier-1 organizations; they remain Tier-2 ref_org records.",
+        """
+SELECT
+  (SELECT COUNT(*) FROM organizations
+   WHERE org_kind = 'epa_tri_facility' AND COALESCE(org_id, '') NOT LIKE 'ref_org:%')
+  + (SELECT COUNT(*) FROM entity_identifiers
+     WHERE source_system = 'epa_tri_org' AND COALESCE(org_id, '') NOT LIKE 'ref_org:%')
+  AS violations
+""",
+    ))
     from . import government
     rules.extend(government.guards(_rule))
     return rules
@@ -1806,8 +1933,8 @@ RELATIONSHIP_TYPES: Mapping[str, tuple[tuple[str, ...], tuple[str, ...]]] = {
         ("org_mention", "fec_committee", "sam", "sec", "ipeds_unitid", "ipeds_system", "fdic_cert", "ror", "federal_agencies"),
     ),
     "foreign_entity_interest": (("lda_client",), ("org_mention",)),
-    # Congressional committee seats; the committee side is a mention until committee entities land.
-    "committee_member": (("bioguide",), ("org_mention", "house_committee")),
+    # Congressional and 50-state legislative committee seats; the committee side is a mention until committee entities land.
+    "committee_member": (("bioguide", "ocd_person"), ("org_mention", "house_committee", "ocd_organization")),
     "judge_of": (("fjc",), ("fjc_court_label",)),
     "appointed_by": (("fjc",), ("bioguide",)),
     # SEC Section 16 standing roles (Forms 3/4/5; RL4), reporting owner -> issuer. The owner-kind rule puts a
@@ -1821,11 +1948,18 @@ RELATIONSHIP_TYPES: Mapping[str, tuple[tuple[str, ...], tuple[str, ...]]] = {
     "former_insider_role_of": (("sec_person", "sec"), ("sec",)),
     # USAspending's ultimate parent (RL5): the child UEI names the parent UEI USAspending reports as its top parent.
     "ultimate_parent": (("sam",), ("sam",)),
-    # Wave 3A (ss-uwj0): Senate-confirmed presidential appointments to federal agencies and federal courts
-    # (Daniel Anderl compliant: official judicial/executive appointments only).
+    # Wave 3A (ss-uwj0) + Wave 3D (OPM Plum Book): presidential & senior political appointments to federal agencies/courts.
     "appointed_to": (
-        ("bioguide", "fjc", "courtlistener_person", "senate_nomination"),
-        ("federal_agencies", "courtlistener_court", "org_mention"),
+        (
+            "bioguide",
+            "fjc",
+            "courtlistener_person",
+            "senate_nomination",
+            "lda_lobbyist",
+            "ct_witness_appearance",
+            "opm_plum_appointee",
+        ),
+        ("federal_agencies", "federal_hierarchy_org", "courtlistener_court", "org_mention"),
     ),
     # Wave 3B (ss-uwj0) + Wave 2A: Senate LDA covered-position revolving-door disclosures (registered lobbyist -> federal office).
     "former_official_of": (
@@ -1859,7 +1993,27 @@ RELATIONSHIP_TYPES: Mapping[str, tuple[tuple[str, ...], tuple[str, ...]]] = {
     "fiduciary_of": (("ct_witness_appearance",), _HEARING_ORGS),
     "affiliated_exempt_org": (_SCHEDULE_R_ORGS, (*_SCHEDULE_R_ORGS, "org_mention")),
     "controlled_by_exempt_org": ((*_SCHEDULE_R_ORGS, "org_mention"), _SCHEDULE_R_ORGS),
+    "fiscally_sponsored_by": ((*_SCHEDULE_R_ORGS, "org_mention"), _SCHEDULE_R_ORGS),
     "related_taxable_org": (_SCHEDULE_R_ORGS, (*_SCHEDULE_R_ORGS, "org_mention")),
+    # Wave 3A: CMS PECOS healthcare ownership, managerial control, CHOW transitions, and MA plan parents.
+    "cms_direct_owner_of": (("cms_pac_id",), ("cms_pac_id",)),
+    "cms_indirect_owner_of": (("cms_pac_id",), ("cms_pac_id",)),
+    "cms_managing_control_of": (("cms_pac_id",), ("cms_pac_id",)),
+    "cms_chow_successor_of": (("cms_pac_id",), ("cms_pac_id",)),
+    "cms_ma_parent_of": (("org_mention", "cms_pac_id"), ("org_mention", "sec", "sam")),
+    # Wave 3B: GLEIF Golden Copy RR-CDF accounting parents (distinct from SAM ultimate_parent) & PUDL SEC Ex-21.
+    "gleif_direct_parent": (("lei",), ("lei",)),
+    "gleif_ultimate_parent": (("lei",), ("lei",)),
+    "pudl_ex21_subsidiary_of": (("sec", "pudl_ex21_sub", "org_mention"), ("sec",)),
+    # Wave 3C: SEC FOIA Form ADV Schedule A/B corporate owners & SEC DERA 13F / N-CEN linkages.
+    "sec_adv_direct_owner_of": (("sec_crd", "sec", "lei", "org_mention"), ("sec_crd", "sec", "lei")),
+    "sec_adv_indirect_owner_of": (("sec_crd", "sec", "lei", "org_mention"), ("sec_crd", "sec", "lei")),
+    "sec_13f_manager_of": (("sec", "sec_crd", "lei", "org_mention"), ("sec", "sec_crd", "lei", "org_mention")),
+    "sec_ncen_adviser_of": (("sec",), ("sec_crd", "sec", "lei", "org_mention")),
+    # Wave 3D: OpenStates CC0 50-state legislatures & EPA TRI parent-facility links.
+    "state_legislator_in": (("ocd_person",), ("ocd_organization",)),
+    "state_chamber_of": (("ocd_organization",), ("ocd_organization",)),
+    "epa_tri_parent_of": (("epa_tri_org",), ("sam", "sec")),
 }
 # Owner audience-rule records (ss-abet): relationship_type -> the owner decision that lets edges of that
 # type be publishable when both endpoints resolve to publishable entities at as_of (guard:relationship-audience).
@@ -1913,7 +2067,27 @@ RELATIONSHIP_AUDIENCE_RULES: Mapping[str, str] = {
     "fiduciary_of": PUBLIC_FEDERAL_RECORDS,
     "affiliated_exempt_org": PUBLIC_FEDERAL_RECORDS,
     "controlled_by_exempt_org": PUBLIC_FEDERAL_RECORDS,
+    "fiscally_sponsored_by": PUBLIC_FEDERAL_RECORDS,
     "related_taxable_org": PUBLIC_FEDERAL_RECORDS,
+    # Wave 3A: CMS PECOS healthcare ownership & MA plan parents
+    "cms_direct_owner_of": PUBLIC_FEDERAL_RECORDS,
+    "cms_indirect_owner_of": PUBLIC_FEDERAL_RECORDS,
+    "cms_managing_control_of": PUBLIC_FEDERAL_RECORDS,
+    "cms_chow_successor_of": PUBLIC_FEDERAL_RECORDS,
+    "cms_ma_parent_of": PUBLIC_FEDERAL_RECORDS,
+    # Wave 3B: GLEIF RR-CDF accounting parents & PUDL SEC Exhibit 21 subsidiaries
+    "gleif_direct_parent": PUBLIC_FEDERAL_RECORDS,
+    "gleif_ultimate_parent": PUBLIC_FEDERAL_RECORDS,
+    "pudl_ex21_subsidiary_of": PUBLIC_FEDERAL_RECORDS,
+    # Wave 3C: SEC FOIA ADV Schedule A/B corporate owners & DERA 13F/N-CEN
+    "sec_adv_direct_owner_of": PUBLIC_FEDERAL_RECORDS,
+    "sec_adv_indirect_owner_of": PUBLIC_FEDERAL_RECORDS,
+    "sec_13f_manager_of": PUBLIC_FEDERAL_RECORDS,
+    "sec_ncen_adviser_of": PUBLIC_FEDERAL_RECORDS,
+    # Wave 3D: OpenStates CC0 50-state legislatures & EPA TRI parent-facility links
+    "state_legislator_in": PUBLIC_FEDERAL_RECORDS,
+    "state_chamber_of": PUBLIC_FEDERAL_RECORDS,
+    "epa_tri_parent_of": PUBLIC_FEDERAL_RECORDS,
 }
 VALIDITY_BASES = ("stated", "observed_span", "cycle", "congress", "filing_period", "tax_year", "snapshot")
 EPISODE_END_KINDS = ("exact", "open_as_of", "unknown", "point_event", "assumed_open_rule")
@@ -1959,6 +2133,23 @@ RELATIONSHIP_ASSERTERS: Mapping[str, str | None] = {
     # Wave 2D: CT witness disclosures (witness_career_claims avoids %disclosure% statutory wall) & IRS 990 Schedule R
     "congressional-tech:witness-career-claims": "witness_career_claims",
     "irs990:schedule-r": "irs990_schedule_r",
+    # Wave 3A: CMS PECOS ownership, CHOW transitions, and MA plan parents
+    "cms:pecos-ownership": "cms_provider_owners",
+    "cms:pecos-chow": "cms_provider_chows",
+    "cms:ma-plan-parents": "cms_ma_plan_parents",
+    # Wave 3B: GLEIF Golden Copy RR-CDF & Catalyst PUDL SEC Exhibit 21
+    "gleif:rr-cdf": "gleif_relationships",
+    "sec:pudl-exhibit21": "pudl_ex21_subsidiaries",
+    # Wave 3C: SEC FOIA Form ADV Schedule A/B & DERA 13F / N-CEN
+    "sec:foia-adv-schedule-ab": "sec_adv_schedule_ab",
+    "sec:dera-13f": "sec_dera_13f_managers",
+    "sec:dera-ncen": "sec_dera_ncen_funds",
+    # Wave 3D: OpenStates CC0 50-state legislatures, EPA TRI Basic, and OPM Plum Book
+    "openstates:people": "openstates_roles",
+    "openstates:committees": "openstates_roles",
+    "openstates:organizations": "openstates_organizations",
+    "epa:tri-basic": "epa_tri_facilities",
+    "opm:plum-book": "opm_plum_positions",
     "seed:constructed": None,  # the constructed fixtures; locator `seed:<dataset>#<key>`
 }
 # Owner rule E5 (R12): asserters whose standing roles carry no stated end, and the years past the last-seen filing
@@ -1977,6 +2168,7 @@ LOCATOR_NAMESPACES: Mapping[str, str] = {
     "congressional-tech:witness-appearances": "congressional-tech",
     "congressional-tech:witness-career-claims": "congressional-tech",
     "ror:relationships": "ror",
+    "gleif:rr-cdf": "gleif",
 }
 DEFAULT_LOCATOR_NAMESPACE = "spicy-regs"
 
@@ -2545,6 +2737,237 @@ SELECT
 SELECT COUNT(*) AS violations FROM entity_relationships
 WHERE relationship_type = 'excluded_by_agency'
   AND (subject_kind <> 'organization' OR subject_system NOT IN ('sam', 'sam_exclusion_id'))
+""",
+    ))
+    # Wave 3 relationship guards (3A, 3B, 3C, 3D)
+    rules.append(_rule(
+        "guard:cms-pac-id-10-digits-relationships",
+        "Every cms_pac_id endpoint on entity_relationships is a 10-digit zero-padded numeric string and never 0000000000.",
+        """
+SELECT COUNT(*) AS violations FROM entity_relationships
+WHERE (subject_system = 'cms_pac_id'
+       AND (NOT regexp_like(subject_identifier, '^[0-9]{10}$') OR subject_identifier = '0000000000'))
+   OR (object_system = 'cms_pac_id'
+       AND (NOT regexp_like(object_identifier, '^[0-9]{10}$') OR object_identifier = '0000000000'))
+""",
+    ))
+    rules.append(_rule(
+        "guard:cms-individual-owners-internal",
+        "CMS individual owners (TYPE - OWNER = 'I') and clinicians are never minted on cms_pac_id/npi and never appear on non-internal CMS edges in entity_relationships or projected_relationships (${object}), including after 1-hop entity_redirects.",
+        r"""
+SELECT
+  (SELECT COUNT(*) FROM entity_identifiers
+   WHERE source_system IN ('cms_pac_id', 'npi') AND entity_kind <> 'organization')
+  + (SELECT COUNT(*) FROM entity_relationships AS e
+     LEFT JOIN entity_identifiers AS si
+       ON si.source_system = e.subject_system AND si.source_identifier = e.subject_identifier
+     LEFT JOIN entity_redirects AS sr
+       ON sr.superseded_id = COALESCE(si.person_id, si.org_id)
+     LEFT JOIN entity_identifiers AS oi
+       ON oi.source_system = e.object_system AND oi.source_identifier = e.object_identifier
+     LEFT JOIN entity_redirects AS orr
+       ON orr.superseded_id = COALESCE(oi.person_id, oi.org_id)
+     WHERE (e.asserted_by IN ('cms:pecos-ownership', 'cms:pecos-chow', 'cms:ma-plan-parents')
+            OR e.relationship_type LIKE 'cms_%')
+       AND COALESCE(e.audience, '') <> 'internal_evidence_only'
+       AND (e.subject_kind <> 'organization'
+            OR e.object_kind <> 'organization'
+            OR regexp_like(lower(COALESCE(e.evidence_locator, '')), '"type_owner"\s*:\s*"i"|individual_owner_withheld')
+            OR COALESCE(sr.current_id, COALESCE(si.person_id, si.org_id, '')) LIKE 'person:%'
+            OR COALESCE(sr.current_id, COALESCE(si.person_id, si.org_id, '')) LIKE 'ref_person:%'
+            OR COALESCE(orr.current_id, COALESCE(oi.person_id, oi.org_id, '')) LIKE 'person:%'
+            OR COALESCE(orr.current_id, COALESCE(oi.person_id, oi.org_id, '')) LIKE 'ref_person:%'))
+  + (SELECT COUNT(*) FROM ${object} AS p
+     WHERE (p.asserted_by IN ('cms:pecos-ownership', 'cms:pecos-chow', 'cms:ma-plan-parents')
+            OR p.relationship_type LIKE 'cms_%')
+       AND COALESCE(p.audience, '') <> 'internal_evidence_only'
+       AND (COALESCE(p.subject_entity_id, '') LIKE 'person:%'
+            OR COALESCE(p.subject_entity_id, '') LIKE 'ref_person:%'
+            OR COALESCE(p.object_entity_id, '') LIKE 'person:%'
+            OR COALESCE(p.object_entity_id, '') LIKE 'ref_person:%'))
+  AS violations
+""",
+    ))
+    rules.append(_rule(
+        "guard:gleif-no-repex-edges",
+        "Reporting exceptions (repex) are strictly audit-only and must never emit corporate parent edges in entity_relationships or projected_relationships.",
+        """
+SELECT
+  (SELECT COUNT(*) FROM entity_relationships
+   WHERE lower(COALESCE(evidence_locator, '')) LIKE '%repex%'
+      OR lower(COALESCE(asserted_by, '')) LIKE '%repex%')
+  + (SELECT COUNT(*) FROM ${object}
+     WHERE lower(COALESCE(asserted_by, '')) LIKE '%repex%')
+  AS violations
+""",
+    ))
+    rules.append(_rule(
+        "guard:pudl-no-eia-bleed",
+        "Catalyst PUDL SEC Exhibit 21 must never import quarantined EIA/FERC fuzzy utility linkages or link meta group inc with Cubico USA across entity_relationships or projected_relationships.",
+        """
+SELECT
+  (SELECT COUNT(*) FROM entity_relationships AS e
+   LEFT JOIN entity_identifiers AS si
+     ON si.entity_kind = 'organization' AND si.source_system = e.subject_system AND si.source_identifier = e.subject_identifier
+   LEFT JOIN organizations AS so ON so.org_id = si.org_id
+   LEFT JOIN relationship_mentions AS sm
+     ON sm.mention_system = e.subject_system AND sm.mention_identifier = e.subject_identifier
+   LEFT JOIN entity_identifiers AS oi
+     ON oi.entity_kind = 'organization' AND oi.source_system = e.object_system AND oi.source_identifier = e.object_identifier
+   LEFT JOIN organizations AS oo ON oo.org_id = oi.org_id
+   LEFT JOIN relationship_mentions AS om
+     ON om.mention_system = e.object_system AND om.mention_identifier = e.object_identifier
+   WHERE e.asserted_by = 'sec:pudl-exhibit21'
+     AND (lower(COALESCE(e.subject_system, '')) LIKE '%eia%'
+       OR lower(COALESCE(e.subject_system, '')) LIKE '%ferc%'
+       OR lower(COALESCE(e.object_system, '')) LIKE '%eia%'
+       OR lower(COALESCE(e.object_system, '')) LIKE '%ferc%'
+       OR lower(COALESCE(e.evidence_locator, '')) LIKE '%_eia%'
+       OR lower(COALESCE(e.evidence_locator, '')) LIKE '%eia_%'
+       OR lower(COALESCE(e.evidence_locator, '')) LIKE '%_ferc%'
+       OR lower(COALESCE(e.evidence_locator, '')) LIKE '%ferc_%'
+       OR (lower(COALESCE(so.canonical_name, sm.mention_text, '')) LIKE '%meta group%'
+           AND lower(COALESCE(oo.canonical_name, om.mention_text, '')) LIKE '%cubico usa%')
+       OR (lower(COALESCE(so.canonical_name, sm.mention_text, '')) LIKE '%cubico usa%'
+           AND lower(COALESCE(oo.canonical_name, om.mention_text, '')) LIKE '%meta group%')))
+  + (SELECT COUNT(*) FROM ${object} AS p
+     LEFT JOIN organizations AS so ON so.org_id = p.subject_entity_id
+     LEFT JOIN relationship_mentions AS sm
+       ON sm.mention_system = p.subject_system AND sm.mention_identifier = p.subject_identifier
+     LEFT JOIN organizations AS oo ON oo.org_id = p.object_entity_id
+     LEFT JOIN relationship_mentions AS om
+       ON om.mention_system = p.object_system AND om.mention_identifier = p.object_identifier
+     WHERE lower(COALESCE(p.asserted_by, '')) LIKE '%sec:pudl-exhibit21%'
+       AND (lower(COALESCE(p.subject_system, '')) LIKE '%eia%'
+         OR lower(COALESCE(p.subject_system, '')) LIKE '%ferc%'
+         OR lower(COALESCE(p.object_system, '')) LIKE '%eia%'
+         OR lower(COALESCE(p.object_system, '')) LIKE '%ferc%'
+         OR (lower(COALESCE(so.canonical_name, sm.mention_text, '')) LIKE '%meta group%'
+             AND lower(COALESCE(oo.canonical_name, om.mention_text, '')) LIKE '%cubico usa%')
+         OR (lower(COALESCE(so.canonical_name, sm.mention_text, '')) LIKE '%cubico usa%'
+             AND lower(COALESCE(oo.canonical_name, om.mention_text, '')) LIKE '%meta group%')))
+  AS violations
+""",
+    ))
+    rules.append(_rule(
+        "guard:alpha-icon-derived-isolated",
+        "Derived alpha-ICON ultimate_controller rows and derived ownership assertions must live strictly in derived_ultimate_controllers.parquet and never enter entity_relationships or projected_relationships.",
+        """
+SELECT
+  (SELECT COUNT(*) FROM entity_relationships
+   WHERE relationship_type = 'ultimate_controller'
+      OR lower(COALESCE(method_version, '')) LIKE 'alpha-icon%'
+      OR lower(COALESCE(asserted_by, '')) LIKE '%alpha-icon%'
+      OR lower(COALESCE(evidence_locator, '')) LIKE '%alpha_icon%'
+      OR lower(COALESCE(evidence_locator, '')) LIKE '%ultimate_controllers%'
+      OR (assertion_basis = 'derived'
+          AND relationship_type IN (
+            'ultimate_parent',
+            'gleif_direct_parent',
+            'gleif_ultimate_parent',
+            'pudl_ex21_subsidiary_of',
+            'cms_direct_owner_of',
+            'sec_adv_direct_owner_of',
+            'controlled_by_exempt_org'
+          )))
+  + (SELECT COUNT(*) FROM ${object}
+     WHERE relationship_type = 'ultimate_controller'
+        OR lower(COALESCE(asserted_by, '')) LIKE '%alpha-icon%')
+  AS violations
+""",
+    ))
+    rules.append(_rule(
+        "guard:sec-adv-individuals-internal",
+        "Natural-person Form ADV Schedule A/B owners (DE/FE/I = 'I') must remain strictly internal_evidence_only across both entity_relationships and projected_relationships (${object}), including 1-hop entity_redirects to people.",
+        """
+WITH person_ids AS (
+  SELECT person_id AS entity_id FROM people
+  UNION
+  SELECT superseded_id AS entity_id FROM entity_redirects
+  WHERE (entity_kind = 'person' AND COALESCE(reason, '') <> 'rekinded')
+     OR current_id IN (SELECT person_id FROM people)
+)
+SELECT
+  (SELECT COUNT(*) FROM entity_relationships AS e
+   LEFT JOIN entity_identifiers AS si
+     ON si.source_system = e.subject_system AND si.source_identifier = e.subject_identifier
+   LEFT JOIN entity_redirects AS sr ON sr.superseded_id = COALESCE(si.person_id, si.org_id)
+   LEFT JOIN person_ids AS sp ON sp.entity_id = COALESCE(sr.current_id, si.person_id, si.org_id)
+   LEFT JOIN entity_identifiers AS oi
+     ON oi.source_system = e.object_system AND oi.source_identifier = e.object_identifier
+   LEFT JOIN entity_redirects AS orr ON orr.superseded_id = COALESCE(oi.person_id, oi.org_id)
+   LEFT JOIN person_ids AS op ON op.entity_id = COALESCE(orr.current_id, oi.person_id, oi.org_id)
+   WHERE lower(COALESCE(e.asserted_by, '')) LIKE '%sec:foia-adv-schedule-ab%'
+     AND COALESCE(e.audience, '') <> 'internal_evidence_only'
+     AND (e.subject_kind = 'person' OR e.object_kind = 'person'
+       OR sp.entity_id IS NOT NULL OR op.entity_id IS NOT NULL))
+  + (SELECT COUNT(*) FROM ${object} AS p
+     LEFT JOIN entity_redirects AS psr ON psr.superseded_id = p.subject_entity_id
+     LEFT JOIN person_ids AS sp ON sp.entity_id = COALESCE(psr.current_id, p.subject_entity_id)
+     LEFT JOIN entity_redirects AS por ON por.superseded_id = p.object_entity_id
+     LEFT JOIN person_ids AS op ON op.entity_id = COALESCE(por.current_id, p.object_entity_id)
+     WHERE lower(COALESCE(p.asserted_by, '')) LIKE '%sec:foia-adv-schedule-ab%'
+       AND COALESCE(p.audience, '') <> 'internal_evidence_only'
+       AND (p.subject_kind = 'person' OR p.object_kind = 'person'
+         OR sp.entity_id IS NOT NULL OR op.entity_id IS NOT NULL))
+  AS violations
+""",
+    ))
+    rules.append(_rule(
+        "guard:sec-formd-relatedpersons-internal",
+        "SEC Form D RELATEDPERSONS must remain strictly internal_evidence_only across both entity_relationships and projected_relationships (${object}), catching relatedperson, related_person, formd_rp, and sec-formd-rp: markers.",
+        """
+WITH formd_rp_edges AS (
+  SELECT relationship_key FROM entity_relationships
+  WHERE lower(COALESCE(evidence_locator, '')) LIKE '%relatedperson%'
+     OR lower(COALESCE(evidence_locator, '')) LIKE '%related_person%'
+     OR lower(COALESCE(evidence_locator, '')) LIKE '%formd_rp%'
+     OR lower(COALESCE(evidence_locator, '')) LIKE '%sec-formd-rp:%'
+     OR lower(COALESCE(subject_identifier, '')) LIKE 'sec-formd-rp:%'
+     OR lower(COALESCE(object_identifier, '')) LIKE 'sec-formd-rp:%'
+     OR lower(COALESCE(role_detail, '')) LIKE '%related_person%'
+     OR lower(COALESCE(role_detail, '')) LIKE '%relatedperson%'
+)
+SELECT
+  (SELECT COUNT(*) FROM entity_relationships AS e
+   WHERE COALESCE(e.audience, '') <> 'internal_evidence_only'
+     AND (lower(COALESCE(e.evidence_locator, '')) LIKE '%relatedperson%'
+       OR lower(COALESCE(e.evidence_locator, '')) LIKE '%related_person%'
+       OR lower(COALESCE(e.evidence_locator, '')) LIKE '%formd_rp%'
+       OR lower(COALESCE(e.evidence_locator, '')) LIKE '%sec-formd-rp:%'
+       OR lower(COALESCE(e.subject_identifier, '')) LIKE 'sec-formd-rp:%'
+       OR lower(COALESCE(e.object_identifier, '')) LIKE 'sec-formd-rp:%'
+       OR lower(COALESCE(e.role_detail, '')) LIKE '%related_person%'
+       OR lower(COALESCE(e.role_detail, '')) LIKE '%relatedperson%'))
+  + (SELECT COUNT(*) FROM ${object} AS p
+     LEFT JOIN formd_rp_edges AS f ON f.relationship_key = p.relationship_key
+     WHERE COALESCE(p.audience, '') <> 'internal_evidence_only'
+       AND (f.relationship_key IS NOT NULL
+         OR lower(COALESCE(p.subject_identifier, '')) LIKE 'sec-formd-rp:%'
+         OR lower(COALESCE(p.object_identifier, '')) LIKE 'sec-formd-rp:%'
+         OR lower(COALESCE(p.subject_entity_id, '')) LIKE '%sec-formd-rp:%'
+         OR lower(COALESCE(p.object_entity_id, '')) LIKE '%sec-formd-rp:%'
+         OR lower(COALESCE(p.role_detail, '')) LIKE '%related_person%'
+         OR lower(COALESCE(p.role_detail, '')) LIKE '%relatedperson%'))
+  AS violations
+""",
+    ))
+    rules.append(_rule(
+        "guard:opm-plum-no-uncorroborated-sc-publish",
+        "Uncorroborated Schedule C (SC) appointees must never be published in entity_relationships or projected_relationships as newly minted opm_plum_appointee entities.",
+        """
+SELECT
+  (SELECT COUNT(*) FROM entity_relationships
+   WHERE asserted_by = 'opm:plum-book'
+     AND subject_system = 'opm_plum_appointee'
+     AND role_detail LIKE '%[SC]%'
+     AND COALESCE(audience, '') <> 'internal_evidence_only')
+  + (SELECT COUNT(*) FROM ${object}
+     WHERE asserted_by = 'opm:plum-book'
+       AND subject_system = 'opm_plum_appointee'
+       AND role_detail LIKE '%[SC]%'
+       AND COALESCE(audience, '') <> 'internal_evidence_only')
+  AS violations
 """,
     ))
     return rules

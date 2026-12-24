@@ -35,7 +35,16 @@ from .paths import REPO_ROOT
 
 # Child -> parent. Register new ownership predicates here so cycles spanning
 # multiple sources are caught together. Other relationships can be reciprocal.
-PARENT_PREDICATES = ("ultimate_parent",)
+# Derived alpha-ICON ultimate_controller rows live strictly in
+# derived_ultimate_controllers.parquet and never enter projected_relationships
+# or csr_edges.
+PARENT_PREDICATES = (
+    "ultimate_parent",
+    "gleif_direct_parent",
+    "gleif_ultimate_parent",
+    "ror_parent_of",
+    "pudl_ex21_subsidiary_of",
+)
 
 PUBLICATION_V2_SCHEMA_VERSION = "spicyentities.publication.v2"
 GRAPH_SCHEMA_VERSION = "1"

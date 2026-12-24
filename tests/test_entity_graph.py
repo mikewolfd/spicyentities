@@ -360,7 +360,13 @@ def test_export_csr_parquet_schema_bitmask_metadata_and_degrees(tmp_path: Path) 
         "director_of",
         "ultimate_parent",
     ]
-    assert json.loads(meta["spicyentities.parent_predicates"]) == ["ultimate_parent"]
+    assert json.loads(meta["spicyentities.parent_predicates"]) == [
+        "ultimate_parent",
+        "gleif_direct_parent",
+        "gleif_ultimate_parent",
+        "ror_parent_of",
+        "pudl_ex21_subsidiary_of",
+    ]
 
     topo = pq.read_table(topo_path)
     nodes = pq.read_table(nodes_path)

@@ -321,6 +321,113 @@ RULINGS: Mapping[str, Ruling] = {
         "IRS Form 990 Schedule R anomalous EIN (same_as_filer, all_zero, all_nines) stripped from EIN resolution "
         "and recorded for audit without merging",
     ),
+    # Wave 3A: CMS PECOS ownership, CHOW, and MA plan parents
+    "cms-npi-multi-pac-held": Ruling(
+        0,
+        "held",
+        "CMS organization NPI maps to multiple distinct PECOS PAC IDs (e.g. CHOW transfer), belongs to a "
+        "multi-NPI PAC (MULTIPLE NPI FLAG = 'Y' hospital subparts violating once_per_entity), already belongs "
+        "to a distinct base organization, or disagrees with PECOS enrollment name/state: held strictly on npi "
+        "without auto-attaching or merging",
+    ),
+    "cms-ccn-multi-holder-held": Ruling(
+        0,
+        "held",
+        "CMS Certification Number (CCN) is claimed simultaneously by multiple active un-CHOWed PECOS PAC IDs "
+        "or already indexed on a distinct base organization: held strictly on cms_ccn without auto-attaching or merging",
+    ),
+    # Wave 3B: GLEIF Golden Copy RR-CDF & Catalyst PUDL SEC Exhibit 21
+    "gleif-status-held": Ruling(
+        0,
+        "held",
+        "GLEIF Condition 1 hold: LEI carries RETIRED, MERGED, DUPLICATE, ANNULLED, or TRANSFERRED registration "
+        "status and is held for review without minting",
+    ),
+    "gleif-uncorroborated-parent-held": Ruling(
+        0,
+        "held",
+        "GLEIF Condition 2 hold: RR-CDF consolidation lacks FULLY_CORROBORATED ACCOUNTS_FILING or active "
+        "PUBLISHED endpoints and stays internal_evidence_only",
+    ),
+    "gleif-parent-cycle-held": Ruling(
+        0,
+        "held",
+        "GLEIF Condition 3 hold: RR-CDF parent relationship participates in a self-loop or directed Tarjan SCC "
+        "cycle and is quarantined from public parent links",
+    ),
+    "pudl-ex21-html-garbage-filtered": Ruling(
+        0,
+        "closed",
+        "Catalyst PUDL SEC Exhibit 21 row rejected by deterministic HTML/OCR garbage filter (unbalanced parens, "
+        "markup, <3 ASCII letters, boilerplate, or pure suffix/jurisdiction)",
+    ),
+    # Wave 3C: SEC FOIA Form ADV Schedule A/B & SEC DERA bulk datasets
+    "sec-adv-individual-owner-held": Ruling(
+        0,
+        "held",
+        "SEC Form ADV Schedule A/B natural-person owner (DE/FE/I = 'I') held strictly internal_evidence_only; "
+        "never minted into publishable people",
+    ),
+    "sec-formd-relatedperson-internal": Ruling(
+        0,
+        "held",
+        "SEC Form D RELATEDPERSONS row held strictly internal_evidence_only; never minted into publishable people "
+        "or projected relationships",
+    ),
+    "sec-capital-uncorroborated-held": Ruling(
+        0,
+        "held",
+        "SEC Form ADV Item 1.D/1.N CIK or LEI claim failed name+state corroboration against active base entity "
+        "and was held for audit",
+    ),
+    # Wave 3D: CISA .gov, OpenStates CC0, USAC E-Rate, EPA TRI, and OPM Plum Book
+    "cisa-federal-unmapped-held": Ruling(
+        0,
+        "held",
+        "Federal .gov domain agency/organization name is outside the curated federal agency crosswalk: "
+        "held without fuzzy agency guessing",
+    ),
+    "openstates-external-id-review": Ruling(
+        0,
+        "held",
+        "OpenStates legislator external ID (bioguide/wikidata/votesmart/ballotpedia) lacks unique corroborated "
+        "base match or collided: held for review without bare name merge",
+    ),
+    "usac-frn-corroboration-review": Ruling(
+        0,
+        "held",
+        "USAC E-Rate FCC FRN candidate link to SAM/SEC/IPEDS lacks verified address/source corroboration or "
+        "collided: held for precision_gate review",
+    ),
+    "usac-frn-invalid-held": Ruling(
+        0,
+        "held",
+        "USAC E-Rate row carries an all-zero (0000000000), integer-coerced, or non-numeric FRN: rejected from "
+        "fcc_frn emission and held for audit",
+    ),
+    "epa-tri-parent-uncorroborated-held": Ruling(
+        0,
+        "held",
+        "EPA TRI facility standardized parent company lacks corroborated SAM/SEC spine match (state or verified "
+        "DUNS crosswalk required): held without bare fuzzy parent merge",
+    ),
+    "opm-plum-schedule-c-held": Ruling(
+        0,
+        "held",
+        "OPM Plum Book Schedule C (SC) junior appointee lacks agency-corroborated proof tying to an "
+        "already-publishable official: kept strictly internal/held out of public minting",
+    ),
+    "opm-plum-agency-unmapped-held": Ruling(
+        0,
+        "held",
+        "OPM Plum Book agency name is outside the curated federal agency crosswalk: held without fuzzy agency guessing",
+    ),
+    "opm-plum-crosslink-review": Ruling(
+        0,
+        "held",
+        "OPM Plum Book incumbent name matched an uncorroborated or multi-target publishable civic person: "
+        "held for precision_gate >= 0.99 review without bare-name merge",
+    ),
     # 15 unnormalizable mentions
     "e3-s15-no-information": Ruling(15, "closed", "placeholder name with no information: no mention, no edge"),
 }
@@ -573,7 +680,39 @@ CATEGORY_RULINGS: Mapping[str, str] = {
     "fdp-uncorroborated-name-held": "fdp-foundation-held",
     "historical-ein-conflict": "historical-ein-conflict-held",
     "schedule-r-ein-hygiene": "schedule-r-ein-hygiene-held",
+    "schedule-r-ein-hygiene-held": "schedule-r-ein-hygiene-held",
     "schedule-r-unsupported-anchor": "schedule-r-ein-hygiene-held",
+    # Wave 3A
+    "cms-npi-multi-pac": "cms-npi-multi-pac-held",
+    "cms-npi-multi-pac-held": "cms-npi-multi-pac-held",
+    "cms-ccn-multi-holder": "cms-ccn-multi-holder-held",
+    "cms-ccn-multi-holder-held": "cms-ccn-multi-holder-held",
+    # Wave 3B
+    "gleif-status-held": "gleif-status-held",
+    "gleif-uncorroborated-parent-held": "gleif-uncorroborated-parent-held",
+    "gleif-parent-cycle-held": "gleif-parent-cycle-held",
+    "pudl-ex21-html-garbage-filtered": "pudl-ex21-html-garbage-filtered",
+    # Wave 3C
+    "sec-adv-individual-owner-held": "sec-adv-individual-owner-held",
+    "sec-formd-relatedperson-internal": "sec-formd-relatedperson-internal",
+    "sec-capital-uncorroborated-held": "sec-capital-uncorroborated-held",
+    # Wave 3D
+    "cisa-federal-unmapped": "cisa-federal-unmapped-held",
+    "cisa-federal-unmapped-held": "cisa-federal-unmapped-held",
+    "openstates-external-id": "openstates-external-id-review",
+    "openstates-external-id-review": "openstates-external-id-review",
+    "usac-frn-corroboration": "usac-frn-corroboration-review",
+    "usac-frn-corroboration-review": "usac-frn-corroboration-review",
+    "usac-frn-invalid": "usac-frn-invalid-held",
+    "usac-frn-invalid-held": "usac-frn-invalid-held",
+    "epa-tri-parent-uncorroborated": "epa-tri-parent-uncorroborated-held",
+    "epa-tri-parent-uncorroborated-held": "epa-tri-parent-uncorroborated-held",
+    "opm-plum-schedule-c": "opm-plum-schedule-c-held",
+    "opm-plum-schedule-c-held": "opm-plum-schedule-c-held",
+    "opm-plum-agency-unmapped": "opm-plum-agency-unmapped-held",
+    "opm-plum-agency-unmapped-held": "opm-plum-agency-unmapped-held",
+    "opm-plum-crosslink": "opm-plum-crosslink-review",
+    "opm-plum-crosslink-review": "opm-plum-crosslink-review",
 }
 
 

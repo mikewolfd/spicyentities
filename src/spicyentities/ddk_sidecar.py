@@ -812,6 +812,23 @@ def validate_publication_manifest(
         for gkey, gfile in (("topology", "graph_topology.parquet"), ("nodes", "graph_nodes.parquet")):
             _validate_file_pin(ga.get(gkey), label=f"graphArtifacts.{gkey}", suffix=f"/{gfile}", clean_origin=clean_origin, req_prefix=req_prefix, allow_insecure_http=allow_insecure_http, require_rows=True, require_url=True)
 
+    if is_v2 and (dt := manifest.get("derivedTables")) is not None:
+        if not isinstance(dt, Mapping) or dt.get("audience") != "publishable":
+            raise SidecarError("Fail-closed privacy refusal: derivedTables must be a publishable JSON object")
+        allowed_dt_keys = {"audience", *pp.DERIVED_TABLE_FILENAMES.keys()}
+        if unknown_dt := sorted(set(dt) - allowed_dt_keys):
+            raise SidecarError(f"Fail-closed privacy refusal: disallowed derivedTables key(s): {', '.join(unknown_dt)}")
+        for dkey, dfile in pp.DERIVED_TABLE_FILENAMES.items():
+            if (ditem := dt.get(dkey)) is None:
+                continue
+            if not isinstance(ditem, Mapping):
+                raise SidecarError(f"derivedTables.{dkey} must be a JSON object")
+            if ditem.get("assertionBasis") != "derived":
+                raise SidecarError(f"Fail-closed privacy refusal: derivedTables.{dkey}.assertionBasis != 'derived'")
+            if not isinstance(ditem.get("methodVersion"), str) or not ditem["methodVersion"].strip():
+                raise SidecarError(f"derivedTables.{dkey} missing valid methodVersion")
+            _validate_file_pin(ditem, label=f"derivedTables.{dkey}", suffix=f"/{dfile}", clean_origin=clean_origin, req_prefix=req_prefix, allow_insecure_http=allow_insecure_http, require_rows=True, require_url=True)
+
     return ValidatedPublication(
         release_id=release_id.strip(), lock_sha256=lock_sha256, published_at=eff_published_at,
         base_url=str(manifest.get("baseUrl") or f"{clean_origin}/spicyentities").rstrip("/"),

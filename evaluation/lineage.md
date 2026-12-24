@@ -173,3 +173,84 @@ Each Wave 2 connector cites its explicit anchor below. Agreement counts as indep
 - **Copies from:** Same IRS agency filing stream as IRS EO BMF; independent of SAM/SEC/CT/LDA.
 - **Evidence:** `artifacts/spicyentities-schedule-r-20261220/VISUAL-REVIEW.md` (17 rendered raw XML images verified 2026-12-20).
 - **Reading:** 1-archive local canary proving Parts II–IV related/controlled org edges (`affiliated_exempt_org`, `controlled_by_exempt_org`, `related_taxable_org`) with strict EIN hygiene (strip absent/same_as_filer/all_zero/all_nines) and true `tax_year` bounds; zero dollar flows or Part V transactions emitted.
+
+## Wave 3 source lineage (2026-12-23)
+
+Each Wave 3 connector cites its explicit anchor below. Agreement counts as independent corroboration only where the entry records independent issuing authorities with no downstream copying loop.
+
+### <a id="cms-pecos-ownership"></a>CMS PECOS Enrollments / All Owners / CHOW / MA Plans vs `cms_medicare_provider`
+
+- **Asserting source:** CMS PECOS Hospital/SNF/HHA/Hospice Enrollments, All Owners, CHOW, and MA Plan Parents (`cms-ownership`) + live CMS Medicare Physician & Other Practitioners by Provider (`cms-medicare-provider`, `entity_type='O'`).
+- **Copies from:** Same CMS agency administrative stream across PECOS and Medicare Part B utilization; independent of SEC EDGAR, SAM.gov, and IRS 990.
+- **Evidence:** `data.cms.gov` DCAT-US 3 PECOS series + live R2 generation `generations/cms-medicare-provider/2d27b2fcb5f2412b6be939823102360b4a8b01af9f3a5cc5d23ef5da7419b748/cms_medicare_provider.parquet`.
+- **Reading:** Count PECOS and `cms_medicare_provider` as one CMS agency stream (not two independent federal corroborators); independent of SEC/SAM/IRS. Individual owners (`TYPE-OWNER='I'`) and clinicians (`entity_type='I'`) stay excluded; `cms_ccn` stays strictly a CHOW-bounded non-merge attribute.
+
+### <a id="gleif-goldencopy-rr"></a>GLEIF L1/L2 Golden Copy + 5 Crosswalks vs SEC / FDIC / SAM
+
+- **Asserting source:** GLEIF 08:00 UTC Golden Copy CSV triplet (`lei2`, `rr`, `repex`) and official `bic`/`isin`/`mic`/`oc`/`gem` crosswalks.
+- **Copies from:** GLEIF L1 `RegistrationAuthorityEntityID` copies national registries (`RA000744` FDIC, `RA000665` SEC EDGAR, state SOS) and is not independent corroboration of those registries; GLEIF L2 `ACCOUNTS_FILING` cites audited financial statements independently of SAM `ultimate_parent` assertions.
+- **Evidence:** 2026-12-04 08:00 UTC Golden Copy triplet (`lei2` `d5046b42...`, `rr` `7d5b4583...`, `repex` `a1d27b4b...`); `evaluation/gleif-profile.md`.
+- **Reading:** Enforce all 3 GLEIF L2 conditions, keep `gleif_direct_parent` and `gleif_ultimate_parent` distinct from SAM `ultimate_parent`, never emit parents from `repex`, keep ISIN security-only in `spicy-regs`, and keep ODbL OpenCorporates out of `public_clean` exports.
+
+### <a id="pudl-sec-ex21"></a>Catalyst PUDL SEC 10-K Exhibit 21 vs SEC EDGAR / SAM / GLEIF
+
+- **Asserting source:** Catalyst Cooperative PUDL SEC Form 10-K Exhibit 21 extraction (primary columns only).
+- **Copies from:** Derivative extraction of primary SEC EDGAR Form 10-K Exhibit 21 filings (same SEC issuer stream as `sec_edgar`; independent of SAM and GLEIF). All PUDL EIA/FERC fuzzy linkage columns are hard-quarantined.
+- **Evidence:** `core_sec10k__assn_exhibit_21_subsidiaries_and_filings.parquet` (coverage ends 2023; pending raw visual review before 3-INT Step 5).
+- **Reading:** Count as same SEC statutory stream as `sec_edgar`; never open-ended beyond 2023 `filing_period`; scope unlinked subsidiary Tier-2 `ref_org`s by parent CIK to prevent cross-parent collisions.
+
+### <a id="derived-alpha-icon"></a>`derived_ultimate_controllers.parquet` (`alpha-ICON`, arXiv:2109.07181v2)
+
+- **Asserting source:** Derived transitive ownership closure computed read-only over current undisputed `projected_relationships`.
+- **Copies from:** Derived analytical table (`assertion_basis='derived'`); carries zero new primary-source evidence and cites `supporting_relationship_keys[]` back to primary filings.
+- **Evidence:** `spicyentities/derived/alpha_icon.py` (`method_version='alpha-icon@v1'`).
+- **Reading:** Strictly isolated in `derived_ultimate_controllers.parquet` under `publication.v2.json` `derivedTables.ultimate_controllers`; never mixed into `entity_relationships` or `entity_graph._cycle_edges`.
+
+### <a id="sec-foia-adv-and-dera-bulk"></a>SEC FOIA Form ADV Schedule A/B & SEC DERA 3/4/5, 13F, N-CEN, Form D vs SEC EDGAR / IRS / SAM
+
+- **Asserting source:** SEC FOIA monthly Form ADV ZIPs (`IA_ADV_Base_*`, `IA_Schedule_A_B_*`, `ERA_*`) and SEC DERA/DSI quarterly TSV ZIPs.
+- **Copies from:** Same SEC registrant stream as `sec_edgar`; independent of IRS, CMS, and SAM.
+- **Evidence:** `ACQ-RL4/VISUAL-REVIEW.md` (`sha256:26c762739e26d937e63a840c034c70a4a12437959c0357c9ec0aa01a52be1341`) and Stream 3C canary builds.
+- **Reading:** Advisers (`801-*` RIA / `802-*` ERA) anchor on `sec_crd`; `DE/FE/I='I'` natural-person owners and Form D `RELATEDPERSONS` stay strictly `internal_evidence_only`; 13F `INFOTABLE` holdings stay outside `spicyentities`.
+
+### <a id="irs-form990-schedule-r-all-year"></a>IRS Form 990 Schedule R All-Year (`ss-ff6a` / `ss-8lov`) vs IRS EO BMF & Part VII
+
+- **Asserting source:** IRS Form 990 Schedule R Parts II–IV across all submission years (`irs990_schedule_r`).
+- **Copies from:** Same IRS agency stream as EO BMF and Part VII; independent of SAM, SEC, and FEC.
+- **Evidence:** `artifacts/spicyentities-schedule-r-20261220/VISUAL-REVIEW.md` (`2023_TEOS_XML_01A.zip`, `sha256:7c23a1be7eca07a7d1c00088369df03fa308fef6f3ba54fae762cc71bed78452`) + Stream 3C 2-year canary.
+- **Reading:** Gaps-and-islands tax-year collapse over corroborated EIN + name + domicile endpoints; strips unusable/placeholder EINs; zero EIN merges and zero Part V dollar flows.
+
+### <a id="cisa-dotgov"></a>CISA GetGov (`.gov`) vs Federal Hierarchy / Regulations.gov
+
+- **Asserting source:** CISA GetGov `cisagov/dotgov-data` `current-full.csv` (`security_contact_email` stripped).
+- **Copies from:** Independent CISA `.gov` registry (independent of GSA SAM Federal Hierarchy and Regulations.gov).
+- **Evidence:** `ss-dr3d` and `RefSpec/src/refspec/atlas/v3_registry_alignments_entity.py`.
+- **Reading:** `cisa.gov` attaches strictly to `org:fed4a8fb97e99821` (`federal_hierarchy_org:500044551` / `regulations_gov_agency:CISA`) and NEVER DHS Federal Register agency ID `227`; `dotgov_domain` is in `NON_MERGE_KEY_SYSTEMS`.
+
+### <a id="openstates-people"></a>OpenStates CC0 50-State Legislatures vs Bioguide / Wikidata / Ballotpedia
+
+- **Asserting source:** OpenStates `github.com/openstates/people` CC0-1.0 YAML repository.
+- **Copies from:** Scraped state legislative portals; external `wikidata`/`ballotpedia` IDs may sync with those sources and are not independent dual corroboration.
+- **Evidence:** Pinned CC0-1.0 commit snapshot (`openstates_people`, `openstates_organizations`, `openstates_roles`).
+- **Reading:** CC0-1.0 50-state legislative authority replacing LegiScan; personal phone/email/residential addresses stripped; external IDs cross-link only via corroborated judgements or `review_queue`.
+
+### <a id="usac-erate"></a>USAC E-Rate Socrata (`fcc_frn`) vs FCC CORES / SAM / IPEDS
+
+- **Asserting source:** USAC Open Data Socrata E-Rate service providers and billed entities (`opendata.usac.org`).
+- **Copies from:** Applicant/provider-reported FCC FRNs; independent of IPEDS HD and GSA SAM.
+- **Evidence:** Pinned USAC Socrata exports (`usac_erate_service_providers`, `usac_erate_billed_entities`).
+- **Reading:** 10-digit leading-zero-preserving TEXT FRNs bypassing FCC CORES `403` cleanly; unlinked providers/schools anchor in Tier-2 `ref_org`.
+
+### <a id="epa-tri"></a>EPA TRI Basic Data Files (`epa_tri_org` / `epa_frs`) vs SAM / SEC
+
+- **Asserting source:** EPA TRI Basic Data Files annual CSV/ZIP releases (forbidding broken `500` `mv_tri_basic_download`).
+- **Copies from:** Facility self-reported parent companies; independent of SEC EDGAR and GSA SAM.
+- **Evidence:** Pinned EPA TRI Basic annual archives (`epa_tri_facilities`).
+- **Reading:** Chemical poundage stays strictly in `spicy-regs`; factories never mint as Tier-1 organizations; parent links require standardized parent name + state or verified DUNS crosswalk corroboration.
+
+### <a id="opm-plumbook"></a>OPM Plum Book (`opm_plum_appointee`) vs Senate Nominations / Bioguide / LDA
+
+- **Asserting source:** OPM Plum Reporting SPA CSV/JSON cross-checked with GovInfo `GPO-PLUMBOOK-2024.pdf`.
+- **Copies from:** Executive-branch compilation; `PAS` rows overlap Senate nominations and count as one appointment stream, not two.
+- **Evidence:** Pinned OPM Plum SPA / GovInfo `GPO-PLUMBOOK-2024` snapshot (`opm_plum_positions`).
+- **Reading:** Excludes career `CA` and vacant seats; `PAS`/`PA`/`NA` senior appointees publish as `executive_official`; uncorroborated Schedule C (`SC`) staff stay held/internal; zero bare-name merges.

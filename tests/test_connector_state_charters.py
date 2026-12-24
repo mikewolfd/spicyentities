@@ -345,12 +345,19 @@ def _write_base_with_gleif_ra(base_dir: Path) -> dict[str, Path]:
 def test_corporate_manager_filter_strips_natural_persons() -> None:
     assert is_strictly_corporate_manager("Nutmeg Precision Holdings LLC") is True
     assert is_strictly_corporate_manager("Hartford Industrial Capital Group") is True
+    assert is_strictly_corporate_manager("First National Bank of Connecticut") is True
+    # Round-1 Blind Review P0-4 regression probes (zero AttributeError, zero natural-person leaks!):
     for person in (
         "Jane Doe",
         "Smith, John A.",
         "Robert M. Jones Jr.",
         "John Trust",
         "Mary Group",
+        "Beacon Harbor Equity",
+        "Mary Ann Bank",
+        "Holdings, John",
+        "Dr. Sarah Services",
+        "Robert Services Jr.",
     ):
         assert is_strictly_corporate_manager(person) is False, person
 
@@ -612,12 +619,25 @@ def test_state_charters_connector_tier2_tarjan_scc_gleif_corroboration_and_duckd
         )
     )
 
-    # 100% Tier-2 ref_org, ZERO Tier-1, ZERO private individuals!
+    # P0-1: Corroborated US-CT|0001001 attaches via id_claim onto Tier-1 sam:YLQMY5SGNE55 (ZERO duplicate entity_obs!),
+    # while the 7 uncorroborated charters emit 100% Tier-2 ref_org (ZERO Tier-1, ZERO private individuals)!
     obs = out.entity_obs.to_pylist()
-    assert len(obs) == 8
+    assert len(obs) == 7
+    assert "US-CT|0001001" not in {r["anchor_identifier"] for r in obs}
     assert all(r["mint_tier"] == "tier2_ref" for r in obs)
     assert all(r["entity_kind"] == "organization" for r in obs)
     assert all(r["role_or_kind"] == "state_registered_entity" for r in obs)
+    # P0-2: Charter locators omit is_statutory_agent_* keys so benign locators never self-trigger guards!
+    assert all("statutory_agent_address" not in r["evidence_locator"] for r in obs)
+
+    id_claims = out.id_claim.to_pylist()
+    assert len(id_claims) == 1
+    assert id_claims[0]["anchor_system"] == "sam"
+    assert id_claims[0]["anchor_identifier"] == "YLQMY5SGNE55"
+    assert id_claims[0]["source_system"] == "state_charter"
+    assert id_claims[0]["source_identifier"] == "US-CT|0001001"
+    assert id_claims[0]["is_primary"] is False
+    assert id_claims[0]["evidence_grade"] == "E2"
 
     # Relationships: ONLY acyclic 0001001 -> 0001002 AND acyclic inter-SCC bridge 0002002 -> 0002003!
     rels = {
@@ -637,7 +657,7 @@ def test_state_charters_connector_tier2_tarjan_scc_gleif_corroboration_and_duckd
     # - 1 positive GLEIF RA000600 corroboration for US-CT|0001001 -> sam:YLQMY5SGNE55
     # - 1 held GLEIF mismatch (0001002)
     # - 1 held ambiguous manager (Duplicate Manager Ventures LLC)
-    # - 4 held cyclic manager edges (A<->B and C<->D)
+    # - 4 held cyclic manager edges (A<->B and C<->D) with verdict_or_proposed='unsure' (P2-4)
     jq = out.judgement_or_queue.to_pylist()
     pos_j = [r for r in jq if r["record_kind"] == "judgement"]
     assert len(pos_j) == 1
@@ -645,11 +665,18 @@ def test_state_charters_connector_tier2_tarjan_scc_gleif_corroboration_and_duckd
     assert pos_j[0]["right_source_system"] == "sam"
     assert pos_j[0]["right_source_identifier"] == "YLQMY5SGNE55"
     assert pos_j[0]["evidence_grade"] == "E2"
+    assert "statutory_agent_address" not in (pos_j[0]["rationale_or_detail"] or "")
 
-    held_rulings = [r["ruling"] for r in jq if r["record_kind"] == "review_queue"]
+    held_rows = [r for r in jq if r["record_kind"] == "review_queue"]
+    held_rulings = [r["ruling"] for r in held_rows]
     assert held_rulings.count(RULING_AGENT_COLLISION) == 1
     assert held_rulings.count(RULING_MANAGER_AMBIGUOUS) == 1
     assert held_rulings.count(RULING_MANAGER_CYCLE) == 4
+    assert all(
+        r["verdict_or_proposed"] == "unsure"
+        for r in held_rows
+        if r["ruling"] == RULING_MANAGER_CYCLE
+    )
 
     connector_engine._validate_connector_output_duckdb(
         conn,
@@ -658,6 +685,28 @@ def test_state_charters_connector_tier2_tarjan_scc_gleif_corroboration_and_duckd
         allow_tier2_mint=True,
     )
     _assert_no_open_held_collision(out)
+
+    # P2-1: allow_tier2_mint=False emits 0 entity_obs, attaches only corroborated GLEIF id_claim + judgement,
+    # emits 0 dangling rel_claims referencing unminted charters, and passes DuckDB validation!
+    out_nomint = conn.extract(
+        ConnectorContext(
+            as_of=AS_OF,
+            base_tables=_write_base_with_gleif_ra(tmp_path / "base_nomint"),
+            scratch_dir=tmp_path / "scratch_nomint",
+            allow_tier2_mint=False,
+            input_pins=pins,
+        )
+    )
+    assert out_nomint.entity_obs.num_rows == 0
+    assert out_nomint.id_claim.num_rows == 1
+    assert out_nomint.rel_claim.num_rows == 0
+    connector_engine._validate_connector_output_duckdb(
+        conn,
+        out_nomint,
+        allowed_source_shas=frozenset(p.sha256 for p in out_nomint.source_pins),
+        allow_tier2_mint=False,
+    )
+    _assert_no_open_held_collision(out_nomint)
 
 
 def test_enclave_connector_refused_unless_include_enclave_sources_enabled(
@@ -723,7 +772,9 @@ def test_enclave_connector_refused_unless_include_enclave_sources_enabled(
 def test_full_stage1_to_stage4_run_connectors_and_live_sql_guards(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Full Stage 1-4 integration test: 0 Tier-1 ledger rows, 0 private individuals, 0 RA merges, live SQL guards."""
+    """Full Stage 1-4 integration test: GLEIF RA Tier-1 attachment (0 holds), 0 Tier-1 ledger rows, split SQL guards."""
+    from dataclasses import replace
+
     frag = _patch_stream_4a_registries(monkeypatch)
 
     # 1. Build and freeze a real compact fixture catalog + ledger
@@ -751,12 +802,83 @@ def test_full_stage1_to_stage4_run_connectors_and_live_sql_guards(
     )
     base = load_base_snapshot(snap_dir, expected_lock_sha256=manifest.lock_sha256)
 
-    # 2. Prepare pinned CT charters + corporate managers + stoplist inputs
+    # P0-1/P0-2: Attach a real GLEIF RA000600 identifier onto an active publishable base Tier-1 org
+    # so Stage 1-4 exercises real GLEIF corroboration -> id_claim + admitted positive judgement!
+    probe_con = duckdb.connect(":memory:")
+    try:
+        probe_con.register(
+            "orgs",
+            probe_con.read_parquet(str(base.tables["linked/organizations"])),
+        )
+        probe_con.register(
+            "ids",
+            probe_con.read_parquet(str(base.tables["linked/entity-identifiers"])),
+        )
+        base_target_org, base_target_name, base_target_sys, base_target_id = (
+            probe_con.execute(
+                """
+                SELECT o.org_id, o.canonical_name, i.source_system, i.source_identifier
+                FROM orgs AS o
+                JOIN ids AS i ON i.org_id = o.org_id AND i.is_primary = TRUE
+                WHERE o.status = 'active' AND o.audience = 'publishable' AND o.org_id LIKE 'org:%'
+                ORDER BY o.org_id ASC
+                LIMIT 1
+                """
+            ).fetchone()
+        )
+    finally:
+        probe_con.close()
+
+    base_ids_tbl = pq.read_table(base.tables["linked/entity-identifiers"])
+    gleif_row = {
+        "entity_kind": "organization",
+        "source_system": "gleif_ra_entity",
+        "source_identifier": "RA000600|US-CT|0008800",
+        "person_id": None,
+        "org_id": str(base_target_org),
+        "is_primary": False,
+        "valid_from": None,
+        "valid_through": None,
+        "audience": "publishable",
+    }
+    aug_ids_path = tmp_path / "augmented-entity-identifiers.parquet"
+    pq.write_table(
+        pa.concat_tables(
+            [
+                base_ids_tbl,
+                pa.Table.from_pylist([gleif_row], schema=base_ids_tbl.schema),
+            ]
+        ),
+        aug_ids_path,
+    )
+    base_with_gleif = replace(
+        base,
+        tables={**base.tables, "linked/entity-identifiers": aug_ids_path},
+    )
+
+    # 2. Prepare pinned CT charters (1 GLEIF-corroborated Tier-1 org + 2 Tier-2 ref_orgs) + corporate managers + stoplist
     in_dir = tmp_path / "inputs"
     charters_pin = _write_pin(
         in_dir / "state_business_charters.parquet",
         pa.Table.from_pylist(
             [
+                {
+                    "state_charter_id": "US-CT|0008800",
+                    "jurisdiction": "US-CT",
+                    "charter_number_raw": "0008800",
+                    "legal_name": str(base_target_name),
+                    "status_norm": "active",
+                    "formation_date": date(2018, 1, 1),
+                    "dissolution_date": None,
+                    "principal_address_norm": "100 PEARL ST | HARTFORD | CT",
+                    "registered_agent_name_raw": "CT Corporation System",
+                    "registered_agent_name_norm": "CT CORPORATION SYSTEM",
+                    "registered_agent_address_norm": "67 BURNSIDE AVE | EAST HARTFORD | CT",
+                    "is_statutory_agent_name": True,
+                    "is_statutory_agent_address": True,
+                    "release_date": AS_OF,
+                    "source_locator_json": "{}",
+                },
                 {
                     "state_charter_id": "US-CT|0008801",
                     "jurisdiction": "US-CT",
@@ -829,7 +951,7 @@ def test_full_stage1_to_stage4_run_connectors_and_live_sql_guards(
     # Confirm enclave connector is refused by run_connectors when include_enclave_sources=False!
     with pytest.raises(ConnectorRegistrationError, match="enclave_only"):
         run_connectors(
-            base,
+            base_with_gleif,
             [OpenDataFoundationEnclaveConnector()],
             output_dir=tmp_path / "enclave-refused",
             ledger=ledger_tail,
@@ -844,7 +966,7 @@ def test_full_stage1_to_stage4_run_connectors_and_live_sql_guards(
     # 3. Execute full Stage 1-4 run_connectors() with StateChartersConnector!
     stage_dir = tmp_path / "stage4-out"
     result = run_connectors(
-        base,
+        base_with_gleif,
         [StateChartersConnector()],
         output_dir=stage_dir,
         ledger=ledger_tail,
@@ -862,68 +984,207 @@ def test_full_stage1_to_stage4_run_connectors_and_live_sql_guards(
     # Verify ZERO Tier-1 ledger mutations (ledger tail bytes untouched!)
     assert ledger_tail.read_bytes() == ledger_bytes_before
 
-    # Verify both charters minted strictly as Tier-2 ref_org matching deterministic ledger.mint_reference_id()!
+    # Verify US-CT|0008800 attached directly onto Tier-1 base_target_org (0 duplicate ref_org, 0 identifier-conflict holds,
+    # 1 admitted E2 positive judgement!), while uncorroborated 0008801 & 0008802 minted strictly as Tier-2 ref_org!
     exp_parent = ledger.mint_reference_id(
         "organization", "state_charter", "US-CT|0008801"
     )
     exp_sub = ledger.mint_reference_id("organization", "state_charter", "US-CT|0008802")
 
-    con = duckdb.connect(":memory:")
+    tdir = result.tables_dir
+    sql_guards = {g["name"]: g for g in frag["guards"]["sql_guards"]}
+    assert set(sql_guards) == {
+        "guard:no-registered-agent-merge",
+        "guard:state-charter-no-private-individuals",
+        "guard:state-charter-no-private-individuals-relationships",
+    }
+    assert (
+        sql_guards["guard:no-registered-agent-merge"]["target"]
+        == "answers/entity-resolution"
+    )
+    assert (
+        sql_guards["guard:state-charter-no-private-individuals"]["target"]
+        == "answers/entity-resolution"
+    )
+    assert (
+        sql_guards["guard:state-charter-no-private-individuals-relationships"]["target"]
+        == "answers/projected-relationships"
+    )
+    assert (
+        "review_queue"
+        not in sql_guards["guard:state-charter-no-private-individuals-relationships"][
+            "query"
+        ]
+    )
+
+    # 4A. Isolated seed-materialize DuckDB connection (entity_identifiers, entity_redirects, entity_judgements, review_queue)
+    mat_con = duckdb.connect(":memory:")
     try:
-        tdir = result.tables_dir
-        con.register(
-            "organizations",
-            con.read_parquet(str(tdir / "linked/organizations.parquet")),
-        )
-        con.register("people", con.read_parquet(str(tdir / "linked/people.parquet")))
-        con.register(
+        mat_con.register(
             "entity_identifiers",
-            con.read_parquet(str(tdir / "linked/entity-identifiers.parquet")),
+            mat_con.read_parquet(str(tdir / "linked/entity-identifiers.parquet")),
         )
-        con.register(
+        mat_con.register(
             "entity_judgements",
-            con.read_parquet(str(tdir / "linked/entity-judgements.parquet")),
+            mat_con.read_parquet(str(tdir / "linked/entity-judgements.parquet")),
         )
-        con.register(
-            "review_queue", con.read_parquet(str(tdir / "linked/review-queue.parquet"))
+        mat_con.register(
+            "review_queue",
+            mat_con.read_parquet(str(tdir / "linked/review-queue.parquet")),
         )
-        con.register(
+        mat_con.register(
             "entity_redirects",
-            con.read_parquet(str(tdir / "linked/entity-redirects.parquet")),
-        )
-        con.register(
-            "entity_relationships",
-            con.read_parquet(str(tdir / "linked/entity-relationships.parquet")),
-        )
-        # Build projected_relationships view mirroring answers/projected-relationships for live SQL guard evaluation!
-        con.execute(
-            """
-            CREATE VIEW projected_relationships AS
-            SELECT
-                relationship_type,
-                subject_kind,
-                subject_system,
-                subject_identifier,
-                object_kind,
-                object_system,
-                object_identifier,
-                asserted_by,
-                audience
-            FROM entity_relationships
-            """
+            mat_con.read_parquet(str(tdir / "linked/entity-redirects.parquet")),
         )
 
-        # Assert 2 Tier-2 ref_org charters minted, 0 Tier-1 org:* rows for state_charter!
         sc_ids = dict(
-            con.execute(
+            mat_con.execute(
                 "SELECT source_identifier, org_id FROM entity_identifiers WHERE source_system = 'state_charter'"
             ).fetchall()
         )
-        assert sc_ids == {"US-CT|0008801": exp_parent, "US-CT|0008802": exp_sub}
-        assert all(oid.startswith("ref_org:") for oid in sc_ids.values())
+        assert sc_ids == {
+            "US-CT|0008800": str(base_target_org),
+            "US-CT|0008801": exp_parent,
+            "US-CT|0008802": exp_sub,
+        }
+        # P0-1: 0 identifier-conflict holds & 1 admitted positive judgement!
+        conflict_holds = mat_con.execute(
+            """
+            SELECT COUNT(*) FROM review_queue
+            WHERE left_source_system = 'state_charter'
+               OR right_source_system = 'state_charter'
+               OR category = 'identifier-conflict'
+            """
+        ).fetchone()[0]
+        assert conflict_holds == 0
+        admitted_pos = mat_con.execute(
+            """
+            SELECT COUNT(*) FROM entity_judgements
+            WHERE judgement = 'positive'
+              AND retracted_at IS NULL
+              AND (
+                (left_source_system = 'state_charter'
+                 AND left_source_identifier = 'US-CT|0008800'
+                 AND right_source_system = ?
+                 AND right_source_identifier = ?)
+                OR
+                (right_source_system = 'state_charter'
+                 AND right_source_identifier = 'US-CT|0008800'
+                 AND left_source_system = ?
+                 AND left_source_identifier = ?)
+              )
+            """,
+            [
+                str(base_target_sys),
+                str(base_target_id),
+                str(base_target_sys),
+                str(base_target_id),
+            ],
+        ).fetchone()[0]
+        assert admitted_pos == 1
 
-        # Assert corporate manager edge landed cleanly between the two state charters!
-        mgr_edges = con.execute(
+        # P0-2 + P0-3: Both answers/entity-resolution guards pass with 0 violations on real GLEIF positive judgement!
+        for name in (
+            "guard:no-registered-agent-merge",
+            "guard:state-charter-no-private-individuals",
+        ):
+            spec = sql_guards[name]
+            assert spec["mustBe"] == 0 and "regexp_full_match" not in spec["query"]
+            assert _exec_datafusion_guard_in_duckdb(mat_con, spec["query"]) == 0
+
+        # Negative probe P0-2: catches registered_agent_only, is_statutory_agent_address":true, AND single-locator E4!
+        mat_con.execute(
+            "CREATE TABLE bad_judgements AS SELECT * FROM entity_judgements"
+        )
+        mat_con.execute(
+            """
+            INSERT INTO bad_judgements VALUES
+              ('jdg-bad-ra-1', 'organization', 'state_charter', 'US-CT|0008801',
+               'state_charter', 'US-CT|0008802', 'positive', 'E4',
+               'registered-agent-matcher@1.0', 'test', TIMESTAMP '2026-12-24 00:00:00',
+               NULL, 'matched via registered_agent_only at 67 BURNSIDE AVE', 'publishable'),
+              ('jdg-bad-ra-2', 'organization', 'state_charter', 'US-CT|0008801',
+               'state_charter', 'US-CT|0008802', 'positive', 'E3',
+               'custom@1.0', 'test', TIMESTAMP '2026-12-24 00:00:00',
+               NULL, '{"is_statutory_agent_address":true}', 'publishable'),
+              ('jdg-bad-ra-3', 'organization', 'state_charter', 'US-CT|0008801',
+               'state_charter', 'US-CT|0008802', 'positive', 'E4',
+               'custom@1.0', 'test', TIMESTAMP '2026-12-24 00:00:00',
+               NULL, 'single locator only locators=[only_one]', 'publishable')
+            """
+        )
+        mat_con.unregister("entity_judgements")
+        mat_con.execute("CREATE VIEW entity_judgements AS SELECT * FROM bad_judgements")
+        assert (
+            _exec_datafusion_guard_in_duckdb(
+                mat_con, sql_guards["guard:no-registered-agent-merge"]["query"]
+            )
+            == 3
+        )
+
+        # Negative probe P0-3: injected rekinded redirect ref_org -> person:... is caught!
+        mat_con.execute("CREATE TABLE bad_redirects AS SELECT * FROM entity_redirects")
+        mat_con.execute(
+            """
+            INSERT INTO bad_redirects (entity_kind, superseded_id, current_id, reason, since)
+            VALUES ('organization', ?, 'person:1234567890abcdef', 'rekinded', DATE '2026-12-24')
+            """,
+            [exp_parent],
+        )
+        mat_con.unregister("entity_redirects")
+        mat_con.execute("CREATE VIEW entity_redirects AS SELECT * FROM bad_redirects")
+        assert (
+            _exec_datafusion_guard_in_duckdb(
+                mat_con,
+                sql_guards["guard:state-charter-no-private-individuals"]["query"],
+            )
+            == 1
+        )
+    finally:
+        mat_con.close()
+
+    # 4B. Isolated seed-projections DuckDB connection (ZERO review_queue table bound!)
+    proj_con = duckdb.connect(":memory:")
+    try:
+        proj_con.register(
+            "entity_identifiers",
+            proj_con.read_parquet(str(tdir / "linked/entity-identifiers.parquet")),
+        )
+        proj_con.register(
+            "entity_redirects",
+            proj_con.read_parquet(str(tdir / "linked/entity-redirects.parquet")),
+        )
+        proj_con.register(
+            "entity_relationships",
+            proj_con.read_parquet(str(tdir / "linked/entity-relationships.parquet")),
+        )
+        proj_con.execute(
+            """
+            CREATE VIEW projected_relationships AS
+            SELECT
+                e.relationship_type,
+                e.subject_kind,
+                e.subject_system,
+                e.subject_identifier,
+                COALESCE(sr.current_id, si.org_id, si.person_id) AS subject_entity_id,
+                e.object_kind,
+                e.object_system,
+                e.object_identifier,
+                COALESCE(orr.current_id, oi.org_id, oi.person_id) AS object_entity_id,
+                e.asserted_by,
+                e.audience
+            FROM entity_relationships AS e
+            LEFT JOIN entity_identifiers AS si
+              ON si.source_system = e.subject_system AND si.source_identifier = e.subject_identifier
+            LEFT JOIN entity_redirects AS sr ON sr.superseded_id = COALESCE(si.org_id, si.person_id)
+            LEFT JOIN entity_identifiers AS oi
+              ON oi.source_system = e.object_system AND oi.source_identifier = e.object_identifier
+            LEFT JOIN entity_redirects AS orr ON orr.superseded_id = COALESCE(oi.org_id, oi.person_id)
+            """
+        )
+
+        # Clean corporate manager edge passes in seed-projections without review_queue!
+        mgr_edges = proj_con.execute(
             """
             SELECT subject_identifier, object_identifier, audience
             FROM entity_relationships
@@ -932,82 +1193,45 @@ def test_full_stage1_to_stage4_run_connectors_and_live_sql_guards(
         ).fetchall()
         assert mgr_edges == [("US-CT|0008801", "US-CT|0008802", "publishable")]
 
-        # 4. Execute BOTH SQL guards from stream_4a.json live against the merged Stage 4 tables!
-        sql_guards = {g["name"]: g for g in frag["guards"]["sql_guards"]}
-        assert set(sql_guards) == {
-            "guard:no-registered-agent-merge",
-            "guard:state-charter-no-private-individuals",
-        }
-        for name, spec in sql_guards.items():
-            assert spec["mustBe"] == 0
-            assert "regexp_full_match" not in spec["query"]
-            violations = _exec_datafusion_guard_in_duckdb(con, spec["query"])
-            assert (
-                violations == 0
-            ), f"{name} reported {violations} violation(s) on clean output!"
+        rel_guard_sql = sql_guards[
+            "guard:state-charter-no-private-individuals-relationships"
+        ]["query"]
+        assert "regexp_full_match" not in rel_guard_sql
+        assert _exec_datafusion_guard_in_duckdb(proj_con, rel_guard_sql) == 0
 
-        # 5. Negative tests: prove BOTH SQL guards actually CATCH violations when injected!
-        con.execute("CREATE TABLE bad_judgements AS SELECT * FROM entity_judgements")
-        con.execute(
+        # Negative probe 1 (P0-3): rekinded ref_org -> person:... caught in BOTH entity_relationships AND projected_relationships!
+        proj_con.execute("CREATE TABLE bad_redirects AS SELECT * FROM entity_redirects")
+        proj_con.execute(
             """
-            INSERT INTO bad_judgements
-            SELECT
-                'jdg-bad-ra-merge', 'organization', 'state_charter', 'US-CT|0008801',
-                'state_charter', 'US-CT|0008802', 'positive', 'E4',
-                'registered-agent-matcher@1.0', 'test', TIMESTAMP '2026-12-24 00:00:00',
-                NULL, 'matched via registered_agent_only at 67 BURNSIDE AVE', 'publishable'
-            """
+            INSERT INTO bad_redirects (entity_kind, superseded_id, current_id, reason, since)
+            VALUES ('organization', ?, 'person:1234567890abcdef', 'rekinded', DATE '2026-12-24')
+            """,
+            [exp_parent],
         )
-        con.unregister("entity_judgements")
-        con.execute("CREATE VIEW entity_judgements AS SELECT * FROM bad_judgements")
-        ra_hits = _exec_datafusion_guard_in_duckdb(
-            con, sql_guards["guard:no-registered-agent-merge"]["query"]
-        )
-        assert (
-            ra_hits == 1
-        ), f"guard:no-registered-agent-merge failed to catch injected violation (got {ra_hits})"
+        proj_con.unregister("entity_redirects")
+        proj_con.execute("CREATE VIEW entity_redirects AS SELECT * FROM bad_redirects")
+        assert _exec_datafusion_guard_in_duckdb(proj_con, rel_guard_sql) == 2
 
-        con.execute("CREATE TABLE bad_rels AS SELECT * FROM entity_relationships")
-        bad_rels_base = con.execute("SELECT * FROM bad_rels").to_arrow_table()
-        bad_rel_row = (
-            con.execute(
-                "SELECT * FROM bad_rels WHERE relationship_type = 'state_corporate_manager_of' LIMIT 1"
-            )
-            .to_arrow_table()
-            .to_pylist()[0]
-        )
-        bad_rel_row["relationship_id"] = "rel-bad-private-person"
-        bad_rel_row["subject_kind"] = "person"
-        bad_rels_tbl = pa.concat_tables(
-            [
-                bad_rels_base,
-                pa.Table.from_pylist([bad_rel_row], schema=bad_rels_base.schema),
-            ]
-        )
-        con.execute("DROP VIEW projected_relationships")
-        con.unregister("entity_relationships")
-        con.register("entity_relationships", bad_rels_tbl)
-        con.execute(
+        # Negative probe 2 (P0-3): multi-asserter projected_relationships row with person:* subject caught!
+        proj_con.execute("DELETE FROM bad_redirects")
+        proj_con.execute("DROP VIEW projected_relationships")
+        proj_con.execute(
             """
-            CREATE VIEW projected_relationships AS
+            CREATE TABLE projected_relationships AS
             SELECT
-                relationship_type,
-                subject_kind,
-                subject_system,
-                subject_identifier,
-                object_kind,
-                object_system,
-                object_identifier,
-                asserted_by,
-                audience
-            FROM entity_relationships
+                'state_corporate_manager_of' AS relationship_type,
+                'organization' AS subject_kind,
+                'sam' AS subject_system,
+                'YLQMY5SGNE55' AS subject_identifier,
+                'person:1234567890abcdef' AS subject_entity_id,
+                'organization' AS object_kind,
+                'sam' AS object_system,
+                'ZZZ999888777' AS object_identifier,
+                'org:aaaa111122223333' AS object_entity_id,
+                'other:src,state-charter:corporate-officers' AS asserted_by,
+                'publishable' AS audience
             """
         )
-        priv_hits = _exec_datafusion_guard_in_duckdb(
-            con, sql_guards["guard:state-charter-no-private-individuals"]["query"]
-        )
-        assert (
-            priv_hits >= 2
-        ), f"guard:state-charter-no-private-individuals must catch violations in BOTH entity_relationships and projected_relationships (got {priv_hits})"
+        assert _exec_datafusion_guard_in_duckdb(proj_con, rel_guard_sql) == 1
     finally:
-        con.close()
+        proj_con.close()

@@ -104,6 +104,8 @@ GLEIF_STATE_SOS_RA_CODES: Mapping[str, frozenset[str]] = {
     "US-WI": frozenset({"RA000642"}),
 }
 
+# Strict unambiguous legal-entity designators ONLY (never broad commercial nouns that can appear
+# in personal titles/surnames such as "Holdings, John", "Dr. Sarah Services", "Robert Services Jr.").
 _UNAMBIGUOUS_CORP_DESIGNATORS: frozenset[str] = frozenset(
     {
         "LLC",
@@ -121,7 +123,12 @@ _UNAMBIGUOUS_CORP_DESIGNATORS: frozenset[str] = frozenset(
         "GMBH",
         "SARL",
         "BANCORP",
+    }
+)
+_CONTEXTUAL_CORP_DESIGNATORS: frozenset[str] = frozenset(
+    {
         "HOLDINGS",
+        "HOLDING",
         "PARTNERS",
         "PARTNERSHIP",
         "ASSOCIATION",
@@ -130,11 +137,13 @@ _UNAMBIGUOUS_CORP_DESIGNATORS: frozenset[str] = frozenset(
         "PROPERTIES",
         "ENTERPRISES",
         "INVESTMENTS",
+        "INVESTMENT",
         "MANAGEMENT",
         "ADVISORS",
         "ADVISERS",
         "FOUNDATION",
         "INSTITUTE",
+        "SOCIETY",
         "UNIVERSITY",
         "COOPERATIVE",
         "SYNDICATE",
@@ -143,14 +152,11 @@ _UNAMBIGUOUS_CORP_DESIGNATORS: frozenset[str] = frozenset(
         "SYSTEMS",
         "TECHNOLOGIES",
         "INDUSTRIES",
+        "INDUSTRIAL",
         "DEVELOPMENT",
         "REALTY",
         "FINANCIAL",
         "INSURANCE",
-    }
-)
-_CONTEXTUAL_CORP_DESIGNATORS: frozenset[str] = frozenset(
-    {
         "TRUST",
         "COMPANY",
         "CO",
@@ -159,9 +165,13 @@ _CONTEXTUAL_CORP_DESIGNATORS: frozenset[str] = frozenset(
         "FUND",
         "FUNDS",
         "BANK",
-        "HOLDING",
         "EQUITY",
+        "OFFICE",
+        "AGENCY",
     }
+)
+_INSTITUTIONAL_CONNECTORS: frozenset[str] = frozenset(
+    {"OF", "NATIONAL", "FEDERAL", "STATE", "UNITED"}
 )
 _PERSONAL_SUFFIXES: frozenset[str] = frozenset(
     {
@@ -242,39 +252,45 @@ def _parse_date(raw: object) -> date | None:
 def is_strictly_corporate_manager(raw_name: object) -> bool:
     """Return True strictly when ``raw_name`` passes corporate designator allowlist AND is NOT a natural person.
 
-    Combines an explicit legal-entity designator allowlist with ``spicy_docs_persons``
+    Combines a strict legal-entity designator allowlist with ``spicy_docs_persons``
     natural-person checks so zero private LLC individual members/officers/organizers pass.
     """
     text = _clean_text(raw_name)
     if not text:
         return False
 
-    collapsed = re.sub(r"(?<=[A-Za-z])\.(?=[A-Za-z])", "", text.upper())
+    collapsed = re.sub(
+        r"\b(?:[A-Za-z]\.){2,}", lambda m: m.group(0).replace(".", ""), text.upper()
+    )
     tokens = re.sub(r"[^A-Z0-9 ]+", " ", collapsed).split()
     if not tokens:
         return False
     token_set = set(tokens)
 
-    # Unambiguous corporate legal designators (LLC, INC, CORP, LP, LLP, HOLDINGS, PARTNERS, etc.)
+    # Strict unambiguous legal-entity designators ONLY (LLC, INC, CORP, LP, LLP, LTD, PLC, GMBH, SARL, BANCORP).
     if token_set & _UNAMBIGUOUS_CORP_DESIGNATORS:
         return True
 
-    # Comma-formatted "LAST, FIRST" or personal titles/suffixes without unambiguous corporate suffix -> natural person
+    # Reject comma-formatted "LAST, FIRST" and personal titles/suffixes BEFORE broad commercial nouns!
     if _COMMA_PERSON_RE.match(text) or (token_set & _PERSONAL_SUFFIXES):
         return False
 
-    # Contextual designators (TRUST, COMPANY, GROUP, CAPITAL, FUND, etc.) require >= 3 tokens,
-    # zero single-letter middle initials, AND must NOT parse cleanly as a natural person in spicy_docs_persons!
-    if token_set & _CONTEXTUAL_CORP_DESIGNATORS:
+    # Contextual/commercial nouns require >= 3 tokens, zero single-letter middle initials,
+    # spicy_docs_persons non-person confirmation (using real NormalizedPersonName fields),
+    # AND either >= 2 distinct corporate nouns or an explicit institutional connector ("OF"/"&"/"NATIONAL"/...).
+    matched_contextual = token_set & _CONTEXTUAL_CORP_DESIGNATORS
+    if matched_contextual:
         if len(tokens) < 3 or any(len(tok) == 1 and tok.isalpha() for tok in tokens):
             return False
-        if sdp.is_non_person_or_error_name(text):
-            return True
         parsed = sdp.normalize_person_name(text)
-        # If spicy_docs_persons parses it as a plausible 2-3 token personal name with no non-person reason, fail closed.
-        if parsed.given and parsed.surname and not parsed.middle and len(tokens) == 2:
+        if not parsed.is_non_person and (parsed.first or parsed.last):
             return False
-        return True
+        if not sdp.is_non_person_or_error_name(text):
+            return False
+        if len(matched_contextual) >= 2:
+            return True
+        if "&" in text or bool(token_set & _INSTITUTIONAL_CONNECTORS):
+            return True
 
     return False
 
@@ -285,11 +301,12 @@ def _probe_base_gleif_ra_matches(
     as_of: date,
 ) -> tuple[
     dict[str, str],
+    set[str],
     dict[tuple[str, str], list[dict[str, Any]]],
 ]:
     """Load existing ``state_charter`` owners and active Tier-1 orgs keyed by ``(jurisdiction, charter_number_raw)`` via ``gleif_ra_entity``.
 
-    Returns ``(existing_state_charter_to_org, (jurisdiction, raw_charter_num) -> [spine_org_record])``.
+    Returns ``(existing_state_charter_to_org, orgs_with_state_charter, (jurisdiction, raw_charter_num) -> [spine_org_record])``.
     """
     orgs_path = base_tables.get("linked/organizations")
     ids_path = base_tables.get("linked/entity-identifiers")
@@ -300,7 +317,7 @@ def _probe_base_gleif_ra_matches(
         or not Path(orgs_path).is_file()
         or not Path(ids_path).is_file()
     ):
-        return {}, {}
+        return {}, set(), {}
 
     con = _open_duckdb()
     try:
@@ -315,6 +332,7 @@ def _probe_base_gleif_ra_matches(
             resolved_org = "i.org_id"
 
         existing_charters: dict[str, str] = {}
+        orgs_with_state_charter: set[str] = set()
         for cid, oid in con.execute(
             f"""
             SELECT i.source_identifier, {resolved_org}
@@ -327,6 +345,7 @@ def _probe_base_gleif_ra_matches(
         ).fetchall():
             if cid and oid:
                 existing_charters[str(cid)] = str(oid)
+                orgs_with_state_charter.add(str(oid))
 
         # Resolve primary anchor (lei / sam / sec / ...) for each active publishable Tier-1 org holding a gleif_ra_entity.
         prim_by_org: dict[str, tuple[str, str]] = {}
@@ -361,6 +380,7 @@ def _probe_base_gleif_ra_matches(
               AND o.status = 'active'
               AND o.audience = 'publishable'
               AND o.org_id LIKE 'org:%'
+            ORDER BY resolved_id, i.source_identifier
             """,
             [as_of, as_of],
         ).fetchall():
@@ -389,7 +409,7 @@ def _probe_base_gleif_ra_matches(
                     "ra_code": ra_code,
                 }
             )
-        return existing_charters, gleif_matches
+        return existing_charters, orgs_with_state_charter, gleif_matches
     finally:
         con.close()
 
@@ -505,8 +525,8 @@ class StateChartersConnector:
             used_pins.append(stoplist_pin)
 
         now_utc = datetime(ctx.as_of.year, ctx.as_of.month, ctx.as_of.day, tzinfo=UTC)
-        existing_charters, gleif_matches = _probe_base_gleif_ra_matches(
-            ctx.base_tables, as_of=ctx.as_of
+        existing_charters, orgs_with_state_charter, gleif_matches = (
+            _probe_base_gleif_ra_matches(ctx.base_tables, as_of=ctx.as_of)
         )
 
         # Load state charters via DuckDB (glob-safe; enforces leading-zero VARCHAR schema).
@@ -560,7 +580,7 @@ class StateChartersConnector:
                     {_opt('release_date', 'NULL::DATE')},
                     {_opt('source_locator_json')}
                 FROM in_charters
-                ORDER BY {cols['state_charter_id']} ASC
+                ORDER BY {cols['state_charter_id']} ASC, {cols['legal_name']} ASC, {_opt('source_locator_json')} ASC
                 """
             ).fetchall():
                 cid = _clean_text(tup[0])
@@ -603,7 +623,11 @@ class StateChartersConnector:
                     SELECT charter_id, manager_name_raw, manager_role_raw,
                            manager_charter_id_optional, source_locator_json
                     FROM in_managers
-                    ORDER BY charter_id ASC, manager_name_raw ASC, manager_role_raw ASC
+                    ORDER BY charter_id ASC,
+                             manager_name_raw ASC,
+                             manager_role_raw ASC,
+                             COALESCE(manager_charter_id_optional, '') ASC,
+                             COALESCE(source_locator_json, '') ASC
                     """
                 ).fetchall():
                     manager_rows.append(
@@ -632,14 +656,38 @@ class StateChartersConnector:
             stoplist = mined_stoplist
 
         entity_obs_rows: list[dict[str, Any]] = []
+        id_claim_rows: list[dict[str, Any]] = []
         jq_rows: list[dict[str, Any]] = []
         charter_by_id: dict[str, dict[str, Any]] = {}
         active_by_jur_name: dict[tuple[str, str], list[str]] = {}
+        admitted_charter_ids: set[str] = set(existing_charters)
 
+        # Pre-count unique GLEIF target org hits across the batch so two distinct charters never
+        # collide on one Tier-1 org (state_charter is once_per_entity).
+        dedup_charters: list[dict[str, Any]] = []
+        seen_cids_pre: set[str] = set()
+        gleif_org_hit_counts: dict[str, int] = {}
         for rec in charter_rows:
             cid = rec["state_charter_id"]
-            if cid in charter_by_id:
+            if cid in seen_cids_pre:
                 continue
+            seen_cids_pre.add(cid)
+            dedup_charters.append(rec)
+            if rec["status_norm"] == "active" and cid not in existing_charters:
+                cands = gleif_matches.get(
+                    (rec["jurisdiction"], rec["charter_number_raw"]), []
+                )
+                matched = [
+                    c
+                    for c in cands
+                    if c["norm_name"] and c["norm_name"] == rec["norm_name"]
+                ]
+                if len(matched) == 1:
+                    oid = matched[0]["org_id"]
+                    gleif_org_hit_counts[oid] = gleif_org_hit_counts.get(oid, 0) + 1
+
+        for rec in dedup_charters:
+            cid = rec["state_charter_id"]
             charter_by_id[cid] = rec
             jur = rec["jurisdiction"]
             state_2 = jur[3:] if jur.startswith("US-") and len(jur) == 5 else None
@@ -652,22 +700,12 @@ class StateChartersConnector:
                 if status_norm in {"dissolved", "forfeited", "merged", "withdrawn"}
                 else "active"
             )
-            is_agent_name = rec[
-                "is_statutory_agent_name"
-            ] or stoplist.is_statutory_agent_name(
-                rec["registered_agent_name_raw"] or rec["registered_agent_name_norm"]
-            )
-            is_agent_addr = rec[
-                "is_statutory_agent_address"
-            ] or stoplist.is_statutory_agent_address(
-                normalized_key=rec["registered_agent_address_norm"]
-            )
+            # Compact primary locator (never embeds statutory-agent flag text so benign locators cannot
+            # collide with guard:no-registered-agent-merge!).
             loc_meta = {
                 "state_charter_id": cid,
                 "jurisdiction": jur,
                 "status_norm": status_norm,
-                "is_statutory_agent_name": is_agent_name,
-                "is_statutory_agent_address": is_agent_addr,
             }
             locator = (
                 f"spicy-regs:state_business_charters@sha256:{charters_pin.sha256}"
@@ -678,44 +716,52 @@ class StateChartersConnector:
             if status_norm == "active" and rec["norm_name"]:
                 active_by_jur_name.setdefault((jur, rec["norm_name"]), []).append(cid)
 
-            # Emit 100% Tier-2 ref_org (ZERO Tier-1 ledger rows!) unless already anchored in base snapshot.
-            if ctx.allow_tier2_mint and cid not in existing_charters:
-                entity_obs_rows.append(
-                    {
-                        "obs_key": f"state-charter:{cid}",
-                        "entity_kind": "organization",
-                        "anchor_system": "state_charter",
-                        "anchor_identifier": cid,
-                        "canonical_name": rec["legal_name"],
-                        "normalized_name": rec["norm_name"]
-                        or rec["legal_name"].lower(),
-                        "role_or_kind": "state_registered_entity",
-                        "parent_anchor_system": None,
-                        "parent_anchor_identifier": None,
-                        "state": state_2,
-                        "country": "US",
-                        "birth_year": None,
-                        "status": obs_status,
-                        "audience": "publishable",
-                        "mint_tier": "tier2_ref",
-                        "source_sha256": charters_pin.sha256,
-                        "evidence_locator": locator,
-                    }
-                )
-
             # Strict Tier-1 spine corroboration ONLY via exact GLEIF state-SOS RA code + normalized name + active status.
             # NEVER merge on registered agent or shared address!
-            if status_norm == "active":
+            corroborated_to_tier1 = False
+            if status_norm == "active" and cid not in existing_charters:
                 candidates = gleif_matches.get((jur, rec["charter_number_raw"]), [])
                 matching_candidates = [
                     c
                     for c in candidates
                     if c["norm_name"] and c["norm_name"] == rec["norm_name"]
                 ]
-                if len(matching_candidates) == 1 and cid not in existing_charters:
+                if (
+                    len(matching_candidates) == 1
+                    and matching_candidates[0]["org_id"] not in orgs_with_state_charter
+                    and gleif_org_hit_counts.get(matching_candidates[0]["org_id"], 0)
+                    == 1
+                ):
                     target = matching_candidates[0]
-                    # Positive corroboration emits strictly via judgement_or_queue with E2 dual-locator evidence.
-                    # Never cites registered agent or shared address!
+                    corroborated_to_tier1 = True
+                    admitted_charter_ids.add(cid)
+                    claim_valid_from = rec["formation_date"]
+                    claim_valid_through = rec["dissolution_date"]
+                    if (
+                        claim_valid_from is not None
+                        and claim_valid_through is not None
+                        and claim_valid_through < claim_valid_from
+                    ):
+                        claim_valid_through = None
+                    # Attach state_charter directly onto the corroborated Tier-1 org via id_claim
+                    # (NO duplicate Tier-2 ref_org entity_obs row!) + E2 positive judgement!
+                    id_claim_rows.append(
+                        {
+                            "entity_kind": "organization",
+                            "anchor_system": target["primary_system"],
+                            "anchor_identifier": target["primary_identifier"],
+                            "source_system": "state_charter",
+                            "source_identifier": cid,
+                            "is_primary": False,
+                            "valid_from": claim_valid_from,
+                            "valid_through": claim_valid_through,
+                            "audience": "publishable",
+                            "evidence_grade": "E2",
+                            "method_version": STATE_CHARTERS_METHOD_VERSION,
+                            "source_sha256": charters_pin.sha256,
+                            "evidence_locator": locator,
+                        }
+                    )
                     jq_rows.append(
                         {
                             "record_kind": "judgement",
@@ -744,8 +790,8 @@ class StateChartersConnector:
                             "source_sha256": charters_pin.sha256,
                         }
                     )
-                elif candidates and len(matching_candidates) != 1:
-                    # Ambiguous or name-mismatched GLEIF RA code -> hold on org_mention (zero open_held_keys collision!).
+                elif candidates:
+                    # Ambiguous, name-mismatched, or already-claimed GLEIF RA code -> hold on org_mention!
                     handle = mention_identifier("state-charter-gleif-cand", cid)
                     cand_ids = ",".join(c["gleif_ra_entity"] for c in candidates[:5])
                     jq_rows.append(
@@ -775,6 +821,36 @@ class StateChartersConnector:
                         }
                     )
 
+            # Emit 100% Tier-2 ref_org (ZERO Tier-1 ledger rows!) only when not already in base and not attached via id_claim.
+            if (
+                not corroborated_to_tier1
+                and ctx.allow_tier2_mint
+                and cid not in existing_charters
+            ):
+                admitted_charter_ids.add(cid)
+                entity_obs_rows.append(
+                    {
+                        "obs_key": f"state-charter:{cid}",
+                        "entity_kind": "organization",
+                        "anchor_system": "state_charter",
+                        "anchor_identifier": cid,
+                        "canonical_name": rec["legal_name"],
+                        "normalized_name": rec["norm_name"]
+                        or rec["legal_name"].lower(),
+                        "role_or_kind": "state_registered_entity",
+                        "parent_anchor_system": None,
+                        "parent_anchor_identifier": None,
+                        "state": state_2,
+                        "country": "US",
+                        "birth_year": None,
+                        "status": obs_status,
+                        "audience": "publishable",
+                        "mint_tier": "tier2_ref",
+                        "source_sha256": charters_pin.sha256,
+                        "evidence_locator": locator,
+                    }
+                )
+
         # Corporate-only managers -> candidate state_corporate_manager_of edges (subject=manager -> object=managed).
         candidate_edges: list[dict[str, Any]] = []
         seen_edge_pairs: set[tuple[str, str]] = set()
@@ -782,7 +858,7 @@ class StateChartersConnector:
             for mrec in manager_rows:
                 managed_cid = mrec["charter_id"]
                 managed_rec = charter_by_id.get(managed_cid)
-                if managed_rec is None:
+                if managed_rec is None or managed_cid not in admitted_charter_ids:
                     continue
                 mname = mrec["manager_name_raw"]
                 # Wall 1: strict corporate designator allowlist + NOT natural person
@@ -797,18 +873,22 @@ class StateChartersConnector:
                     f"#{_compact_json({'managed': managed_cid, 'manager': mname, 'role': mrec['manager_role_raw']})}"
                 )
 
-                # Wall 3: resolve uniquely to an active state_charter in the declared jurisdiction
+                # Wall 3: resolve uniquely to an active admitted state_charter in the declared jurisdiction
                 resolved_mgr_cid: str | None = None
                 explicit_mcid = mrec["manager_charter_id_optional"]
                 if explicit_mcid and explicit_mcid in charter_by_id:
-                    if charter_by_id[explicit_mcid]["status_norm"] == "active":
+                    if (
+                        charter_by_id[explicit_mcid]["status_norm"] == "active"
+                        and explicit_mcid in admitted_charter_ids
+                    ):
                         resolved_mgr_cid = explicit_mcid
                 else:
                     mnorm = normalize_name(mname)
                     jur = managed_rec["jurisdiction"]
                     hits = active_by_jur_name.get((jur, mnorm), [])
                     if len(hits) == 1:
-                        resolved_mgr_cid = hits[0]
+                        if hits[0] in admitted_charter_ids:
+                            resolved_mgr_cid = hits[0]
                     elif len(hits) > 1:
                         handle = mention_identifier(
                             "state-mgr-ambig", f"{managed_cid}|{mnorm}"
@@ -895,7 +975,7 @@ class StateChartersConnector:
                         "left_source_identifier": handle,
                         "right_source_system": None,
                         "right_source_identifier": None,
-                        "verdict_or_proposed": "held",
+                        "verdict_or_proposed": "unsure",
                         "evidence_grade": None,
                         "method_version": STATE_CHARTERS_METHOD_VERSION,
                         "actor": STATE_CHARTERS_ACTOR,
@@ -947,7 +1027,7 @@ class StateChartersConnector:
 
         output = ConnectorOutput(
             entity_obs=_table_from_rows(entity_obs_rows, ENTITY_OBS_SCHEMA),
-            id_claim=ID_CLAIM_SCHEMA.empty_table(),
+            id_claim=_table_from_rows(id_claim_rows, ID_CLAIM_SCHEMA),
             rel_claim=_table_from_rows(rel_claim_rows, REL_CLAIM_SCHEMA),
             label_claim=LABEL_CLAIM_SCHEMA.empty_table(),
             judgement_or_queue=_table_from_rows(jq_rows, JUDGEMENT_OR_QUEUE_SCHEMA),

@@ -244,3 +244,52 @@ def test_dynamic_high_fanout_brake_in_duckdb_and_parquet_roundtrip(
 
     with pytest.raises(ValueError, match="Unsupported stoplist kind"):
         reloaded.is_forbidden_blocking_key("ein", "123456789")
+
+
+def test_p1_4_dynamic_fanout_combines_legal_suffix_variants_and_coalesces_raw_norm(
+    tmp_path: Path,
+) -> None:
+    """15 'SPLIT MILL LLC' + 10 'SPLIT MILL INC' = 25 > 20 must trip the dynamic brake for all suffix variants."""
+    rows: list[dict[str, object]] = []
+    for i in range(1, 16):
+        rows.append(
+            {
+                "state_charter_id": f"US-CT|100{i:04d}",
+                "jurisdiction": "US-CT",
+                "registered_agent_name_raw": "Split Mill LLC",
+                "registered_agent_name_norm": None,
+                "registered_agent_address_norm": None,
+            }
+        )
+    for j in range(1, 11):
+        rows.append(
+            {
+                "state_charter_id": f"US-CT|200{j:04d}",
+                "jurisdiction": "US-CT",
+                "registered_agent_name_raw": None,
+                "registered_agent_name_norm": "SPLIT MILL INC",
+                "registered_agent_address_norm": None,
+            }
+        )
+
+    mined = mine_statutory_agent_stoplist_duckdb(
+        rows, fanout_threshold=FANOUT_THRESHOLD
+    )
+    for variant in (
+        "Split Mill",
+        "Split Mill LLC",
+        "Split Mill Inc.",
+        "SPLIT MILL CORP",
+    ):
+        assert mined.is_statutory_agent_name(variant) is True, variant
+
+    by_key = {(e.entry_kind, e.normalized_key): e for e in mined.entries}
+    entry = by_key[("agent_name", "SPLIT MILL")]
+    assert entry.distinct_charter_count == 25
+    assert entry.source_basis == "dynamic_fanout_gt_20"
+
+    p = tmp_path / "split_stoplist.parquet"
+    write_stoplist_parquet(mined, p)
+    reloaded = load_stoplist_parquet(p)
+    for variant in ("Split Mill", "Split Mill LLC", "Split Mill Inc"):
+        assert reloaded.is_statutory_agent_name(variant) is True, variant

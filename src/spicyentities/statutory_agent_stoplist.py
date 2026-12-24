@@ -919,15 +919,21 @@ def mine_statutory_agent_stoplist_duckdb(
                 "charter_source must contain 'state_charter_id' and 'jurisdiction' columns"
             )
 
-        agent_col = (
-            "registered_agent_name_norm"
-            if "registered_agent_name_norm" in cols
-            else (
-                "registered_agent_name_raw"
-                if "registered_agent_name_raw" in cols
-                else None
+        has_norm = "registered_agent_name_norm" in cols
+        has_raw = "registered_agent_name_raw" in cols
+        if has_norm and has_raw:
+            agent_expr = (
+                "COALESCE("
+                "NULLIF(TRIM(CAST(registered_agent_name_raw AS VARCHAR)), ''), "
+                "NULLIF(TRIM(CAST(registered_agent_name_norm AS VARCHAR)), '')"
+                ") AS agent_val"
             )
-        )
+        elif has_norm:
+            agent_expr = "CAST(registered_agent_name_norm AS VARCHAR) AS agent_val"
+        elif has_raw:
+            agent_expr = "CAST(registered_agent_name_raw AS VARCHAR) AS agent_val"
+        else:
+            agent_expr = "NULL::VARCHAR AS agent_val"
         addr_cols = [
             c
             for c in (
@@ -938,16 +944,12 @@ def mine_statutory_agent_stoplist_duckdb(
             if c in cols
         ]
 
-        # Extract canonical normalized (charter_id, jurisdiction, agent_name_norm, addr_keys) cleanly.
+        # Extract canonical normalized (charter_id, jurisdiction, suffix-stripped agent key, addr_keys) cleanly.
         select_cols = [
             "CAST(state_charter_id AS VARCHAR) AS cid",
             "UPPER(TRIM(CAST(jurisdiction AS VARCHAR))) AS jur",
+            agent_expr,
         ]
-        select_cols.append(
-            f"CAST({agent_col} AS VARCHAR) AS agent_val"
-            if agent_col
-            else "NULL::VARCHAR AS agent_val"
-        )
         for idx, c in enumerate(addr_cols):
             select_cols.append(f"CAST({c} AS VARCHAR) AS addr_{idx}")
 
@@ -962,7 +964,8 @@ def mine_statutory_agent_stoplist_duckdb(
                 continue
             agent_val = row[2]
             if agent_val:
-                anorm = normalize_agent_name(str(agent_val), strip_legal_suffixes=False)
+                # Group dynamic fanout by suffix-stripped normalized name so LLC/Inc/Corp variants combine cleanly!
+                anorm = normalize_agent_name(str(agent_val), strip_legal_suffixes=True)
                 if anorm:
                     norm_name_rows.append((cid, jur, anorm))
             seen_row_addrs: set[str] = set()
@@ -1036,7 +1039,7 @@ def mine_statutory_agent_stoplist_duckdb(
 
     if include_unobserved_seeds:
         for sname in sorted(SEED_STATUTORY_AGENT_NAMES):
-            nk = normalize_agent_name(sname)
+            nk = normalize_agent_name(sname, strip_legal_suffixes=True)
             entries[("agent_name", nk)] = StoplistEntry(
                 "agent_name", nk, 0, (), "seed_known_ra"
             )
@@ -1145,6 +1148,9 @@ def load_stoplist_parquet(
         entries.append(StoplistEntry(ekind, nkey, cnt, jurs, basis))
         if ekind == "agent_name" and basis in {"dynamic_fanout_gt_20", "both"}:
             dyn_names.add(nkey)
+            stripped = normalize_agent_name(nkey, strip_legal_suffixes=True)
+            if stripped:
+                dyn_names.add(stripped)
         elif ekind == "address" and basis in {
             "dynamic_fanout_gt_20",
             "both",

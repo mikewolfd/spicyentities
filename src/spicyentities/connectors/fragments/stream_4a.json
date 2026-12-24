@@ -23,7 +23,10 @@
       "module": "spicyentities.statutory_agent_stoplist",
       "parquet_table": "state_statutory_agent_stoplist.parquet",
       "fanout_threshold": 20,
-      "consumer_streams": ["4A", "4B"]
+      "consumer_streams": [
+        "4A",
+        "4B"
+      ]
     }
   },
   "refspec": {
@@ -48,7 +51,11 @@
     },
     "system_sources": {
       "state_charter": [
-        ["bundle-identifier-claims", "source_identifier", false]
+        [
+          "bundle-identifier-claims",
+          "source_identifier",
+          false
+        ]
       ]
     },
     "local_grammars": {},
@@ -56,8 +63,12 @@
     "non_merge_key_systems_add": [],
     "relationship_types": {
       "state_corporate_manager_of": [
-        ["state_charter"],
-        ["state_charter"]
+        [
+          "state_charter"
+        ],
+        [
+          "state_charter"
+        ]
       ]
     },
     "relationship_asserters": {
@@ -74,15 +85,23 @@
         "type": "sql",
         "mustBe": 0,
         "description": "No unretracted positive judgement may merge entities on registered-agent name or shared/statutory-agent address alone, and no E4/E5 state_charter judgement may pass without multi-locator evidence (DataFusion regexp_like dialect).",
-        "query": "SELECT COUNT(*) AS violations FROM entity_judgements AS j WHERE j.retracted_at IS NULL AND j.judgement = 'positive' AND (lower(COALESCE(j.method_version, '')) LIKE '%registered-agent%' OR lower(COALESCE(j.method_version, '')) LIKE '%shared-address%' OR lower(COALESCE(j.rationale, '')) LIKE '%registered_agent_only%' OR lower(COALESCE(j.rationale, '')) LIKE '%statutory_agent_address%' OR lower(COALESCE(j.rationale, '')) LIKE '%is_statutory_agent_address=true%' OR ((j.left_source_system = 'state_charter' OR j.right_source_system = 'state_charter') AND j.evidence_grade IN ('E4', 'E5') AND NOT regexp_like(COALESCE(j.rationale, ''), 'locators=\\[.+,.+\\]')))"
+        "query": "SELECT COUNT(*) AS violations FROM entity_judgements AS j WHERE j.retracted_at IS NULL AND j.judgement = 'positive' AND (lower(COALESCE(j.method_version, '')) LIKE '%registered-agent%' OR lower(COALESCE(j.method_version, '')) LIKE '%shared-address%' OR lower(COALESCE(j.rationale, '')) LIKE '%registered_agent_only%' OR lower(COALESCE(j.rationale, '')) LIKE '%statutory_agent_address%' OR lower(COALESCE(j.rationale, '')) LIKE '%is_statutory_agent_address=true%' OR lower(COALESCE(j.rationale, '')) LIKE '%is_statutory_agent_address\":true%' OR ((j.left_source_system = 'state_charter' OR j.right_source_system = 'state_charter') AND j.evidence_grade IN ('E4', 'E5') AND NOT regexp_like(COALESCE(j.rationale, ''), 'locators=\\[.+,.+\\]')))"
       },
       {
         "name": "guard:state-charter-no-private-individuals",
+        "target": "answers/entity-resolution",
+        "type": "sql",
+        "mustBe": 0,
+        "description": "State business charters must never mint, redirect/rekind to, judge, or queue natural persons across entity_identifiers (including 1-hop entity_redirects), entity_judgements, or review_queue (seed-materialize batch).",
+        "query": "SELECT (SELECT COUNT(*) FROM entity_identifiers AS i LEFT JOIN entity_redirects AS r ON r.superseded_id = COALESCE(i.org_id, i.person_id) WHERE i.source_system = 'state_charter' AND (i.entity_kind <> 'organization' OR i.person_id IS NOT NULL OR COALESCE(r.current_id, i.org_id, '') LIKE 'person:%' OR COALESCE(r.current_id, i.org_id, '') LIKE 'ref_person:%')) + (SELECT COUNT(*) FROM entity_judgements WHERE entity_kind = 'person' AND (left_source_system = 'state_charter' OR right_source_system = 'state_charter')) + (SELECT COUNT(*) FROM review_queue WHERE entity_kind = 'person' AND (left_source_system = 'state_charter' OR right_source_system = 'state_charter')) AS violations"
+      },
+      {
+        "name": "guard:state-charter-no-private-individuals-relationships",
         "target": "answers/projected-relationships",
         "type": "sql",
         "mustBe": 0,
-        "description": "State business charters must never mint, judge, queue, redirect, or relate natural persons across entity_identifiers, entity_judgements, review_queue, entity_redirects, entity_relationships, or projected_relationships (${object}).",
-        "query": "SELECT (SELECT COUNT(*) FROM entity_identifiers WHERE source_system = 'state_charter' AND (entity_kind <> 'organization' OR person_id IS NOT NULL)) + (SELECT COUNT(*) FROM entity_judgements WHERE entity_kind = 'person' AND (left_source_system = 'state_charter' OR right_source_system = 'state_charter')) + (SELECT COUNT(*) FROM review_queue WHERE entity_kind = 'person' AND (left_source_system = 'state_charter' OR right_source_system = 'state_charter')) + (SELECT COUNT(*) FROM entity_redirects WHERE entity_kind = 'person' AND (superseded_id LIKE 'ref_person:%state_charter%' OR current_id LIKE 'ref_person:%state_charter%')) + (SELECT COUNT(*) FROM entity_relationships WHERE (asserted_by LIKE 'state-charter:%' OR subject_system = 'state_charter' OR object_system = 'state_charter') AND (subject_kind <> 'organization' OR object_kind <> 'organization')) + (SELECT COUNT(*) FROM ${object} WHERE (asserted_by LIKE 'state-charter:%' OR subject_system = 'state_charter' OR object_system = 'state_charter') AND (subject_kind <> 'organization' OR object_kind <> 'organization')) AS violations"
+        "description": "State business charter relationships must never reference or resolve (including 1-hop entity_redirects and multi-asserter projected_relationships) to natural persons across entity_relationships or ${object} (seed-projections batch; zero review_queue dependency).",
+        "query": "SELECT (SELECT COUNT(*) FROM entity_relationships AS e LEFT JOIN entity_identifiers AS si ON si.source_system = e.subject_system AND si.source_identifier = e.subject_identifier LEFT JOIN entity_redirects AS sr ON sr.superseded_id = COALESCE(si.org_id, si.person_id) LEFT JOIN entity_identifiers AS oi ON oi.source_system = e.object_system AND oi.source_identifier = e.object_identifier LEFT JOIN entity_redirects AS orr ON orr.superseded_id = COALESCE(oi.org_id, oi.person_id) WHERE (lower(COALESCE(e.asserted_by, '')) LIKE '%state-charter:%' OR e.subject_system = 'state_charter' OR e.object_system = 'state_charter') AND (e.subject_kind <> 'organization' OR e.object_kind <> 'organization' OR COALESCE(sr.current_id, si.org_id, si.person_id, '') LIKE 'person:%' OR COALESCE(sr.current_id, si.org_id, si.person_id, '') LIKE 'ref_person:%' OR COALESCE(orr.current_id, oi.org_id, oi.person_id, '') LIKE 'person:%' OR COALESCE(orr.current_id, oi.org_id, oi.person_id, '') LIKE 'ref_person:%')) + (SELECT COUNT(*) FROM ${object} AS p WHERE (lower(COALESCE(p.asserted_by, '')) LIKE '%state-charter:%' OR p.subject_system = 'state_charter' OR p.object_system = 'state_charter') AND (p.subject_kind <> 'organization' OR p.object_kind <> 'organization' OR COALESCE(p.subject_entity_id, '') LIKE 'person:%' OR COALESCE(p.subject_entity_id, '') LIKE 'ref_person:%' OR COALESCE(p.object_entity_id, '') LIKE 'person:%' OR COALESCE(p.object_entity_id, '') LIKE 'ref_person:%')) AS violations"
       }
     ]
   },

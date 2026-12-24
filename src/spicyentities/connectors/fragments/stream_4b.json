@@ -1,0 +1,101 @@
+{
+  "stream": "4B",
+  "schema_version": "spicyentities.connector_fragment.v1",
+  "description": "Wave 4B declarative integration manifest for the 5-Stage Context-Grounded AI Entity Resolution Cascade (CohesER + Interpretable Decision Model + Temperature Scaling ECE <= 0.03 + EviLink-NA Abstention + VLDB 2026 Locator-Grounded Batched LLM Residual).",
+  "connectors": [
+    {
+      "name": "er-cascade",
+      "module": "spicyentities.er_cascade.runner",
+      "class": "ErCascadeConnector",
+      "version": "1.0.0",
+      "export_tier": "public_clean",
+      "mint_tier": "tier1_minted",
+      "emits_tables": [
+        "judgement_or_queue"
+      ],
+      "default_emit_mode": "review_queue",
+      "input_pin_handoffs": {
+        "statutory_agent_stoplist": {
+          "producer_stream": "4A",
+          "artifact": "state_statutory_agent_stoplist.parquet",
+          "protocol": "spicyentities.er_cascade.features.StoplistProvider",
+          "loader": "spicyentities.er_cascade.features.SeedStoplistProvider.from_parquet"
+        }
+      }
+    }
+  ],
+  "rulings": {
+    "er-cascade-residual-held": {
+      "section": 0,
+      "disposition": "held",
+      "text": "Wave 4B AI ER Cascade candidate pair held in review_queue (default emit_mode='review_queue', Stage 4 high uncertainty/rival margin/anti-chaining cut, or Stage 5 VLDB 2026 locator-verification abstain): awaits blind audit clearing >= 0.99 95% LB before any positive judgement promotion"
+    },
+    "er-cascade-budget-deferred-held": {
+      "section": 0,
+      "disposition": "held",
+      "text": "Wave 4B AI ER Cascade Stage 5 eligible residual pair deferred cleanly to review_queue when a hard run ceiling (max_pairs_per_run <= 2000, canary <= 500, max_input_tokens, max_output_tokens, or max_usd_cost <= $25.00) was reached"
+    }
+  },
+  "category_rulings": {
+    "er-cascade-residual-held": "er-cascade-residual-held",
+    "er-cascade-budget-deferred-held": "er-cascade-budget-deferred-held",
+    "er-cascade-auto-positive-review": "er-cascade-residual-held",
+    "er-cascade-llm-abstain-held": "er-cascade-residual-held",
+    "er-cascade-anti-chain-cut-held": "er-cascade-residual-held"
+  },
+  "precision_py_handoff": {
+    "org_precision_gate": {
+      "file": "src/spicyentities/precision.py",
+      "gate_class": "org_merge_bearing",
+      "threshold": 0.99,
+      "alpha": 0.05,
+      "stratum_key_format": "organization:<left_system>~<right_system>@<method_version>",
+      "count_helper": "org_merge_bearing_counts(judgements)",
+      "gate_entrypoint": "org_precision_gate(pins=None, *, judgements=None, post_estimate_registry=None)",
+      "exempt_from_gate": [
+        "method_version.startswith('seed-fixture@')",
+        "actor == 'owner:adjudication'"
+      ],
+      "never_exempt": [
+        "er-cascade@*",
+        "er-cascade-stage4@*",
+        "er-cascade-stage5@*",
+        "owner:rule-ratification@*"
+      ],
+      "sample_size_floors_at_zero_errors": {
+        "minimum_audit_floor": 200,
+        "clopper_pearson_one_sided_95_for_0_99": 299,
+        "wilson_one_sided_95_for_0_99": 268,
+        "wilson_two_sided_95_for_0_99": 381,
+        "note": "200/200 yields Wilson 1s LB = 0.98665 < 0.99 and Clopper-Pearson 1s LB = 0.98513 < 0.99 and MUST FAIL CLOSED for >= 0.99 merge-bearing promotion."
+      },
+      "stage3_calibration_requirement": {
+        "metric": "15-bin adaptive ECE",
+        "max_ece": 0.03,
+        "temperature_scaling_bounds": [0.05, 20.0],
+        "fallback_on_failure": "emit_mode='review_queue' only"
+      }
+    }
+  },
+  "guards": {
+    "sql_guards": [
+      {
+        "name": "guard:er-cascade-no-prose-rationale",
+        "target": "answers/entity-resolution",
+        "mustBe": 0,
+        "description": "VLDB 2026 anti-hallucination positive structured-grammar guard (DataFusion regexp_like dialect): every er-cascade judgement and review_queue row must strictly match ^stage=stage[45];[A-Za-z0-9_.,:;=@|/~+-]+;locators=\\[[^\\]]*\\]$ (requiring non-empty locators=[.+] on active positive judgements), rejecting arbitrary LLM prose while allowing legitimate locator tokens such as 'because-foundation' inside locators=[...].",
+        "query": "SELECT (SELECT COUNT(*) FROM entity_judgements AS j WHERE lower(COALESCE(j.method_version, '')) LIKE 'er-cascade%' AND (NOT regexp_like(COALESCE(j.rationale, ''), '^stage=stage[45];[A-Za-z0-9_.,:;=@|/~+-]+;locators=\\[[^\\]]*\\]$') OR (j.retracted_at IS NULL AND j.judgement = 'positive' AND NOT regexp_like(COALESCE(j.rationale, ''), '^stage=stage[45];[A-Za-z0-9_.,:;=@|/~+-]+;locators=\\[[^\\]]+\\]$')))) + (SELECT COUNT(*) FROM review_queue AS q WHERE lower(COALESCE(q.method_version, '')) LIKE 'er-cascade%' AND NOT regexp_like(COALESCE(q.detail, ''), '^stage=stage[45];[A-Za-z0-9_.,:;=@|/~+-]+;locators=\\[[^\\]]*\\]$')) AS violations"
+      }
+    ]
+  },
+  "lineage_entries": [
+    {
+      "anchor": "er-cascade-wave4b",
+      "pair": "5-Stage Context-Grounded AI ER Cascade (CohesER + EviLink-NA + VLDB 2026 LLM Residual) vs Public Federal/State Registries",
+      "asserting_source": "Derived multi-stage entity-resolution cascade (er-cascade-stage4@1.0.0, er-cascade-stage5@1.0.0) running read-only over publishable registry entity cards and verified primary-source locators",
+      "copies_from": "Carries zero new primary-source observations; enforces evaluation/lineage.md D7 copy-graph deduplication (congress-legislators+Wikidata=1, Scorecard+IPEDS=1, ROR+Wikidata=1, repeated same-registrant LDA=1, IRS 990+BMF=1, SEC+PUDL/ADV/DERA=1, CMS PECOS+Medicare=1, OFAC+SAM Exclusions=1) and quarantines all 367 evaluation/challenge.jsonl items, CorpFam parent-subsidiary pairs, seed-fixture@* rows, and circular single-model audits (blind-neon-review-v2) out of training and calibration.",
+      "evidence": "src/spicyentities/er_cascade/{features,calibration,evilink_abstain,llm_residual,runner}.py; Stage 3 5-fold component GroupKFold temperature-scaling calibration artifact (15-bin adaptive ECE <= 0.03); Stage 5 VLDB 2026 locator-subset programmatic cross-validator (zero LLM prose persisted).",
+      "reading": "Emits strictly judgement_or_queue (zero entity_obs, id_claim, rel_claim, or label_claim rows) and defaults to review_queue (disposition='held'). Opt-in judgement promotion requires all four gates: verified ECE <= 0.03, 0 regressions on all 367 challenge.jsonl items, digest-pinned blind audit clearing >= 0.99 95% LB (299/299 CP or 268/268 1s Wilson; 200/200 fails closed), and zero Guarded UF / Tarjan anti-chaining violations."
+    }
+  ]
+}

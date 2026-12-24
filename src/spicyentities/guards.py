@@ -314,6 +314,11 @@ SYSTEM_DEFINITIONS: Mapping[str, str | None] = {
     "cisa_dotgov_org": None,
     "epa_tri_org": None,
     "opm_plum_appointee": None,
+    # Wave 4A U.S. state business charters (RefSpec 4-INT state-charter-id, once_per_entity).
+    # Inherits global once_per_entity directly from RefSpec (zero MULTIPLICITY_OVERRIDES entry)
+    # so guard:merge-gives-two-once-per-entity-values, StateChartersConnector, and er_cascade
+    # stay 100% consistent and cross-state charters never auto-merge without an owner ruling.
+    "state_charter": "state-charter-id",
 }
 # Grammars for registered systems with no RefSpec definition; the landing,
 # the relationship extraction and guard:relationship-endpoint-registered read them with the definitions'.
@@ -1409,6 +1414,61 @@ SELECT
   AS violations
 """,
     ))
+    # Wave 4 entity-resolution guards (4A state charters + 4B AI ER cascade)
+    rules.append(_rule(
+        "guard:no-registered-agent-merge",
+        "No unretracted positive judgement may merge entities on registered-agent name or shared/statutory-agent address alone, and no E4/E5 state_charter judgement may pass without multi-locator evidence (DataFusion regexp_like dialect).",
+        r"""
+SELECT COUNT(*) AS violations FROM entity_judgements AS j
+WHERE j.retracted_at IS NULL AND j.judgement = 'positive'
+  AND (lower(COALESCE(j.method_version, '')) LIKE '%registered-agent%'
+    OR lower(COALESCE(j.method_version, '')) LIKE '%shared-address%'
+    OR lower(COALESCE(j.rationale, '')) LIKE '%registered_agent_only%'
+    OR lower(COALESCE(j.rationale, '')) LIKE '%statutory_agent_address%'
+    OR lower(COALESCE(j.rationale, '')) LIKE '%is_statutory_agent_address=true%'
+    OR lower(COALESCE(j.rationale, '')) LIKE '%is_statutory_agent_address":true%'
+    OR ((j.left_source_system = 'state_charter' OR j.right_source_system = 'state_charter')
+        AND j.evidence_grade IN ('E4', 'E5')
+        AND NOT regexp_like(COALESCE(j.rationale, ''), 'locators=\[.+,.+\]')))
+""",
+    ))
+    rules.append(_rule(
+        "guard:state-charter-no-private-individuals",
+        "State business charters must never mint, redirect/rekind to, judge, or queue natural persons across entity_identifiers (including 1-hop entity_redirects), entity_judgements, or review_queue (seed-materialize batch).",
+        """
+SELECT
+  (SELECT COUNT(*) FROM entity_identifiers AS i
+   LEFT JOIN entity_redirects AS r ON r.superseded_id = COALESCE(i.org_id, i.person_id)
+   WHERE i.source_system = 'state_charter'
+     AND (i.entity_kind <> 'organization'
+       OR i.person_id IS NOT NULL
+       OR COALESCE(r.current_id, i.org_id, '') LIKE 'person:%'
+       OR COALESCE(r.current_id, i.org_id, '') LIKE 'ref_person:%'))
+  + (SELECT COUNT(*) FROM entity_judgements
+     WHERE entity_kind = 'person'
+       AND (left_source_system = 'state_charter' OR right_source_system = 'state_charter'))
+  + (SELECT COUNT(*) FROM review_queue
+     WHERE entity_kind = 'person'
+       AND (left_source_system = 'state_charter' OR right_source_system = 'state_charter'))
+  AS violations
+""",
+    ))
+    rules.append(_rule(
+        "guard:er-cascade-no-prose-rationale",
+        "VLDB 2026 anti-hallucination positive structured-grammar guard (DataFusion regexp_like dialect): every er-cascade judgement and review_queue row must strictly match ^stage=stage[45];[A-Za-z0-9_.,:;=@|/~+-]+;locators=\\[[^\\]]*\\]$ (requiring non-empty locators=[.+] on active positive judgements), rejecting arbitrary LLM prose while allowing legitimate locator tokens inside locators=[...].",
+        r"""
+SELECT
+  (SELECT COUNT(*) FROM entity_judgements AS j
+   WHERE lower(COALESCE(j.method_version, '')) LIKE 'er-cascade%'
+     AND (NOT regexp_like(COALESCE(j.rationale, ''), '^stage=stage[45];[A-Za-z0-9_.,:;=@|/~+-]+;locators=\[[^\]]*\]$')
+       OR (j.retracted_at IS NULL AND j.judgement = 'positive'
+           AND NOT regexp_like(COALESCE(j.rationale, ''), '^stage=stage[45];[A-Za-z0-9_.,:;=@|/~+-]+;locators=\[[^\]]+\]$'))))
+  + (SELECT COUNT(*) FROM review_queue AS q
+     WHERE lower(COALESCE(q.method_version, '')) LIKE 'er-cascade%'
+       AND NOT regexp_like(COALESCE(q.detail, ''), '^stage=stage[45];[A-Za-z0-9_.,:;=@|/~+-]+;locators=\[[^\]]*\]$'))
+  AS violations
+""",
+    ))
     from . import government
     rules.extend(government.guards(_rule))
     return rules
@@ -2014,6 +2074,8 @@ RELATIONSHIP_TYPES: Mapping[str, tuple[tuple[str, ...], tuple[str, ...]]] = {
     "state_legislator_in": (("ocd_person",), ("ocd_organization",)),
     "state_chamber_of": (("ocd_organization",), ("ocd_organization",)),
     "epa_tri_parent_of": (("epa_tri_org",), ("sam", "sec")),
+    # Wave 4A: U.S. state business charter corporate-only manager edges (zero natural persons).
+    "state_corporate_manager_of": (("state_charter",), ("state_charter",)),
 }
 # Owner audience-rule records (ss-abet): relationship_type -> the owner decision that lets edges of that
 # type be publishable when both endpoints resolve to publishable entities at as_of (guard:relationship-audience).
@@ -2088,6 +2150,8 @@ RELATIONSHIP_AUDIENCE_RULES: Mapping[str, str] = {
     "state_legislator_in": PUBLIC_FEDERAL_RECORDS,
     "state_chamber_of": PUBLIC_FEDERAL_RECORDS,
     "epa_tri_parent_of": PUBLIC_FEDERAL_RECORDS,
+    # Wave 4A: U.S. state business charter corporate-only manager edges
+    "state_corporate_manager_of": PUBLIC_FEDERAL_RECORDS,
 }
 VALIDITY_BASES = ("stated", "observed_span", "cycle", "congress", "filing_period", "tax_year", "snapshot")
 EPISODE_END_KINDS = ("exact", "open_as_of", "unknown", "point_event", "assumed_open_rule")
@@ -2150,6 +2214,8 @@ RELATIONSHIP_ASSERTERS: Mapping[str, str | None] = {
     "openstates:organizations": "openstates_organizations",
     "epa:tri-basic": "epa_tri_facilities",
     "opm:plum-book": "opm_plum_positions",
+    # Wave 4A: U.S. state business charter corporate-only managers
+    "state-charter:corporate-officers": "state_corporate_managers",
     "seed:constructed": None,  # the constructed fixtures; locator `seed:<dataset>#<key>`
 }
 # Owner rule E5 (R12): asserters whose standing roles carry no stated end, and the years past the last-seen filing
@@ -2967,6 +3033,43 @@ SELECT
        AND subject_system = 'opm_plum_appointee'
        AND role_detail LIKE '%[SC]%'
        AND COALESCE(audience, '') <> 'internal_evidence_only')
+  AS violations
+""",
+    ))
+    # Wave 4A relationship guard (zero review_queue dependency; seed-projections batch)
+    rules.append(_rule(
+        "guard:state-charter-no-private-individuals-relationships",
+        "State business charter relationships must never reference or resolve (including 1-hop entity_redirects and multi-asserter projected_relationships) to natural persons across entity_relationships or ${object} (seed-projections batch; zero review_queue dependency).",
+        """
+SELECT
+  (SELECT COUNT(*) FROM entity_relationships AS e
+   LEFT JOIN entity_identifiers AS si
+     ON si.source_system = e.subject_system AND si.source_identifier = e.subject_identifier
+   LEFT JOIN entity_redirects AS sr
+     ON sr.superseded_id = COALESCE(si.org_id, si.person_id)
+   LEFT JOIN entity_identifiers AS oi
+     ON oi.source_system = e.object_system AND oi.source_identifier = e.object_identifier
+   LEFT JOIN entity_redirects AS orr
+     ON orr.superseded_id = COALESCE(oi.org_id, oi.person_id)
+   WHERE (lower(COALESCE(e.asserted_by, '')) LIKE '%state-charter:%'
+       OR e.subject_system = 'state_charter'
+       OR e.object_system = 'state_charter')
+     AND (e.subject_kind <> 'organization'
+       OR e.object_kind <> 'organization'
+       OR COALESCE(sr.current_id, si.org_id, si.person_id, '') LIKE 'person:%'
+       OR COALESCE(sr.current_id, si.org_id, si.person_id, '') LIKE 'ref_person:%'
+       OR COALESCE(orr.current_id, oi.org_id, oi.person_id, '') LIKE 'person:%'
+       OR COALESCE(orr.current_id, oi.org_id, oi.person_id, '') LIKE 'ref_person:%'))
+  + (SELECT COUNT(*) FROM ${object} AS p
+     WHERE (lower(COALESCE(p.asserted_by, '')) LIKE '%state-charter:%'
+         OR p.subject_system = 'state_charter'
+         OR p.object_system = 'state_charter')
+       AND (p.subject_kind <> 'organization'
+         OR p.object_kind <> 'organization'
+         OR COALESCE(p.subject_entity_id, '') LIKE 'person:%'
+         OR COALESCE(p.subject_entity_id, '') LIKE 'ref_person:%'
+         OR COALESCE(p.object_entity_id, '') LIKE 'person:%'
+         OR COALESCE(p.object_entity_id, '') LIKE 'ref_person:%'))
   AS violations
 """,
     ))

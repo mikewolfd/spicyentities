@@ -331,6 +331,8 @@ def test_audience_policy_constants_and_discovery_classification() -> None:
         "state_legislator_in",
         "state_chamber_of",
         "epa_tri_parent_of",
+        # Wave 4A
+        "state_corporate_manager_of",
     }
     assert set(RELATIONSHIP_AUDIENCE_RULES) == expected_types
     assert set(RELATIONSHIP_AUDIENCE_RULES) <= set(RELATIONSHIP_TYPES)

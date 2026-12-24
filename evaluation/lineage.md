@@ -254,3 +254,24 @@ Each Wave 3 connector cites its explicit anchor below. Agreement counts as indep
 - **Copies from:** Executive-branch compilation; `PAS` rows overlap Senate nominations and count as one appointment stream, not two.
 - **Evidence:** Pinned OPM Plum SPA / GovInfo `GPO-PLUMBOOK-2024` snapshot (`opm_plum_positions`).
 - **Reading:** Excludes career `CA` and vacant seats; `PAS`/`PA`/`NA` senior appointees publish as `executive_official`; uncorroborated Schedule C (`SC`) staff stay held/internal; zero bare-name merges.
+
+### <a id="state-business-charters"></a>U.S. State Business Charters (`state_charter`) vs GLEIF State RA / Corporate Managers (`state_corporate_manager_of`)
+
+- **Asserting source:** Free public U.S. State Secretary of State open-data bulk exports starting with CT Socrata canary (`data.ct.gov` `n7gp-d28j` / `a8g6-r73h`) and expanding to NY, FL, WA, CO, IN, OR, NC, PA, TX, and WI.
+- **Copies from:** Primary state incorporation registries. GLEIF Level 1 `RegistrationAuthorityEntityID` copies state SOS filing numbers (e.g., CT `RA000600`, CO `RA000599`, FL `RA000603`, NY `RA000628`) so `state_charter` + `gleif_ra_entity` is one registry-originated identifier stream corroborated only with active status and matching legal name.
+- **Evidence:** Phase 1 CT Socrata canary receipt (`n7gp-d28j`) + `state_statutory_agent_stoplist.parquet` (seed commercial RAs + dynamic `>20`-charter DuckDB fanout brake).
+- **Reading:** Uncorroborated charters reside 100% in Tier-2 `ref_org` (0 Tier-1 ledger rows); all natural-person LLC members, officers, and organizers are stripped at ingest; commercial registered agents and mail-drop/high-fanout addresses are forbidden as blocking, merge, or edge keys; `state_charter` inherits global `once_per_entity` multiplicity from RefSpec (`state-charter-id`).
+
+### <a id="odf-state-charters-enclave"></a>OpenDataFoundation State Charters Local Research Enclave
+
+- **Asserting source:** OpenDataFoundation multi-state business entity snapshot (`CDLA-Permissive-2.0`).
+- **Copies from:** Derivative aggregation of state Secretary of State bulk records (not independent of direct state SOS exports).
+- **Evidence:** Optional `enclave_only` `ConnectorSpec` refused fail-closed unless `include_enclave_sources=True`.
+- **Reading:** Strictly local research enclave (`audience='internal_evidence_only'`, `export_tier='enclave_only'`); never exported to `public_clean` R2.
+
+### <a id="er-cascade-wave4b"></a>5-Stage Context-Grounded AI ER Cascade (`er-cascade`) vs Public Federal/State Registries
+
+- **Asserting source:** Derived multi-stage entity-resolution cascade (`er-cascade-stage4@1.0.0`, `er-cascade-stage5@1.0.0`) running read-only over publishable registry entity cards and verified primary-source locators.
+- **Copies from:** Carries zero new primary-source observations; enforces `evaluation/lineage.md` D7 copy-graph deduplication (`congress-legislators`+Wikidata=1, Scorecard+IPEDS=1, ROR+Wikidata=1, repeated same-registrant LDA=1, IRS 990+BMF=1, SEC+PUDL/ADV/DERA=1, CMS PECOS+Medicare=1, OFAC+SAM Exclusions=1, GLEIF RA+State Charter=1) and quarantines all `evaluation/challenge.jsonl` items, CorpFam parent-subsidiary pairs, `seed-fixture@*` rows, and circular single-model audits (`blind-neon-review-v2`) out of training and calibration.
+- **Evidence:** `src/spicyentities/er_cascade/{features,calibration,evilink_abstain,llm_residual,runner}.py`; Stage 3 5-fold component GroupKFold temperature-scaling calibration artifact (15-bin adaptive ECE <= 0.03); Stage 5 VLDB 2026 locator-subset programmatic cross-validator (zero LLM prose persisted).
+- **Reading:** Emits strictly `judgement_or_queue` (zero `entity_obs`, `id_claim`, `rel_claim`, or `label_claim` rows) and defaults to `review_queue` (`disposition='held'`). Opt-in judgement promotion requires all four gates: verified ECE <= 0.03, 0 regressions on all `evaluation/challenge.jsonl` items, digest-pinned blind audit clearing >= 0.99 95% LB (299/299 CP or 268/268 1s Wilson; 200/200 fails closed), and zero Guarded UF / Tarjan anti-chaining violations.

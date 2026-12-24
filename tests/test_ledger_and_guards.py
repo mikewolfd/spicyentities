@@ -135,7 +135,8 @@ def test_once_per_entity_systems_follow_the_refspec_multiplicity() -> None:
         "courtlistener_person", "cspan", "fara_reg", "fcc_frn", "fdic_cert", "fec_committee", "fjc",
         "google_entity_id", "govtrack", "ipeds_unitid", "lei", "lis", "maplight", "npi", "nppes",
         "ocd_organization", "ocd_person", "ofac_uid", "opensecrets", "pacer_pcl_court", "pictorial", "ror",
-        "sam", "scdb_justice", "sec", "sec_adv_file", "sec_crd", "sec_person", "thomas", "thomas_committee",
+        "sam", "scdb_justice", "sec", "sec_adv_file", "sec_crd", "sec_person", "state_charter", "thomas",
+        "thomas_committee",
         "votesmart", "wikidata", "wikidata_org",
     )
     # lda_registrant is multiple since RefSpec 10b0cf84 (ss-cx8b: upstream collisions); page titles,

@@ -24,6 +24,7 @@ import io
 import json
 import math
 import re
+from statistics import NormalDist
 from collections import Counter
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
@@ -35,6 +36,9 @@ from spicyentities.bundles import Pins, load_pins
 THRESHOLD = 0.99  # owner ruling 2026-12-05: people merge-bearing one-sided 95% lower bound >= 99%
 ALPHA = 0.05  # one-sided 95% (owner B5)
 GATE_CLASS = "people_merge_bearing"
+ORG_GATE_CLASS = "org_merge_bearing"
+ORG_MIN_AUDIT_FLOOR = 200  # non-census AI/ER org audit minimum; 200/200 still fails closed (< 0.99 LB)
+ORG_BOUND_METHODS: tuple[str, ...] = ("clopper_pearson_one_sided_95", "wilson_one_sided_95")
 GATE_SCENARIO = "primary"  # the estimate's primary scenario: owner adjudications counted by their verdicts
 ESTIMATE_PIN = "est-v3"
 WITNESS_AUDIT_PIN = "wit-audit-20"
@@ -289,6 +293,12 @@ DESCRIPTION = (f"People merge-bearing precision: the pooled stratified one-sided
                f"lower bound (design effective size), recomputed from the pinned estimate, labels and post-estimate "
                f"audit evidence over every active merge-bearing person stratum in the release, must be at least "
                f"{THRESHOLD}. The Monte Carlo cross-check is report-only (owner ruling 2026-12-05).")
+ORG_DESCRIPTION = (f"Organization merge-bearing precision (Wave 4B): the pooled stratified one-sided {1 - ALPHA:.0%} "
+                   f"lower bound over every active merge-bearing organization stratum in the release (excluding only "
+                   f"seed-fixture@* and individual owner:adjudication verdicts; never exempting er-cascade* or "
+                   f"owner:rule-ratification@*), recomputed from digest-pinned audit evidence, must be at least "
+                   f"{THRESHOLD} (200/200 fails closed; >= 299/299 CP 1s or >= 268/268 Wilson 1s at 0 errors).")
+ORG_POST_ESTIMATE_AUDIT_REGISTRY: tuple[PostEstimateAuditEntry, ...] = ()
 
 
 def _betacf(a: float, b: float, x: float) -> float:
@@ -2839,4 +2849,310 @@ def precision_gate(
     if got["one_sided_lower"] < THRESHOLD:
         raise ValueError(f"Precision gate: people merge-bearing one-sided 95% lower bound "
                          f"{got['one_sided_lower']:.4%} is below {THRESHOLD:.0%}; the release is refused")
+    return result
+
+
+def wilson_one_sided_lower(point: float, n_eff: float, *, alpha: float = ALPHA) -> float:
+    """One-sided Wilson score lower bound at significance level ``alpha`` for rate ``point`` and effective size ``n_eff``."""
+    if isinstance(alpha, bool) or not isinstance(alpha, (int, float)) or not (0.0 < float(alpha) < 1.0):
+        raise ValueError(f"alpha must be in (0, 1), got {alpha!r}")
+    if isinstance(n_eff, bool) or not isinstance(n_eff, (int, float)) or n_eff <= 0.0 or not math.isfinite(float(n_eff)):
+        raise ValueError(f"n_eff must be a positive finite number, got {n_eff!r}")
+    p = max(0.0, min(1.0, float(point)))
+    n = float(n_eff)
+    z = NormalDist().inv_cdf(1.0 - float(alpha))
+    z2 = z * z
+    denom = 1.0 + z2 / n
+    center = p + z2 / (2.0 * n)
+    margin = z * math.sqrt(max(0.0, p * (1.0 - p) / n + z2 / (4.0 * n * n)))
+    return max(0.0, (center - margin) / denom)
+
+
+def _is_org_never_exempt(method: str, actor: str) -> bool:
+    method_low = method.strip().lower()
+    actor_low = actor.strip().lower()
+    return method_low.startswith("er-cascade") or actor_low.startswith("owner:rule-ratification@")
+
+
+def org_merge_bearing_counts(judgements: Sequence[Mapping[str, Any]]) -> dict[str, int]:
+    """Count active (unretracted) positive merge-bearing organization judgements by stratum key
+    ``organization:<left>~<right>@<method_version>``.
+
+    Exempts ONLY constructed ``seed-fixture@*`` rows and individual E4 human verdicts
+    (``actor == 'owner:adjudication'``). NEVER exempts ``er-cascade*`` (including
+    ``er-cascade-stage4@*`` and ``er-cascade-stage5@*``) or bulk ``owner:rule-ratification@*``.
+    """
+    counts: Counter[str] = Counter()
+    for row in judgements:
+        if (
+            row.get("entity_kind") != "organization"
+            or row.get("judgement") != "positive"
+            or row.get("retracted_at") is not None
+        ):
+            continue
+        method = str(row["method_version"])
+        actor = str(row.get("actor") or "")
+        if not _is_org_never_exempt(method, actor) and (
+            method.startswith("seed-fixture@") or actor == OWNER_ADJUDICATION_ACTOR
+        ):
+            continue
+        left, right = sorted((str(row["left_source_system"]), str(row["right_source_system"])))
+        counts[f"organization:{left}~{right}@{method}"] += 1
+    return dict(sorted(counts.items()))
+
+
+def org_merge_bearing_hold_counts(judgements: Sequence[Mapping[str, Any]]) -> dict[str, int]:
+    """Count active (unretracted) held/abstained merge-bearing organization judgements by stratum key."""
+    counts: Counter[str] = Counter()
+    for row in judgements:
+        if row.get("entity_kind") != "organization" or row.get("retracted_at") is not None:
+            continue
+        raw_j = row.get("judgement")
+        if not isinstance(raw_j, str) or raw_j.strip().lower() not in HELD_JUDGEMENT_VERDICTS:
+            continue
+        method = str(row["method_version"])
+        actor = str(row.get("actor") or "")
+        if not _is_org_never_exempt(method, actor) and (
+            method.startswith("seed-fixture@") or actor == OWNER_ADJUDICATION_ACTOR
+        ):
+            continue
+        left, right = sorted((str(row["left_source_system"]), str(row["right_source_system"])))
+        counts[f"organization:{left}~{right}@{method}"] += 1
+    return dict(sorted(counts.items()))
+
+
+def _pooled_org_lower(strata: Sequence[Mapping[str, Any]]) -> dict[str, float]:
+    """Pooled stratified precision lower bound preserving the audited frame ``audited_N_h`` for FPC.
+
+    Using ``audited_N_h`` (rather than the subset ``release_count``) in the finite-population correction
+    prevents a non-census sampled audit (e.g. ``200/200`` out of ``N_h=5000``) from falsely flipping into
+    a 100% census when a canary release emits fewer than ``n`` rows.
+    """
+    used = [s for s in strata if s["n"] > 0 and s["N_h"] > 0]
+    if not used:
+        raise ValueError("Org precision gate: no labeled non-empty strata to bound")
+    total = sum(s["N_h"] for s in used)
+    weights = [s["N_h"] / total for s in used]
+    point = sum(w * s["successes"] / s["n"] for w, s in zip(weights, used, strict=True))
+    kish = 0.0
+    for w, s in zip(weights, used, strict=True):
+        frame_n = int(s.get("audited_N_h", s["N_h"]))
+        if s["census"] or s["n"] >= frame_n:
+            continue
+        kish += w * w * (1.0 - s["n"] / frame_n) / s["n"]
+    n = sum(s["n"] for s in used)
+    if kish == 0.0:
+        return {"point": point, "n": n, "n_eff": float("nan"), "one_sided_lower": point}
+    n_eff = min(1.0 / kish, float(n))
+    x = point * n_eff
+    return {
+        "point": point,
+        "n": n,
+        "n_eff": n_eff,
+        "one_sided_lower": 0.0 if x <= 0 else beta_ppf(ALPHA, x, n_eff - x + 1),
+    }
+
+
+def org_precision_gate(
+    pins: Pins | None = None,
+    *,
+    judgements: Sequence[Mapping[str, Any]] | None = None,
+    post_estimate_registry: Sequence[PostEstimateAuditEntry] | None = None,
+    bound_method: str = "clopper_pearson_one_sided_95",
+    held_strata: Mapping[str, int] | Sequence[Mapping[str, Any]] | None = None,
+    cluster_records: Mapping[str, Sequence[Mapping[str, Any]]] | None = None,
+) -> dict[str, Any]:
+    """Fail-closed organization merge-bearing precision gate (Wave 4B ``org_merge_bearing`` >= 0.99 95% LB).
+
+    Mirrors ``precision_gate()`` for ``entity_kind == 'organization'`` strata:
+    - Verifies digest-pinned audit artifacts via ``post_estimate_registry`` (and any ``org_merge_bearing``
+      strata in ``est-v3`` if present in ``pins``).
+    - Exempts ONLY ``method_version.startswith('seed-fixture@')`` and individual ``actor == 'owner:adjudication'``;
+      NEVER exempts ``er-cascade*`` or ``owner:rule-ratification@*``.
+    - Enforces ``>= 0.99`` one-sided 95% lower bound (default ``clopper_pearson_one_sided_95``, optional
+      ``wilson_one_sided_95``). At 0 errors: ``200/200`` fails closed under BOTH bounds
+      (CP 1s = 0.98513 < 0.99, Wilson 1s = 0.98665 < 0.99); ``299/299`` passes CP 1s (0.99003 >= 0.99);
+      ``268/268`` passes Wilson 1s (0.99001 >= 0.99).
+    - Refuses any non-census ``er-cascade*`` stratum with sample size below ``ORG_MIN_AUDIT_FLOOR`` (200),
+      any uncovered active organization stratum, or any stratum exceeding its audited frame ``N_h``.
+    """
+    if bound_method not in ORG_BOUND_METHODS:
+        raise ValueError(
+            f"Org precision gate: unsupported bound_method {bound_method!r}; "
+            f"expected one of {', '.join(ORG_BOUND_METHODS)}"
+        )
+    pins = load_pins() if pins is None else pins
+
+    base_strata: dict[str, dict[str, Any]] = {}
+    estimate_sha: str | None = None
+    if ESTIMATE_PIN in pins:
+        estimate = json.loads(pins.bytes(ESTIMATE_PIN))
+        estimate_sha = pins[ESTIMATE_PIN].sha256
+        for path, pin_name in LABEL_PINS.items():
+            if pin_name not in pins:
+                continue
+            node: Any = estimate.get("inputs", {})
+            ok_path = True
+            for key in path:
+                if not isinstance(node, Mapping) or key not in node:
+                    ok_path = False
+                    break
+                node = node[key]
+            if ok_path and isinstance(node, Mapping) and "sha256" in node:
+                if node["sha256"] != pins[pin_name].sha256:
+                    raise ValueError(
+                        f"Org precision gate: the estimate's {'.'.join(path)} ({node['sha256'][:12]}) "
+                        f"is not the pinned {pin_name} ({pins[pin_name].sha256[:12]})"
+                    )
+        for s in estimate.get("binomial_inputs", {}).get("per_stratum", ()):
+            if s.get("class") == ORG_GATE_CLASS and GATE_SCENARIO in s:
+                base_strata[s["stratum"]] = {
+                    "N_h": s["N_h"],
+                    "census": s["census"],
+                    **s[GATE_SCENARIO],
+                }
+
+    registry = ORG_POST_ESTIMATE_AUDIT_REGISTRY if post_estimate_registry is None else post_estimate_registry
+    pin_diag: dict[str, dict[str, Any]] = {}
+    post = _post_estimate_strata(pins, registry=registry, collect_diagnostics=pin_diag)
+    if overlap := sorted(set(base_strata) & set(post)):
+        raise ValueError(f"Org precision gate: post-estimate strata overlap est-v3: {overlap}")
+    covered = {**base_strata, **post}
+
+    release_counts: dict[str, int] | None = None
+    if judgements is not None:
+        release_counts = org_merge_bearing_counts(judgements)
+        if not release_counts:
+            raise ValueError("Org precision gate: release contains no organization merge-bearing judgements")
+        if uncovered := sorted(set(release_counts) - set(covered)):
+            detail = ", ".join(f"{name} ({release_counts[name]} rows)" for name in uncovered)
+            raise ValueError(
+                f"Org precision gate: release contains uncovered organization merge-bearing strata not in "
+                f"audited evidence: {detail}; run blind audit clearing >= {THRESHOLD:.0%} 95% LB before releasing"
+            )
+        if drifted := [
+            (name, count, covered[name]["N_h"])
+            for name, count in sorted(release_counts.items())
+            if count > covered[name]["N_h"]
+        ]:
+            detail = ", ".join(
+                f"{name} (release {count} > audited N_h {frame_n})" for name, count, frame_n in drifted
+            )
+            raise ValueError(
+                f"Org precision gate: release strata grew beyond the audited frame: {detail}; "
+                f"re-audit before releasing"
+            )
+        evaluated_named = [
+            (name, {**covered[name], "N_h": count, "audited_N_h": covered[name]["N_h"]})
+            for name, count in sorted(release_counts.items())
+        ]
+        evaluated = [s for _, s in evaluated_named]
+    else:
+        if not covered:
+            raise ValueError(
+                "Org precision gate: no covered organization merge-bearing strata available to bound"
+            )
+        evaluated_named = [
+            (name, {**s, "audited_N_h": s["N_h"]}) for name, s in sorted(covered.items())
+        ]
+        evaluated = [s for _, s in evaluated_named]
+
+    # Enforce minimum non-census audit floor (n >= 200) for AI ER cascade strata even when pooled.
+    for name, s in evaluated_named:
+        frame_n = int(s.get("audited_N_h", s["N_h"]))
+        is_census_effective = bool(s["census"]) or int(s["n"]) >= frame_n
+        if not is_census_effective and "@er-cascade" in name.lower() and int(s["n"]) < ORG_MIN_AUDIT_FLOOR:
+            raise ValueError(
+                f"Org precision gate: non-census ER cascade stratum {name!r} has sample n={s['n']} "
+                f"< minimum audit floor {ORG_MIN_AUDIT_FLOOR}"
+            )
+
+    got = _pooled_org_lower(evaluated)
+    cp_lb = float(got["one_sided_lower"])
+    w1_lb = (
+        float(got["point"])
+        if math.isnan(got["n_eff"])
+        else wilson_one_sided_lower(got["point"], got["n_eff"], alpha=ALPHA)
+    )
+    governing_lb = cp_lb if bound_method == "clopper_pearson_one_sided_95" else w1_lb
+
+    override_records = cluster_records or {}
+    resolved_cluster_strata: list[dict[str, Any]] = []
+    for idx, (name, s) in enumerate(evaluated_named):
+        if name in override_records and override_records[name]:
+            item = _resolve_stratum_for_cluster_diag(
+                {"stratum": name, "N_h": s["N_h"], "census": s["census"], "records": override_records[name]},
+                idx,
+                cluster_keys=None,
+            )
+        else:
+            item = _resolve_stratum_for_cluster_diag(
+                {"stratum": name, "N_h": s["N_h"], "census": s["census"], "n": s["n"], "successes": s["successes"]},
+                idx,
+                cluster_keys=None,
+            )
+        if item is not None:
+            resolved_cluster_strata.append(item)
+
+    cluster_diag = _evaluate_cluster_diagnostic(resolved_cluster_strata, alpha=ALPHA)
+    pin_held = {name: meta["held"] for name, meta in pin_diag.items() if meta["held"] > 0}
+    pin_excluded = {name: meta["excluded"] for name, meta in pin_diag.items() if meta["excluded"] > 0}
+    org_j_holds = org_merge_bearing_hold_counts(judgements) if judgements is not None else {}
+    hold_rows: list[dict[str, Any]] = []
+    caller_hold_map: dict[str, int] = (
+        {str(k): _require_nonneg_int(v, f"held_strata[{k!r}]") for k, v in held_strata.items()}
+        if isinstance(held_strata, Mapping)
+        else {}
+    )
+    evaluated_admitted = {name: int(s["N_h"]) for name, s in evaluated_named}
+    for name in sorted(set(evaluated_admitted) | set(org_j_holds) | set(caller_hold_map)):
+        hold_rows.append(
+            {
+                "stratum": name,
+                "admitted": evaluated_admitted.get(name, 0),
+                "held": caller_hold_map.get(name, max(pin_held.get(name, 0), org_j_holds.get(name, 0))),
+                "excluded": pin_excluded.get(name, 0),
+            }
+        )
+    recall_hold_diag = recall_hold_diagnostic(
+        hold_rows,
+        precision_point=got["point"],
+        precision_lower=governing_lb,
+    )
+
+    result = {
+        "class": ORG_GATE_CLASS,
+        "scenario": GATE_SCENARIO,
+        "threshold": THRESHOLD,
+        "alpha": ALPHA,
+        "bound_method": bound_method,
+        "point": got["point"],
+        "n": got["n"],
+        "n_eff": got["n_eff"],
+        "one_sided_lower": governing_lb,
+        "clopper_pearson_one_sided_lower": cp_lb,
+        "wilson_one_sided_lower": w1_lb,
+        "strata": len(evaluated),
+        "covered_strata": {
+            name: {"N_h": s["N_h"], "n": s["n"], "successes": s["successes"], "census": s["census"]}
+            for name, s in sorted(covered.items())
+        },
+        "release_checked": release_counts is not None,
+        **(
+            {"release_strata": release_counts, "release_rows": sum(release_counts.values())}
+            if release_counts is not None
+            else {}
+        ),
+        **({"estimate_sha256": estimate_sha} if estimate_sha is not None else {}),
+        "audit_pins": {pin: pins[pin].sha256 for pin in sorted({s["evidence_pin"] for s in post.values()})},
+        "cluster_diagnostic": cluster_diag,
+        "recall_hold_diagnostic": recall_hold_diag,
+        "description": ORG_DESCRIPTION,
+    }
+    if governing_lb < THRESHOLD:
+        raise ValueError(
+            f"Org precision gate: organization merge-bearing one-sided 95% lower bound "
+            f"({bound_method}={governing_lb:.4%}; CP_1s={cp_lb:.4%}, Wilson_1s={w1_lb:.4%}) "
+            f"is below {THRESHOLD:.0%}; the release is refused"
+        )
     return result

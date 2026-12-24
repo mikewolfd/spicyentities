@@ -46,6 +46,140 @@ PARENT_PREDICATES = (
     "pudl_ex21_subsidiary_of",
 )
 
+RELATIONSHIP_FAMILIES: tuple[str, ...] = (
+    "lobbying_fara",
+    "boards_leadership",
+    "ownership_control",
+    "sanctions_exclusions",
+    "revolving_door_hearings",
+)
+GRAPH_FAMILY_SHARDS_DIR = "graph"
+FAMILY_SHARD_MAX_BYTES = 10 * 1024 * 1024  # 10 MiB ZSTD browser shard ceiling
+
+_FAMILY_PREDICATES: Mapping[str, frozenset[str]] = {
+    "lobbying_fara": frozenset(
+        {
+            "lobbies_for",
+            "lobbyist_at",
+            "lobbied_for",
+            "affiliated_organization",
+            "foreign_entity_interest",
+            "fara_agent_for",
+            "fara_agent_at",
+            "fara_foreign_principal",
+            "fara_registered_for",
+            "fara_represents_principal",
+            "represents_foreign_principal",
+        }
+    ),
+    "boards_leadership": frozenset(
+        {
+            "director_of",
+            "officer_of",
+            "insider_other_role_of",
+            "former_insider_role_of",
+            "executive_of",
+            "board_member_of",
+            "trustee_of",
+            "chair_of",
+            "member_of",
+            "nonprofit_officer_or_director_of",
+            "political_org_director_of",
+            "state_corporate_manager_of",
+            "cms_managing_control_of",
+            "fiduciary_of",
+            "employed_by",
+        }
+    ),
+    "ownership_control": frozenset(
+        {
+            "ultimate_parent",
+            "subsidiary_of",
+            "owned_by",
+            "majority_owned_by",
+            "parent_of",
+            "ten_percent_owner_of",
+            "beneficial_owner_of",
+            "gleif_direct_parent",
+            "gleif_ultimate_parent",
+            "ror_parent_of",
+            "ror_successor_of",
+            "pudl_ex21_subsidiary_of",
+            "cms_direct_owner_of",
+            "cms_indirect_owner_of",
+            "cms_chow_successor_of",
+            "cms_ma_parent_of",
+            "sec_adv_direct_owner_of",
+            "sec_adv_indirect_owner_of",
+            "sec_13f_manager_of",
+            "sec_ncen_adviser_of",
+            "controlled_by_exempt_org",
+            "affiliated_exempt_org",
+            "fiscally_sponsored_by",
+            "related_taxable_org",
+            "epa_tri_parent_of",
+        }
+    ),
+    "sanctions_exclusions": frozenset(
+        {
+            "sanctioned_by",
+            "excluded_by",
+            "excluded_by_agency",
+            "debarred_by",
+            "ofac_sdn",
+            "ofac_related_to",
+            "sam_exclusion",
+            "blocked_by",
+            "designated_by",
+        }
+    ),
+    "revolving_door_hearings": frozenset(
+        {
+            "former_official_of",
+            "appointed_by",
+            "appointed_to",
+            "committee_member",
+            "judge_of",
+            "testified_before",
+            "testified_representing",
+            "witness_at",
+            "represented_at_hearing",
+            "listed_affiliation_at_hearing",
+            "employed_by_government_unit",
+            "oira_meeting_with",
+            "state_legislator_in",
+            "state_chamber_of",
+            "principal_campaign_committee",
+            "authorized_committee",
+            "joint_fundraising_participant",
+            "leadership_pac_sponsor",
+            "linked_candidate_committee",
+            "connected_organization",
+            "affiliated_committee",
+            "leases_facility_from",
+        }
+    ),
+}
+
+
+def classify_relationship_family(rel_type: str) -> str | None:
+    """Classify a standing ``relationship_type`` into one of the 5 canonical CSR families (or ``None``)."""
+    norm = rel_type.strip().lower()
+    for family in RELATIONSHIP_FAMILIES:
+        if norm in _FAMILY_PREDICATES[family]:
+            return family
+    if norm.startswith("fara_") or "lobb" in norm:
+        return "lobbying_fara"
+    if any(tok in norm for tok in ("sanction", "exclu", "debar", "ofac")):
+        return "sanctions_exclusions"
+    if any(tok in norm for tok in ("owner", "parent", "subsidiary", "control")):
+        return "ownership_control"
+    if any(tok in norm for tok in ("official", "appoint", "committee", "judge", "witness", "hearing")):
+        return "revolving_door_hearings"
+    if any(tok in norm for tok in ("director", "officer", "board", "trustee", "executive", "manager")):
+        return "boards_leadership"
+    return None
+
 PUBLICATION_V2_SCHEMA_VERSION = "spicyentities.publication.v2"
 GRAPH_SCHEMA_VERSION = "1"
 SIX_DEGREES_SQL_PATH = REPO_ROOT / "sql" / "six_degrees.sql"
@@ -648,8 +782,14 @@ def _validate_topology_flags(flags_col: pa.ChunkedArray | pa.Array) -> None:
         )
 
 
-def export_csr_parquet(public_dir: Path, output_dir: Path) -> dict[str, Any]:
-    """Export compact CSR `graph_topology.parquet` and `graph_nodes.parquet` from a v1/v2 release.
+def export_csr_parquet(
+    public_dir: Path,
+    output_dir: Path,
+    *,
+    emit_family_shards: bool = True,
+    max_family_shard_bytes: int = FAMILY_SHARD_MAX_BYTES,
+) -> dict[str, Any]:
+    """Export compact CSR `graph_topology.parquet`, `graph_nodes.parquet`, and optional family-pruned CSR shards.
 
     Shares `_write_graph()` and `_cycle_edges()` so Tarjan SCC quarantine, `source_conflict`,
     `assumed_open`, `links`, and `strict_links` semantics are guaranteed identical to DuckDB builds.
@@ -825,12 +965,10 @@ def export_csr_parquet(public_dir: Path, output_dir: Path) -> dict[str, Any]:
     topo_path = resolved_out / "graph_topology.parquet"
     nodes_path = resolved_out / "graph_nodes.parquet"
 
-    with tempfile.TemporaryDirectory(dir=resolved_out) as work:
-        staged_topo = Path(work) / "graph_topology.parquet"
-        staged_nodes = Path(work) / "graph_nodes.parquet"
+    def _write_topology_parquet(tbl: pa.Table, dest: Path) -> None:
         pq.write_table(
-            topo_table,
-            staged_topo,
+            tbl,
+            dest,
             compression="zstd",
             compression_level=_CSR_ZSTD_LEVEL,
             row_group_size=_CSR_ROW_GROUP_SIZE,
@@ -844,6 +982,37 @@ def export_csr_parquet(public_dir: Path, output_dir: Path) -> dict[str, Any]:
             write_statistics=True,
             write_page_index=True,
         )
+
+    family_tables: dict[str, pa.Table] = {}
+    if emit_family_shards:
+        family_rel_ids: dict[str, list[int]] = {fam: [] for fam in RELATIONSHIP_FAMILIES}
+        for rtid, kind in enumerate(vocab):
+            fam = classify_relationship_family(kind)
+            if fam is not None:
+                family_rel_ids[fam].append(rtid)
+        for fam in RELATIONSHIP_FAMILIES:
+            rtids = family_rel_ids[fam]
+            if topo_table.num_rows > 0 and rtids:
+                mask = pc.is_in(topo_table["rel_type_id"], value_set=pa.array(rtids, type=pa.int16()))
+                sub = topo_table.filter(mask)
+                if sub.num_rows > 0:
+                    dense_idx = pa.array(range(sub.num_rows), type=pa.int32())
+                    sub = sub.set_column(0, "edge_idx", dense_idx)
+            else:
+                sub = GRAPH_TOPOLOGY_SCHEMA.empty_table()
+            fam_meta = {
+                **topo_meta,
+                b"spicyentities.relationship_family": fam.encode("utf-8"),
+            }
+            fam_tbl = sub.cast(GRAPH_TOPOLOGY_SCHEMA).replace_schema_metadata(fam_meta)
+            _validate_topology_flags(fam_tbl["flags"])
+            family_tables[fam] = fam_tbl
+
+    family_shards_result: dict[str, dict[str, Any]] = {}
+    with tempfile.TemporaryDirectory(dir=resolved_out) as work:
+        staged_topo = Path(work) / "graph_topology.parquet"
+        staged_nodes = Path(work) / "graph_nodes.parquet"
+        _write_topology_parquet(topo_table, staged_topo)
         pq.write_table(
             nodes_table,
             staged_nodes,
@@ -863,8 +1032,35 @@ def export_csr_parquet(public_dir: Path, output_dir: Path) -> dict[str, Any]:
         nodes_bytes = staged_nodes.read_bytes()
         topo_sha = sha256(topo_bytes).hexdigest()
         nodes_sha = sha256(nodes_bytes).hexdigest()
+
+        staged_families: list[tuple[str, Path, Path, bytes, str, int]] = []
+        if emit_family_shards:
+            shards_dir = resolved_out / GRAPH_FAMILY_SHARDS_DIR
+            shards_dir.mkdir(parents=True, exist_ok=True)
+            for fam, fam_tbl in family_tables.items():
+                fname = f"graph_topology_{fam}.parquet"
+                staged_f = Path(work) / fname
+                _write_topology_parquet(fam_tbl, staged_f)
+                f_bytes = staged_f.read_bytes()
+                if len(f_bytes) > max_family_shard_bytes:
+                    raise ValueError(
+                        f"CSR family shard {fam!r} ({len(f_bytes)} bytes) exceeds "
+                        f"max_family_shard_bytes ({max_family_shard_bytes})"
+                    )
+                f_sha = sha256(f_bytes).hexdigest()
+                staged_families.append((fam, staged_f, shards_dir / fname, f_bytes, f_sha, fam_tbl.num_rows))
+
         os.replace(staged_topo, topo_path)
         os.replace(staged_nodes, nodes_path)
+        for fam, staged_f, final_f, f_bytes, f_sha, f_rows in staged_families:
+            os.replace(staged_f, final_f)
+            family_shards_result[fam] = {
+                "path": str(final_f),
+                "rel_path": f"{GRAPH_FAMILY_SHARDS_DIR}/graph_topology_{fam}.parquet",
+                "rows": f_rows,
+                "bytes": len(f_bytes),
+                "sha256": f_sha,
+            }
 
     return {
         "schema_version": GRAPH_SCHEMA_VERSION,
@@ -889,6 +1085,7 @@ def export_csr_parquet(public_dir: Path, output_dir: Path) -> dict[str, Any]:
             "conflict_edges": int(conflict_edge_count),
             "cycle_quarantined_edges": int(cycle_quarantined_count),
         },
+        **({"family_shards": family_shards_result} if emit_family_shards else {}),
     }
 
 

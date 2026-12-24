@@ -3963,6 +3963,43 @@
         "meaning": "Discriminated opm_plum_appointee identifier join to an L1 record in source/bundle-identifier-claims that carries it."
       },
       {
+        "id": "urn:spicyentities:relationship:entity-identifiers-state-charter",
+        "source": {
+          "dataset": "entity-identifiers",
+          "paths": [
+            [
+              {
+                "field": "source_identifier"
+              }
+            ]
+          ],
+          "when": {
+            "field": "source_system",
+            "equals": "state_charter"
+          }
+        },
+        "target": {
+          "dataset": "/source/bundle-identifier-claims",
+          "paths": [
+            [
+              {
+                "field": "source_identifier"
+              }
+            ]
+          ],
+          "when": {
+            "field": "source_system",
+            "equals": "state_charter"
+          }
+        },
+        "match": "equal",
+        "cardinality": "many_to_many",
+        "scope": "version_pair",
+        "resolution": "unresolved_allowed",
+        "nulls": "reject",
+        "meaning": "Discriminated state_charter identifier join to an L1 record in source/bundle-identifier-claims that carries it."
+      },
+      {
         "id": "urn:spicyentities:relationship:entity-judgements-left",
         "source": {
           "dataset": "entity-judgements",

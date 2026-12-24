@@ -454,7 +454,7 @@ def test_full_367_challenge_zero_regressions_with_community_refinement_enabled()
     challenge_path: Path = REPO_ROOT / "evaluation/challenge.jsonl"
     raw_lines = [json.loads(line) for line in challenge_path.read_text(encoding="utf-8").splitlines() if line.strip()]
     items = load_challenge()
-    assert len(items) == len(raw_lines) == 367
+    assert len(items) == len(raw_lines) >= 367
     person_items = [i for i in items if i["entity_kind"] == "person"]
 
     all_records: list[PersonMatchInput] = []

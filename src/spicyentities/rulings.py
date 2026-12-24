@@ -428,6 +428,40 @@ RULINGS: Mapping[str, Ruling] = {
         "OPM Plum Book incumbent name matched an uncorroborated or multi-target publishable civic person: "
         "held for precision_gate >= 0.99 review without bare-name merge",
     ),
+    # Wave 4A: U.S. state business charters (Tier-2 ref_org) & corporate-only managers
+    "state-charter-agent-collision-held": Ruling(
+        0,
+        "held",
+        "State charter candidate corroboration collided on a statutory registered agent, commercial mail-drop "
+        "address, or ambiguous GLEIF state-SOS RA match: held without merging",
+    ),
+    "state-charter-manager-ambiguous-held": Ruling(
+        0,
+        "held",
+        "Corporate manager matched multiple active state charters in the declared jurisdiction: "
+        "held without bare-name edge guessing",
+    ),
+    "state-charter-manager-cycle-held": Ruling(
+        0,
+        "held",
+        "Corporate manager edge participates in a directed Tarjan SCC cycle: quarantined from public manager "
+        "edges while preserving acyclic bridges",
+    ),
+    # Wave 4B: 5-Stage Context-Grounded AI ER Cascade
+    "er-cascade-residual-held": Ruling(
+        0,
+        "held",
+        "Wave 4B AI ER Cascade candidate pair held in review_queue (default emit_mode='review_queue', Stage 4 "
+        "high uncertainty/rival margin/anti-chaining cut, or Stage 5 VLDB 2026 locator-verification abstain): "
+        "awaits blind audit clearing >= 0.99 95% LB before any positive judgement promotion",
+    ),
+    "er-cascade-budget-deferred-held": Ruling(
+        0,
+        "held",
+        "Wave 4B AI ER Cascade Stage 5 eligible residual pair deferred cleanly to review_queue when a hard "
+        "run ceiling (max_pairs_per_run <= 2000, canary <= 500, max_input_tokens, max_output_tokens, or "
+        "max_usd_cost <= $25.00) was reached",
+    ),
     # 15 unnormalizable mentions
     "e3-s15-no-information": Ruling(15, "closed", "placeholder name with no information: no mention, no edge"),
 }
@@ -713,6 +747,19 @@ CATEGORY_RULINGS: Mapping[str, str] = {
     "opm-plum-agency-unmapped-held": "opm-plum-agency-unmapped-held",
     "opm-plum-crosslink": "opm-plum-crosslink-review",
     "opm-plum-crosslink-review": "opm-plum-crosslink-review",
+    # Wave 4A
+    "state-charter-agent-collision": "state-charter-agent-collision-held",
+    "state-charter-agent-collision-held": "state-charter-agent-collision-held",
+    "state-charter-manager-ambiguous": "state-charter-manager-ambiguous-held",
+    "state-charter-manager-ambiguous-held": "state-charter-manager-ambiguous-held",
+    "state-charter-manager-cycle": "state-charter-manager-cycle-held",
+    "state-charter-manager-cycle-held": "state-charter-manager-cycle-held",
+    # Wave 4B
+    "er-cascade-residual-held": "er-cascade-residual-held",
+    "er-cascade-budget-deferred-held": "er-cascade-budget-deferred-held",
+    "er-cascade-auto-positive-review": "er-cascade-residual-held",
+    "er-cascade-llm-abstain-held": "er-cascade-residual-held",
+    "er-cascade-anti-chain-cut-held": "er-cascade-residual-held",
 }
 
 

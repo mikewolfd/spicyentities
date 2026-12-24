@@ -2068,9 +2068,9 @@ def test_commit_boundary_exact_precision_bounds_and_four_gates(
     with pytest.raises(CascadeGateError, match="circular"):
         verify_blind_audit_receipt(rec_circ, emitted_positive_count=5)
 
-    # Real evaluation/challenge.jsonl (ALL 367 items!) Gate 2 verification:
+    # Real evaluation/challenge.jsonl (367 base + 2 Wave 4 org negatives = 369 items!) Gate 2 verification:
     clean_ch = verify_challenge_zero_regressions([], [])
-    assert clean_ch.total_items_checked == 367
+    assert clean_ch.total_items_checked == 369
     assert clean_ch.passed is True
 
     # Inject a false positive on real challenge item ch-fa35235c1c05 (ror vs wikidata_org, expected="different")!

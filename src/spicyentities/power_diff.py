@@ -26,7 +26,10 @@ from __future__ import annotations
 import argparse
 import contextlib
 import json
+import os
+import re
 import sys
+import tempfile
 from collections import defaultdict
 from collections.abc import Collection, Mapping, Sequence
 from hashlib import sha256
@@ -50,6 +53,12 @@ from .dossier import (
 )
 
 SCHEMA_VERSION = "spicyentities.power_diff.v1"
+POWER_DIFF_INDEX_SCHEMA_VERSION = "spicyentities.power_diff_index.v1"
+POWER_DIFF_DIR = "power_diff"
+MAX_POWER_DIFF_HISTORY = 256
+MAX_POWER_DIFF_JSON_BYTES = 16 * 1024 * 1024
+_SAFE_RELEASE_SLUG_RE = re.compile(r"^[A-Za-z0-9._-]{1,128}$")
+_HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
 
 _EMPTY_ENTITIES_SCHEMA = pa.schema(
     [
@@ -1201,6 +1210,169 @@ def render_power_diff_markdown(diff: Mapping[str, Any]) -> str:
         ]
     )
     return "\n".join(lines).rstrip() + "\n"
+
+
+def write_power_diff_artifacts(
+    prev_source: DossierSource,
+    curr_source: DossierSource,
+    output_dir: Path,
+    *,
+    rel_prefix: str,
+    base_url: str,
+    existing_history: Sequence[Mapping[str, Any]] | None = None,
+    include_assumed_open: bool = False,
+    limit_per_category: int = 500,
+) -> dict[str, Any]:
+    """Compute and atomically write static publishable ``power_diff`` JSON + ``index.json`` artifacts.
+
+    Returns a dict with ``powerDiff`` (ready for ``publication.v2.json``), ``diff`` (the
+    computed ``spicyentities.power_diff.v1`` document), and ``written_files`` (``Path -> sha256``).
+    """
+    diff = power_diff(
+        prev_source,
+        curr_source,
+        include_assumed_open=include_assumed_open,
+        limit_per_category=limit_per_category,
+    )
+    if diff.get("schema_version") != SCHEMA_VERSION:
+        raise ValueError(f"Unexpected power_diff schema_version: {diff.get('schema_version')!r}")
+    privacy = diff.get("privacy")
+    if (
+        not isinstance(privacy, Mapping)
+        or privacy.get("audience") != "publishable"
+        or privacy.get("contains_private_individuals") is not False
+    ):
+        raise ValueError("Fail-closed privacy refusal: power_diff artifact must be publishable with zero private individuals")
+
+    prev_rel = str((diff.get("prev_release") or {}).get("release_id") or "").strip()
+    curr_rel = str((diff.get("curr_release") or {}).get("release_id") or "").strip()
+    if not _SAFE_RELEASE_SLUG_RE.fullmatch(prev_rel) or not _SAFE_RELEASE_SLUG_RE.fullmatch(curr_rel):
+        raise ValueError(f"Unsafe release ID(s) for power_diff artifact filename: {prev_rel!r} -> {curr_rel!r}")
+
+    clean_prefix = rel_prefix.strip("/")
+    clean_base = base_url.rstrip("/")
+    diff_filename = f"{prev_rel}__to__{curr_rel}.v1.json"
+    diff_rel = f"{clean_prefix}/{POWER_DIFF_DIR}/{diff_filename}" if clean_prefix else f"{POWER_DIFF_DIR}/{diff_filename}"
+    index_rel = f"{clean_prefix}/{POWER_DIFF_DIR}/index.json" if clean_prefix else f"{POWER_DIFF_DIR}/index.json"
+
+    diff_bytes = (json.dumps(diff, indent=2, sort_keys=True) + "\n").encode("utf-8")
+    if len(diff_bytes) > MAX_POWER_DIFF_JSON_BYTES:
+        raise ValueError(
+            f"power_diff artifact ({len(diff_bytes)} bytes) exceeds cap ({MAX_POWER_DIFF_JSON_BYTES} bytes)"
+        )
+    diff_sha = sha256(diff_bytes).hexdigest()
+
+    latest_pin: dict[str, Any] = {
+        "path": diff_rel,
+        "url": f"{clean_base}/{diff_rel}",
+        "sha256": diff_sha,
+        "bytes": len(diff_bytes),
+        "prevReleaseId": prev_rel,
+        "currReleaseId": curr_rel,
+    }
+
+    published_at = (diff.get("curr_release") or {}).get("published_at")
+    latest_index_entry: dict[str, Any] = {
+        "diff_id": diff["diff_id"],
+        "prev_release_id": prev_rel,
+        "curr_release_id": curr_rel,
+        "prevReleaseId": prev_rel,
+        "currReleaseId": curr_rel,
+        **({"published_at": published_at} if isinstance(published_at, str) and published_at else {}),
+        "path": diff_rel,
+        "url": f"{clean_base}/{diff_rel}",
+        "sha256": diff_sha,
+        "bytes": len(diff_bytes),
+    }
+
+    history_pins: list[dict[str, Any]] = [dict(latest_pin)]
+    index_entries: list[dict[str, Any]] = [latest_index_entry]
+    seen_pairs: set[tuple[str, str]] = {(prev_rel, curr_rel)}
+    if existing_history:
+        for item in existing_history:
+            if len(history_pins) >= MAX_POWER_DIFF_HISTORY:
+                break
+            if not isinstance(item, Mapping):
+                continue
+            p_id = str(item.get("prevReleaseId") or item.get("prev_release_id") or "").strip()
+            c_id = str(item.get("currReleaseId") or item.get("curr_release_id") or "").strip()
+            p_path = str(item.get("path") or "").strip()
+            p_url = str(item.get("url") or "").strip()
+            p_sha = str(item.get("sha256") or "").strip()
+            p_bytes = item.get("bytes")
+            if (
+                not _SAFE_RELEASE_SLUG_RE.fullmatch(p_id)
+                or not _SAFE_RELEASE_SLUG_RE.fullmatch(c_id)
+                or (p_id, c_id) in seen_pairs
+                or not p_path.endswith(".json")
+                or not _HEX64_RE.fullmatch(p_sha)
+                or isinstance(p_bytes, bool)
+                or not isinstance(p_bytes, int)
+                or p_bytes <= 0
+            ):
+                continue
+            seen_pairs.add((p_id, c_id))
+            pin = {
+                "path": p_path,
+                "url": p_url or f"{clean_base}/{p_path}",
+                "sha256": p_sha,
+                "bytes": p_bytes,
+                "prevReleaseId": p_id,
+                "currReleaseId": c_id,
+            }
+            history_pins.append(pin)
+            index_entries.append(
+                {
+                    **({"diff_id": str(item["diff_id"])} if isinstance(item.get("diff_id"), str) else {}),
+                    "prev_release_id": p_id,
+                    "curr_release_id": c_id,
+                    **pin,
+                }
+            )
+
+    index_doc: dict[str, Any] = {
+        "schema_version": POWER_DIFF_INDEX_SCHEMA_VERSION,
+        "audience": "publishable",
+        "entries": index_entries,
+    }
+    index_bytes = (json.dumps(index_doc, indent=2, sort_keys=True) + "\n").encode("utf-8")
+    if len(index_bytes) > MAX_POWER_DIFF_JSON_BYTES:
+        raise ValueError(
+            f"power_diff index ({len(index_bytes)} bytes) exceeds cap ({MAX_POWER_DIFF_JSON_BYTES} bytes)"
+        )
+    index_sha = sha256(index_bytes).hexdigest()
+
+    pd_dir = Path(output_dir) / POWER_DIFF_DIR
+    pd_dir.mkdir(parents=True, exist_ok=True)
+    diff_path = pd_dir / diff_filename
+    index_path = pd_dir / "index.json"
+    with tempfile.TemporaryDirectory(prefix=".power-diff-", dir=pd_dir) as work:
+        staged_diff = Path(work) / diff_filename
+        staged_index = Path(work) / "index.json"
+        staged_diff.write_bytes(diff_bytes)
+        staged_index.write_bytes(index_bytes)
+        os.replace(staged_diff, diff_path)
+        os.replace(staged_index, index_path)
+
+    power_diff_block: dict[str, Any] = {
+        "audience": "publishable",
+        "latest": latest_pin,
+        "index": {
+            "path": index_rel,
+            "url": f"{clean_base}/{index_rel}",
+            "sha256": index_sha,
+            "bytes": len(index_bytes),
+        },
+        "history": history_pins,
+    }
+    return {
+        "powerDiff": power_diff_block,
+        "diff": diff,
+        "written_files": {
+            diff_path.resolve(): diff_sha,
+            index_path.resolve(): index_sha,
+        },
+    }
 
 
 def _source_from_cli_arg(

@@ -519,7 +519,9 @@ class StateChartersConnector:
             verify_input_pin(managers_pin)
             used_pins.append(managers_pin)
 
-        stoplist_pin = ctx.input_pins.get("state_statutory_agent_stoplist")
+        stoplist_pin = ctx.input_pins.get(
+            "state_statutory_agent_stoplist"
+        ) or ctx.input_pins.get("statutory_agent_stoplist")
         if stoplist_pin is not None:
             verify_input_pin(stoplist_pin)
             used_pins.append(stoplist_pin)

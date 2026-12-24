@@ -69,6 +69,19 @@ ALWAYS_PARTITIONED_V2_TABLES: frozenset[str] = frozenset(
     {"projected_relationships", "relationship_episodes", "organization_crosswalk"}
 )
 GRAPH_ARTIFACT_FILENAMES: frozenset[str] = frozenset({"graph_topology.parquet", "graph_nodes.parquet"})
+GRAPH_FAMILY_SHARDS_DIR = "graph"
+GRAPH_FAMILY_SHARD_MAX_BYTES = 10 * 1024 * 1024
+GRAPH_FAMILY_SHARD_FILENAMES: Mapping[str, str] = {
+    "lobbying_fara": "graph_topology_lobbying_fara.parquet",
+    "boards_leadership": "graph_topology_boards_leadership.parquet",
+    "ownership_control": "graph_topology_ownership_control.parquet",
+    "sanctions_exclusions": "graph_topology_sanctions_exclusions.parquet",
+    "revolving_door_hearings": "graph_topology_revolving_door_hearings.parquet",
+}
+POWER_DIFF_DIR = "power_diff"
+MAX_POWER_DIFF_HISTORY = 256
+MAX_POWER_DIFF_JSON_BYTES = 16 * 1024 * 1024
+_HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
 DERIVED_TABLE_FILENAMES: Mapping[str, str] = {
     "ultimate_controllers": "derived_ultimate_controllers.parquet",
 }
@@ -3075,7 +3088,9 @@ def _run_audit_export_dir(
     v2_table_shards: dict[str, list[tuple[str, str, str, Path]]] = {}
     v2_search_shards: list[tuple[str, str, Path]] = []
     graph_artifact_files: dict[str, Path] = {}
+    graph_family_shard_files: dict[str, Path] = {}
     derived_table_files: dict[str, Path] = {}
+    _allowed_family_fnames = set(GRAPH_FAMILY_SHARD_FILENAMES.values())
     for path in parquet_files:
         rel = path.relative_to(root)
         rel_posix = rel.as_posix()
@@ -3086,6 +3101,9 @@ def _run_audit_export_dir(
             continue
         if len(rel.parts) == 1 and rel.parts[0] in GRAPH_ARTIFACT_FILENAMES:
             graph_artifact_files[rel.parts[0]] = path
+            continue
+        if len(rel.parts) == 2 and rel.parts[0] == GRAPH_FAMILY_SHARDS_DIR and rel.parts[1] in _allowed_family_fnames:
+            graph_family_shard_files[rel.parts[1]] = path
             continue
         if len(rel.parts) == 1 and rel.parts[0] in DERIVED_TABLE_FILENAMES.values():
             derived_table_files[rel.parts[0]] = path
@@ -3617,8 +3635,12 @@ def _run_audit_export_dir(
             violations.append(f"v2 shards for {tname!r} row count {total_shard_rows} != unsharded table rows {tables[tname].num_rows}")
 
     # Audit CSR graph artifacts (strict schema + publishable entity containment; zero private/internal nodes).
-    if graph_artifact_files:
-        from spicyentities.entity_graph import GRAPH_NODES_SCHEMA, GRAPH_TOPOLOGY_SCHEMA
+    if graph_artifact_files or graph_family_shard_files:
+        from spicyentities.entity_graph import (
+            GRAPH_NODES_SCHEMA,
+            GRAPH_TOPOLOGY_SCHEMA,
+            _validate_topology_flags,
+        )
 
         missing_ga = sorted(set(GRAPH_ARTIFACT_FILENAMES) - set(graph_artifact_files))
         if missing_ga:
@@ -3644,6 +3666,36 @@ def _run_audit_export_dir(
                     )
                     if pc.any(bad_idx).as_py():
                         violations.append(f"graph_topology.parquet.{idx_col} out of range [0, {gn_num_rows - 1}]")
+        for fname, fpath in sorted(graph_family_shard_files.items()):
+            fsize = fpath.stat().st_size
+            if fsize > GRAPH_FAMILY_SHARD_MAX_BYTES:
+                violations.append(
+                    f"{GRAPH_FAMILY_SHARDS_DIR}/{fname} ({fsize} bytes) exceeds {GRAPH_FAMILY_SHARD_MAX_BYTES}-byte shard cap"
+                )
+            ftbl = pq.read_table(fpath)
+            if ftbl.schema.remove_metadata() != GRAPH_TOPOLOGY_SCHEMA:
+                violations.append(
+                    f"{GRAPH_FAMILY_SHARDS_DIR}/{fname} schema disagrees with entity_graph.GRAPH_TOPOLOGY_SCHEMA"
+                )
+                continue
+            fmeta = ftbl.schema.metadata or {}
+            if b"spicyentities.rel_type_vocab" not in fmeta:
+                violations.append(f"{GRAPH_FAMILY_SHARDS_DIR}/{fname} missing spicyentities.rel_type_vocab metadata")
+            try:
+                _validate_topology_flags(ftbl["flags"])
+            except ValueError as exc:
+                violations.append(f"{GRAPH_FAMILY_SHARDS_DIR}/{fname}: {exc}")
+            if gn_num_rows is not None and ftbl.num_rows > 0:
+                for idx_col in ("src_idx", "dst_idx"):
+                    arr = ftbl[idx_col]
+                    bad_idx = pc.or_kleene(
+                        pc.is_null(arr),
+                        pc.or_kleene(pc.less(arr, 0), pc.greater_equal(arr, gn_num_rows)),
+                    )
+                    if pc.any(bad_idx).as_py():
+                        violations.append(
+                            f"{GRAPH_FAMILY_SHARDS_DIR}/{fname}.{idx_col} out of range [0, {gn_num_rows - 1}]"
+                        )
 
     # Audit derived analytical tables (strict schema, assertion_basis='derived', audience='publishable',
     # publishable entity containment; strictly isolated from projected_relationships and CSR graph).
@@ -4035,9 +4087,10 @@ def _emit_publication_v2(
     shard_max_bytes: int | None,
     emit_graph_artifacts: bool,
     emit_derived_tables: bool = False,
+    power_diff_prev_dir: Path | None = None,
     written_hashes: dict[Path, str],
 ) -> dict[str, Any]:
-    """Emit additive `publication.v2.json` with composite `(key, shard_bucket)` shards, optional CSR graph artifacts, and optional derived tables."""
+    """Emit additive `publication.v2.json` with composite `(key, shard_bucket)` shards, optional CSR graph artifacts + familyShards, optional derived tables, and optional static powerDiff."""
     v2_tables: dict[str, dict[str, Any]] = {}
     for tname, v1_entry in v1_manifest["tables"].items():
         dom_col = SHARDED_TABLE_PARTITION_COLUMNS.get(tname)
@@ -4177,7 +4230,7 @@ def _emit_publication_v2(
         from spicyentities.entity_graph import export_csr_parquet
 
         try:
-            csr_res = export_csr_parquet(out_root, release_dir)
+            csr_res = export_csr_parquet(out_root, release_dir, emit_family_shards=True)
         except BaseException:
             v2_path.unlink(missing_ok=True)
             raise
@@ -4185,6 +4238,17 @@ def _emit_publication_v2(
         nodes_rel = f"{rel_prefix}/graph_nodes.parquet"
         written_hashes[(release_dir / "graph_topology.parquet").resolve()] = csr_res["topology"]["sha256"]
         written_hashes[(release_dir / "graph_nodes.parquet").resolve()] = csr_res["nodes"]["sha256"]
+        family_shards_manifest: dict[str, dict[str, Any]] = {}
+        for fam, fam_info in sorted((csr_res.get("family_shards") or {}).items()):
+            fam_rel = f"{rel_prefix}/{fam_info['rel_path']}"
+            written_hashes[Path(fam_info["path"]).resolve()] = fam_info["sha256"]
+            family_shards_manifest[fam] = {
+                "path": fam_rel,
+                "url": f"{clean_base}/{fam_rel}",
+                "sha256": fam_info["sha256"],
+                "bytes": int(fam_info["bytes"]),
+                "rows": int(fam_info["rows"]),
+            }
         v2_manifest["graphArtifacts"] = {
             "audience": "publishable",
             "topology": {
@@ -4201,6 +4265,7 @@ def _emit_publication_v2(
                 "bytes": int(csr_res["nodes"]["bytes"]),
                 "rows": int(csr_res["nodes"]["rows"]),
             },
+            **({"familyShards": family_shards_manifest} if family_shards_manifest else {}),
         }
         staged_v2.write_text(json.dumps(v2_manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8")
         os.replace(staged_v2, v2_path)
@@ -4247,6 +4312,27 @@ def _emit_publication_v2(
         }
         staged_v2.write_text(json.dumps(v2_manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8")
         os.replace(staged_v2, v2_path)
+
+    if power_diff_prev_dir is not None:
+        from spicyentities.dossier import DossierSource
+        from spicyentities.power_diff import write_power_diff_artifacts
+
+        try:
+            pd_res = write_power_diff_artifacts(
+                DossierSource(public_dir=Path(power_diff_prev_dir)),
+                DossierSource(public_dir=out_root),
+                release_dir,
+                rel_prefix=rel_prefix,
+                base_url=clean_base,
+            )
+        except BaseException:
+            v2_path.unlink(missing_ok=True)
+            raise
+        for wpath, wsha in pd_res["written_files"].items():
+            written_hashes[wpath] = wsha
+        v2_manifest["powerDiff"] = pd_res["powerDiff"]
+        staged_v2.write_text(json.dumps(v2_manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        os.replace(staged_v2, v2_path)
     return v2_manifest
 
 
@@ -4265,6 +4351,7 @@ def export_public_release(
     shard_max_bytes: int | None = None,
     emit_graph_artifacts: bool = False,
     emit_derived_tables: bool = False,
+    power_diff_prev_dir: Path | None = None,
 ) -> dict[str, Any]:
     """Export a compiled catalog's `publishable`-only tables, run fail-closed audit, and write `publication.v1.json` (plus optional `publication.v2.json`)."""
     verified = verify_compiled_catalog(
@@ -4752,7 +4839,7 @@ def export_public_release(
     staged_manifest.write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8")
     os.replace(staged_manifest, manifest_path)
 
-    if emit_v2 or shard_max_bytes is not None or emit_graph_artifacts or emit_derived_tables:
+    if emit_v2 or shard_max_bytes is not None or emit_graph_artifacts or emit_derived_tables or power_diff_prev_dir is not None:
         _emit_publication_v2(
             v1_manifest=manifest,
             out_root=out_root,
@@ -4762,6 +4849,7 @@ def export_public_release(
             shard_max_bytes=shard_max_bytes,
             emit_graph_artifacts=emit_graph_artifacts,
             emit_derived_tables=emit_derived_tables,
+            power_diff_prev_dir=power_diff_prev_dir,
             written_hashes=written_hashes,
         )
         # Re-audit release_dir fail-closed including all newly written v2 shards & graph artifacts.
@@ -5107,31 +5195,97 @@ def verify_export_dir(export_dir: Path) -> dict[str, Any]:
                     f"publication.v2.json searchEntities rows {v2_se['rows']} != publication.v1.json rows {search_entry['rows']}"
                 )
         v2_ga = v2_manifest.get("graphArtifacts")
-        if isinstance(v2_ga, Mapping):
-            if v2_ga.get("audience") != "publishable":
+        if v2_ga is not None:
+            if not isinstance(v2_ga, Mapping) or v2_ga.get("audience") != "publishable":
                 raise PrivacyAuditError("publication.v2.json graphArtifacts audience != 'publishable'")
-            for gkey in ("topology", "nodes"):
-                gitem = v2_ga.get(gkey)
+            allowed_ga_keys = {"audience", "topology", "nodes", "familyShards"}
+            unknown_ga = sorted(set(v2_ga) - allowed_ga_keys)
+            if unknown_ga:
+                raise PrivacyAuditError(
+                    "publication.v2.json graphArtifacts contains disallowed key(s): " + ", ".join(unknown_ga)
+                )
+
+            def _verify_graph_parquet_pin(
+                gitem: Any,
+                *,
+                label: str,
+                expected_rel: str,
+                max_bytes: int | None = None,
+            ) -> None:
                 if not isinstance(gitem, Mapping):
-                    raise ValueError(f"publication.v2.json graphArtifacts.{gkey} missing")
-                g_rel = _validate_manifest_rel_path(f"graphArtifacts.{gkey}", gitem.get("path"))
+                    raise ValueError(f"publication.v2.json {label} missing or invalid")
+                if "audience" in gitem and gitem["audience"] != "publishable":
+                    raise PrivacyAuditError(f"publication.v2.json {label}.audience != 'publishable'")
+                g_rel = _validate_manifest_rel_path(label, gitem.get("path"))
+                if g_rel != expected_rel:
+                    raise ValueError(f"publication.v2.json {label}.path {g_rel!r} != expected {expected_rel!r}")
                 expected_gurl = f"{v2_base}/{g_rel}"
                 if gitem.get("url") != expected_gurl:
                     raise ValueError(
-                        f"publication.v2.json graphArtifacts.{gkey}.url {gitem.get('url')!r} != {expected_gurl!r}"
+                        f"publication.v2.json {label}.url {gitem.get('url')!r} != {expected_gurl!r}"
                     )
-                g_path = (root / g_rel).resolve()
+                cur_gpath = root
+                for seg in g_rel.split("/"):
+                    cur_gpath = cur_gpath / seg
+                    if cur_gpath.is_symlink():
+                        raise ValueError(
+                            f"publication.v2.json {label}.path {g_rel!r} traverses or targets a symlink"
+                        )
+                g_path = cur_gpath.resolve()
                 g_path.relative_to(release_dir)
                 if not g_path.is_file():
                     raise FileNotFoundError(f"publication.v2.json graph artifact missing: {g_rel}")
+                g_expected_bytes = gitem.get("bytes")
+                if isinstance(g_expected_bytes, bool) or not isinstance(g_expected_bytes, int) or g_expected_bytes <= 0:
+                    raise ValueError(
+                        f"publication.v2.json {label}.bytes must be a positive integer, got {g_expected_bytes!r}"
+                    )
+                if max_bytes is not None and g_expected_bytes > max_bytes:
+                    raise ValueError(
+                        f"publication.v2.json {label}.bytes ({g_expected_bytes}) exceeds cap ({max_bytes})"
+                    )
+                g_expected_rows = gitem.get("rows")
+                if isinstance(g_expected_rows, bool) or not isinstance(g_expected_rows, int) or g_expected_rows < 0:
+                    raise ValueError(
+                        f"publication.v2.json {label}.rows must be a non-negative integer, got {g_expected_rows!r}"
+                    )
+                g_expected_sha = gitem.get("sha256")
+                if not isinstance(g_expected_sha, str) or not _HEX64_RE.fullmatch(g_expected_sha):
+                    raise ValueError(f"publication.v2.json {label}.sha256 missing or invalid")
                 manifest_paths.add(g_path)
                 g_size = g_path.stat().st_size
                 g_dig = verified_hashes.get(g_path) or _sha256_file(g_path)
-                if g_size != gitem["bytes"] or g_dig != gitem["sha256"]:
-                    raise ValueError(f"publication.v2.json graphArtifacts.{gkey} digest/size mismatch")
+                if g_size != g_expected_bytes or g_dig != g_expected_sha:
+                    raise ValueError(f"publication.v2.json {label} digest/size mismatch")
                 verified_hashes[g_path] = g_dig
-                if pq.ParquetFile(g_path).metadata.num_rows != gitem["rows"]:
-                    raise ValueError(f"publication.v2.json graphArtifacts.{gkey} row count mismatch")
+                if pq.ParquetFile(g_path).metadata.num_rows != g_expected_rows:
+                    raise ValueError(f"publication.v2.json {label} row count mismatch")
+
+            for gkey, gfile in (("topology", "graph_topology.parquet"), ("nodes", "graph_nodes.parquet")):
+                exp_grel = f"{prefix}/{gfile}" if prefix else gfile
+                _verify_graph_parquet_pin(v2_ga.get(gkey), label=f"graphArtifacts.{gkey}", expected_rel=exp_grel)
+
+            if "familyShards" in v2_ga:
+                v2_fs = v2_ga["familyShards"]
+                if not isinstance(v2_fs, Mapping) or not v2_fs:
+                    raise ValueError("publication.v2.json graphArtifacts.familyShards must be a non-empty object")
+                for fam_key, fam_item in v2_fs.items():
+                    if not isinstance(fam_key, str) or fam_key not in GRAPH_FAMILY_SHARD_FILENAMES:
+                        raise PrivacyAuditError(
+                            f"publication.v2.json graphArtifacts.familyShards contains disallowed key {fam_key!r}"
+                        )
+                    fam_fname = GRAPH_FAMILY_SHARD_FILENAMES[fam_key]
+                    exp_frel = (
+                        f"{prefix}/{GRAPH_FAMILY_SHARDS_DIR}/{fam_fname}"
+                        if prefix
+                        else f"{GRAPH_FAMILY_SHARDS_DIR}/{fam_fname}"
+                    )
+                    _verify_graph_parquet_pin(
+                        fam_item,
+                        label=f"graphArtifacts.familyShards.{fam_key}",
+                        expected_rel=exp_frel,
+                        max_bytes=GRAPH_FAMILY_SHARD_MAX_BYTES,
+                    )
         v2_dt = v2_manifest.get("derivedTables")
         if v2_dt is not None:
             if not isinstance(v2_dt, Mapping) or v2_dt.get("audience") != "publishable":
@@ -5189,7 +5343,7 @@ def verify_export_dir(export_dir: Path) -> dict[str, Any]:
                         f"publication.v2.json derivedTables.{dkey}.rows must be a non-negative integer, got {d_expected_rows!r}"
                     )
                 d_expected_sha = ditem.get("sha256")
-                if not isinstance(d_expected_sha, str) or not d_expected_sha.strip():
+                if not isinstance(d_expected_sha, str) or not _HEX64_RE.fullmatch(d_expected_sha):
                     raise ValueError(f"publication.v2.json derivedTables.{dkey}.sha256 missing or invalid")
                 manifest_paths.add(d_path)
                 d_size = d_path.stat().st_size
@@ -5199,6 +5353,123 @@ def verify_export_dir(export_dir: Path) -> dict[str, Any]:
                 verified_hashes[d_path] = d_dig
                 if pq.ParquetFile(d_path).metadata.num_rows != d_expected_rows:
                     raise ValueError(f"publication.v2.json derivedTables.{dkey} row count mismatch")
+        v2_pd = v2_manifest.get("powerDiff")
+        if v2_pd is not None:
+            if not isinstance(v2_pd, Mapping) or v2_pd.get("audience") != "publishable":
+                raise PrivacyAuditError("publication.v2.json powerDiff audience != 'publishable'")
+            allowed_pd_keys = {"audience", "latest", "index", "history"}
+            unknown_pd = sorted(set(v2_pd) - allowed_pd_keys)
+            if unknown_pd:
+                raise PrivacyAuditError(
+                    "publication.v2.json powerDiff contains disallowed key(s): " + ", ".join(unknown_pd)
+                )
+
+            def _verify_power_diff_json_pin(
+                item: Any,
+                *,
+                label: str,
+                kind: str,
+            ) -> None:
+                if not isinstance(item, Mapping):
+                    raise ValueError(f"publication.v2.json {label} must be an object")
+                if "audience" in item and item["audience"] != "publishable":
+                    raise PrivacyAuditError(f"publication.v2.json {label}.audience != 'publishable'")
+                p_rel = _validate_manifest_rel_path(label, item.get("path"))
+                allowed_prefixes = (f"{prefix}/", f"{POWER_DIFF_DIR}/") if prefix else (f"{POWER_DIFF_DIR}/",)
+                req_suffix = "/index.json" if kind == "index" else ".json"
+                if not p_rel.startswith(allowed_prefixes) or not p_rel.endswith(req_suffix):
+                    raise ValueError(
+                        f"publication.v2.json {label}.path {p_rel!r} must stay under {allowed_prefixes!r} and end with {req_suffix!r}"
+                    )
+                expected_purl = f"{v2_base}/{p_rel}"
+                if item.get("url") != expected_purl:
+                    raise ValueError(
+                        f"publication.v2.json {label}.url {item.get('url')!r} != {expected_purl!r}"
+                    )
+                cur_ppath = root
+                for seg in p_rel.split("/"):
+                    cur_ppath = cur_ppath / seg
+                    if cur_ppath.is_symlink():
+                        raise ValueError(
+                            f"publication.v2.json {label}.path {p_rel!r} traverses or targets a symlink"
+                        )
+                p_path = cur_ppath.resolve()
+                p_path.relative_to(root)
+                if prefix and p_rel.startswith(f"{prefix}/"):
+                    p_path.relative_to(release_dir)
+                if not p_path.is_file():
+                    raise FileNotFoundError(f"publication.v2.json {label} missing: {p_rel}")
+                p_expected_bytes = item.get("bytes")
+                if (
+                    isinstance(p_expected_bytes, bool)
+                    or not isinstance(p_expected_bytes, int)
+                    or p_expected_bytes <= 0
+                    or p_expected_bytes > MAX_POWER_DIFF_JSON_BYTES
+                ):
+                    raise ValueError(
+                        f"publication.v2.json {label}.bytes must be a positive integer <= {MAX_POWER_DIFF_JSON_BYTES}, got {p_expected_bytes!r}"
+                    )
+                p_expected_sha = item.get("sha256")
+                if not isinstance(p_expected_sha, str) or not _HEX64_RE.fullmatch(p_expected_sha):
+                    raise ValueError(f"publication.v2.json {label}.sha256 missing or invalid")
+                raw_bytes = p_path.read_bytes()
+                p_dig = sha256(raw_bytes).hexdigest()
+                if len(raw_bytes) != p_expected_bytes or p_dig != p_expected_sha:
+                    raise ValueError(f"publication.v2.json {label} digest/size mismatch")
+                verified_hashes[p_path] = p_dig
+                doc = json.loads(raw_bytes.decode("utf-8"))
+                if not isinstance(doc, Mapping):
+                    raise ValueError(f"publication.v2.json {label} must contain a JSON object")
+                if kind == "diff":
+                    if doc.get("schema_version") != "spicyentities.power_diff.v1":
+                        raise ValueError(
+                            f"publication.v2.json {label} unexpected schema_version {doc.get('schema_version')!r}"
+                        )
+                    priv = doc.get("privacy")
+                    if (
+                        not isinstance(priv, Mapping)
+                        or priv.get("audience") != "publishable"
+                        or priv.get("contains_private_individuals") is not False
+                    ):
+                        raise PrivacyAuditError(f"publication.v2.json {label} failed publishable privacy check")
+                else:
+                    if "audience" in doc and doc["audience"] != "publishable":
+                        raise PrivacyAuditError(f"publication.v2.json {label} index audience != 'publishable'")
+                    raw_entries = doc.get("entries") if "entries" in doc else doc.get("diffs")
+                    if not isinstance(raw_entries, list):
+                        raise ValueError(f"publication.v2.json {label} index missing entries list")
+
+            has_pd_pin = False
+            if "latest" in v2_pd:
+                _verify_power_diff_json_pin(v2_pd["latest"], label="powerDiff.latest", kind="diff")
+                has_pd_pin = True
+            if "index" in v2_pd:
+                _verify_power_diff_json_pin(v2_pd["index"], label="powerDiff.index", kind="index")
+                has_pd_pin = True
+            if "history" in v2_pd:
+                raw_hist = v2_pd["history"]
+                if isinstance(raw_hist, list):
+                    if len(raw_hist) > MAX_POWER_DIFF_HISTORY:
+                        raise ValueError(
+                            f"publication.v2.json powerDiff.history exceeds max entries ({MAX_POWER_DIFF_HISTORY})"
+                        )
+                    for idx, hitem in enumerate(raw_hist):
+                        _verify_power_diff_json_pin(hitem, label=f"powerDiff.history[{idx}]", kind="diff")
+                    if raw_hist:
+                        has_pd_pin = True
+                elif isinstance(raw_hist, Mapping):
+                    if len(raw_hist) > MAX_POWER_DIFF_HISTORY:
+                        raise ValueError(
+                            f"publication.v2.json powerDiff.history exceeds max entries ({MAX_POWER_DIFF_HISTORY})"
+                        )
+                    for hkey, hitem in raw_hist.items():
+                        _verify_power_diff_json_pin(hitem, label=f"powerDiff.history[{hkey!r}]", kind="diff")
+                    if raw_hist:
+                        has_pd_pin = True
+                else:
+                    raise ValueError("publication.v2.json powerDiff.history must be a list or object")
+            if not has_pd_pin:
+                raise ValueError("publication.v2.json powerDiff must declare at least one of latest, index, or history")
 
     extra_files = sorted(p.resolve() for p in release_dir.rglob("*.parquet") if p.resolve() not in manifest_paths)
     if extra_files:
@@ -5659,8 +5930,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     exp.add_argument("--search-input-uri", help="Optional explicit input.parquet URI for search_entities/dataset.json")
     exp.add_argument("--emit-v2", action="store_true", help="Also emit multi-part publication.v2.json")
     exp.add_argument("--shard-max-bytes", type=int, default=None, help="Max compressed shard size in bytes for v2 composite sharding")
-    exp.add_argument("--emit-graph-artifacts", action="store_true", help="Also emit CSR graph_topology.parquet and graph_nodes.parquet in publication.v2.json")
+    exp.add_argument("--emit-graph-artifacts", action="store_true", help="Also emit CSR graph_topology.parquet, graph_nodes.parquet, and familyShards in publication.v2.json")
     exp.add_argument("--emit-derived-tables", action="store_true", help="Also emit isolated derived_ultimate_controllers.parquet (alpha-ICON) in publication.v2.json")
+    exp.add_argument("--power-diff-prev-dir", type=Path, default=None, help="Optional previous public export directory to compute static powerDiff artifacts in publication.v2.json")
 
     aud = sub.add_parser("audit", help="Run fail-closed privacy & statutory audit on an export directory")
     aud.add_argument("--export-dir", type=Path, required=True, help="Export directory or release subdirectory")
@@ -5693,6 +5965,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             shard_max_bytes=args.shard_max_bytes,
             emit_graph_artifacts=args.emit_graph_artifacts,
             emit_derived_tables=args.emit_derived_tables,
+            power_diff_prev_dir=args.power_diff_prev_dir,
         )
         print(json.dumps(manifest, indent=2, sort_keys=True))
         return 0

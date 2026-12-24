@@ -809,8 +809,57 @@ def validate_publication_manifest(
     if is_v2 and (ga := manifest.get("graphArtifacts")) is not None:
         if not isinstance(ga, Mapping) or ga.get("audience") != "publishable":
             raise SidecarError("Fail-closed privacy refusal: graphArtifacts must be a publishable JSON object")
+        allowed_ga_keys = {"audience", "topology", "nodes", "familyShards"}
+        if unknown_ga := sorted(set(ga) - allowed_ga_keys):
+            raise SidecarError(f"Fail-closed privacy refusal: disallowed graphArtifacts key(s): {', '.join(unknown_ga)}")
         for gkey, gfile in (("topology", "graph_topology.parquet"), ("nodes", "graph_nodes.parquet")):
-            _validate_file_pin(ga.get(gkey), label=f"graphArtifacts.{gkey}", suffix=f"/{gfile}", clean_origin=clean_origin, req_prefix=req_prefix, allow_insecure_http=allow_insecure_http, require_rows=True, require_url=True)
+            gitem = ga.get(gkey)
+            _validate_file_pin(gitem, label=f"graphArtifacts.{gkey}", suffix=f"/{gfile}", clean_origin=clean_origin, req_prefix=req_prefix, allow_insecure_http=allow_insecure_http, require_rows=True, require_url=True)
+            if resolved_dir is not None and isinstance(gitem, Mapping) and isinstance(gitem.get("path"), str):
+                cur_gpath = resolved_dir
+                for seg in _safe_rel_path(gitem["path"], label=f"graphArtifacts.{gkey}.path", allow_equals=False).split("/"):
+                    cur_gpath = cur_gpath / seg
+                    if cur_gpath.is_symlink():
+                        raise SidecarError(f"Local graphArtifacts.{gkey}.path traverses or targets a symlink: {gitem['path']!r}")
+        if "familyShards" in ga:
+            raw_shards = ga["familyShards"]
+            if not isinstance(raw_shards, Mapping) or not raw_shards:
+                raise SidecarError("graphArtifacts.familyShards must be a non-empty JSON object")
+            for fam_key, fam_entry in raw_shards.items():
+                if not isinstance(fam_key, str) or fam_key not in pp.GRAPH_FAMILY_SHARD_FILENAMES:
+                    raise SidecarError(
+                        f"Fail-closed privacy refusal: disallowed graphArtifacts.familyShards key {fam_key!r}"
+                    )
+                if not isinstance(fam_entry, Mapping):
+                    raise SidecarError(f"graphArtifacts.familyShards.{fam_key} must be a JSON object")
+                if "audience" in fam_entry and fam_entry["audience"] != "publishable":
+                    raise SidecarError(
+                        f"Fail-closed privacy refusal: graphArtifacts.familyShards.{fam_key}.audience != 'publishable'"
+                    )
+                fam_suffix = f"/{pp.GRAPH_FAMILY_SHARDS_DIR}/{pp.GRAPH_FAMILY_SHARD_FILENAMES[fam_key]}"
+                _validate_file_pin(
+                    fam_entry,
+                    label=f"graphArtifacts.familyShards.{fam_key}",
+                    suffix=fam_suffix,
+                    clean_origin=clean_origin,
+                    req_prefix=req_prefix,
+                    allow_insecure_http=allow_insecure_http,
+                    require_rows=True,
+                    require_url=True,
+                )
+                if fam_entry["bytes"] > pp.GRAPH_FAMILY_SHARD_MAX_BYTES:
+                    raise SidecarError(
+                        f"graphArtifacts.familyShards.{fam_key}.bytes ({fam_entry['bytes']}) exceeds "
+                        f"max family shard cap ({pp.GRAPH_FAMILY_SHARD_MAX_BYTES})"
+                    )
+                if resolved_dir is not None and isinstance(fam_entry.get("path"), str):
+                    cur_fpath = resolved_dir
+                    for seg in _safe_rel_path(fam_entry["path"], label=f"graphArtifacts.familyShards.{fam_key}.path", allow_equals=False).split("/"):
+                        cur_fpath = cur_fpath / seg
+                        if cur_fpath.is_symlink():
+                            raise SidecarError(
+                                f"Local graphArtifacts.familyShards.{fam_key}.path traverses or targets a symlink: {fam_entry['path']!r}"
+                            )
 
     if is_v2 and (dt := manifest.get("derivedTables")) is not None:
         if not isinstance(dt, Mapping) or dt.get("audience") != "publishable":
@@ -837,6 +886,89 @@ def validate_publication_manifest(
                     cur_dpath = cur_dpath / seg
                     if cur_dpath.is_symlink():
                         raise SidecarError(f"Local derivedTables.{dkey}.path traverses or targets a symlink: {ditem['path']!r}")
+
+    if is_v2 and (pd := manifest.get("powerDiff")) is not None:
+        if not isinstance(pd, Mapping) or pd.get("audience") != "publishable":
+            raise SidecarError("Fail-closed privacy refusal: powerDiff must be a publishable JSON object")
+        allowed_pd_keys = {"audience", "latest", "index", "history"}
+        if unknown_pd := sorted(set(pd) - allowed_pd_keys):
+            raise SidecarError(f"Fail-closed privacy refusal: disallowed powerDiff key(s): {', '.join(unknown_pd)}")
+        rel_pfx_clean = str(manifest.get("prefix") or "").strip("/")
+
+        def _validate_pd_json_pin(entry: Any, *, label: str, required_suffix: str = ".json") -> None:
+            if not isinstance(entry, Mapping):
+                raise SidecarError(f"{label} must be a JSON object")
+            if "audience" in entry and entry["audience"] != "publishable":
+                raise SidecarError(f"Fail-closed privacy refusal: {label}.audience != 'publishable'")
+            sha = entry.get("sha256")
+            if not isinstance(sha, str) or not _HEX64_RE.fullmatch(sha):
+                raise SidecarError(f"{label} has invalid sha256: {sha!r}")
+            size = entry.get("bytes")
+            if not _is_non_bool_int(size) or size <= 0 or size > pp.MAX_POWER_DIFF_JSON_BYTES:
+                raise SidecarError(f"{label} has invalid byte size: {size!r}")
+            raw_path = entry.get("path")
+            try:
+                rel = _safe_rel_path(raw_path if isinstance(raw_path, str) else "", label=f"{label}.path", allow_equals=False)
+            except ValueError as exc:
+                raise SidecarError(f"Invalid {label}.path: {exc}") from exc
+            allowed_prefixes = (f"{rel_pfx_clean}/", f"{pp.POWER_DIFF_DIR}/") if rel_pfx_clean else (f"{pp.POWER_DIFF_DIR}/",)
+            if not rel.startswith(allowed_prefixes) or not rel.endswith(required_suffix):
+                raise SidecarError(
+                    f"{label}.path {rel!r} must stay under {allowed_prefixes!r} and end with {required_suffix!r}"
+                )
+            try:
+                clean_url = _validate_http_url(str(entry.get("url") or "").strip(), allow_insecure_http=allow_insecure_http, allow_path=True)
+            except ValueError as exc:
+                raise SidecarError(f"Fail-closed URL refusal: {label}.url: {exc}") from exc
+            expected_url = f"{clean_origin}/spicyentities/{rel}"
+            if clean_url != expected_url:
+                raise SidecarError(f"Fail-closed URL refusal: {label}.url {clean_url!r} != {expected_url!r}")
+            for camel_k, snake_k in (("prevReleaseId", "prev_release_id"), ("currReleaseId", "curr_release_id")):
+                vals: list[str] = []
+                for k in (camel_k, snake_k):
+                    if k in entry:
+                        v = entry[k]
+                        if not isinstance(v, str) or not v.strip() or any(ord(ch) < 32 or ch.isspace() for ch in v):
+                            raise SidecarError(f"Invalid {label}.{k}: {v!r}")
+                        vals.append(v.strip())
+                if len(vals) == 2 and vals[0] != vals[1]:
+                    raise SidecarError(f"Conflicting {label}.{camel_k} and {label}.{snake_k}")
+            if resolved_dir is not None:
+                cur_p = resolved_dir
+                for seg in rel.split("/"):
+                    cur_p = cur_p / seg
+                    if cur_p.is_symlink():
+                        raise SidecarError(f"Local {label}.path traverses or targets a symlink: {rel!r}")
+                if not cur_p.resolve().is_relative_to(resolved_dir):
+                    raise SidecarError(f"Local {label}.path escapes public_dir: {rel!r}")
+
+        has_any_pd = False
+        if "latest" in pd:
+            _validate_pd_json_pin(pd["latest"], label="powerDiff.latest")
+            has_any_pd = True
+        if "index" in pd:
+            _validate_pd_json_pin(pd["index"], label="powerDiff.index", required_suffix="/index.json")
+            has_any_pd = True
+        if "history" in pd:
+            raw_hist = pd["history"]
+            if isinstance(raw_hist, (list, tuple)):
+                if len(raw_hist) > pp.MAX_POWER_DIFF_HISTORY:
+                    raise SidecarError(f"powerDiff.history exceeds max entries ({pp.MAX_POWER_DIFF_HISTORY})")
+                for idx, hitem in enumerate(raw_hist):
+                    _validate_pd_json_pin(hitem, label=f"powerDiff.history[{idx}]")
+                if raw_hist:
+                    has_any_pd = True
+            elif isinstance(raw_hist, Mapping):
+                if len(raw_hist) > pp.MAX_POWER_DIFF_HISTORY:
+                    raise SidecarError(f"powerDiff.history exceeds max entries ({pp.MAX_POWER_DIFF_HISTORY})")
+                for hkey, hitem in raw_hist.items():
+                    _validate_pd_json_pin(hitem, label=f"powerDiff.history[{hkey!r}]")
+                if raw_hist:
+                    has_any_pd = True
+            else:
+                raise SidecarError("powerDiff.history must be a list or JSON object")
+        if not has_any_pd:
+            raise SidecarError("powerDiff must declare at least one of latest, index, or non-empty history")
 
     return ValidatedPublication(
         release_id=release_id.strip(), lock_sha256=lock_sha256, published_at=eff_published_at,

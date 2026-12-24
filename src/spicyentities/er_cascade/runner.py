@@ -143,17 +143,17 @@ STRUCTURED_POSITIVE_RATIONALE_PATTERN: str = (
 STRUCTURED_RATIONALE_RE = re.compile(STRUCTURED_RATIONALE_PATTERN)
 STRUCTURED_POSITIVE_RATIONALE_RE = re.compile(STRUCTURED_POSITIVE_RATIONALE_PATTERN)
 
-# Pinned SHA-256 of evaluation/challenge.jsonl (367 items) with honest unresolved_gap disposition
-# until Phase B / 4-INT links the human raw visual-review sign-off before judgement promotion.
+# Pinned SHA-256 of evaluation/challenge.jsonl (369 items: 367 base + 2 Wave 4 org negatives)
+# with honest unresolved_gap disposition until human raw visual-review sign-off before judgement promotion.
 CHALLENGE_JSONL_SHA256 = (
-    "4397f92573b3b37dcb96756ba5bf65372f014292ab9b7deca4177b04544fede2"
+    "4316527f19d908592290c4535f5164d252a13be4fd2063333eafee971339d766"
 )
 _DEFAULT_VISUAL_REVIEW_REF = RawVisualReviewRef(
     ticket_id="ss-wave4b-er-cascade",
     review_doc_path="evaluation/lineage.md",
     original_path="evaluation/challenge.jsonl",
     original_sha256=CHALLENGE_JSONL_SHA256,
-    locator_or_page="challenge.jsonl#1-367",
+    locator_or_page="challenge.jsonl#1-369",
     viewed_image_path="pending:wave4-int-visual-review",
     sample_limits=(
         "Pending human raw visual review sign-off prior to 4-INT judgement promotion; "
@@ -1711,8 +1711,8 @@ class ErCascadeConnector:
     provided via ``ctx.input_pins["statutory_agent_stoplist"]``.
     """
 
-    cards: Sequence[EntityCard]
-    calibration_artifact: CalibrationArtifact
+    cards: Sequence[EntityCard] = ()
+    calibration_artifact: CalibrationArtifact | None = None
     config: CascadeConfig = field(default_factory=CascadeConfig)
     stoplist: StoplistProvider | None = None
     prior_negatives: frozenset[tuple[str, str, str, str, str]] = frozenset()
@@ -1756,16 +1756,23 @@ class ErCascadeConnector:
 
     def extract(self, ctx: ConnectorContext) -> ConnectorOutput:
         """Run Stages 1-5 and emit strictly ``ConnectorOutput(judgement_or_queue=...)``."""
+        if self.calibration_artifact is None:
+            raise ValueError(
+                "ErCascadeConnector requires a verified CalibrationArtifact before extract()"
+            )
         active_pins: list[ConnectorInputPin] = list(self.source_pins)
         stop = self.stoplist
 
         # Bind 4A's mined statutory-agent stoplist cleanly via ConnectorContext.input_pins if present.
-        if stop is None and "statutory_agent_stoplist" in ctx.input_pins:
-            stoplist_pin = ctx.input_pins["statutory_agent_stoplist"]
-            verify_input_pin(stoplist_pin)
-            stop = SeedStoplistProvider.from_parquet(stoplist_pin.path)
-            if stoplist_pin not in active_pins:
-                active_pins.append(stoplist_pin)
+        if stop is None:
+            stoplist_pin = ctx.input_pins.get(
+                "statutory_agent_stoplist"
+            ) or ctx.input_pins.get("state_statutory_agent_stoplist")
+            if stoplist_pin is not None:
+                verify_input_pin(stoplist_pin)
+                stop = SeedStoplistProvider.from_parquet(stoplist_pin.path)
+                if stoplist_pin not in active_pins:
+                    active_pins.append(stoplist_pin)
 
         # Load prior negative judgements from base snapshot if present.
         negatives = set(self.prior_negatives)

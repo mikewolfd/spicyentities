@@ -1,9 +1,10 @@
-"""Declarative Wave 2 and Wave 3 connector registry for SpicyEntities.
+"""Declarative Wave 2, Wave 3, and Wave 4 connector registry for SpicyEntities.
 
-Registers all 19 Wave 2 ``ConnectorSpec`` implementations (Streams 2A -> 2B -> 2C -> 2D)
-and all 10 Wave 3 ``ConnectorSpec`` implementations (Streams 3A -> 3B -> 3C -> 3D) in
-deterministic execution order so serialized builds and tests resolve every connector from
-a single canonical registry.
+Registers all 19 Wave 2 ``ConnectorSpec`` implementations (Streams 2A -> 2B -> 2C -> 2D),
+all 10 Wave 3 ``ConnectorSpec`` implementations (Streams 3A -> 3B -> 3C -> 3D), and
+all 3 Wave 4 ``ConnectorSpec`` implementations (Streams 4A -> 4B: state charters,
+optional enclave, and 5-stage AI ER cascade) in deterministic execution order so
+serialized builds and tests resolve every connector from a single canonical registry.
 """
 
 from __future__ import annotations
@@ -36,8 +37,13 @@ from spicyentities.connectors.schedule_r import ScheduleRConnector
 from spicyentities.connectors.schedule_r_canary import ScheduleRCanaryConnector
 from spicyentities.connectors.sec_capital import SecCapitalConnector
 from spicyentities.connectors.sec_s16 import SecSection16Connector
+from spicyentities.connectors.state_charters import (
+    OpenDataFoundationEnclaveConnector,
+    StateChartersConnector,
+)
 from spicyentities.connectors.usac_erate import UsacErateConnector
 from spicyentities.connectors.usaspending_raw import UsaspendingRawConnector
+from spicyentities.er_cascade.runner import ErCascadeConnector
 
 # Readable aliases aligned with Wave 2 integration specs.
 OfacSanctionsConnector = OfacConnector
@@ -94,9 +100,19 @@ WAVE3_CONNECTOR_CLASSES: tuple[type[ConnectorSpec], ...] = (
     OpmPlumConnector,
 )
 
+# Deterministic Wave 4 execution order: 4A (charters + optional enclave) -> 4B (AI ER cascade) (3 connectors).
+WAVE4_CONNECTOR_CLASSES: tuple[type[ConnectorSpec], ...] = (
+    # Stream 4A: Tier-2 U.S. state business charters + optional local OpenDataFoundation enclave
+    StateChartersConnector,
+    OpenDataFoundationEnclaveConnector,
+    # Stream 4B: 5-stage context-grounded AI ER cascade (judgement_or_queue only, default review_queue)
+    ErCascadeConnector,
+)
+
 ALL_CONNECTOR_CLASSES: tuple[type[ConnectorSpec], ...] = (
     *WAVE2_CONNECTOR_CLASSES,
     *WAVE3_CONNECTOR_CLASSES,
+    *WAVE4_CONNECTOR_CLASSES,
 )
 
 
@@ -110,14 +126,20 @@ def get_wave3_connectors() -> tuple[ConnectorSpec, ...]:
     return tuple(cls() for cls in WAVE3_CONNECTOR_CLASSES)
 
 
+def get_wave4_connectors() -> tuple[ConnectorSpec, ...]:
+    """Return all 3 Wave 4 ``ConnectorSpec`` instances in deterministic 4A -> 4B order."""
+    return tuple(cls() for cls in WAVE4_CONNECTOR_CLASSES)
+
+
 def get_all_connectors() -> tuple[ConnectorSpec, ...]:
-    """Return all 29 Wave 2 + Wave 3 ``ConnectorSpec`` instances in deterministic order."""
+    """Return all 32 Wave 2 + Wave 3 + Wave 4 ``ConnectorSpec`` instances in deterministic order."""
     return tuple(cls() for cls in ALL_CONNECTOR_CLASSES)
 
 
 WAVE2_CONNECTORS: tuple[ConnectorSpec, ...] = get_wave2_connectors()
 WAVE3_CONNECTORS: tuple[ConnectorSpec, ...] = get_wave3_connectors()
-ALL_CONNECTORS: tuple[ConnectorSpec, ...] = (*WAVE2_CONNECTORS, *WAVE3_CONNECTORS)
+WAVE4_CONNECTORS: tuple[ConnectorSpec, ...] = get_wave4_connectors()
+ALL_CONNECTORS: tuple[ConnectorSpec, ...] = (*WAVE2_CONNECTORS, *WAVE3_CONNECTORS, *WAVE4_CONNECTORS)
 
 __all__ = [
     "ALL_CONNECTORS",
@@ -126,6 +148,8 @@ __all__ = [
     "WAVE2_CONNECTOR_CLASSES",
     "WAVE3_CONNECTORS",
     "WAVE3_CONNECTOR_CLASSES",
+    "WAVE4_CONNECTORS",
+    "WAVE4_CONNECTOR_CLASSES",
     "BankSamBridgeConnector",
     "BanksFdicLeiSamConnector",
     "CisaGovConnector",
@@ -133,6 +157,7 @@ __all__ = [
     "CongressAnchorsConnector",
     "CtWitnessDisclosuresConnector",
     "EpaTriConnector",
+    "ErCascadeConnector",
     "FacSingleAuditConnector",
     "FacSingleAuditsConnector",
     "FaraConnector",
@@ -149,6 +174,7 @@ __all__ = [
     "OfacSanctionsConnector",
     "OiraConnector",
     "OiraMeetingsConnector",
+    "OpenDataFoundationEnclaveConnector",
     "OpenStatesConnector",
     "OpmPlumConnector",
     "PudlEx21Connector",
@@ -160,10 +186,12 @@ __all__ = [
     "ScheduleRConnector",
     "SecCapitalConnector",
     "SecSection16Connector",
+    "StateChartersConnector",
     "UsacErateConnector",
     "UsaspendingRawConnector",
     "UsaspendingRawParentsConnector",
     "get_all_connectors",
     "get_wave2_connectors",
     "get_wave3_connectors",
+    "get_wave4_connectors",
 ]

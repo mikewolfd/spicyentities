@@ -247,6 +247,7 @@ class OpenStatesConnector:
     version: str = "3d.1.0"
     export_tier: ExportTier = "public_clean"
     mint_tier: MintTier = "tier1_minted"
+    defer_unverified_crosslinks: bool = False
     statutory_wall_attestation: StatutoryWallAttestation = field(
         default_factory=lambda: StatutoryWallAttestation(
             excludes_52_usc_30111_a_4=True,
@@ -566,7 +567,8 @@ class OpenStatesConnector:
             )
 
             if (
-                unique_target_pid is not None
+                not self.defer_unverified_crosslinks
+                and unique_target_pid is not None
                 and unique_target_pid not in colliding_base_pids
             ):
                 # Single unambiguous corroborated base legislator (no intra-snapshot collision)!

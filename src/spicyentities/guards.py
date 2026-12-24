@@ -663,14 +663,33 @@ once_vals AS (
          CASE WHEN idx.entity_kind = 'organization' AND r.superseded_id IS NOT NULL AND r.reason = 'merged'
                    AND idx.valid_through IS NOT NULL AND idx.valid_through <= r.since
               THEN 1 ELSE 0 END AS ended_by_merge
-  FROM idx
-  LEFT JOIN comp ON comp.entity_id = idx.entity_id
-  LEFT JOIN entity_redirects AS r ON r.superseded_id = idx.entity_id
+  -- Keep tiny comp (WITH RECURSIVE) and entity_redirects on CollectLeft while 10M+ idx rows stream past.
+  FROM entity_redirects AS r
+  RIGHT JOIN (
+    comp RIGHT JOIN idx ON comp.entity_id = idx.entity_id
+  ) ON r.superseded_id = idx.entity_id
   WHERE idx.source_system IN ({_in(once)})
+),
+-- Pre-filter to (rep, entity_kind, source_system) groups carrying at least two distinct identifiers
+-- before the interval-overlap self-join: mathematically identical (a.source_identifier < b.source_identifier
+-- implies MIN <> MAX in the group) while shrinking the self-join build input from 10M+ rows to ~dozens.
+multi_once_keys AS (
+  SELECT rep, entity_kind, source_system
+  FROM once_vals
+  GROUP BY rep, entity_kind, source_system
+  HAVING MIN(source_identifier) <> MAX(source_identifier)
+),
+once_candidates AS (
+  SELECT o.*
+  FROM multi_once_keys AS m
+  JOIN once_vals AS o
+    ON o.rep = m.rep
+   AND o.entity_kind = m.entity_kind
+   AND o.source_system = m.source_system
 )
 SELECT COUNT(*) AS violations
-FROM once_vals AS a
-JOIN once_vals AS b
+FROM once_candidates AS a
+JOIN once_candidates AS b
   ON a.rep = b.rep
  AND a.entity_kind = b.entity_kind
  AND a.source_system = b.source_system
@@ -970,13 +989,23 @@ WHERE (s.status IN ({_in(REDIRECT_REASONS)}) AND (r.n IS NULL OR r.n <> 1 OR r.r
     rules.append(_rule(
         "guard:canonical-label-agrees",
         "Each entity has exactly one canonical label current at the release's as_of date, equal to its canonical_name.",
-        "WITH " + _SPINE.strip() + f"""
-SELECT COUNT(*) AS violations FROM spine AS s
-LEFT JOIN (
-  SELECT entity_kind, entity_id, MIN(label) AS label, COUNT(*) AS n FROM entity_labels AS lab
-  WHERE label_kind = 'canonical' AND {_valid_at("lab", _AS_OF)} GROUP BY entity_kind, entity_id
-) AS l ON l.entity_kind = s.entity_kind AND l.entity_id = s.entity_id
-WHERE l.n IS NULL OR l.n <> 1 OR l.label <> s.canonical_name
+        "WITH " + _SPINE.strip() + f""",
+combined AS (
+  SELECT entity_kind, entity_id, 1 AS s_cnt, canonical_name AS s_name, 0 AS l_cnt, CAST(NULL AS VARCHAR) AS l_name
+  FROM spine
+  UNION ALL
+  SELECT entity_kind, entity_id, 0 AS s_cnt, CAST(NULL AS VARCHAR) AS s_name, 1 AS l_cnt, label AS l_name
+  FROM entity_labels AS lab
+  WHERE label_kind = 'canonical' AND {_valid_at("lab", _AS_OF)}
+)
+SELECT COUNT(*) AS violations FROM (
+  SELECT entity_kind, entity_id,
+    SUM(s_cnt) AS s_cnt, MIN(s_name) AS s_name,
+    SUM(l_cnt) AS l_cnt, MIN(l_name) AS l_name
+  FROM combined
+  GROUP BY entity_kind, entity_id
+) AS g
+WHERE g.s_cnt > 0 AND (g.l_cnt <> 1 OR g.l_name <> g.s_name)
 """,
     ))
     rules.append(_rule(
@@ -998,13 +1027,22 @@ WHERE COALESCE(a.valid_through, DATE '9999-12-31') >= COALESCE(b.valid_from, DAT
     rules.append(_rule(
         "guard:one-primary-anchor",
         "Each active or inactive entity has exactly one primary identifier current at as_of, its external anchor.",
-        "WITH " + _SPINE.strip() + f"""
-SELECT COUNT(*) AS violations FROM spine AS s
-LEFT JOIN (
-  SELECT COALESCE(person_id, org_id) AS entity_id, COUNT(*) AS n FROM entity_identifiers AS i
-  WHERE is_primary AND {_valid_at("i", _AS_OF)} GROUP BY COALESCE(person_id, org_id)
-) AS p ON p.entity_id = s.entity_id
-WHERE s.status IN ({_in(CURRENT_STATUSES)}) AND (p.n IS NULL OR p.n <> 1)
+        "WITH " + _SPINE.strip() + f""",
+combined AS (
+  SELECT entity_id, 1 AS s_cnt, 0 AS p_cnt
+  FROM spine
+  WHERE status IN ({_in(CURRENT_STATUSES)})
+  UNION ALL
+  SELECT COALESCE(person_id, org_id) AS entity_id, 0 AS s_cnt, 1 AS p_cnt
+  FROM entity_identifiers AS i
+  WHERE is_primary AND {_valid_at("i", _AS_OF)}
+)
+SELECT COUNT(*) AS violations FROM (
+  SELECT entity_id, SUM(s_cnt) AS s_cnt, SUM(p_cnt) AS p_cnt
+  FROM combined
+  GROUP BY entity_id
+) AS g
+WHERE g.s_cnt > 0 AND g.p_cnt <> 1
 """,
     ))
     rules.append(_rule(
@@ -2695,52 +2733,48 @@ WHERE retracted_at IS NULL AND judgement = 'positive'
         "guard:sec-section16-private-10pct-internal",
         "Natural-person sec_person ten_percent_owner_of edges and sec_reporting_trust/family-vehicle edges MUST remain internal_evidence_only in both entity_relationships and projected_relationships, across both subject and object sides, even if the same person is a publishable officer/director elsewhere or the trust redirected.",
         """
-WITH trust_orgs AS (
-  SELECT o.org_id
-  FROM organizations AS o
-  WHERE o.org_kind = 'sec_reporting_trust'
+WITH trust_seed AS (
+  SELECT org_id
+  FROM organizations
+  WHERE org_kind = 'sec_reporting_trust'
+),
+trust_orgs AS (
+  SELECT org_id FROM trust_seed
   UNION
-  SELECT COALESCE(r.current_id, o.org_id) AS org_id
-  FROM organizations AS o
-  LEFT JOIN entity_redirects AS r ON r.superseded_id = o.org_id
-  WHERE o.org_kind = 'sec_reporting_trust'
+  SELECT COALESCE(r.current_id, s.org_id) AS org_id
+  FROM entity_redirects AS r
+  RIGHT JOIN trust_seed AS s ON r.superseded_id = s.org_id
   UNION
   SELECT r.superseded_id AS org_id
-  FROM organizations AS o
-  JOIN entity_redirects AS r ON r.current_id = o.org_id
-  WHERE o.org_kind = 'sec_reporting_trust'
+  FROM entity_redirects AS r
+  JOIN trust_seed AS s ON r.current_id = s.org_id
+),
+trust_all_orgs AS (
+  SELECT org_id, 'organization' AS want_kind FROM trust_orgs
+  UNION
+  SELECT r.superseded_id AS org_id, 'organization' AS want_kind
+  FROM entity_redirects AS r
+  JOIN trust_orgs AS t ON r.current_id = t.org_id
+),
+trust_ids AS (
+  SELECT DISTINCT i.source_system, i.source_identifier
+  FROM trust_all_orgs AS t
+  JOIN entity_identifiers AS i ON i.org_id = t.org_id
+  WHERE i.entity_kind = t.want_kind
 )
 SELECT
   (SELECT COUNT(*) FROM entity_relationships AS e
-   LEFT JOIN entity_identifiers AS si
-     ON si.entity_kind = 'organization'
-    AND si.source_system = e.subject_system
-    AND si.source_identifier = e.subject_identifier
-   LEFT JOIN entity_redirects AS sr
-     ON sr.superseded_id = si.org_id
-   LEFT JOIN trust_orgs AS st_raw ON st_raw.org_id = si.org_id
-   LEFT JOIN trust_orgs AS st_cur ON st_cur.org_id = COALESCE(sr.current_id, si.org_id)
-   LEFT JOIN entity_identifiers AS oi
-     ON oi.entity_kind = 'organization'
-    AND oi.source_system = e.object_system
-    AND oi.source_identifier = e.object_identifier
-   LEFT JOIN entity_redirects AS orr
-     ON orr.superseded_id = oi.org_id
-   LEFT JOIN trust_orgs AS ot_raw ON ot_raw.org_id = oi.org_id
-   LEFT JOIN trust_orgs AS ot_cur ON ot_cur.org_id = COALESCE(orr.current_id, oi.org_id)
    WHERE COALESCE(e.audience, '') <> 'internal_evidence_only'
      AND ((e.relationship_type = 'ten_percent_owner_of' AND e.subject_system = 'sec_person')
-       OR st_raw.org_id IS NOT NULL
-       OR st_cur.org_id IS NOT NULL
-       OR ot_raw.org_id IS NOT NULL
-       OR ot_cur.org_id IS NOT NULL))
+       OR EXISTS (SELECT 1 FROM trust_ids AS st
+                  WHERE st.source_system = e.subject_system AND st.source_identifier = e.subject_identifier)
+       OR EXISTS (SELECT 1 FROM trust_ids AS ot
+                  WHERE ot.source_system = e.object_system AND ot.source_identifier = e.object_identifier)))
   + (SELECT COUNT(*) FROM ${object} AS p
-     LEFT JOIN trust_orgs AS pst ON pst.org_id = p.subject_entity_id
-     LEFT JOIN trust_orgs AS pot ON pot.org_id = p.object_entity_id
      WHERE COALESCE(p.audience, '') <> 'internal_evidence_only'
        AND ((p.relationship_type = 'ten_percent_owner_of' AND p.subject_system = 'sec_person')
-         OR pst.org_id IS NOT NULL
-         OR pot.org_id IS NOT NULL))
+         OR EXISTS (SELECT 1 FROM trust_orgs AS pst WHERE pst.org_id = p.subject_entity_id)
+         OR EXISTS (SELECT 1 FROM trust_orgs AS pot WHERE pot.org_id = p.object_entity_id)))
   AS violations
 """,
     ))
@@ -2821,28 +2855,30 @@ WHERE (subject_system = 'cms_pac_id'
         "guard:cms-individual-owners-internal",
         "CMS individual owners (TYPE - OWNER = 'I') and clinicians are never minted on cms_pac_id/npi and never appear on non-internal CMS edges in entity_relationships or projected_relationships (${object}), including after 1-hop entity_redirects.",
         r"""
+WITH person_resolved_ids AS (
+  SELECT DISTINCT i.source_system, i.source_identifier
+  FROM entity_redirects AS r
+  RIGHT JOIN entity_identifiers AS i
+    ON r.superseded_id = COALESCE(i.person_id, i.org_id)
+  WHERE COALESCE(r.current_id, COALESCE(i.person_id, i.org_id, '')) LIKE 'person:%'
+     OR COALESCE(r.current_id, COALESCE(i.person_id, i.org_id, '')) LIKE 'ref_person:%'
+)
 SELECT
   (SELECT COUNT(*) FROM entity_identifiers
    WHERE source_system IN ('cms_pac_id', 'npi') AND entity_kind <> 'organization')
   + (SELECT COUNT(*) FROM entity_relationships AS e
-     LEFT JOIN entity_identifiers AS si
-       ON si.source_system = e.subject_system AND si.source_identifier = e.subject_identifier
-     LEFT JOIN entity_redirects AS sr
-       ON sr.superseded_id = COALESCE(si.person_id, si.org_id)
-     LEFT JOIN entity_identifiers AS oi
-       ON oi.source_system = e.object_system AND oi.source_identifier = e.object_identifier
-     LEFT JOIN entity_redirects AS orr
-       ON orr.superseded_id = COALESCE(oi.person_id, oi.org_id)
+     LEFT JOIN person_resolved_ids AS sp
+       ON sp.source_system = e.subject_system AND sp.source_identifier = e.subject_identifier
+     LEFT JOIN person_resolved_ids AS op
+       ON op.source_system = e.object_system AND op.source_identifier = e.object_identifier
      WHERE (e.asserted_by IN ('cms:pecos-ownership', 'cms:pecos-chow', 'cms:ma-plan-parents')
             OR e.relationship_type LIKE 'cms_%')
        AND COALESCE(e.audience, '') <> 'internal_evidence_only'
        AND (e.subject_kind <> 'organization'
             OR e.object_kind <> 'organization'
             OR regexp_like(lower(COALESCE(e.evidence_locator, '')), '"type_owner"\s*:\s*"i"|individual_owner_withheld')
-            OR COALESCE(sr.current_id, COALESCE(si.person_id, si.org_id, '')) LIKE 'person:%'
-            OR COALESCE(sr.current_id, COALESCE(si.person_id, si.org_id, '')) LIKE 'ref_person:%'
-            OR COALESCE(orr.current_id, COALESCE(oi.person_id, oi.org_id, '')) LIKE 'person:%'
-            OR COALESCE(orr.current_id, COALESCE(oi.person_id, oi.org_id, '')) LIKE 'ref_person:%'))
+            OR sp.source_identifier IS NOT NULL
+            OR op.source_identifier IS NOT NULL))
   + (SELECT COUNT(*) FROM ${object} AS p
      WHERE (p.asserted_by IN ('cms:pecos-ownership', 'cms:pecos-chow', 'cms:ma-plan-parents')
             OR p.relationship_type LIKE 'cms_%')
@@ -2871,16 +2907,26 @@ SELECT
         "guard:pudl-no-eia-bleed",
         "Catalyst PUDL SEC Exhibit 21 must never import quarantined EIA/FERC fuzzy utility linkages or link meta group inc with Cubico USA across entity_relationships or projected_relationships.",
         """
+WITH meta_cubico_orgs AS (
+  SELECT org_id, canonical_name
+  FROM organizations
+  WHERE lower(COALESCE(canonical_name, '')) LIKE '%meta group%'
+     OR lower(COALESCE(canonical_name, '')) LIKE '%cubico usa%'
+),
+meta_cubico_ids AS (
+  SELECT i.source_system, i.source_identifier, o.canonical_name
+  FROM meta_cubico_orgs AS o
+  JOIN entity_identifiers AS i ON i.org_id = o.org_id
+  WHERE i.entity_kind = 'organization'
+)
 SELECT
   (SELECT COUNT(*) FROM entity_relationships AS e
-   LEFT JOIN entity_identifiers AS si
-     ON si.entity_kind = 'organization' AND si.source_system = e.subject_system AND si.source_identifier = e.subject_identifier
-   LEFT JOIN organizations AS so ON so.org_id = si.org_id
+   LEFT JOIN meta_cubico_ids AS so
+     ON so.source_system = e.subject_system AND so.source_identifier = e.subject_identifier
    LEFT JOIN relationship_mentions AS sm
      ON sm.mention_system = e.subject_system AND sm.mention_identifier = e.subject_identifier
-   LEFT JOIN entity_identifiers AS oi
-     ON oi.entity_kind = 'organization' AND oi.source_system = e.object_system AND oi.source_identifier = e.object_identifier
-   LEFT JOIN organizations AS oo ON oo.org_id = oi.org_id
+   LEFT JOIN meta_cubico_ids AS oo
+     ON oo.source_system = e.object_system AND oo.source_identifier = e.object_identifier
    LEFT JOIN relationship_mentions AS om
      ON om.mention_system = e.object_system AND om.mention_identifier = e.object_identifier
    WHERE e.asserted_by = 'sec:pudl-exhibit21'
@@ -2897,10 +2943,10 @@ SELECT
        OR (lower(COALESCE(so.canonical_name, sm.mention_text, '')) LIKE '%cubico usa%'
            AND lower(COALESCE(oo.canonical_name, om.mention_text, '')) LIKE '%meta group%')))
   + (SELECT COUNT(*) FROM ${object} AS p
-     LEFT JOIN organizations AS so ON so.org_id = p.subject_entity_id
+     LEFT JOIN meta_cubico_orgs AS so ON so.org_id = p.subject_entity_id
      LEFT JOIN relationship_mentions AS sm
        ON sm.mention_system = p.subject_system AND sm.mention_identifier = p.subject_identifier
-     LEFT JOIN organizations AS oo ON oo.org_id = p.object_entity_id
+     LEFT JOIN meta_cubico_orgs AS oo ON oo.org_id = p.object_entity_id
      LEFT JOIN relationship_mentions AS om
        ON om.mention_system = p.object_system AND om.mention_identifier = p.object_identifier
      WHERE lower(COALESCE(p.asserted_by, '')) LIKE '%sec:pudl-exhibit21%'
@@ -2952,21 +2998,26 @@ WITH person_ids AS (
   SELECT superseded_id AS entity_id FROM entity_redirects
   WHERE (entity_kind = 'person' AND COALESCE(reason, '') <> 'rekinded')
      OR current_id IN (SELECT person_id FROM people)
+),
+person_resolved_ids AS (
+  SELECT DISTINCT i.source_system, i.source_identifier
+  FROM person_ids AS pid
+  JOIN (
+    SELECT i.source_system, i.source_identifier, COALESCE(r.current_id, i.person_id, i.org_id) AS resolved_id
+    FROM entity_redirects AS r
+    RIGHT JOIN entity_identifiers AS i ON r.superseded_id = COALESCE(i.person_id, i.org_id)
+  ) AS i ON i.resolved_id = pid.entity_id
 )
 SELECT
   (SELECT COUNT(*) FROM entity_relationships AS e
-   LEFT JOIN entity_identifiers AS si
-     ON si.source_system = e.subject_system AND si.source_identifier = e.subject_identifier
-   LEFT JOIN entity_redirects AS sr ON sr.superseded_id = COALESCE(si.person_id, si.org_id)
-   LEFT JOIN person_ids AS sp ON sp.entity_id = COALESCE(sr.current_id, si.person_id, si.org_id)
-   LEFT JOIN entity_identifiers AS oi
-     ON oi.source_system = e.object_system AND oi.source_identifier = e.object_identifier
-   LEFT JOIN entity_redirects AS orr ON orr.superseded_id = COALESCE(oi.person_id, oi.org_id)
-   LEFT JOIN person_ids AS op ON op.entity_id = COALESCE(orr.current_id, oi.person_id, oi.org_id)
+   LEFT JOIN person_resolved_ids AS sp
+     ON sp.source_system = e.subject_system AND sp.source_identifier = e.subject_identifier
+   LEFT JOIN person_resolved_ids AS op
+     ON op.source_system = e.object_system AND op.source_identifier = e.object_identifier
    WHERE lower(COALESCE(e.asserted_by, '')) LIKE '%sec:foia-adv-schedule-ab%'
      AND COALESCE(e.audience, '') <> 'internal_evidence_only'
      AND (e.subject_kind = 'person' OR e.object_kind = 'person'
-       OR sp.entity_id IS NOT NULL OR op.entity_id IS NOT NULL))
+       OR sp.source_identifier IS NOT NULL OR op.source_identifier IS NOT NULL))
   + (SELECT COUNT(*) FROM ${object} AS p
      LEFT JOIN entity_redirects AS psr ON psr.superseded_id = p.subject_entity_id
      LEFT JOIN person_ids AS sp ON sp.entity_id = COALESCE(psr.current_id, p.subject_entity_id)
@@ -3041,25 +3092,27 @@ SELECT
         "guard:state-charter-no-private-individuals-relationships",
         "State business charter relationships must never reference or resolve (including 1-hop entity_redirects and multi-asserter projected_relationships) to natural persons across entity_relationships or ${object} (seed-projections batch; zero review_queue dependency).",
         """
+WITH person_resolved_ids AS (
+  SELECT DISTINCT i.source_system, i.source_identifier
+  FROM entity_redirects AS r
+  RIGHT JOIN entity_identifiers AS i
+    ON r.superseded_id = COALESCE(i.org_id, i.person_id)
+  WHERE COALESCE(r.current_id, i.org_id, i.person_id, '') LIKE 'person:%'
+     OR COALESCE(r.current_id, i.org_id, i.person_id, '') LIKE 'ref_person:%'
+)
 SELECT
   (SELECT COUNT(*) FROM entity_relationships AS e
-   LEFT JOIN entity_identifiers AS si
-     ON si.source_system = e.subject_system AND si.source_identifier = e.subject_identifier
-   LEFT JOIN entity_redirects AS sr
-     ON sr.superseded_id = COALESCE(si.org_id, si.person_id)
-   LEFT JOIN entity_identifiers AS oi
-     ON oi.source_system = e.object_system AND oi.source_identifier = e.object_identifier
-   LEFT JOIN entity_redirects AS orr
-     ON orr.superseded_id = COALESCE(oi.org_id, oi.person_id)
+   LEFT JOIN person_resolved_ids AS sp
+     ON sp.source_system = e.subject_system AND sp.source_identifier = e.subject_identifier
+   LEFT JOIN person_resolved_ids AS op
+     ON op.source_system = e.object_system AND op.source_identifier = e.object_identifier
    WHERE (lower(COALESCE(e.asserted_by, '')) LIKE '%state-charter:%'
        OR e.subject_system = 'state_charter'
        OR e.object_system = 'state_charter')
      AND (e.subject_kind <> 'organization'
        OR e.object_kind <> 'organization'
-       OR COALESCE(sr.current_id, si.org_id, si.person_id, '') LIKE 'person:%'
-       OR COALESCE(sr.current_id, si.org_id, si.person_id, '') LIKE 'ref_person:%'
-       OR COALESCE(orr.current_id, oi.org_id, oi.person_id, '') LIKE 'person:%'
-       OR COALESCE(orr.current_id, oi.org_id, oi.person_id, '') LIKE 'ref_person:%'))
+       OR sp.source_identifier IS NOT NULL
+       OR op.source_identifier IS NOT NULL))
   + (SELECT COUNT(*) FROM ${object} AS p
      WHERE (lower(COALESCE(p.asserted_by, '')) LIKE '%state-charter:%'
          OR p.subject_system = 'state_charter'

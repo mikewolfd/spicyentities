@@ -23,7 +23,10 @@ _NON_ALNUM = re.compile(r"[\W_]+")
 
 def normalize_name(text: str | None) -> str:
     """Python twin of `normalized_sql` (tests hold them equal on every landed mention text)."""
-    folded = unicodedata.normalize("NFD", unicodedata.normalize("NFC", text or "").lower())
+    raw = text or ""
+    if raw.isascii():
+        return _NON_ALNUM.sub(" ", raw.lower()).strip()
+    folded = unicodedata.normalize("NFD", unicodedata.normalize("NFC", raw).lower())
     stripped = "".join(ch for ch in folded if not unicodedata.combining(ch))
     return _NON_ALNUM.sub(" ", unicodedata.normalize("NFC", stripped)).strip()
 

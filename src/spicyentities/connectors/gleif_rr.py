@@ -272,6 +272,35 @@ def _register_parquet_literal(
         con.register(view_name, con.read_parquet(raw))
 
 
+def _load_all_base_leis(base_tables: Mapping[str, Path]) -> set[str]:
+    """Return every LEI present in base_ids regardless of valid_from/status/audience.
+
+    ``connector_engine.base_anchor_res`` resolves anchors against all rows in ``base_ids``
+    independently of ``as_of``. Connectors must never emit a second ``canonical`` label or
+    duplicate ``entity_obs`` for an LEI that already has a base entity.
+    """
+    ids_path = base_tables.get("linked/entity-identifiers")
+    if ids_path is None or not Path(ids_path).is_file():
+        return set()
+    con = _open_duckdb()
+    try:
+        _register_parquet_literal(con, "base_ids", Path(ids_path))
+        return {
+            str(lei)
+            for (lei,) in con.execute(
+                """
+                SELECT DISTINCT UPPER(TRIM(source_identifier))
+                FROM base_ids
+                WHERE entity_kind = 'organization'
+                  AND source_system = 'lei'
+                """
+            ).fetchall()
+            if lei and LEI_RE.fullmatch(lei)
+        }
+    finally:
+        con.close()
+
+
 def _load_base_state(
     base_tables: Mapping[str, Path],
     *,
@@ -714,6 +743,7 @@ class GleifRrConnector:
         base_active_leis, base_fdic_by_cert, base_parent_edges = _load_base_state(
             ctx.base_tables, as_of=ctx.as_of
         )
+        all_base_leis = _load_all_base_leis(ctx.base_tables)
         fdic_ref_by_cert = _load_fdic_reference(fdic_ref_pin)
         if fdic_ref_pin is not None:
             used_pins.append(fdic_ref_pin)
@@ -1155,6 +1185,24 @@ class GleifRrConnector:
             cname = meta["legal_name"]
             norm = normalize_name(cname)
             if not cname or not norm:
+                continue
+            # If the LEI already exists in the base snapshot (e.g., future-dated valid_from
+            # or inactive org), connector_engine resolves it via base_anchor_res and keeps
+            # the base canonical_name. Emit an alias label only (skip entity_obs & canonical).
+            if lei in all_base_leis:
+                label_rows.append(
+                    {
+                        "entity_kind": "organization",
+                        "anchor_system": "lei",
+                        "anchor_identifier": lei,
+                        "label_kind": "alias",
+                        "label": cname,
+                        "tenure": 0,
+                        "valid_from": None,
+                        "valid_through": None,
+                        "source_sha256": lei2_sha,
+                    }
+                )
                 continue
             obs_loc = f"gleif:gleif_lei_entities@sha256:{lei2_sha}#{_compact_json({'lei': lei, 'tier': 'tier2_ref'})}"
             obs_country = meta.get("hq_country")

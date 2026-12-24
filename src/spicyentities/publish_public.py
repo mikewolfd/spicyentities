@@ -65,6 +65,7 @@ SHARDED_TABLE_PARTITION_COLUMNS: Mapping[str, str] = {
     "organizations": "org_kind",
     "entity_identifiers": "entity_kind",
     "entity_labels": "entity_kind",
+    "entity_resolution": "entity_kind",
 }
 ALWAYS_PARTITIONED_V2_TABLES: frozenset[str] = frozenset(
     {"projected_relationships", "relationship_episodes", "organization_crosswalk"}
@@ -2770,9 +2771,11 @@ def _check_sorted_and_stats(
 def _audit_search_entities_parquet(
     path: Path,
     *,
-    pub_orgs_arr: pa.Array,
-    pub_people_arr: pa.Array,
-    pub_entities_arr: pa.Array,
+    pub_orgs_arr: pa.Array | None = None,
+    pub_people_arr: pa.Array | None = None,
+    pub_entities_arr: pa.Array | None = None,
+    pub_orgs_set: frozenset[str] | set[str] | None = None,
+    pub_people_set: frozenset[str] | set[str] | None = None,
     orgs_rows: int,
     people_rows: int,
     labels_rows: int | None,
@@ -2783,291 +2786,569 @@ def _audit_search_entities_parquet(
     expected_source_id: str | None = None,
     label_override: str | None = None,
 ) -> tuple[int, list[str]]:
-    """Fail-closed privacy, schema, key-uniqueness, and Parquet optimization audit for `search_entities/part-*.parquet`."""
+    """Fail-closed streaming privacy, schema, key-uniqueness, and Parquet audit for `search_entities/part-*.parquet`.
+
+    Reads one row group at a time (<= 32,768 rows / <= 32 MiB) so 30M+ row packs never hit PyArrow's
+    2 GiB 32-bit string offset overflow or materialize multi-gigabyte tables in RAM, while enforcing
+    100% of privacy, encoding, sort-order, and uniqueness invariants fail-closed.
+    """
     violations: list[str] = []
+    seen_violations: set[str] = set()
+
+    def _add_violation(msg: str) -> None:
+        if msg not in seen_violations:
+            seen_violations.add(msg)
+            violations.append(msg)
+
     label = label_override or f"{SEARCH_ENTITIES_DIR}/{path.name}"
 
     m = _SEARCH_PART_FILENAME_RE.fullmatch(path.name)
     if m is None:
-        violations.append(
+        _add_violation(
             f"{label}: filename must match 'part-<sha12>.parquet' content-addressed naming"
         )
     else:
         actual_sha12 = (known_sha256 if known_sha256 is not None else _sha256_file(path))[:12]
         if m.group(1) != actual_sha12:
-            violations.append(
+            _add_violation(
                 f"{label}: content-addressed hash prefix {m.group(1)!r} != actual SHA-256 prefix {actual_sha12!r}"
             )
 
-    tbl = pq.read_table(path)
+    pf = pq.ParquetFile(path)
+    meta = pf.metadata
+    schema = pf.schema_arrow
     expected_cols = [f.name for f in SEARCH_ENTITIES_SCHEMA]
-    if tbl.column_names != expected_cols:
-        violations.append(
-            f"{label}: columns {tbl.column_names} != expected {expected_cols}"
-        )
-        return tbl.num_rows, violations
+    if schema.names != expected_cols:
+        _add_violation(f"{label}: columns {schema.names} != expected {expected_cols}")
+        return meta.num_rows, violations
 
     schema_bad = False
     for field in SEARCH_ENTITIES_SCHEMA:
-        actual_type = tbl.schema.field(field.name).type
+        actual_type = schema.field(field.name).type
         if pa.types.is_list(field.type):
             if not (pa.types.is_list(actual_type) and pa.types.is_string(actual_type.value_type)):
-                violations.append(f"{label}: column {field.name!r} has type {actual_type}, expected list<string>")
+                _add_violation(f"{label}: column {field.name!r} has type {actual_type}, expected list<string>")
                 schema_bad = True
         elif pa.types.is_integer(field.type):
             if not pa.types.is_integer(actual_type):
-                violations.append(f"{label}: column {field.name!r} has type {actual_type}, expected integer")
+                _add_violation(f"{label}: column {field.name!r} has type {actual_type}, expected integer")
                 schema_bad = True
         elif not pa.types.is_string(actual_type):
-            violations.append(f"{label}: column {field.name!r} has type {actual_type}, expected string")
+            _add_violation(f"{label}: column {field.name!r} has type {actual_type}, expected string")
             schema_bad = True
     if schema_bad:
-        return tbl.num_rows, violations
+        return meta.num_rows, violations
 
-    n = tbl.num_rows
+    n = meta.num_rows
     if n > 0:
-        sid = _as_string_col(tbl["source_id"]).combine_chunks()
-        mk = _as_string_col(tbl["member_key"]).combine_chunks()
-        eid = _as_string_col(tbl["entity_id"]).combine_chunks()
-        held_members = pa.array([f"person@ct_witness_appearance@{key}" for key in WITNESS_REVISION_HOLDS])
-        if (pc.any(_held_witness(tbl["source_system"], tbl["source_identifier"])).as_py()
-                or pc.any(pc.is_in(mk, value_set=held_members)).as_py()):
-            violations.append(f"{label}: revised witness appearance in public search")
+        if require_zstd_and_sort:
+            active_key_set = set(SEARCH_ENTITIES_SORT_KEYS)
+            schema_names = schema.names
+            for rg_idx in range(meta.num_row_groups):
+                rg = meta.row_group(rg_idx)
+                for col_idx in range(rg.num_columns):
+                    col_meta = rg.column(col_idx)
+                    if col_meta.compression != "ZSTD":
+                        _add_violation(
+                            f"{label}: row group {rg_idx} column {col_meta.path_in_schema} compression is "
+                            f"{col_meta.compression}, expected ZSTD"
+                        )
+                        break
+                if rg.num_rows > 0:
+                    for col_idx in range(rg.num_columns):
+                        col_meta = rg.column(col_idx)
+                        if not col_meta.has_offset_index:
+                            _add_violation(
+                                f"{label}: row group {rg_idx} column {col_meta.path_in_schema} missing Parquet page index "
+                                "(must be written via PyArrow write_page_index=True)"
+                            )
+                            break
+                        col_stats = col_meta.statistics if col_meta.is_stats_set else None
+                        has_min_max = bool(col_stats is not None and col_stats.has_min_max)
+                        is_non_null_sort_key = (
+                            col_meta.path_in_schema in active_key_set
+                            and (col_stats is None or col_stats.null_count < rg.num_rows)
+                        )
+                        if (has_min_max or is_non_null_sort_key) and not col_meta.has_column_index:
+                            _add_violation(
+                                f"{label}: row group {rg_idx} column {col_meta.path_in_schema} missing Parquet page index "
+                                "(must be written via PyArrow write_page_index=True)"
+                            )
+                            break
+                if rg.num_rows > SEARCH_PARQUET_ROW_GROUP_SIZE:
+                    _add_violation(
+                        f"{label}: row group {rg_idx} has {rg.num_rows} rows, exceeding ceiling {SEARCH_PARQUET_ROW_GROUP_SIZE}"
+                    )
+                if rg.num_rows > 1 and rg.total_byte_size > SEARCH_PARQUET_ROW_GROUP_MAX_BYTES:
+                    _add_violation(
+                        f"{label}: row group {rg_idx} uncompressed size {rg.total_byte_size} bytes exceeds "
+                        f"{SEARCH_PARQUET_ROW_GROUP_MAX_BYTES} bytes"
+                    )
+                for key_col in SEARCH_ENTITIES_SORT_KEYS:
+                    if key_col in schema_names:
+                        c_idx = schema_names.index(key_col)
+                        c_meta = rg.column(c_idx)
+                        if not c_meta.is_stats_set or (
+                            c_meta.statistics is not None
+                            and c_meta.statistics.null_count < rg.num_rows
+                            and not c_meta.statistics.has_min_max
+                        ):
+                            _add_violation(
+                                f"{label}: row group {rg_idx} missing Parquet min/max statistics on sort column {key_col!r}"
+                            )
 
-        if sid.null_count > 0:
-            violations.append(f"{label}: contains NULL source_id values")
-        else:
-            distinct_sids = set(pc.unique(sid).to_pylist())
+        held_members = pa.array([f"person@ct_witness_appearance@{key}" for key in WITNESS_REVISION_HOLDS])
+        held_tokens = pa.array(
+            [token for key in WITNESS_REVISION_HOLDS for token in (key, f"ct_witness_appearance:{key}")]
+        )
+
+        distinct_sids: set[str] = set()
+        any_null_sid = False
+        any_null_mk = False
+        org_count = ppl_count = lbl_count = id_count = rd_count = 0
+        bad_sort_row: int | None = None
+        dup_key_found = False
+        prev_last_key: tuple[str, str] | None = None
+        row_offset = 0
+
+        # Buffer compact entity_id arrays up to 2M rows before pc.is_in() so we don't rebuild the
+        # 10M-element Arrow hash set 1,000+ times across row groups.
+        _ISIN_FLUSH_ROWS = 2_000_000
+        org_eid_buf: list[pa.Array] = []
+        org_eid_buf_n = 0
+        ppl_eid_buf: list[pa.Array] = []
+        ppl_eid_buf_n = 0
+        lbl_eid_buf: list[pa.Array] = []
+        lbl_eid_buf_n = 0
+        id_eid_buf: list[pa.Array] = []
+        id_eid_buf_n = 0
+        rd_eid_buf: list[pa.Array] = []
+        rd_eid_buf_n = 0
+        rd_cur_buf: list[pa.Array] = []
+        rd_cur_buf_n = 0
+
+        def _flush_isin(
+            buf: list[pa.Array],
+            allowed_arr: pa.Array | None,
+            msg_prefix: str,
+            *,
+            allowed_sets: tuple[frozenset[str] | set[str], ...] | None = None,
+            include_sample: bool = True,
+        ) -> None:
+            if not buf:
+                return
+            if allowed_sets is not None:
+                bad_list: list[str] = []
+                if len(allowed_sets) == 1:
+                    s0 = allowed_sets[0]
+                    for part in buf:
+                        for v in part.to_pylist():
+                            if v not in s0:
+                                bad_list.append(v)
+                else:
+                    s0, s1 = allowed_sets
+                    for part in buf:
+                        for v in part.to_pylist():
+                            if v not in s0 and v not in s1:
+                                bad_list.append(v)
+                if bad_list:
+                    if include_sample:
+                        _add_violation(f"{label}: {msg_prefix}: {sorted(set(bad_list))[:5]}")
+                    else:
+                        _add_violation(f"{label}: {msg_prefix}")
+                buf.clear()
+                return
+            assert allowed_arr is not None
+            arr = pa.concat_arrays(buf) if len(buf) > 1 else buf[0]
+            bad_mask = pc.invert(pc.is_in(arr, value_set=allowed_arr))
+            if pc.any(bad_mask).as_py():
+                if include_sample:
+                    bad = sorted(pc.unique(pc.filter(arr, bad_mask)).to_pylist())[:5]
+                    _add_violation(f"{label}: {msg_prefix}: {bad}")
+                else:
+                    _add_violation(f"{label}: {msg_prefix}")
+            buf.clear()
+
+        orgs_sets = (pub_orgs_set,) if pub_orgs_set is not None else None
+        people_sets = (pub_people_set,) if pub_people_set is not None else None
+        entities_sets = (
+            (pub_orgs_set, pub_people_set)
+            if (pub_orgs_set is not None and pub_people_set is not None)
+            else None
+        )
+
+        for rg_idx in range(meta.num_row_groups):
+            tbl = pf.read_row_group(rg_idx)
+            rg_n = tbl.num_rows
+            if rg_n == 0:
+                continue
+
+            sid = _as_string_col(tbl["source_id"]).combine_chunks()
+            mk = _as_string_col(tbl["member_key"]).combine_chunks()
+            eid = _as_string_col(tbl["entity_id"]).combine_chunks()
+
+            if (
+                pc.any(_held_witness(tbl["source_system"], tbl["source_identifier"])).as_py()
+                or pc.any(pc.is_in(mk, value_set=held_members)).as_py()
+            ):
+                _add_violation(f"{label}: revised witness appearance in public search")
+
+            if sid.null_count > 0:
+                any_null_sid = True
+                _add_violation(f"{label}: contains NULL source_id values")
+            else:
+                distinct_sids.update(pc.unique(sid).to_pylist())
+
+            if mk.null_count > 0:
+                any_null_mk = True
+                _add_violation(f"{label}: contains NULL member_key values")
+            else:
+                mk_lens = pc.utf8_length(mk)
+                mk_trim_lens = pc.utf8_length(pc.utf8_trim_whitespace(mk))
+                if pc.any(pc.or_kleene(pc.less(mk_trim_lens, 1), pc.greater(mk_lens, SEARCH_MAX_KEY_CHARS))).as_py():
+                    _add_violation(
+                        f"{label}: contains blank or over-{SEARCH_MAX_KEY_CHARS}-character member_key"
+                    )
+
+            if eid.null_count > 0:
+                _add_violation(f"{label}: contains NULL entity_id values")
+            else:
+                eid_lens = pc.utf8_length(eid)
+                if pc.any(pc.or_kleene(pc.less(eid_lens, 1), pc.greater(eid_lens, SEARCH_MAX_KEY_CHARS))).as_py():
+                    _add_violation(
+                        f"{label}: contains blank or over-{SEARCH_MAX_KEY_CHARS}-character entity_id"
+                    )
+
+            # Streaming ascending sort order & adjacent duplicate check across (source_id, member_key)
+            if sid.null_count == 0 and mk.null_count == 0:
+                first_key = (sid[0].as_py(), mk[0].as_py())
+                if prev_last_key is not None:
+                    if first_key == prev_last_key:
+                        dup_key_found = True
+                    elif first_key < prev_last_key and bad_sort_row is None:
+                        bad_sort_row = row_offset
+                if rg_n > 1:
+                    s_prev = sid.slice(0, rg_n - 1)
+                    s_curr = sid.slice(1)
+                    m_prev = mk.slice(0, rg_n - 1)
+                    m_curr = mk.slice(1)
+                    s_eq = pc.equal(s_curr, s_prev)
+                    out_of_order = pc.or_(pc.less(s_curr, s_prev), pc.and_(s_eq, pc.less(m_curr, m_prev)))
+                    if bad_sort_row is None and pc.any(out_of_order).as_py():
+                        bad_sort_row = row_offset + pc.index(out_of_order, True).as_py() + 1
+                    if not dup_key_found and pc.any(pc.and_(s_eq, pc.equal(m_curr, m_prev))).as_py():
+                        dup_key_found = True
+                prev_last_key = (sid[rg_n - 1].as_py(), mk[rg_n - 1].as_py())
+            elif bad_sort_row is None:
+                local_bad = _first_unsorted_row(tbl, SEARCH_ENTITIES_SORT_KEYS)
+                if local_bad is not None:
+                    bad_sort_row = row_offset + local_bad
+
+            # Per-source privacy & encoding invariants
+            if sid.null_count == 0 and eid.null_count == 0 and mk.null_count == 0:
+                lbl_col = _as_string_col(tbl["label"]).combine_chunks()
+                ek_col = tbl["entity_kinds"].combine_chunks()
+
+                org_mask = pc.equal(sid, "organizations")
+                c = int(pc.sum(org_mask).as_py() or 0)
+                if c > 0:
+                    org_count += c
+                    org_eids = pc.filter(eid, org_mask)
+                    org_mks = pc.filter(mk, org_mask)
+                    org_lbls = pc.filter(lbl_col, org_mask)
+                    org_eks = pc.filter(ek_col, org_mask)
+                    org_eid_buf.append(org_eids)
+                    org_eid_buf_n += c
+                    if org_eid_buf_n >= _ISIN_FLUSH_ROWS:
+                        _flush_isin(
+                            org_eid_buf,
+                            pub_orgs_arr,
+                            "organizations rows reference non-publishable org_id(s)",
+                            allowed_sets=orgs_sets,
+                        )
+                        org_eid_buf_n = 0
+                    if pc.any(pc.not_equal(org_mks, org_eids)).as_py():
+                        _add_violation(f"{label}: organizations member_key must equal entity_id (org_id)")
+                    if org_lbls.null_count != c:
+                        _add_violation(f"{label}: organizations rows must have NULL label")
+                    if pc.any(pc.not_equal(pc.list_value_length(org_eks), 1)).as_py() or pc.any(
+                        pc.not_equal(pc.list_element(org_eks, 0), "organization")
+                    ).as_py():
+                        _add_violation(f"{label}: organizations rows must have entity_kinds=['organization']")
+
+                ppl_mask = pc.equal(sid, "people")
+                c = int(pc.sum(ppl_mask).as_py() or 0)
+                if c > 0:
+                    ppl_count += c
+                    ppl_eids = pc.filter(eid, ppl_mask)
+                    ppl_mks = pc.filter(mk, ppl_mask)
+                    ppl_lbls = pc.filter(lbl_col, ppl_mask)
+                    ppl_eks = pc.filter(ek_col, ppl_mask)
+                    ppl_eid_buf.append(ppl_eids)
+                    ppl_eid_buf_n += c
+                    if ppl_eid_buf_n >= _ISIN_FLUSH_ROWS:
+                        _flush_isin(
+                            ppl_eid_buf,
+                            pub_people_arr,
+                            "people rows reference non-publishable person_id(s)",
+                            allowed_sets=people_sets,
+                        )
+                        ppl_eid_buf_n = 0
+                    if pc.any(pc.not_equal(ppl_mks, ppl_eids)).as_py():
+                        _add_violation(f"{label}: people member_key must equal entity_id (person_id)")
+                    if ppl_lbls.null_count != c:
+                        _add_violation(f"{label}: people rows must have NULL label")
+                    if pc.any(pc.not_equal(pc.list_value_length(ppl_eks), 1)).as_py() or pc.any(
+                        pc.not_equal(pc.list_element(ppl_eks, 0), "person")
+                    ).as_py():
+                        _add_violation(f"{label}: people rows must have entity_kinds=['person']")
+
+                lbl_mask = pc.equal(sid, "entity_labels")
+                c = int(pc.sum(lbl_mask).as_py() or 0)
+                if c > 0:
+                    lbl_count += c
+                    lbl_eids = pc.filter(eid, lbl_mask)
+                    lbl_mks = pc.filter(mk, lbl_mask)
+                    lbl_eks = pc.filter(ek_col, lbl_mask)
+                    lbl_eid_buf.append(lbl_eids)
+                    lbl_eid_buf_n += c
+                    if lbl_eid_buf_n >= _ISIN_FLUSH_ROWS:
+                        _flush_isin(
+                            lbl_eid_buf,
+                            pub_entities_arr,
+                            "entity_labels rows reference non-publishable entity_id(s)",
+                            allowed_sets=entities_sets,
+                        )
+                        lbl_eid_buf_n = 0
+                    sp1 = pc.split_pattern(lbl_mks, "@", max_splits=1)
+                    sp3 = pc.split_pattern(lbl_mks, "@", max_splits=3)
+                    prefix_ok = pc.and_kleene(
+                        pc.equal(pc.list_value_length(sp1), 2),
+                        pc.and_kleene(
+                            pc.equal(pc.list_element(sp1, 0), lbl_eids),
+                            pc.equal(pc.list_value_length(sp3), 4),
+                        ),
+                    )
+                    if pc.any(pc.invert(pc.fill_null(prefix_ok, False))).as_py():
+                        _add_violation(
+                            f"{label}: entity_labels member_key must use '@' delimiter starting with '<entity_id>@' (keyEncoding='at')"
+                        )
+                    if pc.any(pc.not_equal(pc.list_value_length(lbl_eks), 1)).as_py() or pc.any(
+                        pc.not_equal(pc.list_element(lbl_eks, 0), "label")
+                    ).as_py():
+                        _add_violation(f"{label}: entity_labels rows must have entity_kinds=['label']")
+
+                id_mask = pc.equal(sid, "entity_identifiers")
+                c = int(pc.sum(id_mask).as_py() or 0)
+                if c > 0:
+                    id_count += c
+                    id_eids = pc.filter(eid, id_mask)
+                    id_mks = pc.filter(mk, id_mask)
+                    id_eks = pc.filter(ek_col, id_mask)
+                    id_eid_buf.append(id_eids)
+                    id_eid_buf_n += c
+                    if id_eid_buf_n >= _ISIN_FLUSH_ROWS:
+                        _flush_isin(
+                            id_eid_buf,
+                            pub_entities_arr,
+                            "entity_identifiers rows reference non-publishable entity_id(s)",
+                            allowed_sets=entities_sets,
+                        )
+                        id_eid_buf_n = 0
+                    id_parts = pc.split_pattern(id_mks, "@")
+                    if pc.any(pc.not_equal(pc.list_value_length(id_parts), 3)).as_py():
+                        _add_violation(
+                            f"{label}: entity_identifiers member_key must have 3 '@' parts (keyEncoding='at')"
+                        )
+                    if pc.any(pc.not_equal(pc.list_value_length(id_eks), 1)).as_py() or pc.any(
+                        pc.not_equal(pc.list_element(id_eks, 0), "identifier")
+                    ).as_py():
+                        _add_violation(f"{label}: entity_identifiers rows must have entity_kinds=['identifier']")
+
+                rd_mask = pc.equal(sid, "entity_redirects")
+                c = int(pc.sum(rd_mask).as_py() or 0)
+                if c > 0:
+                    rd_count += c
+                    rd_eids = pc.filter(eid, rd_mask)
+                    rd_mks = pc.filter(mk, rd_mask)
+                    rd_eks = pc.filter(ek_col, rd_mask)
+                    rd_cur = pc.filter(_as_string_col(tbl["current_id"]).combine_chunks(), rd_mask)
+                    rd_eid_buf.append(rd_eids)
+                    rd_eid_buf_n += c
+                    if rd_cur.null_count > 0:
+                        _add_violation(f"{label}: entity_redirects rows reference non-publishable current_id")
+                    else:
+                        rd_cur_buf.append(rd_cur)
+                        rd_cur_buf_n += c
+                    if rd_eid_buf_n >= _ISIN_FLUSH_ROWS:
+                        _flush_isin(
+                            rd_eid_buf,
+                            pub_entities_arr,
+                            "entity_redirects rows reference non-publishable superseded_id(s)",
+                            allowed_sets=entities_sets,
+                        )
+                        rd_eid_buf_n = 0
+                    if rd_cur_buf_n >= _ISIN_FLUSH_ROWS:
+                        _flush_isin(
+                            rd_cur_buf,
+                            pub_entities_arr,
+                            "entity_redirects rows reference non-publishable current_id",
+                            allowed_sets=entities_sets,
+                            include_sample=False,
+                        )
+                        rd_cur_buf_n = 0
+                    if pc.any(pc.not_equal(rd_mks, rd_eids)).as_py():
+                        _add_violation(f"{label}: entity_redirects member_key must equal entity_id (superseded_id)")
+                    if pc.any(pc.not_equal(pc.list_value_length(rd_eks), 1)).as_py() or pc.any(
+                        pc.not_equal(pc.list_element(rd_eks, 0), "redirect")
+                    ).as_py():
+                        _add_violation(f"{label}: entity_redirects rows must have entity_kinds=['redirect']")
+
+            # Bounded VARCHAR[] plural facet & identifier array validation
+            for list_col in ("entity_kinds", "org_kinds", "states", "identifier_schemes", "identifiers"):
+                arr = tbl[list_col].combine_chunks()
+                if arr.null_count > 0:
+                    _add_violation(f"{label}: list column {list_col!r} contains NULL list(s)")
+                    continue
+                lens = pc.list_value_length(arr)
+                if pc.any(pc.greater(lens, SEARCH_MAX_LIST_ELEMENTS)).as_py():
+                    _add_violation(f"{label}: list column {list_col!r} exceeds {SEARCH_MAX_LIST_ELEMENTS} elements")
+                flat = pc.list_flatten(arr)
+                if list_col == "identifiers":
+                    if pc.any(pc.is_in(flat, value_set=held_tokens)).as_py():
+                        _add_violation(f"{label}: revised witness appearance in search identifiers")
+                if len(flat) > 0:
+                    if flat.null_count > 0:
+                        _add_violation(f"{label}: list column {list_col!r} contains NULL element(s)")
+                    else:
+                        elens = pc.utf8_length(flat)
+                        if pc.any(pc.or_kleene(pc.less(elens, 1), pc.greater(elens, SEARCH_MAX_KEY_CHARS))).as_py():
+                            _add_violation(
+                                f"{label}: list column {list_col!r} contains element outside 1..{SEARCH_MAX_KEY_CHARS} chars"
+                            )
+
+            # Dedicated `identifiers` column must hold entity_id at index 0 on every row
+            if eid.null_count == 0:
+                ident_arr = tbl["identifiers"].combine_chunks()
+                if ident_arr.null_count == 0:
+                    if pc.any(pc.less(pc.list_value_length(ident_arr), 1)).as_py() or pc.any(
+                        pc.not_equal(pc.list_element(ident_arr, 0), eid)
+                    ).as_py():
+                        _add_violation(f"{label}: identifiers column must begin with entity_id on every row")
+
+            # Bounded row text bytes (<= 16 MiB per row; row-group scoped so strings never overflow 2 GiB!)
+            row_bytes: pa.Array | None = None
+            for tcol in ("title", "summary", "body"):
+                b = pc.fill_null(pc.binary_length(_as_string_col(tbl[tcol]).combine_chunks()), 0).cast(pa.int64())
+                row_bytes = b if row_bytes is None else pc.add(row_bytes, b)
+            if row_bytes is not None and pc.any(pc.greater(row_bytes, SEARCH_MAX_ROW_TEXT_BYTES)).as_py():
+                _add_violation(f"{label}: row text size exceeds {SEARCH_MAX_ROW_TEXT_BYTES} bytes")
+
+            row_offset += rg_n
+
+        # Flush remaining buffered entity_id membership checks
+        _flush_isin(
+            org_eid_buf,
+            pub_orgs_arr,
+            "organizations rows reference non-publishable org_id(s)",
+            allowed_sets=orgs_sets,
+        )
+        _flush_isin(
+            ppl_eid_buf,
+            pub_people_arr,
+            "people rows reference non-publishable person_id(s)",
+            allowed_sets=people_sets,
+        )
+        _flush_isin(
+            lbl_eid_buf,
+            pub_entities_arr,
+            "entity_labels rows reference non-publishable entity_id(s)",
+            allowed_sets=entities_sets,
+        )
+        _flush_isin(
+            id_eid_buf,
+            pub_entities_arr,
+            "entity_identifiers rows reference non-publishable entity_id(s)",
+            allowed_sets=entities_sets,
+        )
+        _flush_isin(
+            rd_eid_buf,
+            pub_entities_arr,
+            "entity_redirects rows reference non-publishable superseded_id(s)",
+            allowed_sets=entities_sets,
+        )
+        _flush_isin(
+            rd_cur_buf,
+            pub_entities_arr,
+            "entity_redirects rows reference non-publishable current_id",
+            allowed_sets=entities_sets,
+            include_sample=False,
+        )
+
+        if not any_null_sid:
             bad_sids = sorted(distinct_sids - SEARCH_ENTITIES_SOURCES)
             if bad_sids:
-                violations.append(f"{label}: unexpected source_id value(s): {bad_sids}")
+                _add_violation(f"{label}: unexpected source_id value(s): {bad_sids}")
             if expected_source_id is not None and distinct_sids != {expected_source_id}:
-                violations.append(
+                _add_violation(
                     f"{label}: contains source_id value(s) {sorted(distinct_sids)} != expected {expected_source_id!r}"
                 )
 
-        if mk.null_count > 0:
-            violations.append(f"{label}: contains NULL member_key values")
-        else:
-            mk_lens = pc.utf8_length(mk)
-            mk_trim_lens = pc.utf8_length(pc.utf8_trim_whitespace(mk))
-            if pc.any(pc.or_kleene(pc.less(mk_trim_lens, 1), pc.greater(mk_lens, SEARCH_MAX_KEY_CHARS))).as_py():
-                violations.append(
-                    f"{label}: contains blank or over-{SEARCH_MAX_KEY_CHARS}-character member_key"
-                )
+        # If keys were out of ascending order and no adjacent duplicate was seen, still verify global
+        # uniqueness spillably via DuckDB so unsorted malformed packs can never slip duplicates past.
+        if not any_null_sid and not any_null_mk:
+            if not dup_key_found and bad_sort_row is not None:
+                import duckdb
 
-        if eid.null_count > 0:
-            violations.append(f"{label}: contains NULL entity_id values")
-        else:
-            eid_lens = pc.utf8_length(eid)
-            if pc.any(pc.or_kleene(pc.less(eid_lens, 1), pc.greater(eid_lens, SEARCH_MAX_KEY_CHARS))).as_py():
-                violations.append(
-                    f"{label}: contains blank or over-{SEARCH_MAX_KEY_CHARS}-character entity_id"
-                )
+                con_dup = duckdb.connect(":memory:", config={"threads": 2})
+                try:
+                    con_dup.execute("SET memory_limit = '512MB'; SET preserve_insertion_order = false;")
+                    has_dup = con_dup.execute(
+                        "SELECT 1 FROM read_parquet(?, hive_partitioning=false) "
+                        "GROUP BY source_id, member_key HAVING COUNT(*) > 1 LIMIT 1",
+                        [str(path)],
+                    ).fetchone()
+                    if has_dup is not None:
+                        dup_key_found = True
+                finally:
+                    con_dup.close()
+            if dup_key_found:
+                _add_violation(f"{label}: duplicate (source_id, member_key) identity present")
 
-        if sid.null_count == 0 and mk.null_count == 0:
-            composite = _composite_keys(tbl, ("source_id", "member_key"))
-            if len(pc.unique(composite)) != n:
-                violations.append(f"{label}: duplicate (source_id, member_key) identity present")
-
-        # Per-source privacy & encoding invariants
-        if sid.null_count == 0 and eid.null_count == 0 and mk.null_count == 0:
-            lbl_col = _as_string_col(tbl["label"]).combine_chunks()
-            ek_col = tbl["entity_kinds"].combine_chunks()
-
-            org_mask = pc.equal(sid, "organizations")
-            org_count = int(pc.sum(org_mask).as_py() or 0)
-            if expected_source_id is None and org_count != orgs_rows:
-                violations.append(
+        if expected_source_id is None and not any_null_sid and not any_null_mk:
+            if org_count != orgs_rows:
+                _add_violation(
                     f"{label}: organizations row count {org_count} != publishable organizations.parquet {orgs_rows}"
                 )
-            if org_count > 0:
-                org_eids = pc.filter(eid, org_mask)
-                org_mks = pc.filter(mk, org_mask)
-                org_lbls = pc.filter(lbl_col, org_mask)
-                org_eks = pc.filter(ek_col, org_mask)
-                bad_org = pc.invert(pc.is_in(org_eids, value_set=pub_orgs_arr))
-                if pc.any(bad_org).as_py():
-                    bad = sorted(pc.unique(pc.filter(org_eids, bad_org)).to_pylist())[:5]
-                    violations.append(f"{label}: organizations rows reference non-publishable org_id(s): {bad}")
-                if pc.any(pc.not_equal(org_mks, org_eids)).as_py():
-                    violations.append(f"{label}: organizations member_key must equal entity_id (org_id)")
-                if org_lbls.null_count != org_count:
-                    violations.append(f"{label}: organizations rows must have NULL label")
-                if pc.any(pc.not_equal(pc.list_value_length(org_eks), 1)).as_py() or pc.any(
-                    pc.not_equal(pc.list_element(org_eks, 0), "organization")
-                ).as_py():
-                    violations.append(f"{label}: organizations rows must have entity_kinds=['organization']")
-
-            ppl_mask = pc.equal(sid, "people")
-            ppl_count = int(pc.sum(ppl_mask).as_py() or 0)
-            if expected_source_id is None and ppl_count != people_rows:
-                violations.append(
+            if ppl_count != people_rows:
+                _add_violation(
                     f"{label}: people row count {ppl_count} != publishable people.parquet {people_rows}"
                 )
-            if ppl_count > 0:
-                ppl_eids = pc.filter(eid, ppl_mask)
-                ppl_mks = pc.filter(mk, ppl_mask)
-                ppl_lbls = pc.filter(lbl_col, ppl_mask)
-                ppl_eks = pc.filter(ek_col, ppl_mask)
-                bad_ppl = pc.invert(pc.is_in(ppl_eids, value_set=pub_people_arr))
-                if pc.any(bad_ppl).as_py():
-                    bad = sorted(pc.unique(pc.filter(ppl_eids, bad_ppl)).to_pylist())[:5]
-                    violations.append(f"{label}: people rows reference non-publishable person_id(s): {bad}")
-                if pc.any(pc.not_equal(ppl_mks, ppl_eids)).as_py():
-                    violations.append(f"{label}: people member_key must equal entity_id (person_id)")
-                if ppl_lbls.null_count != ppl_count:
-                    violations.append(f"{label}: people rows must have NULL label")
-                if pc.any(pc.not_equal(pc.list_value_length(ppl_eks), 1)).as_py() or pc.any(
-                    pc.not_equal(pc.list_element(ppl_eks, 0), "person")
-                ).as_py():
-                    violations.append(f"{label}: people rows must have entity_kinds=['person']")
-
-            lbl_mask = pc.equal(sid, "entity_labels")
-            lbl_count = int(pc.sum(lbl_mask).as_py() or 0)
-            if expected_source_id is None and labels_rows is not None and lbl_count > labels_rows:
-                violations.append(
+            if labels_rows is not None and lbl_count > labels_rows:
+                _add_violation(
                     f"{label}: entity_labels row count {lbl_count} exceeds publishable entity_labels.parquet {labels_rows}"
                 )
-            if lbl_count > 0:
-                lbl_eids = pc.filter(eid, lbl_mask)
-                lbl_mks = pc.filter(mk, lbl_mask)
-                lbl_eks = pc.filter(ek_col, lbl_mask)
-                bad_lbl = pc.invert(pc.is_in(lbl_eids, value_set=pub_entities_arr))
-                if pc.any(bad_lbl).as_py():
-                    bad = sorted(pc.unique(pc.filter(lbl_eids, bad_lbl)).to_pylist())[:5]
-                    violations.append(f"{label}: entity_labels rows reference non-publishable entity_id(s): {bad}")
-                sp1 = pc.split_pattern(lbl_mks, "@", max_splits=1)
-                sp3 = pc.split_pattern(lbl_mks, "@", max_splits=3)
-                prefix_ok = pc.and_kleene(
-                    pc.equal(pc.list_value_length(sp1), 2),
-                    pc.and_kleene(
-                        pc.equal(pc.list_element(sp1, 0), lbl_eids),
-                        pc.equal(pc.list_value_length(sp3), 4),
-                    ),
-                )
-                if pc.any(pc.invert(pc.fill_null(prefix_ok, False))).as_py():
-                    violations.append(
-                        f"{label}: entity_labels member_key must use '@' delimiter starting with '<entity_id>@' (keyEncoding='at')"
-                    )
-                if pc.any(pc.not_equal(pc.list_value_length(lbl_eks), 1)).as_py() or pc.any(
-                    pc.not_equal(pc.list_element(lbl_eks, 0), "label")
-                ).as_py():
-                    violations.append(f"{label}: entity_labels rows must have entity_kinds=['label']")
-
-            id_mask = pc.equal(sid, "entity_identifiers")
-            id_count = int(pc.sum(id_mask).as_py() or 0)
-            if expected_source_id is None and identifiers_rows is not None and id_count > identifiers_rows:
-                violations.append(
+            if identifiers_rows is not None and id_count > identifiers_rows:
+                _add_violation(
                     f"{label}: entity_identifiers row count {id_count} exceeds publishable entity_identifiers.parquet {identifiers_rows}"
                 )
-            if id_count > 0:
-                id_eids = pc.filter(eid, id_mask)
-                id_mks = pc.filter(mk, id_mask)
-                id_eks = pc.filter(ek_col, id_mask)
-                bad_id = pc.invert(pc.is_in(id_eids, value_set=pub_entities_arr))
-                if pc.any(bad_id).as_py():
-                    bad = sorted(pc.unique(pc.filter(id_eids, bad_id)).to_pylist())[:5]
-                    violations.append(f"{label}: entity_identifiers rows reference non-publishable entity_id(s): {bad}")
-                id_parts = pc.split_pattern(id_mks, "@")
-                if pc.any(pc.not_equal(pc.list_value_length(id_parts), 3)).as_py():
-                    violations.append(
-                        f"{label}: entity_identifiers member_key must have 3 '@' parts (keyEncoding='at')"
-                    )
-                if pc.any(pc.not_equal(pc.list_value_length(id_eks), 1)).as_py() or pc.any(
-                    pc.not_equal(pc.list_element(id_eks, 0), "identifier")
-                ).as_py():
-                    violations.append(f"{label}: entity_identifiers rows must have entity_kinds=['identifier']")
-
-            rd_mask = pc.equal(sid, "entity_redirects")
-            rd_count = int(pc.sum(rd_mask).as_py() or 0)
-            if expected_source_id is None and redirects_rows is not None and rd_count != redirects_rows:
-                violations.append(
+            if redirects_rows is not None and rd_count != redirects_rows:
+                _add_violation(
                     f"{label}: entity_redirects row count {rd_count} != publishable entity_redirects.parquet {redirects_rows}"
                 )
-            if rd_count > 0:
-                rd_eids = pc.filter(eid, rd_mask)
-                rd_mks = pc.filter(mk, rd_mask)
-                rd_eks = pc.filter(ek_col, rd_mask)
-                rd_cur = pc.filter(_as_string_col(tbl["current_id"]).combine_chunks(), rd_mask)
-                bad_rd = pc.invert(pc.is_in(rd_eids, value_set=pub_entities_arr))
-                if pc.any(bad_rd).as_py():
-                    bad = sorted(pc.unique(pc.filter(rd_eids, bad_rd)).to_pylist())[:5]
-                    violations.append(f"{label}: entity_redirects rows reference non-publishable superseded_id(s): {bad}")
-                bad_rd_cur = pc.or_kleene(pc.is_null(rd_cur), pc.invert(pc.is_in(rd_cur, value_set=pub_entities_arr)))
-                if pc.any(bad_rd_cur).as_py():
-                    violations.append(f"{label}: entity_redirects rows reference non-publishable current_id")
-                if pc.any(pc.not_equal(rd_mks, rd_eids)).as_py():
-                    violations.append(f"{label}: entity_redirects member_key must equal entity_id (superseded_id)")
-                if pc.any(pc.not_equal(pc.list_value_length(rd_eks), 1)).as_py() or pc.any(
-                    pc.not_equal(pc.list_element(rd_eks, 0), "redirect")
-                ).as_py():
-                    violations.append(f"{label}: entity_redirects rows must have entity_kinds=['redirect']")
 
-        # Bounded VARCHAR[] plural facet & identifier array validation (matches spicyengine.indexing.dataset.validate_rows)
-        for list_col in ("entity_kinds", "org_kinds", "states", "identifier_schemes", "identifiers"):
-            arr = tbl[list_col].combine_chunks()
-            if arr.null_count > 0:
-                violations.append(f"{label}: list column {list_col!r} contains NULL list(s)")
-                continue
-            lens = pc.list_value_length(arr)
-            if pc.any(pc.greater(lens, SEARCH_MAX_LIST_ELEMENTS)).as_py():
-                violations.append(f"{label}: list column {list_col!r} exceeds {SEARCH_MAX_LIST_ELEMENTS} elements")
-            flat = pc.list_flatten(arr)
-            if list_col == "identifiers":
-                # People also carry secondary keys as bare and scheme-qualified search tokens.
-                held_tokens = pa.array([token for key in WITNESS_REVISION_HOLDS
-                                        for token in (key, f"ct_witness_appearance:{key}")])
-                if pc.any(pc.is_in(flat, value_set=held_tokens)).as_py():
-                    violations.append(f"{label}: revised witness appearance in search identifiers")
-            if len(flat) > 0:
-                if flat.null_count > 0:
-                    violations.append(f"{label}: list column {list_col!r} contains NULL element(s)")
-                else:
-                    elens = pc.utf8_length(flat)
-                    if pc.any(pc.or_kleene(pc.less(elens, 1), pc.greater(elens, SEARCH_MAX_KEY_CHARS))).as_py():
-                        violations.append(
-                            f"{label}: list column {list_col!r} contains element outside 1..{SEARCH_MAX_KEY_CHARS} chars"
-                        )
-
-        # Dedicated `identifiers` column must hold entity_id at index 0 on every row
-        if eid.null_count == 0:
-            ident_arr = tbl["identifiers"].combine_chunks()
-            if ident_arr.null_count == 0:
-                if pc.any(pc.less(pc.list_value_length(ident_arr), 1)).as_py() or pc.any(
-                    pc.not_equal(pc.list_element(ident_arr, 0), eid)
-                ).as_py():
-                    violations.append(f"{label}: identifiers column must begin with entity_id on every row")
-
-        # Bounded row text bytes (matches spicyengine.indexing.dataset.MAX_ROW_BYTES)
-        row_bytes: pa.Array | None = None
-        for tcol in ("title", "summary", "body"):
-            b = pc.fill_null(pc.binary_length(_as_string_col(tbl[tcol]).combine_chunks()), 0).cast(pa.int64())
-            row_bytes = b if row_bytes is None else pc.add(row_bytes, b)
-        if row_bytes is not None and pc.any(pc.greater(row_bytes, SEARCH_MAX_ROW_TEXT_BYTES)).as_py():
-            violations.append(f"{label}: row text size exceeds {SEARCH_MAX_ROW_TEXT_BYTES} bytes")
+        if require_zstd_and_sort and bad_sort_row is not None:
+            _add_violation(f"{label}: not sorted ascending on {list(SEARCH_ENTITIES_SORT_KEYS)} at row {bad_sort_row}")
     else:
         if expected_source_id is None:
             if orgs_rows > 0:
-                violations.append(
+                _add_violation(
                     f"{label}: empty search_entities pack missing {orgs_rows} publishable organization row(s)"
                 )
             if people_rows > 0:
-                violations.append(
+                _add_violation(
                     f"{label}: empty search_entities pack missing {people_rows} publishable people row(s)"
                 )
-
-    if require_zstd_and_sort:
-        violations.extend(
-            _check_sorted_and_stats(
-                path,
-                tbl,
-                SEARCH_ENTITIES_SORT_KEYS,
-                label,
-                max_row_group_rows=SEARCH_PARQUET_ROW_GROUP_SIZE,
-                max_row_group_bytes=SEARCH_PARQUET_ROW_GROUP_MAX_BYTES,
-            )
-        )
 
     return n, violations
 
@@ -3631,6 +3912,9 @@ def _run_audit_export_dir(
                 check_id_col(rel_s.removesuffix(".parquet"), stbl, "entity_id", pub_entities_arr, allow_null=False)
             elif tname == "entity_labels":
                 check_id_col(rel_s.removesuffix(".parquet"), stbl, "entity_id", pub_entities_arr, allow_null=False)
+            elif tname == "entity_resolution":
+                allowed_er = unit_ids if (dom_val == "gov_unit" and GOVERNMENT_NAMES.intersection(tables)) else pub_entities_arr
+                check_resolution_rows(stbl, allowed_er)
             if require_zstd_and_sort and spec_for_shard is not None:
                 violations.extend(_check_sorted_and_stats(spath, stbl, spec_for_shard.sort_keys, rel_s))
         if tname in tables and total_shard_rows != tables[tname].num_rows:
@@ -3842,14 +4126,27 @@ def _run_audit_export_dir(
     wd = None
     non_acc = None
 
+    pub_people_count = len(pub_people_arr)
+    pub_orgs_count = len(pub_orgs_arr)
     search_entities_rows = 0
+    pub_orgs_set: set[str] | None = None
+    pub_people_set: set[str] | None = None
+    if search_parquet_path is not None or v2_search_shards:
+        # Build one reusable hash set per entity kind instead of rebuilding 10M+ element Arrow
+        # pc.is_in() hash tables across every search row-group batch and every v2 search shard.
+        pub_orgs_set = set(pub_orgs_arr.to_pylist())
+        pub_people_set = set(pub_people_arr.to_pylist())
+        pub_orgs_arr = None  # type: ignore[assignment]
+        pub_people_arr = None  # type: ignore[assignment]
+        pub_entities_arr = None  # type: ignore[assignment]
+        pa.default_memory_pool().release_unused()
+
     if search_parquet_path is not None:
         search_known_sha = known_hashes.get(search_parquet_path.resolve()) if known_hashes is not None else None
         search_entities_rows, se_violations = _audit_search_entities_parquet(
             search_parquet_path,
-            pub_orgs_arr=pub_orgs_arr,
-            pub_people_arr=pub_people_arr,
-            pub_entities_arr=pub_entities_arr,
+            pub_orgs_set=pub_orgs_set,
+            pub_people_set=pub_people_set,
             orgs_rows=orgs_rows,
             people_rows=people_rows,
             labels_rows=labels_rows,
@@ -3873,9 +4170,8 @@ def _run_audit_export_dir(
             s_known_sha = known_hashes.get(spath.resolve()) if known_hashes is not None else None
             s_rows, s_violations = _audit_search_entities_parquet(
                 spath,
-                pub_orgs_arr=pub_orgs_arr,
-                pub_people_arr=pub_people_arr,
-                pub_entities_arr=pub_entities_arr,
+                pub_orgs_set=pub_orgs_set,
+                pub_people_set=pub_people_set,
                 orgs_rows=orgs_rows,
                 people_rows=people_rows,
                 labels_rows=labels_rows,
@@ -3919,8 +4215,8 @@ def _run_audit_export_dir(
 
     return {
         "passed": True,
-        "publishablePeople": len(pub_people_arr),
-        "publishableOrganizations": len(pub_orgs_arr),
+        "publishablePeople": pub_people_count,
+        "publishableOrganizations": pub_orgs_count,
         "publishableRelationships": rel_count,
         "publishableSearchEntities": search_entities_rows,
         "searchEntitiesAudited": search_parquet_path is not None,

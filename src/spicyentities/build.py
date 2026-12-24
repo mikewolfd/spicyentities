@@ -327,7 +327,9 @@ MATERIALIZED_RECIPE_IDS: frozenset[str] = frozenset({
 # dictionaries with page indexes, origin CAS, and custody/history/ledger hardening.
 # seed-v69 lands the 16 visually verified Wave 2 connectors (2A-2D) over frozen seed-v68
 # plus ratified SEC_SECTION16_OFFICERS_DIRECTORS promotion, publication.v2 sharding, and CSR graph.
-SEED_VERSION = "seed-v69"
+# seed-v71 lands the Moonshot GA release (all visually verified Wave 3 + Wave 4 connectors over
+# frozen seed-v69, publication.v2 familyShards, alpha-ICON ultimate_controllers, and powerDiff).
+SEED_VERSION = "seed-v71"
 # Pinned inputs that decide rows of a linked dataset without being any identifier's L1 record (R8).
 DECIDING_INPUTS: dict[str, tuple[str, ...]] = {
     "linked/organization-history": ("zz-organization-history",),
@@ -558,8 +560,16 @@ class SeedCatalogBackend(Protocol):
 # 1 GiB scratch spill cap during relationship_episodes ordering; 4 GiB memory
 # (2 GiB DataFusion fair pool) + 4 GiB ephemeral scratch keeps peak RSS < 2.5 GiB
 # while spilling cleanly.
+# Wave 4A (seed-v71) expands organizations 8.4x (1.26M -> 10.61M via state
+# business charters) and entity_identifiers 6x (1.9M -> 11.38M), requiring
+# 8 GiB memory (4 GiB DataFusion fair pool) + 12 GiB ephemeral scratch + 8 MiB
+# metadata cap (4 MiB Parquet footer limit for 10.6M-row organization_crosswalk).
 SEED_JOB_LIMITS: dict[str, int] = {
-    **DEFAULT_DOCSPEC_LIMITS, "compute_threads": 1, "memory_bytes": 4 << 30, "scratch_bytes": 4 << 30,
+    **DEFAULT_DOCSPEC_LIMITS,
+    "compute_threads": 1,
+    "memory_bytes": 8 << 30,
+    "scratch_bytes": 12 << 30,
+    "max_metadata_bytes": 8 << 20,
 }
 SEED_JOB_TIMEOUT = 600
 
@@ -1739,7 +1749,7 @@ def _execute_docspec_batches(
                         "delta_columns": [],
                         "key_column": None,
                         "created_by": "spicyentities",
-                        "footer_limit": 1 << 20,
+                        "footer_limit": (1 << 20) if fixture_only else (4 << 20),
                     },
                 }
             )

@@ -107,7 +107,7 @@ def test_exact_99_canonical_predicates_and_user_approved_holding_renames() -> No
     v73_preds = {p for p, m in preds.items() if m["introducedIn"] == "v73"}
     assert len(v72_preds) == 87
     assert len(v73_preds) == 12
-    assert v72_preds == set(guards.RELATIONSHIP_TYPES.keys())
+    assert set(preds.keys()) == set(guards.RELATIONSHIP_TYPES.keys())
     assert v73_preds == {
         "audited_by",
         "bank_holding_subsidiary_of",

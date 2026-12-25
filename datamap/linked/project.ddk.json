@@ -4703,6 +4703,524 @@
         "meaning": "Discriminated legiscan_person identifier join to an L1 record in source/bundle-identifier-claims that carries it."
       },
       {
+        "id": "urn:spicyentities:relationship:entity-identifiers-cage",
+        "source": {
+          "dataset": "entity-identifiers",
+          "paths": [
+            [
+              {
+                "field": "source_identifier"
+              }
+            ]
+          ],
+          "when": {
+            "field": "source_system",
+            "equals": "cage"
+          }
+        },
+        "target": {
+          "dataset": "/source/bundle-identifier-claims",
+          "paths": [
+            [
+              {
+                "field": "source_identifier"
+              }
+            ]
+          ],
+          "when": {
+            "field": "source_system",
+            "equals": "cage"
+          }
+        },
+        "match": "equal",
+        "cardinality": "many_to_many",
+        "scope": "version_pair",
+        "resolution": "unresolved_allowed",
+        "nulls": "reject",
+        "meaning": "Discriminated cage identifier join to an L1 record in source/bundle-identifier-claims that carries it."
+      },
+      {
+        "id": "urn:spicyentities:relationship:entity-identifiers-duns",
+        "source": {
+          "dataset": "entity-identifiers",
+          "paths": [
+            [
+              {
+                "field": "source_identifier"
+              }
+            ]
+          ],
+          "when": {
+            "field": "source_system",
+            "equals": "duns"
+          }
+        },
+        "target": {
+          "dataset": "/source/bundle-identifier-claims",
+          "paths": [
+            [
+              {
+                "field": "source_identifier"
+              }
+            ]
+          ],
+          "when": {
+            "field": "source_system",
+            "equals": "duns"
+          }
+        },
+        "match": "equal",
+        "cardinality": "many_to_many",
+        "scope": "version_pair",
+        "resolution": "unresolved_allowed",
+        "nulls": "reject",
+        "meaning": "Discriminated duns identifier join to an L1 record in source/bundle-identifier-claims that carries it."
+      },
+      {
+        "id": "urn:spicyentities:relationship:entity-identifiers-fed-rssd",
+        "source": {
+          "dataset": "entity-identifiers",
+          "paths": [
+            [
+              {
+                "field": "source_identifier"
+              }
+            ]
+          ],
+          "when": {
+            "field": "source_system",
+            "equals": "fed_rssd"
+          }
+        },
+        "target": {
+          "dataset": "/source/bundle-identifier-claims",
+          "paths": [
+            [
+              {
+                "field": "source_identifier"
+              }
+            ]
+          ],
+          "when": {
+            "field": "source_system",
+            "equals": "fed_rssd"
+          }
+        },
+        "match": "equal",
+        "cardinality": "many_to_many",
+        "scope": "version_pair",
+        "resolution": "unresolved_allowed",
+        "nulls": "reject",
+        "meaning": "Discriminated fed_rssd identifier join to an L1 record in source/bundle-identifier-claims that carries it."
+      },
+      {
+        "id": "urn:spicyentities:relationship:entity-identifiers-permid",
+        "source": {
+          "dataset": "entity-identifiers",
+          "paths": [
+            [
+              {
+                "field": "source_identifier"
+              }
+            ]
+          ],
+          "when": {
+            "field": "source_system",
+            "equals": "permid"
+          }
+        },
+        "target": {
+          "dataset": "/source/bundle-identifier-claims",
+          "paths": [
+            [
+              {
+                "field": "source_identifier"
+              }
+            ]
+          ],
+          "when": {
+            "field": "source_system",
+            "equals": "permid"
+          }
+        },
+        "match": "equal",
+        "cardinality": "many_to_many",
+        "scope": "version_pair",
+        "resolution": "unresolved_allowed",
+        "nulls": "reject",
+        "meaning": "Discriminated permid identifier join to an L1 record in source/bundle-identifier-claims that carries it."
+      },
+      {
+        "id": "urn:spicyentities:relationship:entity-identifiers-qcc",
+        "source": {
+          "dataset": "entity-identifiers",
+          "paths": [
+            [
+              {
+                "field": "source_identifier"
+              }
+            ]
+          ],
+          "when": {
+            "field": "source_system",
+            "equals": "qcc"
+          }
+        },
+        "target": {
+          "dataset": "/source/bundle-identifier-claims",
+          "paths": [
+            [
+              {
+                "field": "source_identifier"
+              }
+            ]
+          ],
+          "when": {
+            "field": "source_system",
+            "equals": "qcc"
+          }
+        },
+        "match": "equal",
+        "cardinality": "many_to_many",
+        "scope": "version_pair",
+        "resolution": "unresolved_allowed",
+        "nulls": "reject",
+        "meaning": "Discriminated qcc identifier join to an L1 record in source/bundle-identifier-claims that carries it."
+      },
+      {
+        "id": "urn:spicyentities:relationship:entity-identifiers-nrc-docket",
+        "source": {
+          "dataset": "entity-identifiers",
+          "paths": [
+            [
+              {
+                "field": "source_identifier"
+              }
+            ]
+          ],
+          "when": {
+            "field": "source_system",
+            "equals": "nrc_docket"
+          }
+        },
+        "target": {
+          "dataset": "/source/bundle-identifier-claims",
+          "paths": [
+            [
+              {
+                "field": "source_identifier"
+              }
+            ]
+          ],
+          "when": {
+            "field": "source_system",
+            "equals": "nrc_docket"
+          }
+        },
+        "match": "equal",
+        "cardinality": "many_to_many",
+        "scope": "version_pair",
+        "resolution": "unresolved_allowed",
+        "nulls": "reject",
+        "meaning": "Discriminated nrc_docket identifier join to an L1 record in source/bundle-identifier-claims that carries it."
+      },
+      {
+        "id": "urn:spicyentities:relationship:entity-identifiers-faa-n-number",
+        "source": {
+          "dataset": "entity-identifiers",
+          "paths": [
+            [
+              {
+                "field": "source_identifier"
+              }
+            ]
+          ],
+          "when": {
+            "field": "source_system",
+            "equals": "faa_n_number"
+          }
+        },
+        "target": {
+          "dataset": "/source/bundle-identifier-claims",
+          "paths": [
+            [
+              {
+                "field": "source_identifier"
+              }
+            ]
+          ],
+          "when": {
+            "field": "source_system",
+            "equals": "faa_n_number"
+          }
+        },
+        "match": "equal",
+        "cardinality": "many_to_many",
+        "scope": "version_pair",
+        "resolution": "unresolved_allowed",
+        "nulls": "reject",
+        "meaning": "Discriminated faa_n_number identifier join to an L1 record in source/bundle-identifier-claims that carries it."
+      },
+      {
+        "id": "urn:spicyentities:relationship:entity-identifiers-fcc-facility-id",
+        "source": {
+          "dataset": "entity-identifiers",
+          "paths": [
+            [
+              {
+                "field": "source_identifier"
+              }
+            ]
+          ],
+          "when": {
+            "field": "source_system",
+            "equals": "fcc_facility_id"
+          }
+        },
+        "target": {
+          "dataset": "/source/bundle-identifier-claims",
+          "paths": [
+            [
+              {
+                "field": "source_identifier"
+              }
+            ]
+          ],
+          "when": {
+            "field": "source_system",
+            "equals": "fcc_facility_id"
+          }
+        },
+        "match": "equal",
+        "cardinality": "many_to_many",
+        "scope": "version_pair",
+        "resolution": "unresolved_allowed",
+        "nulls": "reject",
+        "meaning": "Discriminated fcc_facility_id identifier join to an L1 record in source/bundle-identifier-claims that carries it."
+      },
+      {
+        "id": "urn:spicyentities:relationship:entity-identifiers-pcaob-firm-id",
+        "source": {
+          "dataset": "entity-identifiers",
+          "paths": [
+            [
+              {
+                "field": "source_identifier"
+              }
+            ]
+          ],
+          "when": {
+            "field": "source_system",
+            "equals": "pcaob_firm_id"
+          }
+        },
+        "target": {
+          "dataset": "/source/bundle-identifier-claims",
+          "paths": [
+            [
+              {
+                "field": "source_identifier"
+              }
+            ]
+          ],
+          "when": {
+            "field": "source_system",
+            "equals": "pcaob_firm_id"
+          }
+        },
+        "match": "equal",
+        "cardinality": "many_to_many",
+        "scope": "version_pair",
+        "resolution": "unresolved_allowed",
+        "nulls": "reject",
+        "meaning": "Discriminated pcaob_firm_id identifier join to an L1 record in source/bundle-identifier-claims that carries it."
+      },
+      {
+        "id": "urn:spicyentities:relationship:entity-identifiers-olms-file-num",
+        "source": {
+          "dataset": "entity-identifiers",
+          "paths": [
+            [
+              {
+                "field": "source_identifier"
+              }
+            ]
+          ],
+          "when": {
+            "field": "source_system",
+            "equals": "olms_file_num"
+          }
+        },
+        "target": {
+          "dataset": "/source/bundle-identifier-claims",
+          "paths": [
+            [
+              {
+                "field": "source_identifier"
+              }
+            ]
+          ],
+          "when": {
+            "field": "source_system",
+            "equals": "olms_file_num"
+          }
+        },
+        "match": "equal",
+        "cardinality": "many_to_many",
+        "scope": "version_pair",
+        "resolution": "unresolved_allowed",
+        "nulls": "reject",
+        "meaning": "Discriminated olms_file_num identifier join to an L1 record in source/bundle-identifier-claims that carries it."
+      },
+      {
+        "id": "urn:spicyentities:relationship:entity-identifiers-faca-committee-id",
+        "source": {
+          "dataset": "entity-identifiers",
+          "paths": [
+            [
+              {
+                "field": "source_identifier"
+              }
+            ]
+          ],
+          "when": {
+            "field": "source_system",
+            "equals": "faca_committee_id"
+          }
+        },
+        "target": {
+          "dataset": "/source/bundle-identifier-claims",
+          "paths": [
+            [
+              {
+                "field": "source_identifier"
+              }
+            ]
+          ],
+          "when": {
+            "field": "source_system",
+            "equals": "faca_committee_id"
+          }
+        },
+        "match": "equal",
+        "cardinality": "many_to_many",
+        "scope": "version_pair",
+        "resolution": "unresolved_allowed",
+        "nulls": "reject",
+        "meaning": "Discriminated faca_committee_id identifier join to an L1 record in source/bundle-identifier-claims that carries it."
+      },
+      {
+        "id": "urn:spicyentities:relationship:entity-identifiers-ncua-charter",
+        "source": {
+          "dataset": "entity-identifiers",
+          "paths": [
+            [
+              {
+                "field": "source_identifier"
+              }
+            ]
+          ],
+          "when": {
+            "field": "source_system",
+            "equals": "ncua_charter"
+          }
+        },
+        "target": {
+          "dataset": "/source/bundle-identifier-claims",
+          "paths": [
+            [
+              {
+                "field": "source_identifier"
+              }
+            ]
+          ],
+          "when": {
+            "field": "source_system",
+            "equals": "ncua_charter"
+          }
+        },
+        "match": "equal",
+        "cardinality": "many_to_many",
+        "scope": "version_pair",
+        "resolution": "unresolved_allowed",
+        "nulls": "reject",
+        "meaning": "Discriminated ncua_charter identifier join to an L1 record in source/bundle-identifier-claims that carries it."
+      },
+      {
+        "id": "urn:spicyentities:relationship:entity-identifiers-ferc-cid",
+        "source": {
+          "dataset": "entity-identifiers",
+          "paths": [
+            [
+              {
+                "field": "source_identifier"
+              }
+            ]
+          ],
+          "when": {
+            "field": "source_system",
+            "equals": "ferc_cid"
+          }
+        },
+        "target": {
+          "dataset": "/source/bundle-identifier-claims",
+          "paths": [
+            [
+              {
+                "field": "source_identifier"
+              }
+            ]
+          ],
+          "when": {
+            "field": "source_system",
+            "equals": "ferc_cid"
+          }
+        },
+        "match": "equal",
+        "cardinality": "many_to_many",
+        "scope": "version_pair",
+        "resolution": "unresolved_allowed",
+        "nulls": "reject",
+        "meaning": "Discriminated ferc_cid identifier join to an L1 record in source/bundle-identifier-claims that carries it."
+      },
+      {
+        "id": "urn:spicyentities:relationship:entity-identifiers-dol-ebsa-ein-pn",
+        "source": {
+          "dataset": "entity-identifiers",
+          "paths": [
+            [
+              {
+                "field": "source_identifier"
+              }
+            ]
+          ],
+          "when": {
+            "field": "source_system",
+            "equals": "dol_ebsa_ein_pn"
+          }
+        },
+        "target": {
+          "dataset": "/source/bundle-identifier-claims",
+          "paths": [
+            [
+              {
+                "field": "source_identifier"
+              }
+            ]
+          ],
+          "when": {
+            "field": "source_system",
+            "equals": "dol_ebsa_ein_pn"
+          }
+        },
+        "match": "equal",
+        "cardinality": "many_to_many",
+        "scope": "version_pair",
+        "resolution": "unresolved_allowed",
+        "nulls": "reject",
+        "meaning": "Discriminated dol_ebsa_ein_pn identifier join to an L1 record in source/bundle-identifier-claims that carries it."
+      },
+      {
         "id": "urn:spicyentities:relationship:entity-judgements-left",
         "source": {
           "dataset": "entity-judgements",

@@ -139,22 +139,28 @@ def test_once_per_entity_systems_follow_the_refspec_multiplicity() -> None:
     }
     assert once_per_entity_systems() == (
         "bioguide", "bonica_rid", "cms_pac_id", "congressional_institution", "courtlistener_court",
-        "courtlistener_person", "cspan", "fara_reg", "fcc_frn", "fdic_cert", "fec_committee", "fjc",
-        "google_entity_id", "govtrack", "ipeds_unitid", "lei", "lis", "maplight", "nppes",
-        "ocd_organization", "ocd_person", "ofac_uid", "opensecrets", "pacer_pcl_court", "pictorial", "ror",
-        "sam", "scdb_justice", "sec", "sec_crd", "sec_person", "state_charter", "thomas",
-        "thomas_committee",
+        "courtlistener_person", "cspan", "faca_committee_id", "fara_reg", "fcc_frn", "fdic_cert",
+        "fec_committee", "fed_rssd", "ferc_cid", "fjc", "google_entity_id", "govtrack", "ipeds_unitid",
+        "lei", "lis", "maplight", "ncua_charter", "nppes", "ocd_organization", "ocd_person", "ofac_uid",
+        "opensecrets", "pacer_pcl_court", "pcaob_firm_id", "permid", "pictorial", "ror", "sam",
+        "scdb_justice", "sec", "sec_crd", "sec_person", "state_charter", "thomas", "thomas_committee",
         "votesmart", "wikidata", "wikidata_org",
     )
     # lda_registrant is multiple since RefSpec 10b0cf84 (ss-cx8b: upstream collisions); page titles,
-    # re-issued bioguides, ICPSR codes, fund series, LDA lobbyists, SAM exclusions, and Senate nominations never merge.
-    multiple = ("ballotpedia", "bic", "bioguide_previous", "cms_ccn", "dotgov_domain", "ein", "epa_frs",
-                "epa_tri_facility", "fec_candidate", "gleif_ra_entity", "house_history", "icpsr", "lda_client",
-                "lda_lobbyist", "lda_registrant", "mic", "sam_exclusion_id", "sec_series", "senate_nomination",
-                "wikipedia")
+    # re-issued bioguides, ICPSR codes, fund series, LDA lobbyists, SAM exclusions, Senate nominations,
+    # and the 8 v73 site/facility/filing/plan codes never merge.
+    multiple = ("ballotpedia", "bic", "bioguide_previous", "cage", "cms_ccn", "dol_ebsa_ein_pn",
+                "dotgov_domain", "duns", "ein", "epa_frs", "epa_tri_facility", "faa_n_number",
+                "fcc_facility_id", "fec_candidate", "gleif_ra_entity", "house_history", "icpsr",
+                "lda_client", "lda_lobbyist", "lda_registrant", "mic", "nrc_docket", "olms_file_num",
+                "qcc", "sam_exclusion_id", "sec_series", "senate_nomination", "wikipedia")
     assert {system: definition_multiplicity(SYSTEM_DEFINITIONS[system]) for system in multiple} == dict.fromkeys(
         multiple, "multiple")
-    assert NON_MERGE_KEY_SYSTEMS == ("ein", "cms_ccn", "dotgov_domain", "epa_frs", "epa_tri_facility")
+    assert NON_MERGE_KEY_SYSTEMS == (
+        "ein", "cms_ccn", "dotgov_domain", "epa_frs", "epa_tri_facility",
+        "cage", "duns", "qcc", "nrc_docket", "faa_n_number", "fcc_facility_id", "olms_file_num",
+        "dol_ebsa_ein_pn",
+    )
     assert "never a merge key" in json.dumps(json.loads(
         (Path(__file__).parents[1] / "datamap/definitions/ein.json").read_bytes()))
 

@@ -11,6 +11,9 @@ requires only a concise merge hook with zero conflicts.
 from __future__ import annotations
 
 from collections.abc import Mapping
+from types import MappingProxyType
+
+from spicyentities import schema_contract as _schema_contract
 
 from spicyentities.connector_spec import (
     CONNECTOR_NAME_RE,
@@ -325,34 +328,11 @@ WAVEC_RELATIONSHIP_TYPES: Mapping[str, tuple[tuple[str, ...], tuple[str, ...]]] 
     ),
 }
 
-WAVEC_RELATIONSHIP_FAMILY_MAP: Mapping[str, str] = {
-    "lobbied_agency": "lobbying_fara",
-    "lobbyist_conviction_recorded": "lobbying_fara",
-    "commented_on_agency": "lobbying_fara",
-    "represented_commenter": "lobbying_fara",
-    "filed_at_fcc": "lobbying_fara",
-    "represented_before_fcc": "lobbying_fara",
-    "lobbyist_connected_pac": "lobbying_fara",
-    "state_lobbies_for": "lobbying_fara",
-    "state_lobbyist_at": "lobbying_fara",
-    "state_lobbied_bill": "lobbying_fara",
-    "sponsored_official_travel": "lobbying_fara",
-    "granted_to": "ownership_control",
-    "pharma_payment_to_hospital": "ownership_control",
-    "manufactures_covered_drug": "ownership_control",
-    "paid_vendor": "ownership_control",
-    "election_vendor_paid_by": "ownership_control",
-    "supports_candidate": "boards_leadership",
-    "opposes_candidate": "boards_leadership",
-    "electioneering_about_candidate": "boards_leadership",
-    "fec_enforcement_respondent": "sanctions_exclusions",
-    "protested_procurement_at": "sanctions_exclusions",
-    "educated_at": "revolving_door_hearings",
-    "panel_colleague_of": "revolving_door_hearings",
-    "litigated_in_court": "revolving_door_hearings",
-    "law_firm_appeared_in_court": "revolving_door_hearings",
-    "state_official_dual_employment": "revolving_door_hearings",
-}
+_CONTRACT_PREDICATE_FAMILIES = _schema_contract.predicate_to_family()
+
+WAVEC_RELATIONSHIP_FAMILY_MAP: Mapping[str, str] = MappingProxyType(
+    {pred: _CONTRACT_PREDICATE_FAMILIES[pred] for pred in WAVEC_RELATIONSHIP_TYPES}
+)
 
 WAVEC_CANONICAL_SUBFAMILIES: Mapping[str, tuple[str, ...]] = {
     "philanthropy_grants": ("granted_to",),
@@ -477,7 +457,7 @@ WAVEC_GUARD_INTEGRATION_NOTES: Mapping[str, tuple[str, ...]] = {
         "src/spicyentities/connector_engine.py (_NON_IDENTITY_HOLD_CATEGORIES += WAVEC_NON_IDENTITY_HOLD_CATEGORIES)",
         "src/spicyentities/publish_public.py:2399 (check_locator reads guards.CONTRIBUTION_TABLE_PATTERNS — updating guards.py updates publish_public.py parity automatically; verify via publish_public tests)",
         "src/spicyentities/rulings.py (RULINGS += WAVEC_RULINGS, CATEGORY_RULINGS += WAVEC_CATEGORY_RULINGS)",
-        "src/spicyentities/entity_graph.py (_FAMILY_PREDICATES += WAVEC_RELATIONSHIP_FAMILY_MAP)",
+        "src/spicyentities/data/schema_contract.v1.json (canonical predicate->family mapping consumed by entity_graph.py & wavec_registry.py)",
     ),
     "permanently_forbidden_52_usc_tables": (
         "fec_receipts",

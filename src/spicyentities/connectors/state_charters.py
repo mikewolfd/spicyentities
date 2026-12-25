@@ -34,6 +34,8 @@ Hard invariants:
 
 from __future__ import annotations
 
+import json
+import os
 import re
 import tempfile
 from collections.abc import Mapping
@@ -46,6 +48,7 @@ from typing import Any
 import duckdb
 import pyarrow as pa
 import pyarrow.compute as pc
+import pyarrow.parquet as pq
 import spicy_docs_persons as sdp
 
 from spicyentities.connector_spec import (
@@ -61,6 +64,7 @@ from spicyentities.connector_spec import (
     MintTier,
     RawVisualReviewRef,
     StatutoryWallAttestation,
+    stream_file_sha256_and_size,
     validate_arrow_table_schema,
     verify_input_pin,
 )
@@ -104,6 +108,209 @@ RULING_MERGER_CYCLE = "state-charter-merger-cycle-held"
 STATE_CHARTER_ID_RE = re.compile(r"^US-[A-Z]{2}\|[A-Za-z0-9._-]{1,64}$")
 FLOAT_COERCED_CHARTER_RE = re.compile(r"^US-[A-Z]{2}\|[0-9]+\.0+$")
 _BIDI_AND_WS_RE = re.compile(r"[\u200e\u200f\u202a-\u202e\u2066-\u2069\ufeff\s]+")
+_REMOTE_URI_RE = re.compile(r"(?i)^\s*(?:[a-z][a-z0-9+.-]+://|(?:md|motherduck):)")
+_SYSTEM_SYMLINK_ROOTS: frozenset[Path] = frozenset({Path("/var"), Path("/tmp"), Path("/etc")})
+
+RING2_STATE_CHARTERS_REF_FILENAME = "state-charters-ref.parquet"
+RING2_STATE_CHARTERS_MANIFEST_FILENAME = "ring2-manifest.json"
+RING2_STATE_CHARTERS_MANIFEST_SCHEMA_VERSION = "spicyentities.ring2_state_charters_ref.v1"
+
+# External Ring-2 reference Parquet schema (matching irs-exempt-organizations-ref pattern:
+# zero org_id / person_id / Tier-1 or Tier-2 entity IDs, zero statutory-agent merge flags,
+# full native charter identifiers + normalized_name + reopenable source_locator + source_sha256).
+RING2_STATE_CHARTERS_REF_SCHEMA: pa.Schema = pa.schema(
+    [
+        pa.field("state_charter_id", pa.string(), nullable=False),
+        pa.field("jurisdiction", pa.string(), nullable=False),
+        pa.field("charter_number_raw", pa.string(), nullable=False),
+        pa.field("charter_number_match", pa.string(), nullable=False),
+        pa.field("legal_name", pa.string(), nullable=False),
+        pa.field("normalized_name", pa.string(), nullable=False),
+        pa.field("status_norm", pa.string(), nullable=False),
+        pa.field("status_raw", pa.string(), nullable=True),
+        pa.field("state", pa.string(), nullable=True),
+        pa.field("country", pa.string(), nullable=False),
+        pa.field("formation_date", pa.date32(), nullable=True),
+        pa.field("dissolution_date", pa.date32(), nullable=True),
+        pa.field("release_date", pa.date32(), nullable=True),
+        pa.field("source_locator", pa.string(), nullable=False),
+        pa.field("source_sha256", pa.string(), nullable=False),
+    ]
+)
+
+
+def _validate_ring2_export_dir(raw_dir: object) -> Path:
+    """Validate ``ring2_export_dir`` fail-closed: local Path/str, no remote URI, no symlinks."""
+    if not isinstance(raw_dir, (Path, str)):
+        raise ValueError(
+            f"ring2_export_dir must be a Path or str, got {type(raw_dir).__name__}"
+        )
+    raw_str = str(raw_dir)
+    if not raw_str.strip():
+        raise ValueError("ring2_export_dir must be a non-empty local directory path")
+    if _REMOTE_URI_RE.match(raw_str):
+        raise ValueError(f"Refusing remote URI for ring2_export_dir: {raw_str!r}")
+    target = Path(raw_str)
+    if target.is_symlink():
+        raise ValueError(f"Refusing symlink for ring2_export_dir: {target}")
+    probe = target
+    chain: list[Path] = []
+    while True:
+        chain.append(probe)
+        parent = probe.parent
+        if parent == probe:
+            break
+        probe = parent
+    for candidate in reversed(chain):
+        if candidate in _SYSTEM_SYMLINK_ROOTS:
+            continue
+        if candidate.is_symlink():
+            raise ValueError(
+                f"Refusing symlink ancestor component at {candidate} for ring2_export_dir: {target}"
+            )
+    if target.exists() and not target.is_dir():
+        raise ValueError(
+            f"ring2_export_dir exists and is not a directory: {target}"
+        )
+    return target
+
+
+def _write_ring2_state_charters_export(
+    con: duckdb.DuckDBPyConnection,
+    *,
+    export_dir: Path,
+    as_of: date,
+    used_pins: list[ConnectorInputPin],
+    total_dedup_charters: int,
+    ring1_corroborated_gleif: int,
+    ring1_existing_cross_registry: int,
+    ring1_standing_edge_participants: int,
+    ring1_preserved_total: int,
+    ring1_entity_obs_emitted: int,
+) -> dict[str, Any]:
+    """Stream unlinked Ring-2 charters from DuckDB into ``export_dir`` (atomic, symlink-refused)."""
+    validated_dir = _validate_ring2_export_dir(export_dir)
+    validated_dir.mkdir(parents=True, exist_ok=True)
+    # Re-verify directory itself was not swapped for a symlink.
+    if validated_dir.is_symlink():
+        raise ValueError(f"Refusing symlink for ring2_export_dir: {validated_dir}")
+
+    out_parquet = validated_dir / RING2_STATE_CHARTERS_REF_FILENAME
+    tmp_parquet = validated_dir / f".{RING2_STATE_CHARTERS_REF_FILENAME}.tmp"
+    out_manifest = validated_dir / RING2_STATE_CHARTERS_MANIFEST_FILENAME
+    tmp_manifest = validated_dir / f".{RING2_STATE_CHARTERS_MANIFEST_FILENAME}.tmp"
+    for p in (out_parquet, tmp_parquet, out_manifest, tmp_manifest):
+        if p.is_symlink():
+            raise ValueError(f"Refusing symlink inside ring2_export_dir: {p}")
+
+    ring2_query = """
+        SELECT
+            dc.state_charter_id,
+            dc.jurisdiction,
+            dc.charter_number_raw,
+            dc.charter_number_match,
+            dc.legal_name,
+            COALESCE(NULLIF(dc.norm_name, ''), lower(dc.legal_name)) AS normalized_name,
+            dc.status_norm,
+            dc.status_raw,
+            CASE
+                WHEN dc.jurisdiction LIKE 'US-%' AND length(dc.jurisdiction) = 5
+                    THEN substr(dc.jurisdiction, 4, 2)
+                ELSE NULL::VARCHAR
+            END AS state,
+            'US'::VARCHAR AS country,
+            dc.formation_date,
+            dc.dissolution_date,
+            dc.release_date,
+            concat(
+                'spicy-regs:state_business_charters@sha256:',
+                dc._pin_sha256,
+                '#',
+                CAST(json_object(
+                    'jurisdiction', dc.jurisdiction,
+                    'state_charter_id', dc.state_charter_id,
+                    'status_norm', dc.status_norm
+                ) AS VARCHAR)
+            ) AS source_locator,
+            dc._pin_sha256 AS source_sha256
+        FROM dedup_charters AS dc
+        ANTI JOIN ring1_kept_cids AS r1 ON r1.cid = dc.state_charter_id
+        ORDER BY dc.state_charter_id ASC
+    """
+
+    ring2_exported_rows = 0
+    try:
+        reader = con.execute(ring2_query).to_arrow_reader(batch_size=100_000)
+        with pq.ParquetWriter(
+            tmp_parquet,
+            RING2_STATE_CHARTERS_REF_SCHEMA,
+            compression="zstd",
+        ) as writer:
+            for batch in reader:
+                if batch.num_rows == 0:
+                    continue
+                tbl = pa.Table.from_batches([batch]).cast(
+                    RING2_STATE_CHARTERS_REF_SCHEMA
+                )
+                writer.write_table(tbl)
+                ring2_exported_rows += tbl.num_rows
+            if ring2_exported_rows == 0:
+                writer.write_table(RING2_STATE_CHARTERS_REF_SCHEMA.empty_table())
+        os.replace(tmp_parquet, out_parquet)
+    except BaseException:
+        tmp_parquet.unlink(missing_ok=True)
+        raise
+
+    jur_counts = {
+        str(jur): int(cnt)
+        for jur, cnt in con.execute(
+            """
+            SELECT dc.jurisdiction, COUNT(*) AS cnt
+            FROM dedup_charters AS dc
+            ANTI JOIN ring1_kept_cids AS r1 ON r1.cid = dc.state_charter_id
+            GROUP BY 1
+            ORDER BY 1 ASC
+            """
+        ).fetchall()
+    }
+    pq_sha, pq_bytes = stream_file_sha256_and_size(out_parquet)
+    manifest: dict[str, Any] = {
+        "schema_version": RING2_STATE_CHARTERS_MANIFEST_SCHEMA_VERSION,
+        "connector": "state_charters",
+        "method_version": STATE_CHARTERS_METHOD_VERSION,
+        "as_of": as_of.isoformat(),
+        "linked_only_ring1": True,
+        "parquet_file": RING2_STATE_CHARTERS_REF_FILENAME,
+        "parquet_sha256": pq_sha,
+        "parquet_bytes": pq_bytes,
+        "total_dedup_charters": total_dedup_charters,
+        "ring1_preserved_total": ring1_preserved_total,
+        "ring1_corroborated_gleif": ring1_corroborated_gleif,
+        "ring1_existing_cross_registry": ring1_existing_cross_registry,
+        "ring1_standing_edge_participants": ring1_standing_edge_participants,
+        "ring1_entity_obs_emitted": ring1_entity_obs_emitted,
+        "ring2_unlinked_exported": ring2_exported_rows,
+        "jurisdiction_counts": jur_counts,
+        "source_pins": [
+            {
+                "system": p.system,
+                "scope": p.scope,
+                "sha256": p.sha256,
+                "observed_at": p.observed_at,
+            }
+            for p in used_pins
+        ],
+    }
+    try:
+        tmp_manifest.write_text(
+            json.dumps(manifest, indent=2, sort_keys=True) + "\n",
+            encoding="utf-8",
+        )
+        os.replace(tmp_manifest, out_manifest)
+    except BaseException:
+        tmp_manifest.unlink(missing_ok=True)
+        raise
+    return manifest
 
 # Official GLEIF Registration Authority codes for covered U.S. State Secretaries of State.
 # Only exact <ra_code>|<jurisdiction>|<charter_number> matches in base entity_identifiers
@@ -627,9 +834,40 @@ class StateChartersConnector:
         STATE_CHARTERS_ASSERTER,
         STATE_CHARTERS_MERGERS_ASSERTER,
     )
+    linked_only_ring1: bool = False
+    ring2_export_dir: Path | None = None
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.linked_only_ring1, bool):
+            raise ValueError(
+                f"linked_only_ring1 must be a bool, got {self.linked_only_ring1!r}"
+            )
+        if self.ring2_export_dir is not None:
+            validated = _validate_ring2_export_dir(self.ring2_export_dir)
+            object.__setattr__(self, "ring2_export_dir", validated)
 
     def extract(self, ctx: ConnectorContext) -> ConnectorOutput:
-        """Extract Tier-2 ``ref_org`` charters, corporate-only manager edges, mergers, name history, and GLEIF RA spine corroborations."""
+        """Extract Tier-2 ``ref_org`` charters, corporate-only manager edges, mergers, name history, and GLEIF RA spine corroborations.
+
+        When ``linked_only_ring1=True``, isolated unlinked charters (0 cross-registry links
+        and 0 standing edges) are exported to ``ring2_export_dir`` (or
+        ``ctx.scratch_dir / 'ring2_state_charters_ref'`` when omitted) instead of emitting
+        ``entity_obs`` / ``label_claim`` into Ring-1 core tables, while 100% of GLEIF RA
+        corroborations, existing cross-registry links, and standing-edge participants remain
+        preserved in Ring-1.
+        """
+        if not isinstance(self.linked_only_ring1, bool):
+            raise ValueError(
+                f"linked_only_ring1 must be a bool, got {self.linked_only_ring1!r}"
+            )
+        target_ring2_dir: Path | None = None
+        if self.ring2_export_dir is not None:
+            target_ring2_dir = _validate_ring2_export_dir(self.ring2_export_dir)
+        elif self.linked_only_ring1:
+            target_ring2_dir = _validate_ring2_export_dir(
+                ctx.scratch_dir / "ring2_state_charters_ref"
+            )
+
         charter_pins = _collect_charter_pins(ctx.input_pins)
         used_pins: list[ConnectorInputPin] = [p for p, _ in charter_pins]
 
@@ -829,9 +1067,11 @@ class StateChartersConnector:
                 else:
                     stoplist = mined_stoplist
 
-                # Build b_existing_charters directly inside disk-backed state_charters.duckdb
+                # Build b_existing_charters (and base cross-registry / edge / judgement Ring-1
+                # sets when linked_only_ring1=True) directly inside disk-backed state_charters.duckdb
                 # (zero Python dict materialization over 10M-22M base state_charter rows!).
                 base_ids_path = ctx.base_tables.get("linked/entity-identifiers")
+                base_redir_path = ctx.base_tables.get("linked/entity-redirects")
                 if base_ids_path is not None and Path(base_ids_path).is_file():
                     _register_parquet_literal(con, "__base_ids", Path(base_ids_path))
                     con.execute(
@@ -845,8 +1085,113 @@ class StateChartersConnector:
                           AND source_identifier IS NOT NULL
                         """
                     )
+                    if self.linked_only_ring1:
+                        if base_redir_path is not None and Path(base_redir_path).is_file():
+                            _register_parquet_literal(
+                                con, "__base_redir", Path(base_redir_path)
+                            )
+                            _b_red_j = "LEFT JOIN __base_redir AS r ON r.superseded_id = i.org_id"
+                            _b_res_o = "COALESCE(r.current_id, i.org_id)"
+                        else:
+                            _b_red_j = ""
+                            _b_res_o = "i.org_id"
+                        con.execute(
+                            f"""
+                            CREATE TEMP TABLE b_cross_registry_charters AS
+                            WITH sc AS (
+                                SELECT DISTINCT
+                                    i.source_identifier AS cid,
+                                    {_b_res_o} AS resolved_org_id
+                                FROM __base_ids AS i
+                                {_b_red_j}
+                                WHERE i.entity_kind = 'organization'
+                                  AND i.source_system = 'state_charter'
+                                  AND i.org_id IS NOT NULL
+                                  AND i.source_identifier IS NOT NULL
+                            ),
+                            other_sys_orgs AS (
+                                SELECT DISTINCT {_b_res_o} AS resolved_org_id
+                                FROM __base_ids AS i
+                                {_b_red_j}
+                                WHERE i.entity_kind = 'organization'
+                                  AND i.source_system <> 'state_charter'
+                                  AND i.org_id IS NOT NULL
+                            )
+                            SELECT DISTINCT sc.cid
+                            FROM sc
+                            SEMI JOIN other_sys_orgs AS o
+                              ON o.resolved_org_id = sc.resolved_org_id
+                            """
+                        )
+                    else:
+                        con.execute(
+                            "CREATE TEMP TABLE b_cross_registry_charters (cid VARCHAR)"
+                        )
                 else:
                     con.execute("CREATE TEMP TABLE b_existing_charters (cid VARCHAR)")
+                    con.execute(
+                        "CREATE TEMP TABLE b_cross_registry_charters (cid VARCHAR)"
+                    )
+
+                if self.linked_only_ring1:
+                    base_rels_path = ctx.base_tables.get("linked/entity-relationships")
+                    if base_rels_path is not None and Path(base_rels_path).is_file():
+                        _register_parquet_literal(
+                            con, "__base_rels", Path(base_rels_path)
+                        )
+                        con.execute(
+                            """
+                            CREATE TEMP TABLE b_base_edge_charters AS
+                            SELECT DISTINCT subject_identifier AS cid
+                            FROM __base_rels
+                            WHERE subject_system = 'state_charter'
+                              AND subject_identifier IS NOT NULL
+                            UNION
+                            SELECT DISTINCT object_identifier AS cid
+                            FROM __base_rels
+                            WHERE object_system = 'state_charter'
+                              AND object_identifier IS NOT NULL
+                            """
+                        )
+                    else:
+                        con.execute(
+                            "CREATE TEMP TABLE b_base_edge_charters (cid VARCHAR)"
+                        )
+
+                    base_jdg_path = ctx.base_tables.get("linked/entity-judgements")
+                    if base_jdg_path is not None and Path(base_jdg_path).is_file():
+                        _register_parquet_literal(
+                            con, "__base_judgements", Path(base_jdg_path)
+                        )
+                        con.execute(
+                            """
+                            CREATE TEMP TABLE b_base_judged_charters AS
+                            SELECT DISTINCT left_source_identifier AS cid
+                            FROM __base_judgements
+                            WHERE entity_kind = 'organization'
+                              AND left_source_system = 'state_charter'
+                              AND judgement = 'positive'
+                              AND retracted_at IS NULL
+                              AND left_source_identifier IS NOT NULL
+                            UNION
+                            SELECT DISTINCT right_source_identifier AS cid
+                            FROM __base_judgements
+                            WHERE entity_kind = 'organization'
+                              AND right_source_system = 'state_charter'
+                              AND judgement = 'positive'
+                              AND retracted_at IS NULL
+                              AND right_source_identifier IS NOT NULL
+                            """
+                        )
+                    else:
+                        con.execute(
+                            "CREATE TEMP TABLE b_base_judged_charters (cid VARCHAR)"
+                        )
+                else:
+                    con.execute("CREATE TEMP TABLE b_base_edge_charters (cid VARCHAR)")
+                    con.execute(
+                        "CREATE TEMP TABLE b_base_judged_charters (cid VARCHAR)"
+                    )
                 con.register(
                     "b_orgs_with_sc",
                     pa.table(
@@ -1076,55 +1421,9 @@ class StateChartersConnector:
                     ),
                 )
 
-                # Emit 100% Tier-2 ref_org entity_obs directly via DuckDB -> Arrow (ZERO Python per-row loop!).
+                # Candidate admitted universe for resolving corporate managers & mergers across all
+                # charters in this run (before Ring-1 vs Ring-2 partitioning when linked_only_ring1=True).
                 if ctx.allow_tier2_mint:
-                    entity_obs_tbl = (
-                        con.execute(
-                            """
-                            SELECT
-                                concat('state-charter:', dc.state_charter_id) AS obs_key,
-                                'organization'::VARCHAR AS entity_kind,
-                                'state_charter'::VARCHAR AS anchor_system,
-                                dc.state_charter_id AS anchor_identifier,
-                                dc.legal_name AS canonical_name,
-                                COALESCE(NULLIF(dc.norm_name, ''), lower(dc.legal_name)) AS normalized_name,
-                                'state_registered_entity'::VARCHAR AS role_or_kind,
-                                NULL::VARCHAR AS parent_anchor_system,
-                                NULL::VARCHAR AS parent_anchor_identifier,
-                                CASE
-                                    WHEN dc.jurisdiction LIKE 'US-%' AND length(dc.jurisdiction) = 5
-                                        THEN substr(dc.jurisdiction, 4, 2)
-                                    ELSE NULL::VARCHAR
-                                END AS state,
-                                'US'::VARCHAR AS country,
-                                NULL::BIGINT AS birth_year,
-                                CASE
-                                    WHEN dc.status_norm IN ('dissolved', 'forfeited', 'merged', 'withdrawn')
-                                        THEN 'inactive'
-                                    ELSE 'active'
-                                END AS status,
-                                'publishable'::VARCHAR AS audience,
-                                'tier2_ref'::VARCHAR AS mint_tier,
-                                dc._pin_sha256 AS source_sha256,
-                                concat(
-                                    'spicy-regs:state_business_charters@sha256:',
-                                    dc._pin_sha256,
-                                    '#',
-                                    CAST(json_object(
-                                        'jurisdiction', dc.jurisdiction,
-                                        'state_charter_id', dc.state_charter_id,
-                                        'status_norm', dc.status_norm
-                                    ) AS VARCHAR)
-                                ) AS evidence_locator
-                            FROM dedup_charters AS dc
-                            ANTI JOIN b_existing_charters AS ex ON ex.cid = dc.state_charter_id
-                            ANTI JOIN corroborated_cids AS cc ON cc.cid = dc.state_charter_id
-                            ORDER BY dc.state_charter_id ASC
-                            """
-                        )
-                        .to_arrow_table()
-                        .cast(ENTITY_OBS_SCHEMA)
-                    )
                     con.execute(
                         """
                         CREATE TEMP VIEW admitted_cids AS
@@ -1134,7 +1433,6 @@ class StateChartersConnector:
                         """
                     )
                 else:
-                    entity_obs_tbl = ENTITY_OBS_SCHEMA.empty_table()
                     con.execute(
                         """
                         CREATE TEMP VIEW admitted_cids AS
@@ -1142,130 +1440,6 @@ class StateChartersConnector:
                         UNION
                         SELECT cid FROM corroborated_cids
                         """
-                    )
-
-                # Optional state_charter_name_history pins (e.g. NY/PA/FL/VA former/DBA names -> org-only label_claim).
-                if name_history_pins:
-                    nh_selects: list[str] = []
-                    for idx_nh, (nh_pin, nh_sha) in enumerate(name_history_pins):
-                        nh_view = f"__in_name_hist_{idx_nh}"
-                        _register_parquet_literal(con, nh_view, Path(nh_pin.path))
-                        nh_cols = {
-                            str(r[0]).lower(): str(r[0])
-                            for r in con.execute(f"DESCRIBE {nh_view}").fetchall()
-                        }
-
-                        def _nh_col(
-                            candidates: tuple[str, ...],
-                            default_sql: str = "NULL::VARCHAR",
-                        ) -> str:
-                            for cname in candidates:
-                                if cname in nh_cols:
-                                    return '"' + nh_cols[cname].replace('"', '""') + '"'
-                            return default_sql
-
-                        cid_col = _nh_col(("state_charter_id", "charter_id"))
-                        name_col = _nh_col(
-                            (
-                                "historical_name",
-                                "name_raw",
-                                "former_name",
-                                "alias_name",
-                                "name",
-                                "legal_name",
-                            )
-                        )
-                        kind_col = _nh_col(("name_type", "name_kind", "label_kind"))
-                        vf_col = _nh_col(
-                            ("valid_from", "effective_date", "start_date"), "NULL::DATE"
-                        )
-                        vt_col = _nh_col(
-                            ("valid_through", "end_date", "expiry_date"), "NULL::DATE"
-                        )
-                        nh_sha_lit = nh_sha.replace("'", "''")
-                        nh_selects.append(
-                            f"""
-                            SELECT
-                                {_sql_clean_text(cid_col)} AS state_charter_id,
-                                {_sql_clean_text(name_col)} AS label_raw,
-                                CASE
-                                    WHEN LOWER({_sql_clean_text(kind_col)}) IN ('dba', 'assumed', 'fictitious', 'trade') THEN 'dba'
-                                    WHEN LOWER({_sql_clean_text(kind_col)}) IN ('alias', 'alternate') THEN 'alias'
-                                    ELSE 'former'
-                                END AS label_kind,
-                                {_sql_safe_date(vf_col)} AS valid_from,
-                                {_sql_safe_date(vt_col)} AS valid_through,
-                                '{nh_sha_lit}'::VARCHAR AS source_sha256
-                            FROM {nh_view}
-                            """
-                        )
-                    con.execute(
-                        "CREATE TEMP VIEW raw_name_history AS " + " UNION ALL ".join(nh_selects)
-                    )
-                    nh_norm = normalized_sql("nh.label_raw")
-                    label_claim_tbl = (
-                        con.execute(
-                            f"""
-                            WITH filtered AS (
-                                SELECT
-                                    COALESCE(cc.anchor_system, 'state_charter')::VARCHAR AS anchor_system,
-                                    COALESCE(cc.anchor_identifier, nh.state_charter_id)::VARCHAR AS anchor_identifier,
-                                    nh.label_kind,
-                                    nh.label_raw AS label,
-                                    {nh_norm} AS norm_lbl,
-                                    nh.valid_from,
-                                    CASE
-                                        WHEN nh.valid_from IS NOT NULL
-                                         AND nh.valid_through IS NOT NULL
-                                         AND nh.valid_through < nh.valid_from
-                                            THEN NULL::DATE
-                                        ELSE nh.valid_through
-                                    END AS valid_through,
-                                    nh.source_sha256
-                                FROM raw_name_history AS nh
-                                JOIN admitted_cids AS ac ON ac.cid = nh.state_charter_id
-                                LEFT JOIN corroborated_cids AS cc ON cc.cid = nh.state_charter_id
-                                LEFT JOIN dedup_charters AS dc ON dc.state_charter_id = nh.state_charter_id
-                                WHERE nh.state_charter_id <> ''
-                                  AND nh.label_raw <> ''
-                                  AND {nh_norm} <> ''
-                                  AND (dc.norm_name IS NULL OR {nh_norm} <> dc.norm_name)
-                            ),
-                            deduped AS (
-                                SELECT
-                                    anchor_system,
-                                    anchor_identifier,
-                                    label_kind,
-                                    norm_lbl,
-                                    MIN(label) AS label,
-                                    MIN(valid_from) AS valid_from,
-                                    MAX(valid_through) AS valid_through,
-                                    MIN(source_sha256) AS source_sha256
-                                FROM filtered
-                                GROUP BY anchor_system, anchor_identifier, label_kind, norm_lbl
-                            )
-                            SELECT
-                                'organization'::VARCHAR AS entity_kind,
-                                anchor_system,
-                                anchor_identifier,
-                                label_kind,
-                                label,
-                                CAST(0 AS BIGINT) AS tenure,
-                                valid_from,
-                                CASE
-                                    WHEN valid_from IS NOT NULL
-                                     AND valid_through IS NOT NULL
-                                     AND valid_through < valid_from
-                                        THEN NULL::DATE
-                                    ELSE valid_through
-                                END AS valid_through,
-                                source_sha256
-                            FROM deduped
-                            ORDER BY anchor_system ASC, anchor_identifier ASC, label_kind ASC, label ASC, tenure ASC
-                            """
-                        )
-                        .to_arrow_table()
-                        .cast(LABEL_CLAIM_SCHEMA)
                     )
 
                 # Optional state_charter_mergers pins (e.g. VA/PA/NY/FL merger lineage -> state_charter_merged_into).
@@ -1728,6 +1902,276 @@ class StateChartersConnector:
                                     "source_sha256": edge["source_sha256"],
                                 }
                             )
+
+                # Partition Ring-1 vs external Ring-2 AFTER resolving all mergers & corporate managers
+                # so every standing-edge participant, GLEIF RA match, and existing cross-registry charter
+                # is 100% preserved in Ring-1 while isolated charters route cleanly to ring2_export_dir!
+                if self.linked_only_ring1:
+                    current_edge_cids: set[str] = set()
+                    for rel_row in rel_claim_rows:
+                        if rel_row["subject_system"] == "state_charter":
+                            current_edge_cids.add(str(rel_row["subject_identifier"]))
+                        if rel_row["object_system"] == "state_charter":
+                            current_edge_cids.add(str(rel_row["object_identifier"]))
+                    con.register(
+                        "current_edge_cids",
+                        pa.table(
+                            {
+                                "cid": pa.array(
+                                    sorted(current_edge_cids), type=pa.string()
+                                )
+                            }
+                        ),
+                    )
+                    con.execute(
+                        """
+                        CREATE TEMP TABLE ring1_kept_cids AS
+                        SELECT cid FROM corroborated_cids
+                        UNION
+                        SELECT cid FROM b_cross_registry_charters
+                        UNION
+                        SELECT cid FROM b_base_edge_charters
+                        UNION
+                        SELECT cid FROM b_base_judged_charters
+                        UNION
+                        SELECT cid FROM current_edge_cids
+                        """
+                    )
+                    con.execute(
+                        """
+                        CREATE TEMP VIEW ring1_admitted_cids AS
+                        SELECT ac.cid
+                        FROM admitted_cids AS ac
+                        SEMI JOIN ring1_kept_cids AS r1 ON r1.cid = ac.cid
+                        """
+                    )
+                    obs_ring1_filter = "SEMI JOIN ring1_kept_cids AS r1 ON r1.cid = dc.state_charter_id"
+                    label_admitted_view = "ring1_admitted_cids"
+                else:
+                    obs_ring1_filter = ""
+                    label_admitted_view = "admitted_cids"
+
+                # Emit 100% Tier-2 ref_org entity_obs directly via DuckDB -> Arrow (ZERO Python per-row loop!).
+                if ctx.allow_tier2_mint:
+                    entity_obs_tbl = (
+                        con.execute(
+                            f"""
+                            SELECT
+                                concat('state-charter:', dc.state_charter_id) AS obs_key,
+                                'organization'::VARCHAR AS entity_kind,
+                                'state_charter'::VARCHAR AS anchor_system,
+                                dc.state_charter_id AS anchor_identifier,
+                                dc.legal_name AS canonical_name,
+                                COALESCE(NULLIF(dc.norm_name, ''), lower(dc.legal_name)) AS normalized_name,
+                                'state_registered_entity'::VARCHAR AS role_or_kind,
+                                NULL::VARCHAR AS parent_anchor_system,
+                                NULL::VARCHAR AS parent_anchor_identifier,
+                                CASE
+                                    WHEN dc.jurisdiction LIKE 'US-%' AND length(dc.jurisdiction) = 5
+                                        THEN substr(dc.jurisdiction, 4, 2)
+                                    ELSE NULL::VARCHAR
+                                END AS state,
+                                'US'::VARCHAR AS country,
+                                NULL::BIGINT AS birth_year,
+                                CASE
+                                    WHEN dc.status_norm IN ('dissolved', 'forfeited', 'merged', 'withdrawn')
+                                        THEN 'inactive'
+                                    ELSE 'active'
+                                END AS status,
+                                'publishable'::VARCHAR AS audience,
+                                'tier2_ref'::VARCHAR AS mint_tier,
+                                dc._pin_sha256 AS source_sha256,
+                                concat(
+                                    'spicy-regs:state_business_charters@sha256:',
+                                    dc._pin_sha256,
+                                    '#',
+                                    CAST(json_object(
+                                        'jurisdiction', dc.jurisdiction,
+                                        'state_charter_id', dc.state_charter_id,
+                                        'status_norm', dc.status_norm
+                                    ) AS VARCHAR)
+                                ) AS evidence_locator
+                            FROM dedup_charters AS dc
+                            {obs_ring1_filter}
+                            ANTI JOIN b_existing_charters AS ex ON ex.cid = dc.state_charter_id
+                            ANTI JOIN corroborated_cids AS cc ON cc.cid = dc.state_charter_id
+                            ORDER BY dc.state_charter_id ASC
+                            """
+                        )
+                        .to_arrow_table()
+                        .cast(ENTITY_OBS_SCHEMA)
+                    )
+                else:
+                    entity_obs_tbl = ENTITY_OBS_SCHEMA.empty_table()
+
+                # Optional state_charter_name_history pins (e.g. NY/PA/FL/VA former/DBA names -> org-only label_claim).
+                if name_history_pins:
+                    nh_selects: list[str] = []
+                    for idx_nh, (nh_pin, nh_sha) in enumerate(name_history_pins):
+                        nh_view = f"__in_name_hist_{idx_nh}"
+                        _register_parquet_literal(con, nh_view, Path(nh_pin.path))
+                        nh_cols = {
+                            str(r[0]).lower(): str(r[0])
+                            for r in con.execute(f"DESCRIBE {nh_view}").fetchall()
+                        }
+
+                        def _nh_col(
+                            candidates: tuple[str, ...],
+                            default_sql: str = "NULL::VARCHAR",
+                        ) -> str:
+                            for cname in candidates:
+                                if cname in nh_cols:
+                                    return '"' + nh_cols[cname].replace('"', '""') + '"'
+                            return default_sql
+
+                        cid_col = _nh_col(("state_charter_id", "charter_id"))
+                        name_col = _nh_col(
+                            (
+                                "historical_name",
+                                "name_raw",
+                                "former_name",
+                                "alias_name",
+                                "name",
+                                "legal_name",
+                            )
+                        )
+                        kind_col = _nh_col(("name_type", "name_kind", "label_kind"))
+                        vf_col = _nh_col(
+                            ("valid_from", "effective_date", "start_date"), "NULL::DATE"
+                        )
+                        vt_col = _nh_col(
+                            ("valid_through", "end_date", "expiry_date"), "NULL::DATE"
+                        )
+                        nh_sha_lit = nh_sha.replace("'", "''")
+                        nh_selects.append(
+                            f"""
+                            SELECT
+                                {_sql_clean_text(cid_col)} AS state_charter_id,
+                                {_sql_clean_text(name_col)} AS label_raw,
+                                CASE
+                                    WHEN LOWER({_sql_clean_text(kind_col)}) IN ('dba', 'assumed', 'fictitious', 'trade') THEN 'dba'
+                                    WHEN LOWER({_sql_clean_text(kind_col)}) IN ('alias', 'alternate') THEN 'alias'
+                                    ELSE 'former'
+                                END AS label_kind,
+                                {_sql_safe_date(vf_col)} AS valid_from,
+                                {_sql_safe_date(vt_col)} AS valid_through,
+                                '{nh_sha_lit}'::VARCHAR AS source_sha256
+                            FROM {nh_view}
+                            """
+                        )
+                    con.execute(
+                        "CREATE TEMP VIEW raw_name_history AS " + " UNION ALL ".join(nh_selects)
+                    )
+                    nh_norm = normalized_sql("nh.label_raw")
+                    label_claim_tbl = (
+                        con.execute(
+                            f"""
+                            WITH filtered AS (
+                                SELECT
+                                    COALESCE(cc.anchor_system, 'state_charter')::VARCHAR AS anchor_system,
+                                    COALESCE(cc.anchor_identifier, nh.state_charter_id)::VARCHAR AS anchor_identifier,
+                                    nh.label_kind,
+                                    nh.label_raw AS label,
+                                    {nh_norm} AS norm_lbl,
+                                    nh.valid_from,
+                                    CASE
+                                        WHEN nh.valid_from IS NOT NULL
+                                         AND nh.valid_through IS NOT NULL
+                                         AND nh.valid_through < nh.valid_from
+                                            THEN NULL::DATE
+                                        ELSE nh.valid_through
+                                    END AS valid_through,
+                                    nh.source_sha256
+                                FROM raw_name_history AS nh
+                                JOIN {label_admitted_view} AS ac ON ac.cid = nh.state_charter_id
+                                LEFT JOIN corroborated_cids AS cc ON cc.cid = nh.state_charter_id
+                                LEFT JOIN dedup_charters AS dc ON dc.state_charter_id = nh.state_charter_id
+                                WHERE nh.state_charter_id <> ''
+                                  AND nh.label_raw <> ''
+                                  AND {nh_norm} <> ''
+                                  AND (dc.norm_name IS NULL OR {nh_norm} <> dc.norm_name)
+                            ),
+                            deduped AS (
+                                SELECT
+                                    anchor_system,
+                                    anchor_identifier,
+                                    label_kind,
+                                    norm_lbl,
+                                    MIN(label) AS label,
+                                    MIN(valid_from) AS valid_from,
+                                    MAX(valid_through) AS valid_through,
+                                    MIN(source_sha256) AS source_sha256
+                                FROM filtered
+                                GROUP BY anchor_system, anchor_identifier, label_kind, norm_lbl
+                            )
+                            SELECT
+                                'organization'::VARCHAR AS entity_kind,
+                                anchor_system,
+                                anchor_identifier,
+                                label_kind,
+                                label,
+                                CAST(0 AS BIGINT) AS tenure,
+                                valid_from,
+                                CASE
+                                    WHEN valid_from IS NOT NULL
+                                     AND valid_through IS NOT NULL
+                                     AND valid_through < valid_from
+                                        THEN NULL::DATE
+                                    ELSE valid_through
+                                END AS valid_through,
+                                source_sha256
+                            FROM deduped
+                            ORDER BY anchor_system ASC, anchor_identifier ASC, label_kind ASC, label ASC, tenure ASC
+                            """
+                        )
+                        .to_arrow_table()
+                        .cast(LABEL_CLAIM_SCHEMA)
+                    )
+
+                if self.linked_only_ring1 and target_ring2_dir is not None:
+                    total_dedup = int(
+                        con.execute("SELECT COUNT(*) FROM dedup_charters").fetchone()[0]
+                    )
+                    ring1_kept_in_input = int(
+                        con.execute(
+                            """
+                            SELECT COUNT(*)
+                            FROM dedup_charters AS dc
+                            SEMI JOIN ring1_kept_cids AS r1 ON r1.cid = dc.state_charter_id
+                            """
+                        ).fetchone()[0]
+                    )
+                    ring1_base_xref = int(
+                        con.execute(
+                            """
+                            SELECT COUNT(*)
+                            FROM dedup_charters AS dc
+                            SEMI JOIN b_cross_registry_charters AS bx ON bx.cid = dc.state_charter_id
+                            """
+                        ).fetchone()[0]
+                    )
+                    ring1_edge_cnt = int(
+                        con.execute(
+                            """
+                            SELECT COUNT(*)
+                            FROM dedup_charters AS dc
+                            WHERE dc.state_charter_id IN (SELECT cid FROM current_edge_cids)
+                               OR dc.state_charter_id IN (SELECT cid FROM b_base_edge_charters)
+                            """
+                        ).fetchone()[0]
+                    )
+                    _write_ring2_state_charters_export(
+                        con,
+                        export_dir=target_ring2_dir,
+                        as_of=ctx.as_of,
+                        used_pins=used_pins,
+                        total_dedup_charters=total_dedup,
+                        ring1_corroborated_gleif=len(corroborated_targets),
+                        ring1_existing_cross_registry=ring1_base_xref,
+                        ring1_standing_edge_participants=ring1_edge_cnt,
+                        ring1_preserved_total=ring1_kept_in_input,
+                        ring1_entity_obs_emitted=int(entity_obs_tbl.num_rows),
+                    )
             finally:
                 con.close()
 
@@ -1903,6 +2347,10 @@ def _digest_short(value: str) -> str:
 __all__ = [
     "FLOAT_COERCED_CHARTER_RE",
     "GLEIF_STATE_SOS_RA_CODES",
+    "RING2_STATE_CHARTERS_MANIFEST_FILENAME",
+    "RING2_STATE_CHARTERS_MANIFEST_SCHEMA_VERSION",
+    "RING2_STATE_CHARTERS_REF_FILENAME",
+    "RING2_STATE_CHARTERS_REF_SCHEMA",
     "RULING_AGENT_COLLISION",
     "RULING_MANAGER_AMBIGUOUS",
     "RULING_MANAGER_CYCLE",

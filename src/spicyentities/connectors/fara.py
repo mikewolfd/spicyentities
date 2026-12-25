@@ -27,7 +27,6 @@ Verified live quirks handled fail-closed:
 
 from __future__ import annotations
 
-import json
 import re
 from collections.abc import Mapping
 from dataclasses import dataclass, field
@@ -36,8 +35,6 @@ from pathlib import Path
 from typing import Any
 
 import duckdb
-import pyarrow as pa
-import pyarrow.dataset as ds
 
 from spicyentities.connector_spec import (
     ENTITY_OBS_SCHEMA,
@@ -55,6 +52,22 @@ from spicyentities.connector_spec import (
     validate_arrow_table_schema,
     verify_input_pin,
 )
+from spicyentities.connectors._io import (
+    clean_text,
+    parse_date,
+)
+from spicyentities.connectors._io import (
+    compact_json as _compact_json,
+)
+from spicyentities.connectors._io import (
+    open_bounded_duckdb as _open_duckdb,
+)
+from spicyentities.connectors._io import (
+    register_parquet_view as _register_parquet_literal,
+)
+from spicyentities.connectors._io import (
+    table_from_rows as _table_from_rows,
+)
 from spicyentities.names import normalize_name
 from spicyentities.relationships import NO_VALUE_NAMES, mention_identifier
 
@@ -68,8 +81,6 @@ _CP1252_C1_MAP: dict[int, str] = {
     code: bytes([code]).decode("cp1252", errors="ignore")
     for code in range(0x80, 0xA0)
 }
-_CTRL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f]+")
-_MULTI_SPACE_RE = re.compile(r"\s+")
 _LAST_FIRST_RE = re.compile(r"^[A-Za-z][A-Za-z' -]{1,40},\s+[A-Za-z][A-Za-z.' -]{1,40}$")
 _HONORIFIC_RE = re.compile(r"(?i)^(mr|mrs|ms|miss|dr|hon|prof)\.?\s+")
 _CORP_SUFFIX_RE = re.compile(
@@ -103,45 +114,13 @@ def clean_fara_text(value: object) -> str:
     text = str(value)
     if any(0x80 <= ord(ch) <= 0x9F for ch in text):
         text = "".join(_CP1252_C1_MAP.get(ord(ch), ch) for ch in text)
-    text = text.replace("\xa0", " ")
-    text = _CTRL_CHARS_RE.sub(" ", text)
-    return _MULTI_SPACE_RE.sub(" ", text).strip()
+    return clean_text(text)
 
 
 def _parse_date(value: object) -> date | None:
-    if value is None:
-        return None
-    if isinstance(value, datetime):
-        return value.date()
-    if isinstance(value, date):
-        return value
-    raw = clean_fara_text(value)
-    if not raw:
-        return None
-    for fmt in ("%Y-%m-%d", "%m/%d/%Y", "%Y/%m/%d"):
-        try:
-            return datetime.strptime(raw[:10], fmt).date()
-        except ValueError:
-            continue
-    return None
-
-
-def _open_duckdb() -> duckdb.DuckDBPyConnection:
-    con = duckdb.connect(":memory:")
-    con.execute("SET memory_limit = '2GB'")
-    con.execute("SET threads = 3")
-    con.execute("SET preserve_insertion_order = false")
-    con.execute("SET TimeZone = 'UTC'")
-    return con
-
-
-def _register_parquet_literal(con: duckdb.DuckDBPyConnection, view_name: str, parquet_path: Path) -> None:
-    """Register one Parquet file without DuckDB glob expansion on metacharacters."""
-    raw = str(parquet_path)
-    if any(ch in raw for ch in "*?[]"):
-        con.register(view_name, ds.dataset(parquet_path, format="parquet"))
-    else:
-        con.register(view_name, con.read_parquet(raw))
+    if value is None or isinstance(value, (date, datetime)):
+        return parse_date(value)
+    return parse_date(clean_fara_text(value))
 
 
 def _is_solo_individual_registrant(
@@ -156,10 +135,6 @@ def _is_solo_individual_registrant(
     norm = normalize_name(registrant_name)
     tokens = frozenset(tok for tok in norm.split() if len(tok) > 1)
     return bool(tokens) and tokens in short_form_name_tokens
-
-
-def _compact_json(payload: Mapping[str, Any]) -> str:
-    return json.dumps(payload, separators=(",", ":"), sort_keys=True, ensure_ascii=True)
 
 
 def _load_publishable_people_index(
@@ -809,12 +784,6 @@ class FaraConnector:
         validate_arrow_table_schema(out.label_claim, LABEL_CLAIM_SCHEMA, label="fara.label_claim")
         validate_arrow_table_schema(out.judgement_or_queue, JUDGEMENT_OR_QUEUE_SCHEMA, label="fara.judgement_or_queue")
         return out
-
-
-def _table_from_rows(rows: list[dict[str, Any]], schema: pa.Schema) -> pa.Table:
-    if not rows:
-        return schema.empty_table()
-    return pa.Table.from_pylist(rows, schema=schema)
 
 
 __all__ = [

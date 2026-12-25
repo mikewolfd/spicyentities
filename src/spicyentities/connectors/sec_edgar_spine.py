@@ -33,13 +33,11 @@ import tempfile
 from collections import Counter
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
-from datetime import date, datetime
+from datetime import date
 from pathlib import Path
 from typing import Any
 
 import duckdb
-import pyarrow as pa
-import pyarrow.dataset as ds
 import spicy_docs_persons as sdp
 
 from spicyentities.connector_spec import (
@@ -56,6 +54,22 @@ from spicyentities.connector_spec import (
     StatutoryWallAttestation,
     validate_arrow_table_schema,
     verify_input_pin,
+)
+from spicyentities.connectors._io import (
+    clean_text as _clean_text,
+)
+from spicyentities.connectors._io import (
+    compact_json as _compact_json,
+)
+from spicyentities.connectors._io import (
+    open_bounded_duckdb,
+    parse_iso_date,
+)
+from spicyentities.connectors._io import (
+    register_parquet_view as _register_parquet,
+)
+from spicyentities.connectors._io import (
+    table_from_rows as _table_from_rows,
 )
 from spicyentities.names import normalize_name
 from spicyentities.rulings import S8_CONFIRMED_PERSONS
@@ -75,8 +89,6 @@ SEC_EDGAR_SPINE_METHOD_VERSION = "sec-edgar-spine@1.0"
 _CIK_DIGITS_RE = re.compile(r"^[0-9]{1,10}$")
 _NON_DIGIT_RE = re.compile(r"\D+")
 _EIN_RE = re.compile(r"^[0-9]{9}$")
-_CTRL_RE = re.compile(r"[\x00-\x1f\x7f]+")
-_WS_RE = re.compile(r"\s+")
 _SLASH_STATE_RE = re.compile(r"\s*/([A-Za-z]{2})/?$", re.IGNORECASE)
 # Unambiguous legal-entity / institutional designators supplementing sec_owner_kind.has_corporate_marker
 # (which targets Form 4 queue names where INC/CORP/LLC/LP/LTD were pre-filtered upstream).
@@ -123,16 +135,6 @@ _PLACEHOLDER_EINS: frozenset[str] = frozenset({
 })
 
 
-def _clean_text(value: object) -> str:
-    if value is None:
-        return ""
-    return _WS_RE.sub(" ", _CTRL_RE.sub(" ", str(value).replace("\xa0", " "))).strip()
-
-
-def _compact_json(payload: Mapping[str, Any]) -> str:
-    return json.dumps(payload, separators=(",", ":"), sort_keys=True, ensure_ascii=True)
-
-
 def _as_bool(value: object) -> bool:
     if isinstance(value, bool):
         return value
@@ -175,24 +177,7 @@ def normalize_ein(raw: object) -> str | None:
 
 
 def _parse_date(raw: object) -> date | None:
-    if raw is None:
-        return None
-    if isinstance(raw, datetime):
-        return raw.date()
-    if isinstance(raw, date):
-        return raw
-    text = _clean_text(raw)
-    if not text:
-        return None
-    if len(text) == 8 and text.isdigit():
-        try:
-            return date(int(text[:4]), int(text[4:6]), int(text[6:8]))
-        except ValueError:
-            return None
-    try:
-        return date.fromisoformat(text[:10])
-    except ValueError:
-        return None
+    return parse_iso_date(raw, allow_compact_yyyymmdd=True)
 
 
 def _parse_former_names(raw: object) -> list[tuple[str, date | None, date | None]]:
@@ -233,32 +218,10 @@ def _parse_former_names(raw: object) -> list[tuple[str, date | None, date | None
     return out
 
 
-def _open_duckdb(*, temp_dir: Path | None = None, db_path: Path | None = None) -> duckdb.DuckDBPyConnection:
-    if db_path is not None:
-        db_path.unlink(missing_ok=True)
-        Path(f"{db_path}.wal").unlink(missing_ok=True)
-        con = duckdb.connect(str(db_path))
-    else:
-        con = duckdb.connect(":memory:")
-    con.execute("SET memory_limit = '2GB'")
-    con.execute("SET threads = 2")
-    con.execute("SET preserve_insertion_order = false")
-    con.execute("SET TimeZone = 'UTC'")
-    if temp_dir is not None:
-        temp_dir.mkdir(parents=True, exist_ok=True)
-        escaped = str(temp_dir).replace("'", "''")
-        con.execute(f"SET temp_directory = '{escaped}'")
-    return con
-
-
-def _register_parquet(
-    con: duckdb.DuckDBPyConnection, view_name: str, path: Path
-) -> None:
-    raw = str(path)
-    if any(ch in raw for ch in "*?[]"):
-        con.register(view_name, ds.dataset(path, format="parquet"))
-    else:
-        con.register(view_name, con.read_parquet(raw))
+def _open_duckdb(
+    *, temp_dir: Path | None = None, db_path: Path | None = None
+) -> duckdb.DuckDBPyConnection:
+    return open_bounded_duckdb(temp_dir=temp_dir, threads=2, db_path=db_path)
 
 
 def _load_base_sec_state(
@@ -505,12 +468,6 @@ def _classify_edgar_issuer(
                 return None, None, "uncorroborated_non_10k_person_or_other"
 
     return KIND_CORP, PUBLISHABLE, None
-
-
-def _table_from_rows(rows: list[dict[str, Any]], schema: pa.Schema) -> pa.Table:
-    if not rows:
-        return schema.empty_table()
-    return pa.Table.from_pylist(rows, schema=schema)
 
 
 @dataclass(frozen=True, slots=True)

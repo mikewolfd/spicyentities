@@ -68,9 +68,6 @@ from hashlib import sha256
 from pathlib import Path
 from typing import Any
 
-import duckdb
-import pyarrow as pa
-import pyarrow.dataset as ds
 import pyarrow.parquet as pq
 
 from spicyentities.connector_spec import (
@@ -88,6 +85,24 @@ from spicyentities.connector_spec import (
     StatutoryWallAttestation,
     validate_arrow_table_schema,
     verify_input_pin,
+)
+from spicyentities.connectors._io import (
+    clean_text as _clean_text,
+)
+from spicyentities.connectors._io import (
+    compact_json as _compact_json,
+)
+from spicyentities.connectors._io import (
+    open_bounded_duckdb as _open_duckdb,
+)
+from spicyentities.connectors._io import (
+    parse_iso_date,
+)
+from spicyentities.connectors._io import (
+    register_parquet_view as _register_parquet_literal,
+)
+from spicyentities.connectors._io import (
+    table_from_rows as _table_from_rows,
 )
 from spicyentities.connectors.ror_rels import tarjan_scc_cycle_map
 from spicyentities.names import normalize_name
@@ -211,18 +226,6 @@ _US_STATE_AND_TERRITORY_CODES: frozenset[str] = frozenset(
         "MP",
     }
 )
-_CTRL_RE = re.compile(r"[\x00-\x1f\x7f]+")
-_WS_RE = re.compile(r"\s+")
-
-
-def _clean_text(value: object) -> str:
-    if value is None:
-        return ""
-    return _WS_RE.sub(" ", _CTRL_RE.sub(" ", str(value).replace("\xa0", " "))).strip()
-
-
-def _compact_json(payload: Mapping[str, Any]) -> str:
-    return json.dumps(payload, separators=(",", ":"), sort_keys=True, ensure_ascii=True)
 
 
 def _mention_hold_id(family: str, *parts: str) -> str:
@@ -250,25 +253,7 @@ def format_gleif_ra_entity(
 def _parse_iso_date(
     raw: object, *, min_year: int = 1800, max_date: date | None = None
 ) -> date | None:
-    if raw is None:
-        return None
-    if isinstance(raw, datetime):
-        parsed = raw.date()
-    elif isinstance(raw, date):
-        parsed = raw
-    else:
-        text = _clean_text(raw)
-        if not text:
-            return None
-        try:
-            parsed = date.fromisoformat(text[:10])
-        except ValueError:
-            return None
-    if parsed.year < min_year or parsed.year > 2100:
-        return None
-    if max_date is not None and parsed > max_date:
-        return None
-    return parsed
+    return parse_iso_date(raw, min_year=min_year, max_year=2100, max_date=max_date)
 
 
 def _extract_state_2(region_or_jur: object) -> str | None:
@@ -279,25 +264,6 @@ def _extract_state_2(region_or_jur: object) -> str | None:
         if code in _US_STATE_AND_TERRITORY_CODES:
             return code
     return None
-
-
-def _open_duckdb() -> duckdb.DuckDBPyConnection:
-    con = duckdb.connect(":memory:")
-    con.execute("SET memory_limit = '2GB'")
-    con.execute("SET threads = 3")
-    con.execute("SET preserve_insertion_order = false")
-    con.execute("SET TimeZone = 'UTC'")
-    return con
-
-
-def _register_parquet_literal(
-    con: duckdb.DuckDBPyConnection, view_name: str, parquet_path: Path
-) -> None:
-    raw = str(parquet_path)
-    if any(ch in raw for ch in "*?[]"):
-        con.register(view_name, ds.dataset(parquet_path, format="parquet"))
-    else:
-        con.register(view_name, con.read_parquet(raw))
 
 
 def _load_all_base_leis(base_tables: Mapping[str, Path]) -> set[str]:
@@ -787,12 +753,6 @@ def _load_fdic_reference(pin: ConnectorInputPin | None) -> dict[str, dict[str, A
             "active": active,
         }
     return out
-
-
-def _table_from_rows(rows: list[dict[str, Any]], schema: pa.Schema) -> pa.Table:
-    if not rows:
-        return schema.empty_table()
-    return pa.Table.from_pylist(rows, schema=schema)
 
 
 @dataclass(frozen=True, slots=True)

@@ -56,7 +56,6 @@ from typing import Any
 
 import duckdb
 import pyarrow as pa
-import pyarrow.dataset as ds
 import spicy_docs_persons as sdp
 
 from spicyentities import guards
@@ -80,6 +79,15 @@ from spicyentities.connector_spec import (
 from spicyentities.connectors._federal_agencies import (
     corp_match_key,
     is_safe_corporate_match_name,
+)
+from spicyentities.connectors._io import (
+    compact_json,
+    parse_iso_date,
+    register_parquet_view,
+    table_from_rows,
+)
+from spicyentities.connectors._io import (
+    open_bounded_duckdb as _connect_duckdb,
 )
 from spicyentities.connectors.sec_s16 import (
     classify_sec_s16_owner,
@@ -419,57 +427,17 @@ SEC_CAPITAL_VISUAL_REVIEW_REF = RawVisualReviewRef(
 )
 
 
-def _connect_duckdb(scratch_dir: Path | None = None) -> duckdb.DuckDBPyConnection:
-    con = duckdb.connect(":memory:")
-    con.execute("SET memory_limit = '2GB'")
-    con.execute("SET threads = 3")
-    con.execute("SET preserve_insertion_order = false")
-    con.execute("SET TimeZone = 'UTC'")
-    if scratch_dir is not None:
-        scratch_dir.mkdir(parents=True, exist_ok=True)
-        quoted = str(scratch_dir).replace("'", "''")
-        con.execute(f"SET temp_directory = '{quoted}'")
-    return con
-
-
 def _register_parquet_safe(
     con: duckdb.DuckDBPyConnection, view_name: str, path: Path
 ) -> None:
-    resolved = Path(path)
-    if resolved.is_dir():
-        con.register(
-            view_name, ds.dataset(resolved, format="parquet", partitioning="hive")
-        )
-        return
-    raw = str(resolved)
-    if any(ch in raw for ch in "*?[]"):
-        con.register(view_name, ds.dataset(resolved, format="parquet"))
-    else:
-        con.register(view_name, con.read_parquet(raw))
+    register_parquet_view(con, view_name, path, allow_dir=True, hive_partitioning=True)
 
 
 def _parse_date(raw: Any) -> date | None:
     """Parse ISO (%Y-%m-%d), SEC DERA (%d-%b-%Y, case-insensitive), or %m/%d/%Y dates; return None if unparseable."""
-    if raw is None:
-        return None
-    if isinstance(raw, date) and not isinstance(raw, datetime):
-        return raw
-    if isinstance(raw, datetime):
-        return raw.date()
-    text = str(raw).strip()
-    if not text:
-        return None
-    if len(text) >= 10 and text[4:5] == "-" and text[7:8] == "-":
-        try:
-            return date.fromisoformat(text[:10])
-        except ValueError:
-            return None
-    for fmt in ("%d-%b-%Y", "%m/%d/%Y"):
-        try:
-            return datetime.strptime(text.upper(), fmt).replace(tzinfo=UTC).date()
-        except ValueError:
-            continue
-    return None
+    return parse_iso_date(
+        raw, extra_formats=("%d-%b-%Y", "%m/%d/%Y"), uppercase_extra=True
+    )
 
 
 def _mention(prefix: str, key_text: str) -> str:
@@ -477,9 +445,7 @@ def _mention(prefix: str, key_text: str) -> str:
 
 
 def _compact_json(payload: dict[str, Any]) -> str:
-    return json.dumps(
-        payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False
-    )
+    return compact_json(payload, ensure_ascii=False)
 
 
 def _merge_role_detail(existing: str | None, incoming: str | None) -> str | None:
@@ -2527,37 +2493,12 @@ class SecCapitalConnector:
         finally:
             con.close()
 
-        entity_obs = (
-            pa.Table.from_pylist(entity_obs_rows, schema=ENTITY_OBS_SCHEMA)
-            if entity_obs_rows
-            else ENTITY_OBS_SCHEMA.empty_table()
-        )
-        id_claim = (
-            pa.Table.from_pylist(id_claim_rows, schema=ID_CLAIM_SCHEMA)
-            if id_claim_rows
-            else ID_CLAIM_SCHEMA.empty_table()
-        )
-        rel_claim = (
-            pa.Table.from_pylist(rel_claim_rows, schema=REL_CLAIM_SCHEMA)
-            if rel_claim_rows
-            else REL_CLAIM_SCHEMA.empty_table()
-        )
-        label_claim = (
-            pa.Table.from_pylist(label_claim_rows, schema=LABEL_CLAIM_SCHEMA)
-            if label_claim_rows
-            else LABEL_CLAIM_SCHEMA.empty_table()
-        )
-        judgement_or_queue = (
-            pa.Table.from_pylist(jq_rows, schema=JUDGEMENT_OR_QUEUE_SCHEMA)
-            if jq_rows
-            else JUDGEMENT_OR_QUEUE_SCHEMA.empty_table()
-        )
         output = ConnectorOutput(
-            entity_obs=entity_obs,
-            id_claim=id_claim,
-            rel_claim=rel_claim,
-            label_claim=label_claim,
-            judgement_or_queue=judgement_or_queue,
+            entity_obs=table_from_rows(entity_obs_rows, ENTITY_OBS_SCHEMA),
+            id_claim=table_from_rows(id_claim_rows, ID_CLAIM_SCHEMA),
+            rel_claim=table_from_rows(rel_claim_rows, REL_CLAIM_SCHEMA),
+            label_claim=table_from_rows(label_claim_rows, LABEL_CLAIM_SCHEMA),
+            judgement_or_queue=table_from_rows(jq_rows, JUDGEMENT_OR_QUEUE_SCHEMA),
             source_pins=tuple(used_pins),
         )
         validate_arrow_table_schema(

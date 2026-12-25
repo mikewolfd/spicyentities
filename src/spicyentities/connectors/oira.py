@@ -19,8 +19,6 @@ Hard invariants:
 
 from __future__ import annotations
 
-import json
-import re
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime
@@ -28,8 +26,6 @@ from pathlib import Path
 from typing import Any
 
 import duckdb
-import pyarrow as pa
-import pyarrow.dataset as ds
 
 from spicyentities.connector_spec import (
     ENTITY_OBS_SCHEMA,
@@ -51,6 +47,21 @@ from spicyentities.connectors._federal_agencies import (
     OIRA_RIN_PREFIX_DISAMBIG,
     clean_agency_text,
 )
+from spicyentities.connectors._io import (
+    compact_json as _compact_json,
+)
+from spicyentities.connectors._io import (
+    open_bounded_duckdb as _open_duckdb,
+)
+from spicyentities.connectors._io import (
+    parse_date,
+)
+from spicyentities.connectors._io import (
+    register_parquet_view as _register_parquet_literal,
+)
+from spicyentities.connectors._io import (
+    table_from_rows as _table_from_rows,
+)
 from spicyentities.names import normalize_name
 from spicyentities.relationships import NO_VALUE_NAMES, mention_identifier
 
@@ -66,8 +77,6 @@ DROPPED_MEETING_STATUSES: frozenset[str] = frozenset({
     "no-show",
 })
 
-_CTRL_RE = re.compile(r"[\x00-\x1f\x7f]+")
-_WS_RE = re.compile(r"\s+")
 # Include 'personal' caught on raw reginfo.gov XML (<REQUESTOR>Personal</REQUESTOR>, H1 ROW[3]).
 _NO_VALUE_SET = frozenset(NO_VALUE_NAMES) | frozenset({"personal"})
 
@@ -147,43 +156,10 @@ def _clean_text(value: object) -> str:
     return clean_agency_text(value)
 
 
-def _compact_json(payload: Mapping[str, Any]) -> str:
-    return json.dumps(payload, separators=(",", ":"), sort_keys=True, ensure_ascii=True)
-
-
 def _parse_date(value: object) -> date | None:
-    if value is None:
-        return None
-    if isinstance(value, datetime):
-        return value.date()
-    if isinstance(value, date):
-        return value
-    raw = _clean_text(value)
-    if not raw:
-        return None
-    for fmt in ("%Y-%m-%d", "%m/%d/%Y", "%Y/%m/%d"):
-        try:
-            return datetime.strptime(raw[:10], fmt).date()
-        except ValueError:
-            continue
-    return None
-
-
-def _open_duckdb() -> duckdb.DuckDBPyConnection:
-    con = duckdb.connect(":memory:")
-    con.execute("SET memory_limit = '2GB'")
-    con.execute("SET threads = 3")
-    con.execute("SET preserve_insertion_order = false")
-    con.execute("SET TimeZone = 'UTC'")
-    return con
-
-
-def _register_parquet_literal(con: duckdb.DuckDBPyConnection, view_name: str, parquet_path: Path) -> None:
-    raw = str(parquet_path)
-    if any(ch in raw for ch in "*?[]"):
-        con.register(view_name, ds.dataset(parquet_path, format="parquet"))
-    else:
-        con.register(view_name, con.read_parquet(raw))
+    if value is None or isinstance(value, (date, datetime)):
+        return parse_date(value)
+    return parse_date(_clean_text(value))
 
 
 def _load_agency_map(con: duckdb.DuckDBPyConnection, base_tables: Mapping[str, Path]) -> dict[str, str]:
@@ -520,12 +496,6 @@ class OiraConnector:
         validate_arrow_table_schema(out.label_claim, LABEL_CLAIM_SCHEMA, label="oira.label_claim")
         validate_arrow_table_schema(out.judgement_or_queue, JUDGEMENT_OR_QUEUE_SCHEMA, label="oira.judgement_or_queue")
         return out
-
-
-def _table_from_rows(rows: list[dict[str, Any]], schema: pa.Schema) -> pa.Table:
-    if not rows:
-        return schema.empty_table()
-    return pa.Table.from_pylist(rows, schema=schema)
 
 
 __all__ = [

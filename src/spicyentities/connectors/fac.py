@@ -30,9 +30,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-import duckdb
 import pyarrow as pa
-import pyarrow.dataset as ds
 from refspec.spicyentities.keys import EinKey, KeyErrorDiagnostic, UeiKey
 
 from spicyentities.connector_spec import (
@@ -50,6 +48,12 @@ from spicyentities.connector_spec import (
     StatutoryWallAttestation,
     validate_arrow_table_schema,
     verify_input_pin,
+)
+from spicyentities.connectors._io import (
+    open_bounded_duckdb as _connect_duckdb,
+)
+from spicyentities.connectors._io import (
+    register_parquet_view as _register_parquet_glob_safe,
 )
 from spicyentities.nonprofit_review import _BRIDGE_MACROS
 
@@ -114,29 +118,6 @@ _DEFAULT_VISUAL_REVIEW = RawVisualReviewRef(
     ),
     disposition="unresolved_gap",
 )
-
-
-def _connect_duckdb(scratch_dir: Path | None = None) -> duckdb.DuckDBPyConnection:
-    con = duckdb.connect(":memory:")
-    con.execute("SET memory_limit = '2GB'")
-    con.execute("SET threads = 3")
-    con.execute("SET preserve_insertion_order = false")
-    con.execute("SET TimeZone = 'UTC'")
-    if scratch_dir is not None:
-        scratch_dir.mkdir(parents=True, exist_ok=True)
-        quoted = str(scratch_dir).replace("'", "''")
-        con.execute(f"SET temp_directory = '{quoted}'")
-    return con
-
-
-def _register_parquet_glob_safe(
-    con: duckdb.DuckDBPyConnection, view_name: str, path: Path
-) -> None:
-    raw = str(path)
-    if any(ch in raw for ch in "*?[]"):
-        con.register(view_name, ds.dataset(path, format="parquet"))
-    else:
-        con.register(view_name, con.read_parquet(raw))
 
 
 def _is_valid_non_placeholder_ein(raw: str) -> bool:

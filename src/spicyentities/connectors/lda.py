@@ -52,7 +52,6 @@ from typing import Any
 
 import duckdb
 import pyarrow as pa
-import pyarrow.dataset as ds
 
 from spicyentities import relationships
 from spicyentities.bundles import load_pins
@@ -71,6 +70,12 @@ from spicyentities.connector_spec import (
     StatutoryWallAttestation,
     validate_arrow_table_schema,
     verify_input_pin,
+)
+from spicyentities.connectors._io import (
+    open_bounded_duckdb,
+)
+from spicyentities.connectors._io import (
+    register_parquet_view as _register_parquet_safe,
 )
 from spicyentities.guards import (
     LOBBYING_DISALLOWED_MERGE_BASES,
@@ -288,15 +293,6 @@ def _natural_person_sql(name_col: str, norm_col: str) -> str:
             )
         )
     )"""
-
-
-def _register_parquet_safe(con: duckdb.DuckDBPyConnection, view_name: str, path: Path) -> None:
-    """Register a Parquet file without triggering DuckDB glob expansion on metacharacters."""
-    raw = str(path)
-    if any(ch in raw for ch in "*?[]"):
-        con.register(view_name, ds.dataset(path, format="parquet"))
-    else:
-        con.register(view_name, con.read_parquet(raw))
 
 
 def _cast_to_schema(table: pa.Table, schema: pa.Schema, *, label: str) -> pa.Table:
@@ -825,12 +821,12 @@ class LdaLobbyingConnector:
         cutoff_iso = future_typo_cutoff(ctx.as_of).isoformat()
         created_at_iso = datetime(ctx.as_of.year, ctx.as_of.month, ctx.as_of.day, 0, 0, tzinfo=UTC).isoformat()
 
-        con = duckdb.connect(":memory:", config={"threads": 2})
+        con = open_bounded_duckdb(
+            ctx.scratch_dir / "lda_duckdb_tmp",
+            memory_limit="900MB",
+            threads=2,
+        )
         try:
-            con.execute(DUCKDB_LIMITS_SQL)
-            duck_tmp = ctx.scratch_dir / "lda_duckdb_tmp"
-            duck_tmp.mkdir(parents=True, exist_ok=True)
-            con.execute(f"SET temp_directory = '{str(duck_tmp).replace(chr(39), chr(39)*2)}'")
             _register_parquet_safe(con, "in_registrants", Path(reg_pin.path))
             _register_parquet_safe(con, "in_clients", Path(cli_pin.path))
             _register_parquet_safe(con, "in_rl_edges", Path(edges_pin.path))

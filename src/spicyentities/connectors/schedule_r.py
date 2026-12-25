@@ -50,7 +50,6 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 import duckdb
-import pyarrow.dataset as ds
 
 from spicyentities import guards
 from spicyentities.connector_engine import StatutoryWallViolationError
@@ -72,6 +71,13 @@ from spicyentities.connector_spec import (
 )
 from spicyentities.connectors._federal_agencies import corp_match_key_sql
 from spicyentities.names import normalized_sql
+from spicyentities.connectors._io import (
+    open_bounded_duckdb as _connect_duckdb,
+)
+from spicyentities.connectors._io import (
+    register_parquet_union,
+    register_parquet_view,
+)
 from spicyentities.nonprofit_review import _BRIDGE_MACROS
 
 CANARY_ARCHIVE_SHA256 = (
@@ -158,32 +164,10 @@ SCHEDULE_R_VISUAL_REVIEW_REF = RawVisualReviewRef(
 )
 
 
-def _connect_duckdb(scratch_dir: Path | None = None) -> duckdb.DuckDBPyConnection:
-    con = duckdb.connect(":memory:")
-    con.execute("SET memory_limit = '2GB'")
-    con.execute("SET threads = 3")
-    con.execute("SET preserve_insertion_order = false")
-    con.execute("SET TimeZone = 'UTC'")
-    if scratch_dir is not None:
-        scratch_dir.mkdir(parents=True, exist_ok=True)
-        quoted = str(scratch_dir).replace("'", "''")
-        con.execute(f"SET temp_directory = '{quoted}'")
-    return con
-
-
 def _register_parquet_glob_safe(
     con: duckdb.DuckDBPyConnection, view_name: str, path: Path
 ) -> None:
-    resolved = Path(path)
-    if not resolved.is_file():
-        raise ValueError(
-            f"Schedule R refuses non-file / unverified directory Parquet path: {resolved}"
-        )
-    raw = str(resolved)
-    if any(ch in raw for ch in "*?[]"):
-        con.register(view_name, ds.dataset(resolved, format="parquet"))
-    else:
-        con.register(view_name, con.read_parquet(raw))
+    register_parquet_view(con, view_name, path, require_file=True)
 
 
 def _assert_local_file_pin(pin: ConnectorInputPin) -> None:
@@ -234,16 +218,12 @@ def _register_verified_parquet_union(
     tag_sha_col: str | None = None,
 ) -> None:
     """Register one or more digest-verified concrete Parquet file pins as a single DuckDB view."""
-    selects: list[str] = []
-    for idx, (pin, sha) in enumerate(verified_pins):
-        sub_view = f"__{view_name}_part_{idx}"
-        _register_parquet_glob_safe(con, sub_view, pin.path)
-        if tag_sha_col is not None:
-            selects.append(f"SELECT *, '{sha}' AS {tag_sha_col} FROM {sub_view}")
-        else:
-            selects.append(f"SELECT * FROM {sub_view}")
-    con.execute(
-        f"CREATE TEMP VIEW {view_name} AS " + " UNION ALL BY NAME ".join(selects)
+    register_parquet_union(
+        con,
+        view_name,
+        [(pin.path, sha) for pin, sha in verified_pins],
+        tag_col=tag_sha_col,
+        require_file=True,
     )
 
 

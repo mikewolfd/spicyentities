@@ -38,7 +38,7 @@ import tempfile
 from collections import Counter, defaultdict
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
-from datetime import date, datetime
+from datetime import date
 from hashlib import sha256
 from pathlib import Path
 from typing import Any
@@ -46,7 +46,6 @@ from typing import Any
 import duckdb
 import pyarrow as pa
 import pyarrow.compute as pc
-import pyarrow.dataset as ds
 import pyarrow.parquet as pq
 
 from spicyentities.connector_spec import (
@@ -63,6 +62,24 @@ from spicyentities.connector_spec import (
     StatutoryWallAttestation,
     validate_arrow_table_schema,
     verify_input_pin,
+)
+from spicyentities.connectors._io import (
+    clean_text as _clean_text,
+)
+from spicyentities.connectors._io import (
+    compact_json as _compact_json,
+)
+from spicyentities.connectors._io import (
+    open_bounded_duckdb as _open_duckdb,
+)
+from spicyentities.connectors._io import (
+    parse_iso_date,
+)
+from spicyentities.connectors._io import (
+    register_parquet_view as _register_parquet_literal,
+)
+from spicyentities.connectors._io import (
+    table_from_rows as _table_from_rows,
 )
 from spicyentities.names import normalize_name
 from spicyentities.rulings import S8_CONFIRMED_PERSONS
@@ -126,8 +143,6 @@ _BOILERPLATE_PREFIX_RE = re.compile(
 _ASCII_LETTER_RE = re.compile(r"[A-Za-z]")
 _TOKEN_RE = re.compile(r"[a-z]+")
 _CIK_DIGITS_RE = re.compile(r"^[0-9]{1,10}$")
-_CTRL_RE = re.compile(r"[\x00-\x1f\x7f]+")
-_WS_RE = re.compile(r"\s+")
 
 _PURE_LEGAL_SUFFIX_TOKENS: frozenset[str] = frozenset(
     {
@@ -287,16 +302,6 @@ _PURE_JURISDICTION_TOKENS: frozenset[str] = frozenset(
 )
 
 
-def _clean_text(value: object) -> str:
-    if value is None:
-        return ""
-    return _WS_RE.sub(" ", _CTRL_RE.sub(" ", str(value).replace("\xa0", " "))).strip()
-
-
-def _compact_json(payload: Mapping[str, Any]) -> str:
-    return json.dumps(payload, separators=(",", ":"), sort_keys=True, ensure_ascii=True)
-
-
 def is_forbidden_eia_ferc_column(name: str) -> bool:
     """Return True if column belongs to quarantined PUDL EIA/FERC fuzzy linkage columns."""
     return bool(_FORBIDDEN_COL_RE.search(name.strip()))
@@ -339,24 +344,7 @@ def normalize_sec_cik(raw: object) -> str | None:
 
 
 def _parse_date(raw: object) -> date | None:
-    if raw is None:
-        return None
-    if isinstance(raw, datetime):
-        return raw.date()
-    if isinstance(raw, date):
-        return raw
-    text = _clean_text(raw)
-    if not text:
-        return None
-    if len(text) == 8 and text.isdigit():
-        try:
-            return date(int(text[:4]), int(text[4:6]), int(text[6:8]))
-        except ValueError:
-            return None
-    try:
-        return date.fromisoformat(text[:10])
-    except ValueError:
-        return None
+    return parse_iso_date(raw, allow_compact_yyyymmdd=True)
 
 
 def _parse_fraction(raw: object) -> float | None:
@@ -431,29 +419,6 @@ def make_parent_scoped_sub_key(
         f"{parent_cik}|{norm_sub_name}|{norm_jurisdiction}".encode()
     ).hexdigest()[:16]
     return f"pudl-ex21-sub:{digest}"
-
-
-def _open_duckdb(*, temp_dir: Path | None = None) -> duckdb.DuckDBPyConnection:
-    con = duckdb.connect(":memory:")
-    con.execute("SET memory_limit = '2GB'")
-    con.execute("SET threads = 3")
-    con.execute("SET preserve_insertion_order = false")
-    con.execute("SET TimeZone = 'UTC'")
-    if temp_dir is not None:
-        temp_dir.mkdir(parents=True, exist_ok=True)
-        escaped = str(temp_dir).replace("'", "''")
-        con.execute(f"SET temp_directory = '{escaped}'")
-    return con
-
-
-def _register_parquet_literal(
-    con: duckdb.DuckDBPyConnection, view_name: str, parquet_path: Path
-) -> None:
-    raw = str(parquet_path)
-    if any(ch in raw for ch in "*?[]"):
-        con.register(view_name, ds.dataset(parquet_path, format="parquet"))
-    else:
-        con.register(view_name, con.read_parquet(raw))
 
 
 def _load_base_sec_context(
@@ -636,12 +601,6 @@ def _collapse_gaps_and_islands(
             }
         )
     return episodes
-
-
-def _table_from_rows(rows: list[dict[str, Any]], schema: pa.Schema) -> pa.Table:
-    if not rows:
-        return schema.empty_table()
-    return pa.Table.from_pylist(rows, schema=schema)
 
 
 @dataclass(frozen=True, slots=True)

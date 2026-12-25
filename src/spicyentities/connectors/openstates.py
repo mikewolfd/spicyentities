@@ -27,10 +27,6 @@ from datetime import UTC, date, datetime
 from pathlib import Path
 from typing import Any
 
-import duckdb
-import pyarrow as pa
-import pyarrow.dataset as ds
-
 from spicyentities.connector_spec import (
     ENTITY_OBS_SCHEMA,
     ID_CLAIM_SCHEMA,
@@ -45,6 +41,21 @@ from spicyentities.connector_spec import (
     StatutoryWallAttestation,
     validate_arrow_table_schema,
     verify_input_pin,
+)
+from spicyentities.connectors._io import (
+    compact_json as _compact_json,
+)
+from spicyentities.connectors._io import (
+    open_bounded_duckdb as _open_duckdb,
+)
+from spicyentities.connectors._io import (
+    parse_iso_date as _parse_iso_date,
+)
+from spicyentities.connectors._io import (
+    register_parquet_view as _register_parquet_literal,
+)
+from spicyentities.connectors._io import (
+    table_from_rows,
 )
 from spicyentities.names import normalize_name
 from spicyentities.relationships import mention_identifier
@@ -72,45 +83,6 @@ _FORBIDDEN_PII_COLUMNS = frozenset(
     }
 )
 _EXTERNAL_ID_SYSTEMS = ("bioguide", "wikidata", "votesmart", "ballotpedia")
-
-
-def _open_duckdb() -> duckdb.DuckDBPyConnection:
-    con = duckdb.connect(":memory:")
-    con.execute("SET memory_limit = '2GB'")
-    con.execute("SET threads = 3")
-    con.execute("SET preserve_insertion_order = false")
-    con.execute("SET TimeZone = 'UTC'")
-    return con
-
-
-def _register_parquet_literal(
-    con: duckdb.DuckDBPyConnection, view_name: str, parquet_path: Path
-) -> None:
-    raw = str(parquet_path)
-    if any(ch in raw for ch in "*?[]"):
-        con.register(view_name, ds.dataset(parquet_path, format="parquet"))
-    else:
-        con.register(view_name, con.read_parquet(raw))
-
-
-def _compact_json(payload: Mapping[str, Any]) -> str:
-    return json.dumps(payload, separators=(",", ":"), sort_keys=True, ensure_ascii=True)
-
-
-def _parse_iso_date(value: object) -> date | None:
-    if value is None:
-        return None
-    if isinstance(value, datetime):
-        return value.date()
-    if isinstance(value, date):
-        return value
-    raw = str(value).strip()
-    if not raw:
-        return None
-    try:
-        return date.fromisoformat(raw[:10])
-    except ValueError:
-        return None
 
 
 def _tarjan_cycle_nodes(edges: list[tuple[str, str]]) -> set[str]:
@@ -1085,31 +1057,11 @@ class OpenStatesConnector:
                 }
             )
 
-        entity_obs = (
-            pa.Table.from_pylist(entity_obs_rows, schema=ENTITY_OBS_SCHEMA)
-            if entity_obs_rows
-            else ENTITY_OBS_SCHEMA.empty_table()
-        )
-        id_claim = (
-            pa.Table.from_pylist(id_claim_rows, schema=ID_CLAIM_SCHEMA)
-            if id_claim_rows
-            else ID_CLAIM_SCHEMA.empty_table()
-        )
-        rel_claim = (
-            pa.Table.from_pylist(rel_claim_rows, schema=REL_CLAIM_SCHEMA)
-            if rel_claim_rows
-            else REL_CLAIM_SCHEMA.empty_table()
-        )
-        label_claim = (
-            pa.Table.from_pylist(label_claim_rows, schema=LABEL_CLAIM_SCHEMA)
-            if label_claim_rows
-            else LABEL_CLAIM_SCHEMA.empty_table()
-        )
-        judgement_or_queue = (
-            pa.Table.from_pylist(jq_rows, schema=JUDGEMENT_OR_QUEUE_SCHEMA)
-            if jq_rows
-            else JUDGEMENT_OR_QUEUE_SCHEMA.empty_table()
-        )
+        entity_obs = table_from_rows(entity_obs_rows, ENTITY_OBS_SCHEMA)
+        id_claim = table_from_rows(id_claim_rows, ID_CLAIM_SCHEMA)
+        rel_claim = table_from_rows(rel_claim_rows, REL_CLAIM_SCHEMA)
+        label_claim = table_from_rows(label_claim_rows, LABEL_CLAIM_SCHEMA)
+        judgement_or_queue = table_from_rows(jq_rows, JUDGEMENT_OR_QUEUE_SCHEMA)
 
         for label, tbl, schema in (
             ("entity_obs", entity_obs, ENTITY_OBS_SCHEMA),

@@ -27,14 +27,11 @@ import json
 import re
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
-from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
 
 import duckdb
-import pyarrow as pa
 import pyarrow.csv as pv
-import pyarrow.dataset as ds
 from refspec.spicyentities.keys import KeyErrorDiagnostic, UeiKey
 
 from spicyentities.connector_spec import (
@@ -52,6 +49,15 @@ from spicyentities.connector_spec import (
     StatutoryWallAttestation,
     validate_arrow_table_schema,
     verify_input_pin,
+)
+from spicyentities.connectors._io import (
+    open_bounded_duckdb as _connect_duckdb,
+)
+from spicyentities.connectors._io import (
+    register_parquet_view as _register_parquet_glob_safe,
+)
+from spicyentities.connectors._io import (
+    table_from_rows,
 )
 from spicyentities.nonprofit_review import _BRIDGE_MACROS, bridge_key
 
@@ -96,29 +102,6 @@ _DEFAULT_VISUAL_REVIEW = RawVisualReviewRef(
     ),
     disposition="unresolved_gap",
 )
-
-
-def _connect_duckdb(scratch_dir: Path | None = None) -> duckdb.DuckDBPyConnection:
-    con = duckdb.connect(":memory:")
-    con.execute("SET memory_limit = '2GB'")
-    con.execute("SET threads = 3")
-    con.execute("SET preserve_insertion_order = false")
-    con.execute("SET TimeZone = 'UTC'")
-    if scratch_dir is not None:
-        scratch_dir.mkdir(parents=True, exist_ok=True)
-        quoted = str(scratch_dir).replace("'", "''")
-        con.execute(f"SET temp_directory = '{quoted}'")
-    return con
-
-
-def _register_parquet_glob_safe(
-    con: duckdb.DuckDBPyConnection, view_name: str, path: Path
-) -> None:
-    raw = str(path)
-    if any(ch in raw for ch in "*?[]"):
-        con.register(view_name, ds.dataset(path, format="parquet"))
-    else:
-        con.register(view_name, con.read_parquet(raw))
 
 
 def is_separate_foundation(name: str | None) -> bool:
@@ -775,21 +758,9 @@ class FdpClearinghouseConnector:
                         "source_sha256": actual_sha,
                     })
 
-        id_claim = (
-            pa.Table.from_pylist(id_claims, schema=ID_CLAIM_SCHEMA)
-            if id_claims
-            else ID_CLAIM_SCHEMA.empty_table()
-        )
-        label_claim = (
-            pa.Table.from_pylist(label_claims, schema=LABEL_CLAIM_SCHEMA)
-            if label_claims
-            else LABEL_CLAIM_SCHEMA.empty_table()
-        )
-        judgement_or_queue = (
-            pa.Table.from_pylist(jq_rows, schema=JUDGEMENT_OR_QUEUE_SCHEMA)
-            if jq_rows
-            else JUDGEMENT_OR_QUEUE_SCHEMA.empty_table()
-        )
+        id_claim = table_from_rows(id_claims, ID_CLAIM_SCHEMA)
+        label_claim = table_from_rows(label_claims, LABEL_CLAIM_SCHEMA)
+        judgement_or_queue = table_from_rows(jq_rows, JUDGEMENT_OR_QUEUE_SCHEMA)
         output = ConnectorOutput(
             entity_obs=ENTITY_OBS_SCHEMA.empty_table(),
             id_claim=id_claim,

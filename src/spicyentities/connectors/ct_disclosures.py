@@ -44,7 +44,6 @@ from typing import Any, Protocol
 
 import duckdb
 import pyarrow as pa
-import pyarrow.dataset as ds
 import pyarrow.parquet as pq
 
 from spicyentities.connector_spec import (
@@ -71,6 +70,12 @@ from spicyentities.entity_graph import (
     _LoadedPublicRelease,
     _parse_local_publication_v2,
     _public_table,
+)
+from spicyentities.connectors._io import (
+    open_bounded_duckdb as _connect_duckdb,
+)
+from spicyentities.connectors._io import (
+    register_parquet_view as _register_parquet_glob_safe,
 )
 from spicyentities.guards import DISPUTED_HEARING_UEIS, WITNESS_REVISION_HOLDS
 from spicyentities.hearing_representation import (
@@ -176,29 +181,6 @@ class DisclosureReview:
             ).to_arrow_table()
         finally:
             con.close()
-
-
-def _connect_duckdb(scratch_dir: Path | None = None) -> duckdb.DuckDBPyConnection:
-    con = duckdb.connect(":memory:")
-    con.execute("SET memory_limit = '2GB'")
-    con.execute("SET threads = 3")
-    con.execute("SET preserve_insertion_order = false")
-    con.execute("SET TimeZone = 'UTC'")
-    if scratch_dir is not None:
-        scratch_dir.mkdir(parents=True, exist_ok=True)
-        quoted = str(scratch_dir).replace("'", "''")
-        con.execute(f"SET temp_directory = '{quoted}'")
-    return con
-
-
-def _register_parquet_glob_safe(
-    con: duckdb.DuckDBPyConnection, view_name: str, path: Path
-) -> None:
-    raw = str(path)
-    if any(ch in raw for ch in "*?[]"):
-        con.register(view_name, ds.dataset(path, format="parquet"))
-    else:
-        con.register(view_name, con.read_parquet(raw))
 
 
 def _checked_file(path: Path, expected_sha256: str) -> Path:

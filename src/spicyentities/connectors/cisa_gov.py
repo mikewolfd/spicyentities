@@ -16,7 +16,6 @@ Hard ``ss-dr3d`` & privacy invariants:
 
 from __future__ import annotations
 
-import json
 import re
 from collections.abc import Mapping
 from dataclasses import dataclass, field
@@ -24,9 +23,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-import duckdb
 import pyarrow as pa
-import pyarrow.dataset as ds
 
 from spicyentities.connector_spec import (
     ENTITY_OBS_SCHEMA,
@@ -49,6 +46,18 @@ from spicyentities.connectors._federal_agencies import (
     clean_agency_text,
     load_federal_agency_index,
     resolve_federal_agency_anchor,
+)
+from spicyentities.connectors._io import (
+    compact_json as _compact_json,
+)
+from spicyentities.connectors._io import (
+    open_bounded_duckdb as _open_duckdb,
+)
+from spicyentities.connectors._io import (
+    register_parquet_view as _register_parquet_literal,
+)
+from spicyentities.connectors._io import (
+    table_from_rows,
 )
 from spicyentities.names import normalize_name
 from spicyentities.relationships import mention_identifier
@@ -92,29 +101,6 @@ STATE_LOCAL_TRIBAL_GROUPS: frozenset[str] = frozenset(
         "special_district",
     }
 )
-
-
-def _open_duckdb() -> duckdb.DuckDBPyConnection:
-    con = duckdb.connect(":memory:")
-    con.execute("SET memory_limit = '2GB'")
-    con.execute("SET threads = 3")
-    con.execute("SET preserve_insertion_order = false")
-    con.execute("SET TimeZone = 'UTC'")
-    return con
-
-
-def _register_parquet_literal(
-    con: duckdb.DuckDBPyConnection, view_name: str, parquet_path: Path
-) -> None:
-    raw = str(parquet_path)
-    if any(ch in raw for ch in "*?[]"):
-        con.register(view_name, ds.dataset(parquet_path, format="parquet"))
-    else:
-        con.register(view_name, con.read_parquet(raw))
-
-
-def _compact_json(payload: Mapping[str, Any]) -> str:
-    return json.dumps(payload, separators=(",", ":"), sort_keys=True, ensure_ascii=True)
 
 
 def _is_cisa_domain(domain: str, agency: str, org_name: str) -> bool:
@@ -487,23 +473,11 @@ class CisaGovConnector:
                     }
                 )
 
-        entity_obs = (
-            pa.Table.from_pylist(entity_obs_rows, schema=ENTITY_OBS_SCHEMA)
-            if entity_obs_rows
-            else ENTITY_OBS_SCHEMA.empty_table()
-        )
-        id_claim = (
-            pa.Table.from_pylist(id_claim_rows, schema=ID_CLAIM_SCHEMA)
-            if id_claim_rows
-            else ID_CLAIM_SCHEMA.empty_table()
-        )
+        entity_obs = table_from_rows(entity_obs_rows, ENTITY_OBS_SCHEMA)
+        id_claim = table_from_rows(id_claim_rows, ID_CLAIM_SCHEMA)
         rel_claim = REL_CLAIM_SCHEMA.empty_table()
         label_claim = LABEL_CLAIM_SCHEMA.empty_table()
-        judgement_or_queue = (
-            pa.Table.from_pylist(queue_rows, schema=JUDGEMENT_OR_QUEUE_SCHEMA)
-            if queue_rows
-            else JUDGEMENT_OR_QUEUE_SCHEMA.empty_table()
-        )
+        judgement_or_queue = table_from_rows(queue_rows, JUDGEMENT_OR_QUEUE_SCHEMA)
 
         # Fail-closed ss-dr3d verification before returning output.
         assert_cisa_no_dhs_fr_227(

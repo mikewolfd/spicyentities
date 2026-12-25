@@ -18,17 +18,15 @@ from __future__ import annotations
 
 import fnmatch
 import hashlib
-import json
 import re
 from collections.abc import Iterator, Mapping, Sequence
-from datetime import date, datetime
+from datetime import date
 from pathlib import Path
 from typing import Any
 
 import duckdb
 import pyarrow as pa
 import pyarrow.compute as pc
-import pyarrow.dataset as ds
 
 from spicyentities.connector_engine import StatutoryWallViolationError
 from spicyentities.connector_spec import (
@@ -40,6 +38,16 @@ from spicyentities.connector_spec import (
     ConnectorInputPin,
     ConnectorOutput,
     validate_arrow_table_schema,
+)
+from spicyentities.connectors._io import (
+    clean_text,
+    compact_json,
+    parse_date,
+    register_parquet_view,
+    table_from_rows,
+)
+from spicyentities.connectors._io import (
+    open_bounded_duckdb as open_duckdb,
 )
 from spicyentities.names import normalize_name
 from spicyentities.precision import org_precision_gate
@@ -137,8 +145,6 @@ JUDICIAL_PII_OUTPUT_RE = re.compile(
 # Hygiene, EIN, Corporate/Institutional & Natural-Person Detection (P0-1)
 # ---------------------------------------------------------------------------
 
-_CTRL_RE = re.compile(r"[\x00-\x1f\x7f]+")
-_WS_RE = re.compile(r"\s+")
 _REMOTE_SCHEME_RE = re.compile(r"(?i)^(?:https?|s3|r2|gs|ftp)://")
 _EMAIL_RE = re.compile(r"[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,}", re.I)
 _EIN_DIGITS_RE = re.compile(r"^[0-9]{9}$")
@@ -532,18 +538,6 @@ CURATED_FEDERAL_AGENCY_NAMES: Mapping[str, tuple[str, str]] = {
 # ---------------------------------------------------------------------------
 
 
-def clean_text(value: object) -> str:
-    """Normalize whitespace and strip ASCII control characters."""
-    if value is None:
-        return ""
-    return _WS_RE.sub(" ", _CTRL_RE.sub(" ", str(value).replace("\xa0", " "))).strip()
-
-
-def compact_json(payload: Mapping[str, Any]) -> str:
-    """Deterministic ASCII compact JSON for evidence locators."""
-    return json.dumps(payload, separators=(",", ":"), sort_keys=True, ensure_ascii=True)
-
-
 def stable_sha16(*parts: str) -> str:
     """Deterministic 16-hex SHA-256 hash over ``|``-joined parts."""
     return hashlib.sha256("|".join(parts).encode("utf-8")).hexdigest()[:16]
@@ -560,26 +554,6 @@ def iter_sequence(value: object) -> Iterator[Any]:
         yield from value
         return
     yield value
-
-
-def parse_date(value: object) -> date | None:
-    """Parse ISO or US calendar date strings cleanly."""
-    if value is None:
-        return None
-    if isinstance(value, datetime):
-        return value.date()
-    if isinstance(value, date):
-        return value
-    raw = clean_text(value)
-    if not raw:
-        return None
-    head = raw[:10]
-    for fmt in ("%Y-%m-%d", "%m/%d/%Y", "%Y/%m/%d"):
-        try:
-            return datetime.strptime(head, fmt).date()
-        except ValueError:
-            continue
-    return None
 
 
 def clamp_date_range(start: date, end: date | None) -> tuple[date, date | None]:
@@ -610,20 +584,6 @@ def is_truthy_flag(value: object) -> bool:
     return norm not in {"", "false", "0", "n", "no", "none", "null", "f"}
 
 
-def open_duckdb(scratch_dir: Path | None = None) -> duckdb.DuckDBPyConnection:
-    """Open a bounded, deterministic in-memory DuckDB session."""
-    con = duckdb.connect(":memory:")
-    con.execute("SET memory_limit = '2GB'")
-    con.execute("SET threads = 3")
-    con.execute("SET preserve_insertion_order = false")
-    con.execute("SET TimeZone = 'UTC'")
-    if scratch_dir is not None:
-        scratch_dir.mkdir(parents=True, exist_ok=True)
-        quoted = str(scratch_dir).replace("'", "''")
-        con.execute(f"SET temp_directory = '{quoted}'")
-    return con
-
-
 def assert_local_file_pin(pin: ConnectorInputPin, *, connector_name: str) -> Path:
     """Refuse remote URLs, non-files, or directory pins fail-closed."""
     raw = str(pin.path)
@@ -639,24 +599,8 @@ def register_parquet_literal(
     con: duckdb.DuckDBPyConnection, view_name: str, parquet_path: Path
 ) -> set[str]:
     """Register a concrete Parquet file safely even if its path contains glob characters."""
-    raw = str(parquet_path)
-    if any(ch in raw for ch in "*?[]"):
-        con.register(view_name, ds.dataset(parquet_path, format="parquet"))
-    else:
-        con.register(view_name, con.read_parquet(raw))
+    register_parquet_view(con, view_name, parquet_path)
     return {str(r[0]).lower() for r in con.execute(f"DESCRIBE {view_name}").fetchall()}
-
-
-def table_from_rows(rows: Sequence[Mapping[str, Any]], schema: pa.Schema) -> pa.Table:
-    """Build a strictly typed Arrow table matching ``schema`` in bounded chunks."""
-    n = len(rows)
-    if n == 0:
-        return schema.empty_table()
-    chunk = 100_000
-    if n <= chunk:
-        return pa.Table.from_pylist(list(rows), schema=schema)
-    parts = [pa.Table.from_pylist(list(rows[i : i + chunk]), schema=schema) for i in range(0, n, chunk)]
-    return pa.concat_tables(parts)
 
 
 def build_validated_output(

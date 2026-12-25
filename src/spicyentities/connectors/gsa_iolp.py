@@ -18,17 +18,12 @@ Hard invariants:
 
 from __future__ import annotations
 
-import json
 import re
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime
 from pathlib import Path
 from typing import Any
-
-import duckdb
-import pyarrow as pa
-import pyarrow.dataset as ds
 
 from spicyentities.connector_spec import (
     ENTITY_OBS_SCHEMA,
@@ -46,6 +41,24 @@ from spicyentities.connector_spec import (
     validate_arrow_table_schema,
     verify_input_pin,
 )
+from spicyentities.connectors._io import (
+    clean_text as _clean_text,
+)
+from spicyentities.connectors._io import (
+    compact_json as _compact_json,
+)
+from spicyentities.connectors._io import (
+    open_bounded_duckdb as _open_duckdb,
+)
+from spicyentities.connectors._io import (
+    parse_date as _parse_date,
+)
+from spicyentities.connectors._io import (
+    register_parquet_view as _register_parquet_literal,
+)
+from spicyentities.connectors._io import (
+    table_from_rows as _table_from_rows,
+)
 from spicyentities.names import normalize_name
 from spicyentities.relationships import NO_VALUE_NAMES, mention_identifier
 
@@ -54,8 +67,6 @@ GSA_IOLP_RULING_INVERTED_DATES = "gsa-iolp-inverted-dates-held"
 GSA_IOLP_RULING_UNCORROBORATED_LESSOR = "gsa-iolp-lessor-uncorroborated-held"
 MAX_GSA_IOLP_REL_ROWS = 7_500
 
-_CTRL_RE = re.compile(r"[\x00-\x1f\x7f]+")
-_WS_RE = re.compile(r"\s+")
 _NO_VALUE_SET = frozenset(NO_VALUE_NAMES)
 
 # Verified against spicyentities.agencies.load_agency_view() (RefSpec Agency Registry View 1.9).
@@ -153,51 +164,6 @@ _PREFIX_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = tuple(
     (re.compile(rf"(?i)^(?:U\.?S\.?\s+)?{re.escape(prefix)}(?:\b|[\s,/-])"), slug)
     for prefix, slug in CURATED_FACILITY_AGENCY_PREFIXES
 )
-
-
-def _clean_text(value: object) -> str:
-    if value is None:
-        return ""
-    return _WS_RE.sub(" ", _CTRL_RE.sub(" ", str(value).replace("\xa0", " "))).strip()
-
-
-def _compact_json(payload: Mapping[str, Any]) -> str:
-    return json.dumps(payload, separators=(",", ":"), sort_keys=True, ensure_ascii=True)
-
-
-def _parse_date(value: object) -> date | None:
-    if value is None:
-        return None
-    if isinstance(value, datetime):
-        return value.date()
-    if isinstance(value, date):
-        return value
-    raw = _clean_text(value)
-    if not raw:
-        return None
-    for fmt in ("%Y-%m-%d", "%m/%d/%Y", "%Y/%m/%d"):
-        try:
-            return datetime.strptime(raw[:10], fmt).date()
-        except ValueError:
-            continue
-    return None
-
-
-def _open_duckdb() -> duckdb.DuckDBPyConnection:
-    con = duckdb.connect(":memory:")
-    con.execute("SET memory_limit = '2GB'")
-    con.execute("SET threads = 3")
-    con.execute("SET preserve_insertion_order = false")
-    con.execute("SET TimeZone = 'UTC'")
-    return con
-
-
-def _register_parquet_literal(con: duckdb.DuckDBPyConnection, view_name: str, parquet_path: Path) -> None:
-    raw = str(parquet_path)
-    if any(ch in raw for ch in "*?[]"):
-        con.register(view_name, ds.dataset(parquet_path, format="parquet"))
-    else:
-        con.register(view_name, con.read_parquet(raw))
 
 
 def resolve_facility_agency_slug(
@@ -546,12 +512,6 @@ class GsaIolpConnector:
         validate_arrow_table_schema(out.label_claim, LABEL_CLAIM_SCHEMA, label="gsa_iolp.label_claim")
         validate_arrow_table_schema(out.judgement_or_queue, JUDGEMENT_OR_QUEUE_SCHEMA, label="gsa_iolp.judgement_or_queue")
         return out
-
-
-def _table_from_rows(rows: list[dict[str, Any]], schema: pa.Schema) -> pa.Table:
-    if not rows:
-        return schema.empty_table()
-    return pa.Table.from_pylist(rows, schema=schema)
 
 
 __all__ = [

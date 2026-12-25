@@ -65,6 +65,7 @@ from spicyentities.connector_spec import (
     StatutoryWallAttestation,
     verify_input_pin,
 )
+from spicyentities.connectors._io import open_bounded_duckdb
 from spicyentities.connectors._wavec_common import (
     assert_local_file_pin,
     assert_no_forbidden_columns,
@@ -172,16 +173,7 @@ _US_STATE_NAME_TO_ABBR: Mapping[str, str] = {
 
 def _open_bounded_duckdb(scratch_dir: Path | None = None) -> duckdb.DuckDBPyConnection:
     """Open a strictly bounded DuckDB connection (2GB RAM, 2 threads, scratch spill dir)."""
-    con = duckdb.connect(":memory:")
-    con.execute("SET memory_limit = '2GB'")
-    con.execute("SET threads = 2")
-    con.execute("SET preserve_insertion_order = false")
-    con.execute("SET TimeZone = 'UTC'")
-    if scratch_dir is not None:
-        scratch_dir.mkdir(parents=True, exist_ok=True)
-        quoted = str(scratch_dir).replace("'", "''")
-        con.execute(f"SET temp_directory = '{quoted}'")
-    return con
+    return open_bounded_duckdb(temp_dir=scratch_dir, threads=2)
 
 
 def normalize_state_code(raw: object) -> str:

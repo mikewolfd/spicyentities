@@ -34,7 +34,6 @@ Hard invariants:
 
 from __future__ import annotations
 
-import json
 import re
 import tempfile
 from collections.abc import Mapping
@@ -47,7 +46,6 @@ from typing import Any
 import duckdb
 import pyarrow as pa
 import pyarrow.compute as pc
-import pyarrow.dataset as ds
 import spicy_docs_persons as sdp
 
 from spicyentities.connector_spec import (
@@ -65,6 +63,22 @@ from spicyentities.connector_spec import (
     StatutoryWallAttestation,
     validate_arrow_table_schema,
     verify_input_pin,
+)
+from spicyentities.connectors._io import (
+    clean_text as _clean_text,
+)
+from spicyentities.connectors._io import (
+    compact_json as _compact_json,
+)
+from spicyentities.connectors._io import (
+    open_bounded_duckdb as _open_duckdb,
+)
+from spicyentities.connectors._io import (
+    parse_iso_date,
+    register_parquet_view,
+)
+from spicyentities.connectors._io import (
+    table_from_rows as _table_from_rows,
 )
 from spicyentities.connectors.ror_rels import tarjan_scc_cycle_map
 from spicyentities.names import normalize_name, normalized_sql, registered_key
@@ -237,71 +251,19 @@ _PERSONAL_SUFFIXES: frozenset[str] = frozenset(
     }
 )
 _COMMA_PERSON_RE = re.compile(r"^[A-Z][A-Za-z'-]{1,30},\s+[A-Z][A-Za-z'. -]{1,40}$")
-_CTRL_RE = re.compile(r"[\x00-\x1f\x7f]+")
-_WS_RE = re.compile(r"\s+")
-
-
-def _clean_text(value: object) -> str:
-    if value is None:
-        return ""
-    return _WS_RE.sub(" ", _CTRL_RE.sub(" ", str(value).replace("\xa0", " "))).strip()
-
-
-def _compact_json(payload: Mapping[str, Any]) -> str:
-    return json.dumps(payload, separators=(",", ":"), sort_keys=True, ensure_ascii=True)
-
-
-def _open_duckdb(*, temp_dir: Path | None = None) -> duckdb.DuckDBPyConnection:
-    con = duckdb.connect(":memory:")
-    con.execute("SET memory_limit = '2GB'")
-    con.execute("SET threads = 3")
-    con.execute("SET preserve_insertion_order = false")
-    con.execute("SET TimeZone = 'UTC'")
-    if temp_dir is not None:
-        temp_dir.mkdir(parents=True, exist_ok=True)
-        escaped = str(temp_dir).replace("'", "''")
-        con.execute(f"SET temp_directory = '{escaped}'")
-    return con
+_MIN_PLAUSIBLE_CHARTER_DATE = date(1700, 1, 1)
 
 
 def _register_parquet_literal(
     con: duckdb.DuckDBPyConnection, view_name: str, parquet_path: Path
 ) -> None:
-    raw = str(parquet_path)
-    if parquet_path.is_dir():
-        con.register(
-            view_name, ds.dataset(parquet_path, format="parquet", partitioning=None)
-        )
-    elif any(ch in raw for ch in "*?[]"):
-        con.register(
-            view_name, ds.dataset(parquet_path, format="parquet", partitioning=None)
-        )
-    else:
-        con.register(view_name, con.read_parquet(raw, hive_partitioning=False))
-
-
-_MIN_PLAUSIBLE_CHARTER_DATE = date(1700, 1, 1)
+    register_parquet_view(
+        con, view_name, parquet_path, allow_dir=True, hive_partitioning=False
+    )
 
 
 def _parse_date(raw: object) -> date | None:
-    if raw is None:
-        return None
-    parsed: date | None = None
-    if isinstance(raw, datetime):
-        parsed = raw.date()
-    elif isinstance(raw, date):
-        parsed = raw
-    else:
-        text = _clean_text(raw)
-        if not text:
-            return None
-        try:
-            parsed = date.fromisoformat(text[:10])
-        except ValueError:
-            return None
-    if parsed < _MIN_PLAUSIBLE_CHARTER_DATE:
-        return None
-    return parsed
+    return parse_iso_date(raw, min_date=_MIN_PLAUSIBLE_CHARTER_DATE)
 
 
 def is_strictly_corporate_manager(raw_name: object) -> bool:
@@ -506,12 +468,6 @@ def _probe_base_gleif_ra_matches(
             return orgs_with_state_charter, gleif_matches
         finally:
             con.close()
-
-
-def _table_from_rows(rows: list[dict[str, Any]], schema: pa.Schema) -> pa.Table:
-    if not rows:
-        return schema.empty_table()
-    return pa.Table.from_pylist(rows, schema=schema)
 
 
 def _assert_charters_privacy_and_tier2_invariants(output: ConnectorOutput) -> None:

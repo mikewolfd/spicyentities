@@ -25,9 +25,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-import duckdb
 import pyarrow as pa
-import pyarrow.dataset as ds
 
 from spicyentities.connector_spec import (
     ENTITY_OBS_SCHEMA,
@@ -44,6 +42,13 @@ from spicyentities.connector_spec import (
     StatutoryWallAttestation,
     validate_arrow_table_schema,
     verify_input_pin,
+)
+from spicyentities.connectors._io import (
+    open_bounded_duckdb,
+    table_from_rows,
+)
+from spicyentities.connectors._io import (
+    register_parquet_view as _register_parquet_safe,
 )
 from spicyentities.names import normalize_name
 
@@ -131,15 +136,6 @@ def _default_visual_review() -> RawVisualReviewRef:
     )
 
 
-def _register_parquet_safe(con: duckdb.DuckDBPyConnection, view_name: str, path: Path) -> None:
-    """Register a Parquet file without triggering DuckDB glob expansion on metacharacters."""
-    raw = str(path)
-    if any(ch in raw for ch in "*?[]"):
-        con.register(view_name, ds.dataset(path, format="parquet"))
-    else:
-        con.register(view_name, con.read_parquet(raw))
-
-
 def _canonical_pair(
     left: tuple[str, str],
     right: tuple[str, str],
@@ -156,9 +152,8 @@ def _probe_base_identifiers(
     ids_path = base_tables.get("linked/entity-identifiers")
     if ids_path is None or not Path(ids_path).is_file():
         return False, set()
-    con = duckdb.connect(":memory:", config={"threads": 3})
+    con = open_bounded_duckdb()
     try:
-        con.execute(DUCKDB_LIMITS_SQL)
         _register_parquet_safe(con, "base_ids", Path(ids_path))
         con.register(
             "wanted",
@@ -184,9 +179,8 @@ def _probe_base_identifiers(
 
 def _read_former_official_mentions(path: Path) -> dict[str, dict[str, Any]]:
     """Read ``former_official_mentions.parquet`` glob-safely via DuckDB and key by ``mention_identifier``."""
-    con = duckdb.connect(":memory:", config={"threads": 3})
+    con = open_bounded_duckdb()
     try:
-        con.execute(DUCKDB_LIMITS_SQL)
         _register_parquet_safe(con, "fom", path)
         cols = {row[0] for row in con.execute("DESCRIBE fom").fetchall()}
         required = {"mention_system", "mention_identifier", "mention_text"}
@@ -668,9 +662,8 @@ class CongressAnchorsConnector:
         rel_claim_rows: list[dict[str, Any]] = []
         base_rels_path = ctx.base_tables.get("linked/entity-relationships")
         if base_rels_path is not None and Path(base_rels_path).is_file():
-            con = duckdb.connect(":memory:", config={"threads": 3})
+            con = open_bounded_duckdb()
             try:
-                con.execute(DUCKDB_LIMITS_SQL)
                 _register_parquet_safe(con, "base_rels", Path(base_rels_path))
                 base_rels_cols = {
                     str(r[0]).lower()
@@ -1023,15 +1016,11 @@ class CongressAnchorsConnector:
             finally:
                 con.close()
 
-        entity_obs = pa.Table.from_pylist(entity_obs_rows, schema=ENTITY_OBS_SCHEMA)
-        id_claim = pa.Table.from_pylist(id_claim_rows, schema=ID_CLAIM_SCHEMA)
-        rel_claim = (
-            pa.Table.from_pylist(rel_claim_rows, schema=REL_CLAIM_SCHEMA)
-            if rel_claim_rows
-            else REL_CLAIM_SCHEMA.empty_table()
-        )
-        label_claim = pa.Table.from_pylist(label_claim_rows, schema=LABEL_CLAIM_SCHEMA)
-        judgement_or_queue = pa.Table.from_pylist(jq_rows, schema=JUDGEMENT_OR_QUEUE_SCHEMA)
+        entity_obs = table_from_rows(entity_obs_rows, ENTITY_OBS_SCHEMA)
+        id_claim = table_from_rows(id_claim_rows, ID_CLAIM_SCHEMA)
+        rel_claim = table_from_rows(rel_claim_rows, REL_CLAIM_SCHEMA)
+        label_claim = table_from_rows(label_claim_rows, LABEL_CLAIM_SCHEMA)
+        judgement_or_queue = table_from_rows(jq_rows, JUDGEMENT_OR_QUEUE_SCHEMA)
 
         # Validate all 5 Arrow schemas and fail-closed catch-all exclusion guard.
         validate_arrow_table_schema(entity_obs, ENTITY_OBS_SCHEMA, label=f"{self.name}.entity_obs")

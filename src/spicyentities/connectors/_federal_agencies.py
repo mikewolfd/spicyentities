@@ -35,8 +35,13 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 import duckdb
-import pyarrow.dataset as ds
 
+from spicyentities.connectors._io import (
+    clean_text,
+)
+from spicyentities.connectors._io import (
+    register_parquet_view as _register_parquet_literal,
+)
 from spicyentities.names import normalize_name, normalized_sql
 from spicyentities.sec_owner_kind import has_trust_or_family_marker
 
@@ -51,8 +56,6 @@ CISA_NORMALIZED_NAMES: frozenset[str] = frozenset(
     }
 )
 
-_WS_RE = re.compile(r"\s+")
-_CTRL_RE = re.compile(r"[\x00-\x1f\x7f]+")
 _EOP_PREFIX_RE = re.compile(
     r"^executive office of the president\s+(?:-\s*)?(.+)$"
 )
@@ -715,8 +718,7 @@ def clean_agency_text(raw: object) -> str:
     """Unescape HTML entities (e.g. ``&#039;``, ``&AMP;``) and normalize whitespace before parsing."""
     if raw is None:
         return ""
-    unescaped = html.unescape(str(raw).replace("\xa0", " "))
-    return _WS_RE.sub(" ", _CTRL_RE.sub(" ", unescaped)).strip()
+    return clean_text(html.unescape(str(raw).replace("\xa0", " ")))
 
 
 @dataclass(frozen=True, slots=True)
@@ -727,16 +729,6 @@ class FederalAgencyIndex:
     by_short_name: Mapping[str, tuple[str, str]] = field(default_factory=dict)
     parent_by_slug: Mapping[str, str] = field(default_factory=dict)
     valid_slugs: frozenset[str] = field(default_factory=frozenset)
-
-
-def _register_parquet_literal(
-    con: duckdb.DuckDBPyConnection, view_name: str, parquet_path: Path
-) -> None:
-    raw = str(parquet_path)
-    if any(ch in raw for ch in "*?[]"):
-        con.register(view_name, ds.dataset(parquet_path, format="parquet"))
-    else:
-        con.register(view_name, con.read_parquet(raw))
 
 
 def load_federal_agency_index(

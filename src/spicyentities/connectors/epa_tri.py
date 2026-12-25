@@ -15,7 +15,6 @@ Hard invariants:
 
 from __future__ import annotations
 
-import json
 import re
 from collections.abc import Mapping
 from dataclasses import dataclass, field
@@ -23,9 +22,7 @@ from datetime import UTC, date, datetime
 from pathlib import Path
 from typing import Any
 
-import duckdb
 import pyarrow as pa
-import pyarrow.dataset as ds
 
 from spicyentities import guards
 from spicyentities.connector_spec import (
@@ -51,6 +48,18 @@ from spicyentities.connectors._federal_agencies import (
     is_safe_corporate_match_name,
     load_federal_agency_index,
     resolve_federal_agency_anchor,
+)
+from spicyentities.connectors._io import (
+    compact_json as _compact_json,
+)
+from spicyentities.connectors._io import (
+    open_bounded_duckdb as _open_duckdb,
+)
+from spicyentities.connectors._io import (
+    register_parquet_view as _register_parquet_literal,
+)
+from spicyentities.connectors._io import (
+    table_from_rows,
 )
 from spicyentities.names import normalize_name
 from spicyentities.relationships import mention_identifier
@@ -83,29 +92,6 @@ _FORBIDDEN_CHEMICAL_COLS = frozenset(
         "unit_of_measure",
     }
 )
-
-
-def _open_duckdb() -> duckdb.DuckDBPyConnection:
-    con = duckdb.connect(":memory:")
-    con.execute("SET memory_limit = '2GB'")
-    con.execute("SET threads = 3")
-    con.execute("SET preserve_insertion_order = false")
-    con.execute("SET TimeZone = 'UTC'")
-    return con
-
-
-def _register_parquet_literal(
-    con: duckdb.DuckDBPyConnection, view_name: str, parquet_path: Path
-) -> None:
-    raw = str(parquet_path)
-    if any(ch in raw for ch in "*?[]"):
-        con.register(view_name, ds.dataset(parquet_path, format="parquet"))
-    else:
-        con.register(view_name, con.read_parquet(raw))
-
-
-def _compact_json(payload: Mapping[str, Any]) -> str:
-    return json.dumps(payload, separators=(",", ":"), sort_keys=True, ensure_ascii=True)
 
 
 def _allowed_epa_parent_systems() -> tuple[str, ...]:
@@ -885,27 +871,11 @@ class EpaTriConnector:
             )
 
         entity_obs_list = [entity_obs_by_tri[k] for k in sorted(entity_obs_by_tri)]
-        entity_obs = (
-            pa.Table.from_pylist(entity_obs_list, schema=ENTITY_OBS_SCHEMA)
-            if entity_obs_list
-            else ENTITY_OBS_SCHEMA.empty_table()
-        )
-        id_claim = (
-            pa.Table.from_pylist(id_claim_rows, schema=ID_CLAIM_SCHEMA)
-            if id_claim_rows
-            else ID_CLAIM_SCHEMA.empty_table()
-        )
-        rel_claim = (
-            pa.Table.from_pylist(rel_claim_rows, schema=REL_CLAIM_SCHEMA)
-            if rel_claim_rows
-            else REL_CLAIM_SCHEMA.empty_table()
-        )
+        entity_obs = table_from_rows(entity_obs_list, ENTITY_OBS_SCHEMA)
+        id_claim = table_from_rows(id_claim_rows, ID_CLAIM_SCHEMA)
+        rel_claim = table_from_rows(rel_claim_rows, REL_CLAIM_SCHEMA)
         label_claim = LABEL_CLAIM_SCHEMA.empty_table()
-        judgement_or_queue = (
-            pa.Table.from_pylist(jq_rows, schema=JUDGEMENT_OR_QUEUE_SCHEMA)
-            if jq_rows
-            else JUDGEMENT_OR_QUEUE_SCHEMA.empty_table()
-        )
+        judgement_or_queue = table_from_rows(jq_rows, JUDGEMENT_OR_QUEUE_SCHEMA)
 
         for label, tbl, schema in (
             ("entity_obs", entity_obs, ENTITY_OBS_SCHEMA),

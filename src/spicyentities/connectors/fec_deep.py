@@ -22,17 +22,14 @@ HARD STATUTORY WALL (52 U.S.C. 30111(a)(4) & 5 U.S.C. 13107 — FAIL-CLOSED):
 from __future__ import annotations
 
 import fnmatch
-import json
 import re
 from collections.abc import Mapping
 from dataclasses import dataclass, field
-from datetime import date, datetime
+from datetime import date
 from pathlib import Path
 from typing import Any
 
 import duckdb
-import pyarrow as pa
-import pyarrow.dataset as ds
 
 from spicyentities.connector_engine import StatutoryWallViolationError
 from spicyentities.connector_spec import (
@@ -50,6 +47,24 @@ from spicyentities.connector_spec import (
     StatutoryWallAttestation,
     validate_arrow_table_schema,
     verify_input_pin,
+)
+from spicyentities.connectors._io import (
+    clean_text as _clean_text,
+)
+from spicyentities.connectors._io import (
+    compact_json as _compact_json,
+)
+from spicyentities.connectors._io import (
+    open_bounded_duckdb as _open_duckdb,
+)
+from spicyentities.connectors._io import (
+    parse_date as _parse_date,
+)
+from spicyentities.connectors._io import (
+    register_parquet_view as _register_parquet_literal,
+)
+from spicyentities.connectors._io import (
+    table_from_rows as _table_from_rows,
 )
 from spicyentities.guards import (
     CONTRIBUTION_TABLE_PATTERNS,
@@ -96,37 +111,7 @@ _FORBIDDEN_COLUMNS: frozenset[str] = frozenset({
     "commenter_name",
     "comment_text",
 })
-_CTRL_RE = re.compile(r"[\x00-\x1f\x7f]+")
-_WS_RE = re.compile(r"\s+")
 _NO_VALUE_SET = frozenset(NO_VALUE_NAMES)
-
-
-def _clean_text(value: object) -> str:
-    if value is None:
-        return ""
-    return _WS_RE.sub(" ", _CTRL_RE.sub(" ", str(value).replace("\xa0", " "))).strip()
-
-
-def _compact_json(payload: Mapping[str, Any]) -> str:
-    return json.dumps(payload, separators=(",", ":"), sort_keys=True, ensure_ascii=True)
-
-
-def _parse_date(value: object) -> date | None:
-    if value is None:
-        return None
-    if isinstance(value, datetime):
-        return value.date()
-    if isinstance(value, date):
-        return value
-    raw = _clean_text(value)
-    if not raw:
-        return None
-    for fmt in ("%Y-%m-%d", "%m/%d/%Y", "%Y/%m/%d"):
-        try:
-            return datetime.strptime(raw[:10], fmt).date()
-        except ValueError:
-            continue
-    return None
 
 
 def _matches_forbidden_pattern(token: str) -> bool:
@@ -160,23 +145,6 @@ def assert_fec_pin_allowed(pin_key: str, pin: ConnectorInputPin) -> None:
             f"FecDeepConnector refuses non-allowlisted input pin {pin_key!r}; "
             f"allowed pins are strictly {sorted(ALLOWED_FEC_DEEP_TABLES)}"
         )
-
-
-def _open_duckdb() -> duckdb.DuckDBPyConnection:
-    con = duckdb.connect(":memory:")
-    con.execute("SET memory_limit = '2GB'")
-    con.execute("SET threads = 3")
-    con.execute("SET preserve_insertion_order = false")
-    con.execute("SET TimeZone = 'UTC'")
-    return con
-
-
-def _register_parquet_literal(con: duckdb.DuckDBPyConnection, view_name: str, parquet_path: Path) -> None:
-    raw = str(parquet_path)
-    if any(ch in raw for ch in "*?[]"):
-        con.register(view_name, ds.dataset(parquet_path, format="parquet"))
-    else:
-        con.register(view_name, con.read_parquet(raw))
 
 
 def _assert_no_forbidden_columns(con: duckdb.DuckDBPyConnection, view_name: str) -> None:
@@ -494,12 +462,6 @@ class FecDeepConnector:
         validate_arrow_table_schema(out.label_claim, LABEL_CLAIM_SCHEMA, label="fec_deep.label_claim")
         validate_arrow_table_schema(out.judgement_or_queue, JUDGEMENT_OR_QUEUE_SCHEMA, label="fec_deep.judgement_or_queue")
         return out
-
-
-def _table_from_rows(rows: list[dict[str, Any]], schema: pa.Schema) -> pa.Table:
-    if not rows:
-        return schema.empty_table()
-    return pa.Table.from_pylist(rows, schema=schema)
 
 
 __all__ = [

@@ -37,8 +37,6 @@ from pathlib import Path
 from typing import Any
 
 import duckdb
-import pyarrow as pa
-import pyarrow.dataset as ds
 
 from spicyentities.connector_engine import ConnectorEngineError, StatutoryWallViolationError
 from spicyentities.connector_spec import (
@@ -56,6 +54,13 @@ from spicyentities.connector_spec import (
     StatutoryWallAttestation,
     validate_arrow_table_schema,
     verify_input_pin,
+)
+from spicyentities.connectors._io import (
+    open_bounded_duckdb as _connect_bounded_duckdb,
+)
+from spicyentities.connectors._io import (
+    register_parquet_view,
+    table_from_rows,
 )
 from spicyentities.guards import CONTRIBUTION_TABLE_PATTERNS, DISCLOSURE_TABLE_PATTERNS
 from spicyentities.names import normalize_name, normalized_sql, registered_sql
@@ -238,26 +243,9 @@ _MIN_VALID_DATE = date(1950, 1, 1)
 # ---------------------------------------------------------------------------
 
 
-def _connect_bounded_duckdb() -> duckdb.DuckDBPyConnection:
-    con = duckdb.connect(":memory:")
-    con.execute("SET memory_limit = '2GB'")
-    con.execute("SET threads = 3")
-    con.execute("SET preserve_insertion_order = false")
-    con.execute("SET TimeZone = 'UTC'")
-    return con
-
-
 def _register_parquet_safe(con: duckdb.DuckDBPyConnection, view_name: str, path: Path) -> None:
     """Register a Parquet file or partitioned directory safely regardless of glob metacharacters."""
-    resolved = Path(path)
-    if resolved.is_dir():
-        con.register(view_name, ds.dataset(resolved, format="parquet", partitioning="hive"))
-        return
-    raw = str(resolved)
-    if any(ch in raw for ch in "*?[]"):
-        con.register(view_name, ds.dataset(resolved, format="parquet"))
-    else:
-        con.register(view_name, con.read_parquet(raw))
+    register_parquet_view(con, view_name, path, allow_dir=True, hive_partitioning=True)
 
 
 def _like_matches_any(value: str, patterns: Sequence[str]) -> bool:
@@ -1179,17 +1167,9 @@ class Irs527GovernanceConnector:
 
         entity_obs_tbl = ENTITY_OBS_SCHEMA.empty_table()
         id_claim_tbl = ID_CLAIM_SCHEMA.empty_table()
-        rel_claim_tbl = (
-            pa.Table.from_pylist(rel_claim_rows, schema=REL_CLAIM_SCHEMA)
-            if rel_claim_rows
-            else REL_CLAIM_SCHEMA.empty_table()
-        )
+        rel_claim_tbl = table_from_rows(rel_claim_rows, REL_CLAIM_SCHEMA)
         label_claim_tbl = LABEL_CLAIM_SCHEMA.empty_table()
-        jq_tbl = (
-            pa.Table.from_pylist(jq_rows, schema=JUDGEMENT_OR_QUEUE_SCHEMA)
-            if jq_rows
-            else JUDGEMENT_OR_QUEUE_SCHEMA.empty_table()
-        )
+        jq_tbl = table_from_rows(jq_rows, JUDGEMENT_OR_QUEUE_SCHEMA)
 
         # Fail-closed post-build verification: zero person mints, zero judicial subjects, exact Arrow schemas.
         if entity_obs_tbl.num_rows != 0:

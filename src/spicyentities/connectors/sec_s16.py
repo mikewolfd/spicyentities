@@ -43,7 +43,6 @@ from typing import Any, Literal
 
 import duckdb
 import pyarrow as pa
-import pyarrow.dataset as ds
 
 from spicyentities.connector_engine import (
     _NON_IDENTITY_HOLD_CATEGORIES,
@@ -65,6 +64,13 @@ from spicyentities.connector_spec import (
     StatutoryWallAttestation,
     validate_arrow_table_schema,
     verify_input_pin,
+)
+from spicyentities.connectors._io import (
+    open_bounded_duckdb as _connect_bounded_duckdb,
+)
+from spicyentities.connectors._io import (
+    register_parquet_view,
+    table_from_rows,
 )
 from spicyentities.guards import CONTRIBUTION_TABLE_PATTERNS, DISCLOSURE_TABLE_PATTERNS
 from spicyentities.names import normalize_name
@@ -214,26 +220,9 @@ _RARE_SURNAME_MAX_FREQ = 3
 # ---------------------------------------------------------------------------
 
 
-def _connect_bounded_duckdb() -> duckdb.DuckDBPyConnection:
-    con = duckdb.connect(":memory:")
-    con.execute("SET memory_limit = '2GB'")
-    con.execute("SET threads = 3")
-    con.execute("SET preserve_insertion_order = false")
-    con.execute("SET TimeZone = 'UTC'")
-    return con
-
-
 def _register_parquet_safe(con: duckdb.DuckDBPyConnection, view_name: str, path: Path) -> None:
     """Register a Parquet file or directory safely even when path contains glob metacharacters."""
-    resolved = Path(path)
-    if resolved.is_dir():
-        con.register(view_name, ds.dataset(resolved, format="parquet", partitioning="hive"))
-        return
-    raw = str(resolved)
-    if any(ch in raw for ch in "*?[]"):
-        con.register(view_name, ds.dataset(resolved, format="parquet"))
-    else:
-        con.register(view_name, con.read_parquet(raw))
+    register_parquet_view(con, view_name, path, allow_dir=True, hive_partitioning=True)
 
 
 def _like_matches_any(value: str, patterns: Sequence[str]) -> bool:
@@ -1423,31 +1412,11 @@ class SecSection16Connector:
             })
 
         # Materialize strictly typed Arrow tables.
-        entity_obs_tbl = (
-            pa.Table.from_pylist(entity_obs_rows, schema=ENTITY_OBS_SCHEMA)
-            if entity_obs_rows
-            else ENTITY_OBS_SCHEMA.empty_table()
-        )
-        id_claim_tbl = (
-            pa.Table.from_pylist(id_claim_rows, schema=ID_CLAIM_SCHEMA)
-            if id_claim_rows
-            else ID_CLAIM_SCHEMA.empty_table()
-        )
-        rel_claim_tbl = (
-            pa.Table.from_pylist(rel_claim_rows, schema=REL_CLAIM_SCHEMA)
-            if rel_claim_rows
-            else REL_CLAIM_SCHEMA.empty_table()
-        )
-        label_claim_tbl = (
-            pa.Table.from_pylist(label_claim_rows, schema=LABEL_CLAIM_SCHEMA)
-            if label_claim_rows
-            else LABEL_CLAIM_SCHEMA.empty_table()
-        )
-        jq_tbl = (
-            pa.Table.from_pylist(jq_rows, schema=JUDGEMENT_OR_QUEUE_SCHEMA)
-            if jq_rows
-            else JUDGEMENT_OR_QUEUE_SCHEMA.empty_table()
-        )
+        entity_obs_tbl = table_from_rows(entity_obs_rows, ENTITY_OBS_SCHEMA)
+        id_claim_tbl = table_from_rows(id_claim_rows, ID_CLAIM_SCHEMA)
+        rel_claim_tbl = table_from_rows(rel_claim_rows, REL_CLAIM_SCHEMA)
+        label_claim_tbl = table_from_rows(label_claim_rows, LABEL_CLAIM_SCHEMA)
+        jq_tbl = table_from_rows(jq_rows, JUDGEMENT_OR_QUEUE_SCHEMA)
 
         # Step 6: Fail-closed privacy wall self-check BEFORE returning!
         self._assert_section16_privacy_invariants(

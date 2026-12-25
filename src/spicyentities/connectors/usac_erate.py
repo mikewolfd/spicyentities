@@ -22,9 +22,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-import duckdb
 import pyarrow as pa
-import pyarrow.dataset as ds
 import pyarrow.parquet as pq
 
 from spicyentities.connector_spec import (
@@ -47,6 +45,18 @@ from spicyentities.connectors._federal_agencies import (
     corp_match_key,
     corp_match_key_sql,
     is_safe_corporate_match_name,
+)
+from spicyentities.connectors._io import (
+    compact_json as _compact_json,
+)
+from spicyentities.connectors._io import (
+    open_bounded_duckdb as _open_duckdb,
+)
+from spicyentities.connectors._io import (
+    register_parquet_view as _register_parquet_literal,
+)
+from spicyentities.connectors._io import (
+    table_from_rows,
 )
 from spicyentities.names import normalize_name
 from spicyentities.relationships import mention_identifier
@@ -86,29 +96,6 @@ def _is_safe_usac_1to1_name(raw: str | None) -> bool:
         return False
     tokens = corp_match_key(raw).split()
     return not any(t in _GENERIC_SCHOOL_BLOCK_TOKENS for t in tokens)
-
-
-def _open_duckdb() -> duckdb.DuckDBPyConnection:
-    con = duckdb.connect(":memory:")
-    con.execute("SET memory_limit = '2GB'")
-    con.execute("SET threads = 3")
-    con.execute("SET preserve_insertion_order = false")
-    con.execute("SET TimeZone = 'UTC'")
-    return con
-
-
-def _register_parquet_literal(
-    con: duckdb.DuckDBPyConnection, view_name: str, parquet_path: Path
-) -> None:
-    raw = str(parquet_path)
-    if any(ch in raw for ch in "*?[]"):
-        con.register(view_name, ds.dataset(parquet_path, format="parquet"))
-    else:
-        con.register(view_name, con.read_parquet(raw))
-
-
-def _compact_json(payload: Mapping[str, Any]) -> str:
-    return json.dumps(payload, separators=(",", ":"), sort_keys=True, ensure_ascii=True)
 
 
 def normalize_frn_text(raw: object) -> tuple[str | None, str | None, str]:
@@ -820,27 +807,11 @@ class UsacErateConnector:
                         }
                     )
 
-        entity_obs = (
-            pa.Table.from_pylist(entity_obs_rows, schema=ENTITY_OBS_SCHEMA)
-            if entity_obs_rows
-            else ENTITY_OBS_SCHEMA.empty_table()
-        )
-        id_claim = (
-            pa.Table.from_pylist(id_claim_rows, schema=ID_CLAIM_SCHEMA)
-            if id_claim_rows
-            else ID_CLAIM_SCHEMA.empty_table()
-        )
+        entity_obs = table_from_rows(entity_obs_rows, ENTITY_OBS_SCHEMA)
+        id_claim = table_from_rows(id_claim_rows, ID_CLAIM_SCHEMA)
         rel_claim = REL_CLAIM_SCHEMA.empty_table()
-        label_claim = (
-            pa.Table.from_pylist(label_claim_rows, schema=LABEL_CLAIM_SCHEMA)
-            if label_claim_rows
-            else LABEL_CLAIM_SCHEMA.empty_table()
-        )
-        judgement_or_queue = (
-            pa.Table.from_pylist(jq_rows, schema=JUDGEMENT_OR_QUEUE_SCHEMA)
-            if jq_rows
-            else JUDGEMENT_OR_QUEUE_SCHEMA.empty_table()
-        )
+        label_claim = table_from_rows(label_claim_rows, LABEL_CLAIM_SCHEMA)
+        judgement_or_queue = table_from_rows(jq_rows, JUDGEMENT_OR_QUEUE_SCHEMA)
 
         assert_fcc_frn_ten_digit_text(entity_obs, id_claim)
         for label, tbl, schema in (

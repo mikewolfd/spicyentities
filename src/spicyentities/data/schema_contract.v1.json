@@ -1,0 +1,938 @@
+{
+  "schemaVersion": "spicyentities.schema_contract.v1",
+  "relationshipFamilies": {
+    "lobbying_fara": {
+      "id": "lobbying_fara",
+      "label": "Lobbying and foreign agents",
+      "shortLabel": "Lobbying",
+      "description": "Federal and state lobbying, labor consultants, public comments to agencies, FCC filings, and agents of foreign governments and companies."
+    },
+    "boards_leadership": {
+      "id": "boards_leadership",
+      "label": "Boards and officers",
+      "shortLabel": "Boards",
+      "description": "Officers, directors, utility and Federal Reserve boards, university presidents, auditors, plan service providers, fund managers, political committees, and outside spending."
+    },
+    "ownership_control": {
+      "id": "ownership_control",
+      "label": "Ownership",
+      "shortLabel": "Ownership",
+      "description": "Parent companies, subsidiaries, bank and telecom holding subsidiaries, broadcast and nuclear licensees, investment funds, mergers, and health care and adviser owners."
+    },
+    "grants_payments": {
+      "id": "grants_payments",
+      "label": "Grants and payments",
+      "shortLabel": "Grants",
+      "description": "Nonprofit grants, campaign and election vendor payments, Medicare Open Payments to hospitals, and covered drug manufacturers."
+    },
+    "sanctions_exclusions": {
+      "id": "sanctions_exclusions",
+      "label": "Sanctions and enforcement",
+      "shortLabel": "Sanctions",
+      "description": "Parties on the Treasury sanctions list, barred from federal contracts, subject to agency enforcement actions, named in FEC enforcement, or involved in GAO contract protests."
+    },
+    "revolving_door_hearings": {
+      "id": "revolving_door_hearings",
+      "label": "Government jobs and hearings",
+      "shortLabel": "Government jobs",
+      "description": "Former officials, appointees, federal advisory committee members, judges, court panels, litigation, education, and hearing witnesses."
+    }
+  },
+  "predicates": {
+    "affiliated_committee": {
+      "family": "boards_leadership",
+      "temporality": "periodic_filing",
+      "ownershipOrientation": null,
+      "includeInOwnershipScc": false,
+      "dossierBucket": "leadership",
+      "introducedIn": "v72"
+    },
+    "affiliated_exempt_org": {
+      "family": "ownership_control",
+      "temporality": "periodic_filing",
+      "ownershipOrientation": null,
+      "includeInOwnershipScc": false,
+      "dossierBucket": "ownership",
+      "introducedIn": "v72"
+    },
+    "affiliated_organization": {
+      "family": "lobbying_fara",
+      "temporality": "periodic_filing",
+      "ownershipOrientation": null,
+      "includeInOwnershipScc": false,
+      "dossierBucket": "lobbying",
+      "introducedIn": "v72"
+    },
+    "appointed_by": {
+      "family": "revolving_door_hearings",
+      "temporality": "dated_event",
+      "ownershipOrientation": null,
+      "includeInOwnershipScc": false,
+      "dossierBucket": "revolving_door",
+      "introducedIn": "v72"
+    },
+    "appointed_to": {
+      "family": "revolving_door_hearings",
+      "temporality": "dated_event",
+      "ownershipOrientation": null,
+      "includeInOwnershipScc": false,
+      "dossierBucket": "revolving_door",
+      "introducedIn": "v72"
+    },
+    "audited_by": {
+      "family": "boards_leadership",
+      "temporality": "periodic_filing",
+      "ownershipOrientation": null,
+      "includeInOwnershipScc": false,
+      "dossierBucket": "leadership",
+      "introducedIn": "v73"
+    },
+    "authorized_committee": {
+      "family": "boards_leadership",
+      "temporality": "periodic_filing",
+      "ownershipOrientation": null,
+      "includeInOwnershipScc": false,
+      "dossierBucket": "leadership",
+      "introducedIn": "v72"
+    },
+    "bank_holding_subsidiary_of": {
+      "family": "ownership_control",
+      "temporality": "standing",
+      "ownershipOrientation": "child_to_parent",
+      "includeInOwnershipScc": true,
+      "dossierBucket": "ownership",
+      "introducedIn": "v73",
+      "deprecatedAliases": [
+        "bank_holding_parent_of"
+      ]
+    },
+    "broadcast_licensee_of": {
+      "family": "ownership_control",
+      "temporality": "standing",
+      "ownershipOrientation": null,
+      "includeInOwnershipScc": false,
+      "dossierBucket": "ownership",
+      "introducedIn": "v73"
+    },
+    "cms_chow_successor_of": {
+      "family": "ownership_control",
+      "temporality": "dated_event",
+      "ownershipOrientation": "successor_to_predecessor",
+      "includeInOwnershipScc": false,
+      "dossierBucket": "ownership",
+      "introducedIn": "v72"
+    },
+    "cms_direct_owner_of": {
+      "family": "ownership_control",
+      "temporality": "standing",
+      "ownershipOrientation": "parent_to_child",
+      "includeInOwnershipScc": true,
+      "dossierBucket": "ownership",
+      "introducedIn": "v72"
+    },
+    "cms_indirect_owner_of": {
+      "family": "ownership_control",
+      "temporality": "standing",
+      "ownershipOrientation": "parent_to_child",
+      "includeInOwnershipScc": true,
+      "dossierBucket": "ownership",
+      "introducedIn": "v72"
+    },
+    "cms_ma_parent_of": {
+      "family": "ownership_control",
+      "temporality": "periodic_filing",
+      "ownershipOrientation": "child_to_parent",
+      "includeInOwnershipScc": true,
+      "dossierBucket": "ownership",
+      "introducedIn": "v72"
+    },
+    "cms_managing_control_of": {
+      "family": "boards_leadership",
+      "temporality": "standing",
+      "ownershipOrientation": "parent_to_child",
+      "includeInOwnershipScc": true,
+      "dossierBucket": "leadership",
+      "introducedIn": "v72"
+    },
+    "commented_on_agency": {
+      "family": "lobbying_fara",
+      "temporality": "dated_event",
+      "ownershipOrientation": null,
+      "includeInOwnershipScc": false,
+      "dossierBucket": "lobbying",
+      "introducedIn": "v72"
+    },
+    "committee_member": {
+      "family": "revolving_door_hearings",
+      "temporality": "standing",
+      "ownershipOrientation": null,
+      "includeInOwnershipScc": false,
+      "dossierBucket": "revolving_door",
+      "introducedIn": "v72"
+    },
+    "connected_organization": {
+      "family": "boards_leadership",
+      "temporality": "periodic_filing",
+      "ownershipOrientation": null,
+      "includeInOwnershipScc": false,
+      "dossierBucket": "leadership",
+      "introducedIn": "v72"
+    },
+    "controlled_by_exempt_org": {
+      "family": "ownership_control",
+      "temporality": "periodic_filing",
+      "ownershipOrientation": "child_to_parent",
+      "includeInOwnershipScc": true,
+      "dossierBucket": "ownership",
+      "introducedIn": "v72"
+    },
+    "director_of": {
+      "family": "boards_leadership",
+      "temporality": "standing",
+      "ownershipOrientation": null,
+      "includeInOwnershipScc": false,
+      "dossierBucket": "leadership",
+      "introducedIn": "v72"
+    },
+    "educated_at": {
+      "family": "revolving_door_hearings",
+      "temporality": "dated_event",
+      "ownershipOrientation": null,
+      "includeInOwnershipScc": false,
+      "dossierBucket": "revolving_door",
+      "introducedIn": "v72"
+    },
+    "election_vendor_paid_by": {
+      "family": "grants_payments",
+      "temporality": "periodic_filing",
+      "ownershipOrientation": null,
+      "includeInOwnershipScc": false,
+      "dossierBucket": "grants_payments",
+      "introducedIn": "v72"
+    },
+    "electioneering_about_candidate": {
+      "family": "boards_leadership",
+      "temporality": "periodic_filing",
+      "ownershipOrientation": null,
+      "includeInOwnershipScc": false,
+      "dossierBucket": "leadership",
+      "introducedIn": "v72"
+    },
+    "employed_by": {
+      "family": "boards_leadership",
+      "temporality": "standing",
+      "ownershipOrientation": null,
+      "includeInOwnershipScc": false,
+      "dossierBucket": "leadership",
+      "introducedIn": "v72"
+    },
+    "enforcement_action_against": {
+      "family": "sanctions_exclusions",
+      "temporality": "dated_event",
+      "ownershipOrientation": null,
+      "includeInOwnershipScc": false,
+      "dossierBucket": "sanctions",
+      "introducedIn": "v73"
+    },
+    "epa_tri_parent_of": {
+      "family": "ownership_control",
+      "temporality": "periodic_filing",
+      "ownershipOrientation": "child_to_parent",
+      "includeInOwnershipScc": true,
+      "dossierBucket": "ownership",
+      "introducedIn": "v72"
+    },
+    "excluded_by_agency": {
+      "family": "sanctions_exclusions",
+      "temporality": "standing",
+      "ownershipOrientation": null,
+      "includeInOwnershipScc": false,
+      "dossierBucket": "sanctions",
+      "introducedIn": "v72"
+    },
+    "faca_committee_member_of": {
+      "family": "revolving_door_hearings",
+      "temporality": "standing",
+      "ownershipOrientation": null,
+      "includeInOwnershipScc": false,
+      "dossierBucket": "revolving_door",
+      "introducedIn": "v73"
+    },
+    "fara_agent_at": {
+      "family": "lobbying_fara",
+      "temporality": "standing",
+      "ownershipOrientation": null,
+      "includeInOwnershipScc": false,
+      "dossierBucket": "lobbying",
+      "introducedIn": "v72"
+    },
+    "fara_represents_principal": {
+      "family": "lobbying_fara",
+      "temporality": "standing",
+      "ownershipOrientation": null,
+      "includeInOwnershipScc": false,
+      "dossierBucket": "lobbying",
+      "introducedIn": "v72"
+    },
+    "fec_enforcement_respondent": {
+      "family": "sanctions_exclusions",
+      "temporality": "dated_event",
+      "ownershipOrientation": null,
+      "includeInOwnershipScc": false,
+      "dossierBucket": "sanctions",
+      "introducedIn": "v72"
+    },
+    "fed_reserve_director_of": {
+      "family": "boards_leadership",
+      "temporality": "standing",
+      "ownershipOrientation": null,
+      "includeInOwnershipScc": false,
+      "dossierBucket": "leadership",
+      "introducedIn": "v73"
+    },
+    "fiduciary_of": {
+      "family": "boards_leadership",
+      "temporality": "standing",
+      "ownershipOrientation": null,
+      "includeInOwnershipScc": false,
+      "dossierBucket": "leadership",
+      "introducedIn": "v72"
+    },
+    "filed_at_fcc": {
+      "family": "lobbying_fara",
+      "temporality": "dated_event",
+      "ownershipOrientation": null,
+      "includeInOwnershipScc": false,
+      "dossierBucket": "lobbying",
+      "introducedIn": "v72"
+    },
+    "fiscally_sponsored_by": {
+      "family": "ownership_control",
+      "temporality": "periodic_filing",
+      "ownershipOrientation": null,
+      "includeInOwnershipScc": false,
+      "dossierBucket": "ownership",
+      "introducedIn": "v72"
+    },
+    "foreign_entity_interest": {
+      "family": "lobbying_fara",
+      "temporality": "periodic_filing",
+      "ownershipOrientation": null,
+      "includeInOwnershipScc": false,
+      "dossierBucket": "lobbying",
+      "introducedIn": "v72"
+    },
+    "former_insider_role_of": {
+      "family": "boards_leadership",
+      "temporality": "standing",
+      "ownershipOrientation": null,
+      "includeInOwnershipScc": false,
+      "dossierBucket": "leadership",
+      "introducedIn": "v72"
+    },
+    "former_official_of": {
+      "family": "revolving_door_hearings",
+      "temporality": "dated_event",
+      "ownershipOrientation": null,
+      "includeInOwnershipScc": false,
+      "dossierBucket": "revolving_door",
+      "introducedIn": "v72"
+    },
+    "gleif_direct_parent": {
+      "family": "ownership_control",
+      "temporality": "standing",
+      "ownershipOrientation": "child_to_parent",
+      "includeInOwnershipScc": true,
+      "dossierBucket": "ownership",
+      "introducedIn": "v72"
+    },
+    "gleif_fund_managed_by": {
+      "family": "ownership_control",
+      "temporality": "standing",
+      "ownershipOrientation": null,
+      "includeInOwnershipScc": false,
+      "dossierBucket": "ownership",
+      "introducedIn": "v72"
+    },
+    "gleif_subfund_of": {
+      "family": "ownership_control",
+      "temporality": "standing",
+      "ownershipOrientation": "child_to_parent",
+      "includeInOwnershipScc": true,
+      "dossierBucket": "ownership",
+      "introducedIn": "v72"
+    },
+    "gleif_ultimate_parent": {
+      "family": "ownership_control",
+      "temporality": "standing",
+      "ownershipOrientation": "child_to_parent",
+      "includeInOwnershipScc": true,
+      "dossierBucket": "ownership",
+      "introducedIn": "v72"
+    },
+    "granted_to": {
+      "family": "grants_payments",
+      "temporality": "periodic_filing",
+      "ownershipOrientation": null,
+      "includeInOwnershipScc": false,
+      "dossierBucket": "grants_payments",
+      "introducedIn": "v72"
+    },
+    "insider_other_role_of": {
+      "family": "boards_leadership",
+      "temporality": "standing",
+      "ownershipOrientation": null,
+      "includeInOwnershipScc": false,
+      "dossierBucket": "leadership",
+      "introducedIn": "v72"
+    },
+    "joint_fundraising_participant": {
+      "family": "boards_leadership",
+      "temporality": "periodic_filing",
+      "ownershipOrientation": null,
+      "includeInOwnershipScc": false,
+      "dossierBucket": "leadership",
+      "introducedIn": "v72"
+    },
+    "judge_of": {
+      "family": "revolving_door_hearings",
+      "temporality": "standing",
+      "ownershipOrientation": null,
+      "includeInOwnershipScc": false,
+      "dossierBucket": "revolving_door",
+      "introducedIn": "v72"
+    },
+    "law_firm_appeared_in_court": {
+      "family": "revolving_door_hearings",
+      "temporality": "dated_event",
+      "ownershipOrientation": null,
+      "includeInOwnershipScc": false,
+      "dossierBucket": "revolving_door",
+      "introducedIn": "v72"
+    },
+    "leadership_pac_sponsor": {
+      "family": "boards_leadership",
+      "temporality": "periodic_filing",
+      "ownershipOrientation": null,
+      "includeInOwnershipScc": false,
+      "dossierBucket": "leadership",
+      "introducedIn": "v72"
+    },
+    "leases_facility_from": {
+      "family": "revolving_door_hearings",
+      "temporality": "standing",
+      "ownershipOrientation": null,
+      "includeInOwnershipScc": false,
+      "dossierBucket": "other",
+      "introducedIn": "v72"
+    },
+    "linked_candidate_committee": {
+      "family": "boards_leadership",
+      "temporality": "periodic_filing",
+      "ownershipOrientation": null,
+      "includeInOwnershipScc": false,
+      "dossierBucket": "leadership",
+      "introducedIn": "v72"
+    },
+    "listed_affiliation_at_hearing": {
+      "family": "revolving_door_hearings",
+      "temporality": "dated_event",
+      "ownershipOrientation": null,
+      "includeInOwnershipScc": false,
+      "dossierBucket": "revolving_door",
+      "introducedIn": "v72"
+    },
+    "litigated_in_court": {
+      "family": "revolving_door_hearings",
+      "temporality": "dated_event",
+      "ownershipOrientation": null,
+      "includeInOwnershipScc": false,
+      "dossierBucket": "revolving_door",
+      "introducedIn": "v72"
+    },
+    "lobbied_agency": {
+      "family": "lobbying_fara",
+      "temporality": "periodic_filing",
+      "ownershipOrientation": null,
+      "includeInOwnershipScc": false,
+      "dossierBucket": "lobbying",
+      "introducedIn": "v72"
+    },
+    "lobbied_bill_sponsored_by": {
+      "family": "lobbying_fara",
+      "temporality": "periodic_filing",
+      "ownershipOrientation": null,
+      "includeInOwnershipScc": false,
+      "dossierBucket": "lobbying",
+      "introducedIn": "v72"
+    },
+    "lobbied_for": {
+      "family": "lobbying_fara",
+      "temporality": "periodic_filing",
+      "ownershipOrientation": null,
+      "includeInOwnershipScc": false,
+      "dossierBucket": "lobbying",
+      "introducedIn": "v72"
+    },
+    "lobbies_for": {
+      "family": "lobbying_fara",
+      "temporality": "periodic_filing",
+      "ownershipOrientation": null,
+      "includeInOwnershipScc": false,
+      "dossierBucket": "lobbying",
+      "introducedIn": "v72"
+    },
+    "lobbyist_at": {
+      "family": "lobbying_fara",
+      "temporality": "periodic_filing",
+      "ownershipOrientation": null,
+      "includeInOwnershipScc": false,
+      "dossierBucket": "lobbying",
+      "introducedIn": "v72"
+    },
+    "lobbyist_connected_pac": {
+      "family": "lobbying_fara",
+      "temporality": "standing",
+      "ownershipOrientation": null,
+      "includeInOwnershipScc": false,
+      "dossierBucket": "lobbying",
+      "introducedIn": "v72"
+    },
+    "lobbyist_conviction_recorded": {
+      "family": "lobbying_fara",
+      "temporality": "dated_event",
+      "ownershipOrientation": null,
+      "includeInOwnershipScc": false,
+      "dossierBucket": "lobbying",
+      "introducedIn": "v72"
+    },
+    "manufactures_covered_drug": {
+      "family": "grants_payments",
+      "temporality": "periodic_filing",
+      "ownershipOrientation": null,
+      "includeInOwnershipScc": false,
+      "dossierBucket": "grants_payments",
+      "introducedIn": "v72"
+    },
+    "nonprofit_officer_or_director_of": {
+      "family": "boards_leadership",
+      "temporality": "periodic_filing",
+      "ownershipOrientation": null,
+      "includeInOwnershipScc": false,
+      "dossierBucket": "leadership",
+      "introducedIn": "v72"
+    },
+    "nuclear_licensee_of": {
+      "family": "ownership_control",
+      "temporality": "standing",
+      "ownershipOrientation": null,
+      "includeInOwnershipScc": false,
+      "dossierBucket": "ownership",
+      "introducedIn": "v73"
+    },
+    "ofac_related_to": {
+      "family": "sanctions_exclusions",
+      "temporality": "standing",
+      "ownershipOrientation": null,
+      "includeInOwnershipScc": false,
+      "dossierBucket": "sanctions",
+      "introducedIn": "v72"
+    },
+    "officer_of": {
+      "family": "boards_leadership",
+      "temporality": "standing",
+      "ownershipOrientation": null,
+      "includeInOwnershipScc": false,
+      "dossierBucket": "leadership",
+      "introducedIn": "v72"
+    },
+    "oira_meeting_with": {
+      "family": "lobbying_fara",
+      "temporality": "dated_event",
+      "ownershipOrientation": null,
+      "includeInOwnershipScc": false,
+      "dossierBucket": "lobbying",
+      "introducedIn": "v72"
+    },
+    "opposes_candidate": {
+      "family": "boards_leadership",
+      "temporality": "periodic_filing",
+      "ownershipOrientation": null,
+      "includeInOwnershipScc": false,
+      "dossierBucket": "leadership",
+      "introducedIn": "v72"
+    },
+    "paid_vendor": {
+      "family": "grants_payments",
+      "temporality": "periodic_filing",
+      "ownershipOrientation": null,
+      "includeInOwnershipScc": false,
+      "dossierBucket": "grants_payments",
+      "introducedIn": "v72"
+    },
+    "panel_colleague_of": {
+      "family": "revolving_door_hearings",
+      "temporality": "dated_event",
+      "ownershipOrientation": null,
+      "includeInOwnershipScc": false,
+      "dossierBucket": "revolving_door",
+      "introducedIn": "v72"
+    },
+    "pharma_payment_to_hospital": {
+      "family": "grants_payments",
+      "temporality": "periodic_filing",
+      "ownershipOrientation": null,
+      "includeInOwnershipScc": false,
+      "dossierBucket": "grants_payments",
+      "introducedIn": "v72"
+    },
+    "plan_service_provider_for": {
+      "family": "boards_leadership",
+      "temporality": "periodic_filing",
+      "ownershipOrientation": null,
+      "includeInOwnershipScc": false,
+      "dossierBucket": "leadership",
+      "introducedIn": "v73"
+    },
+    "political_org_director_of": {
+      "family": "boards_leadership",
+      "temporality": "periodic_filing",
+      "ownershipOrientation": null,
+      "includeInOwnershipScc": false,
+      "dossierBucket": "leadership",
+      "introducedIn": "v72"
+    },
+    "principal_campaign_committee": {
+      "family": "boards_leadership",
+      "temporality": "periodic_filing",
+      "ownershipOrientation": null,
+      "includeInOwnershipScc": false,
+      "dossierBucket": "leadership",
+      "introducedIn": "v72"
+    },
+    "protested_procurement_at": {
+      "family": "sanctions_exclusions",
+      "temporality": "dated_event",
+      "ownershipOrientation": null,
+      "includeInOwnershipScc": false,
+      "dossierBucket": "sanctions",
+      "introducedIn": "v72"
+    },
+    "pudl_ex21_subsidiary_of": {
+      "family": "ownership_control",
+      "temporality": "periodic_filing",
+      "ownershipOrientation": "child_to_parent",
+      "includeInOwnershipScc": true,
+      "dossierBucket": "ownership",
+      "introducedIn": "v72"
+    },
+    "related_taxable_org": {
+      "family": "ownership_control",
+      "temporality": "periodic_filing",
+      "ownershipOrientation": null,
+      "includeInOwnershipScc": false,
+      "dossierBucket": "ownership",
+      "introducedIn": "v72"
+    },
+    "represented_before_fcc": {
+      "family": "lobbying_fara",
+      "temporality": "dated_event",
+      "ownershipOrientation": null,
+      "includeInOwnershipScc": false,
+      "dossierBucket": "lobbying",
+      "introducedIn": "v72"
+    },
+    "represented_commenter": {
+      "family": "lobbying_fara",
+      "temporality": "dated_event",
+      "ownershipOrientation": null,
+      "includeInOwnershipScc": false,
+      "dossierBucket": "lobbying",
+      "introducedIn": "v72"
+    },
+    "ror_parent_of": {
+      "family": "ownership_control",
+      "temporality": "standing",
+      "ownershipOrientation": "child_to_parent",
+      "includeInOwnershipScc": true,
+      "dossierBucket": "ownership",
+      "introducedIn": "v72"
+    },
+    "ror_successor_of": {
+      "family": "ownership_control",
+      "temporality": "dated_event",
+      "ownershipOrientation": "predecessor_to_successor",
+      "includeInOwnershipScc": false,
+      "dossierBucket": "ownership",
+      "introducedIn": "v72"
+    },
+    "sec_13f_manager_of": {
+      "family": "boards_leadership",
+      "temporality": "periodic_filing",
+      "ownershipOrientation": null,
+      "includeInOwnershipScc": false,
+      "dossierBucket": "leadership",
+      "introducedIn": "v72"
+    },
+    "sec_adv_direct_owner_of": {
+      "family": "ownership_control",
+      "temporality": "standing",
+      "ownershipOrientation": "parent_to_child",
+      "includeInOwnershipScc": true,
+      "dossierBucket": "ownership",
+      "introducedIn": "v72"
+    },
+    "sec_adv_indirect_owner_of": {
+      "family": "ownership_control",
+      "temporality": "standing",
+      "ownershipOrientation": "parent_to_child",
+      "includeInOwnershipScc": true,
+      "dossierBucket": "ownership",
+      "introducedIn": "v72"
+    },
+    "sec_ncen_adviser_of": {
+      "family": "boards_leadership",
+      "temporality": "periodic_filing",
+      "ownershipOrientation": null,
+      "includeInOwnershipScc": false,
+      "dossierBucket": "leadership",
+      "introducedIn": "v72"
+    },
+    "sponsored_official_travel": {
+      "family": "lobbying_fara",
+      "temporality": "dated_event",
+      "ownershipOrientation": null,
+      "includeInOwnershipScc": false,
+      "dossierBucket": "lobbying",
+      "introducedIn": "v72"
+    },
+    "state_chamber_of": {
+      "family": "revolving_door_hearings",
+      "temporality": "standing",
+      "ownershipOrientation": null,
+      "includeInOwnershipScc": false,
+      "dossierBucket": "revolving_door",
+      "introducedIn": "v72"
+    },
+    "state_charter_merged_into": {
+      "family": "ownership_control",
+      "temporality": "dated_event",
+      "ownershipOrientation": "predecessor_to_successor",
+      "includeInOwnershipScc": false,
+      "dossierBucket": "ownership",
+      "introducedIn": "v72"
+    },
+    "state_corporate_manager_of": {
+      "family": "boards_leadership",
+      "temporality": "standing",
+      "ownershipOrientation": null,
+      "includeInOwnershipScc": false,
+      "dossierBucket": "leadership",
+      "introducedIn": "v72"
+    },
+    "state_legislator_in": {
+      "family": "revolving_door_hearings",
+      "temporality": "standing",
+      "ownershipOrientation": null,
+      "includeInOwnershipScc": false,
+      "dossierBucket": "revolving_door",
+      "introducedIn": "v72"
+    },
+    "state_lobbied_bill": {
+      "family": "lobbying_fara",
+      "temporality": "periodic_filing",
+      "ownershipOrientation": null,
+      "includeInOwnershipScc": false,
+      "dossierBucket": "lobbying",
+      "introducedIn": "v72"
+    },
+    "state_lobbies_for": {
+      "family": "lobbying_fara",
+      "temporality": "periodic_filing",
+      "ownershipOrientation": null,
+      "includeInOwnershipScc": false,
+      "dossierBucket": "lobbying",
+      "introducedIn": "v72"
+    },
+    "state_lobbyist_at": {
+      "family": "lobbying_fara",
+      "temporality": "periodic_filing",
+      "ownershipOrientation": null,
+      "includeInOwnershipScc": false,
+      "dossierBucket": "lobbying",
+      "introducedIn": "v72"
+    },
+    "state_official_dual_employment": {
+      "family": "revolving_door_hearings",
+      "temporality": "periodic_filing",
+      "ownershipOrientation": null,
+      "includeInOwnershipScc": false,
+      "dossierBucket": "revolving_door",
+      "introducedIn": "v72"
+    },
+    "supports_candidate": {
+      "family": "boards_leadership",
+      "temporality": "periodic_filing",
+      "ownershipOrientation": null,
+      "includeInOwnershipScc": false,
+      "dossierBucket": "leadership",
+      "introducedIn": "v72"
+    },
+    "telecom_holding_subsidiary_of": {
+      "family": "ownership_control",
+      "temporality": "standing",
+      "ownershipOrientation": "child_to_parent",
+      "includeInOwnershipScc": true,
+      "dossierBucket": "ownership",
+      "introducedIn": "v73",
+      "deprecatedAliases": [
+        "telecom_holding_parent_of"
+      ]
+    },
+    "ten_percent_owner_of": {
+      "family": "ownership_control",
+      "temporality": "standing",
+      "ownershipOrientation": null,
+      "includeInOwnershipScc": false,
+      "dossierBucket": "ownership",
+      "introducedIn": "v72"
+    },
+    "testified_representing": {
+      "family": "revolving_door_hearings",
+      "temporality": "dated_event",
+      "ownershipOrientation": null,
+      "includeInOwnershipScc": false,
+      "dossierBucket": "revolving_door",
+      "introducedIn": "v72"
+    },
+    "ultimate_parent": {
+      "family": "ownership_control",
+      "temporality": "standing",
+      "ownershipOrientation": "child_to_parent",
+      "includeInOwnershipScc": true,
+      "dossierBucket": "ownership",
+      "introducedIn": "v72"
+    },
+    "union_persuader_for": {
+      "family": "lobbying_fara",
+      "temporality": "periodic_filing",
+      "ownershipOrientation": null,
+      "includeInOwnershipScc": false,
+      "dossierBucket": "lobbying",
+      "introducedIn": "v73"
+    },
+    "university_president_of": {
+      "family": "boards_leadership",
+      "temporality": "standing",
+      "ownershipOrientation": null,
+      "includeInOwnershipScc": false,
+      "dossierBucket": "leadership",
+      "introducedIn": "v73"
+    },
+    "utility_interlock_director_of": {
+      "family": "boards_leadership",
+      "temporality": "periodic_filing",
+      "ownershipOrientation": null,
+      "includeInOwnershipScc": false,
+      "dossierBucket": "leadership",
+      "introducedIn": "v73"
+    }
+  },
+  "legacyDisplayAliases": [
+    {
+      "name": "employed_by_government_unit",
+      "family": "revolving_door_hearings",
+      "dossierBucket": "revolving_door",
+      "note": "Legacy UI-only display alias retained for historical web labels; never emitted as a canonical predicate."
+    },
+    {
+      "name": "represented_at_hearing",
+      "family": "revolving_door_hearings",
+      "dossierBucket": "revolving_door",
+      "note": "Legacy UI-only display alias retained for historical web labels; never emitted as a canonical predicate."
+    },
+    {
+      "name": "testified_before",
+      "family": "revolving_door_hearings",
+      "dossierBucket": "revolving_door",
+      "note": "Legacy UI-only display alias retained for historical web labels; never emitted as a canonical predicate."
+    },
+    {
+      "name": "witness_at",
+      "family": "revolving_door_hearings",
+      "dossierBucket": "revolving_door",
+      "note": "Legacy UI-only display alias retained for historical web labels; never emitted as a canonical predicate."
+    }
+  ],
+  "hubClasses": [
+    "none",
+    "daf_conduit",
+    "gov_chamber",
+    "registered_agent",
+    "fund_custodian"
+  ],
+  "conduitHubClasses": [
+    "daf_conduit",
+    "gov_chamber",
+    "registered_agent",
+    "fund_custodian"
+  ],
+  "hubClassCodes": {
+    "none": 0,
+    "daf_conduit": 1,
+    "gov_chamber": 2,
+    "registered_agent": 3,
+    "fund_custodian": 4
+  },
+  "conduitHubClassLabels": {
+    "daf_conduit": "Donor-advised fund conduit",
+    "gov_chamber": "Government body",
+    "registered_agent": "Registered agent",
+    "fund_custodian": "Fund custodian"
+  },
+  "edgeFlags": {
+    "bits": {
+      "is_current": 1,
+      "assumed_open": 2,
+      "source_conflict": 4,
+      "cycle_quarantined": 8,
+      "conflict": 16,
+      "is_link": 32,
+      "is_strict_link": 64,
+      "forbidden_reserved": 128
+    },
+    "hardNeverTraverseMask": 28,
+    "reservedBit7Mask": 128
+  },
+  "forbiddenInternalTables": [
+    "acquisitions",
+    "bundle-identifier-claims",
+    "bundle_identifier_claims",
+    "ct-meetings",
+    "ct-witness-appearances",
+    "ct_meetings",
+    "ct_witness_appearances",
+    "entity-matches",
+    "entity-overrides",
+    "entity-relationships",
+    "entity_matches",
+    "entity_overrides",
+    "entity_relationships",
+    "identifier-attributes",
+    "identifier_attributes",
+    "identity-review-events",
+    "identity_review_events",
+    "normalized-entity-names",
+    "normalized_entity_names",
+    "originals",
+    "relationship-mentions",
+    "relationship_mentions",
+    "review-queue",
+    "review_queue",
+    "witness-public-mint-admissions",
+    "witness_public_mint_admissions"
+  ],
+  "forbiddenTablePrefixes": [
+    "quarantine"
+  ]
+}

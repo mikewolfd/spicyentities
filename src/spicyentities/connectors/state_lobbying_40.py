@@ -37,7 +37,6 @@ Hard governance, mirror-reconciliation, and privacy invariants:
 from __future__ import annotations
 
 import csv
-import gzip
 import hashlib
 import json
 import re
@@ -69,7 +68,6 @@ from spicyentities.connector_spec import (
     verify_input_pin,
 )
 from spicyentities.connectors._io import (
-    _reject_remote_path,
     clean_text,
     compact_json,
     open_bounded_duckdb,
@@ -77,6 +75,10 @@ from spicyentities.connectors._io import (
     parse_iso_date,
     register_parquet_view,
     table_from_rows,
+)
+from spicyentities.connectors._wave3c_archives import (
+    assert_safe_local_path,
+    open_bounded_gzip_text,
 )
 from spicyentities.connectors._wavec_common import (
     assert_no_forbidden_columns,
@@ -108,7 +110,7 @@ _STREET_RE = re.compile(
 
 _THIRD_PARTY_MIRROR_RE = re.compile(
     r"(?i)(?:third_party_mirror|unverified_third_party_mirror|open_civic_mirror|"
-    r"openamend|_mirror\b|mirror\.|bunkum|labordata|datadesk)"
+    r"openamend|(?:^|[._/-])mirror(?:$|[._/-])|bunkum|labordata|datadesk)"
 )
 
 _ENCLAVE_OR_CORPFAM_RE = re.compile(
@@ -205,15 +207,12 @@ _CIVIC_ORG_TOKENS: frozenset[str] = frozenset(
         "chamber",
         "alliance",
         "board",
-        "center",
         "centre",
         "clinic",
         "hospital",
         "health",
         "energy",
-        "bank",
         "credit",
-        "group",
         "partners",
         "consulting",
         "strategies",
@@ -249,6 +248,8 @@ _VALID_US_STATE_CODES: frozenset[str] = frozenset(_STATE_NAME_TO_CODE.values())
 
 _MUNI_KEY_TO_STATE: Mapping[str, str] = {
     "lacity": "ca",
+    "la_city": "ca",
+    "los_angeles": "ca",
     "oakland": "ca",
     "orlando": "fl",
     "chicago": "il",
@@ -259,6 +260,22 @@ _MUNI_KEY_TO_STATE: Mapping[str, str] = {
     "austin": "tx",
     "dallas": "tx",
 }
+
+_OFFICIAL_GOV_HOST_RE = re.compile(
+    r"^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)*\.gov$"
+)
+_OFFICIAL_STATE_US_HOST_RE = re.compile(
+    r"^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)*\."
+    r"(?:state|leg|sos|ethics|sec|senate|house|assembly)\.[a-z]{2}\.us$"
+)
+
+
+def _require_strict_int(value: object, *, field_name: str, feed_key: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ThirdPartyMirrorRefusedError(
+            f"Mirror {feed_key!r} refused: {field_name} must be an exact int (no bool/float/str), got {value!r}"
+        )
+    return value
 
 
 class ThirdPartyMirrorRefusedError(ValueError):
@@ -281,6 +298,12 @@ class GovSpotReconciliationReceipt:
     status: str = "verified"
     notes: str = ""
 
+    def __post_init__(self) -> None:
+        fk = self.feed_key if isinstance(self.feed_key, str) else repr(self.feed_key)
+        _require_strict_int(self.checked_rows, field_name="checked_rows", feed_key=fk)
+        _require_strict_int(self.matched_rows, field_name="matched_rows", feed_key=fk)
+        _require_strict_int(self.mismatch_count, field_name="mismatch_count", feed_key=fk)
+
 
 def _is_official_gov_url(url: str) -> bool:
     if not isinstance(url, str) or not url.strip():
@@ -291,27 +314,11 @@ def _is_official_gov_url(url: str) -> bool:
     host = (parsed.hostname or "").lower().rstrip(".")
     if not host:
         return False
-    if host == "gov" or host.endswith(".gov"):
+    if _OFFICIAL_GOV_HOST_RE.fullmatch(host):
         return True
-    # Official U.S. state government domains (e.g. sos.state.tx.us, ethics.la.gov, leg.state.nv.us, legis.iowa.gov)
-    if re.search(r"\.state\.[a-z]{2}\.us$", host):
-        return True
-    if re.search(r"\.(?:leg|sos|ethics|sec|senate|house|assembly)\.[a-z]{2}\.us$", host):
+    if _OFFICIAL_STATE_US_HOST_RE.fullmatch(host):
         return True
     return False
-
-
-_PATH_NORMALIZED_REMOTE_RE = re.compile(
-    r"(?i)^\s*(?:https?|s3[an]?|r2|gs|gcs|hf|az|abfss?|ftp|ftps|file|oci|wasbs?|hdfs|sftp):/"
-)
-
-
-def _reject_remote_uri(path: Path | str) -> str:
-    """Refuse remote URIs even after ``pathlib.Path`` collapses ``://`` to ``:/``."""
-    raw = _reject_remote_path(path)
-    if _PATH_NORMALIZED_REMOTE_RE.match(raw):
-        raise ValueError(f"Refusing remote URI path: {raw!r}")
-    return raw
 
 
 def validate_spot_reconciliation_receipt(
@@ -323,16 +330,17 @@ def validate_spot_reconciliation_receipt(
     """Validate a 25-row ``.gov`` spot-reconciliation receipt fail-closed."""
     obj: GovSpotReconciliationReceipt
     if isinstance(receipt, Path):
-        _reject_remote_uri(receipt)
-        if receipt.is_symlink():
-            raise ThirdPartyMirrorRefusedError(
-                f"Refusing symlinked spot-reconciliation receipt for {feed_key!r}: {receipt}"
+        try:
+            safe_receipt = assert_safe_local_path(
+                receipt,
+                label=f"spot_reconciliation_receipt[{feed_key}]",
+                require_file=True,
             )
-        if not receipt.is_file():
+            raw = json.loads(safe_receipt.read_text(encoding="utf-8"))
+        except (ValueError, OSError, json.JSONDecodeError, UnicodeDecodeError) as exc:
             raise ThirdPartyMirrorRefusedError(
-                f"Spot-reconciliation receipt file missing for mirror {feed_key!r}: {receipt}"
-            )
-        raw = json.loads(receipt.read_text(encoding="utf-8"))
+                f"Invalid or unreadable spot-reconciliation receipt for mirror {feed_key!r}: {exc}"
+            ) from exc
         if not isinstance(raw, Mapping):
             raise ThirdPartyMirrorRefusedError(
                 f"Malformed spot-reconciliation receipt JSON for {feed_key!r}"
@@ -342,24 +350,38 @@ def validate_spot_reconciliation_receipt(
             raise ThirdPartyMirrorRefusedError(
                 f"Spot-reconciliation receipt for {feed_key!r} must include a list of string sample_locators"
             )
-        try:
-            obj = GovSpotReconciliationReceipt(
-                feed_key=str(raw.get("feed_key", "")),
-                mirror_sha256=str(raw.get("mirror_sha256", "")),
-                gov_source_url=str(raw.get("gov_source_url", "")),
-                checked_rows=int(raw.get("checked_rows", 0)),
-                matched_rows=int(raw.get("matched_rows", 0)),
-                mismatch_count=int(raw.get("mismatch_count", -1)),
-                sample_locators=tuple(clean_text(x) for x in sample_locs if clean_text(x)),
-                verified_at=str(raw.get("verified_at", "")),
-                verifier=str(raw.get("verifier", "")),
-                status=str(raw.get("status", "")),
-                notes=str(raw.get("notes", "")),
-            )
-        except (TypeError, ValueError) as exc:
+        checked_rows = _require_strict_int(
+            raw.get("checked_rows"), field_name="checked_rows", feed_key=feed_key
+        )
+        matched_rows = _require_strict_int(
+            raw.get("matched_rows"), field_name="matched_rows", feed_key=feed_key
+        )
+        mismatch_count = _require_strict_int(
+            raw.get("mismatch_count"), field_name="mismatch_count", feed_key=feed_key
+        )
+        for str_field in ("feed_key", "mirror_sha256", "gov_source_url", "verified_at", "verifier", "status"):
+            if not isinstance(raw.get(str_field), str):
+                raise ThirdPartyMirrorRefusedError(
+                    f"Spot-reconciliation receipt for {feed_key!r} requires string {str_field!r}"
+                )
+        notes_val = raw.get("notes", "")
+        if not isinstance(notes_val, str):
             raise ThirdPartyMirrorRefusedError(
-                f"Invalid field types in spot-reconciliation receipt for {feed_key!r}: {exc}"
-            ) from exc
+                f"Spot-reconciliation receipt for {feed_key!r} requires string 'notes'"
+            )
+        obj = GovSpotReconciliationReceipt(
+            feed_key=raw["feed_key"],
+            mirror_sha256=raw["mirror_sha256"],
+            gov_source_url=raw["gov_source_url"],
+            checked_rows=checked_rows,
+            matched_rows=matched_rows,
+            mismatch_count=mismatch_count,
+            sample_locators=tuple(clean_text(x) for x in sample_locs if clean_text(x)),
+            verified_at=raw["verified_at"],
+            verifier=raw["verifier"],
+            status=raw["status"],
+            notes=notes_val,
+        )
     elif isinstance(receipt, GovSpotReconciliationReceipt):
         obj = receipt
     else:
@@ -367,6 +389,10 @@ def validate_spot_reconciliation_receipt(
             f"Unsupported receipt type for mirror {feed_key!r}: {type(receipt).__name__}"
         )
 
+    if obj.feed_key != feed_key:
+        raise ThirdPartyMirrorRefusedError(
+            f"Mirror {feed_key!r} refused: receipt feed_key={obj.feed_key!r} does not match {feed_key!r}"
+        )
     if obj.status != "verified":
         raise ThirdPartyMirrorRefusedError(
             f"Mirror {feed_key!r} refused: spot-reconciliation receipt status={obj.status!r} != 'verified'"
@@ -441,20 +467,21 @@ def _scrub_contact_pii(value: object, *, max_len: int = 200) -> str:
 
 def _normalize_state_code(value: object, *, fallback_key: str = "") -> str | None:
     raw = clean_text(value).lower()
-    if raw.startswith("us-") and len(raw) == 5:
+    if raw.startswith(("us-", "us_")) and len(raw) == 5:
         raw = raw[3:]
     if raw in _VALID_US_STATE_CODES:
         return raw
     if raw in _STATE_NAME_TO_CODE:
         return _STATE_NAME_TO_CODE[raw]
-    # Try inferring from pin key or filename (e.g. "state_lobbying_feed:la", "MUNI_CA_LACITY", "us-md")
+    # Try inferring from pin key or filename (e.g. "state_lobbying_feed:la", "MUNI_CA_LACITY", "us_md")
     fk = fallback_key.lower()
     for muni, st in _MUNI_KEY_TO_STATE.items():
         if muni in fk:
             return st
-    m = re.search(r"(?:^|[:/_-])(?:us-)?([a-z]{2})(?:$|[:/_.-])", fk)
-    if m and m.group(1) in _VALID_US_STATE_CODES:
-        return m.group(1)
+    for m in re.finditer(r"(?:^|[:/_-])(?:us[_-])?([a-z]{2})(?=$|[:/_.-])", fk):
+        cand = m.group(1)
+        if cand in _VALID_US_STATE_CODES:
+            return cand
     return None
 
 
@@ -505,25 +532,44 @@ def _is_valid_lobbyist_person(raw_name: object) -> bool:
     return True
 
 
+_NORMALIZED_PII_COLUMNS: frozenset[str] = frozenset(
+    re.sub(r"[\s-]+", "_", col.lower()) for col in PII_CONTACT_COLUMNS
+)
+
+
+def _normalize_col_key(raw_key: object) -> str:
+    return re.sub(r"[\s-]+", "_", clean_text(raw_key).lower())
+
+
+def _is_pii_column_name(raw_key: object) -> bool:
+    kl = clean_text(raw_key).lower()
+    kn = _normalize_col_key(raw_key)
+    if kl in PII_CONTACT_COLUMNS or kn in _NORMALIZED_PII_COLUMNS:
+        return True
+    return any(
+        tok in kn
+        for tok in ("phone", "email", "residence", "residential", "home_addr", "permanent_addr", "ssn", "dob")
+    )
+
+
 def _strip_pii_columns(record: Mapping[str, Any]) -> dict[str, Any]:
     out: dict[str, Any] = {}
     for k, v in record.items():
         if k is None:
             continue
-        kl = clean_text(k).lower()
-        if kl in PII_CONTACT_COLUMNS or any(
-            tok in kl for tok in ("phone", "email", "residence", "home_addr", "permanent_addr", "ssn", "dob")
-        ):
+        if _is_pii_column_name(k):
             continue
-        out[kl] = v
+        out[clean_text(k).lower()] = v
     return out
 
 
 def _check_lob_columns(view_name: str, cols: list[str]) -> None:
     """Enforce 52 U.S.C. & 5 U.S.C. disclosure column walls while stripping raw state contact PII columns."""
-    cleaned = {clean_text(c).lower() for c in cols if clean_text(c)}
-    # Strip raw contact PII columns (never emitted) before applying statutory disclosure column checks.
-    cleaned -= PII_CONTACT_COLUMNS
+    cleaned = {
+        clean_text(c).lower()
+        for c in cols
+        if clean_text(c) and not _is_pii_column_name(c)
+    }
     assert_no_forbidden_columns(
         cleaned,
         connector_name="state_lobbying_40",
@@ -556,8 +602,9 @@ def _iter_lobbying_records(
         return
 
     if nl.endswith((".jsonl", ".jsonl.gz")):
-        opener = gzip.open if nl.endswith(".gz") else open
-        with opener(p, "rt", encoding="utf-8", errors="replace") as fh:
+        fh_ctx = open_bounded_gzip_text(p, encoding="utf-8") if nl.endswith(".gz") else p.open("rt", encoding="utf-8", errors="replace")
+        seen_keys: set[str] = set()
+        with fh_ctx as fh:
             for idx, line in enumerate(fh, start=1):
                 if max_rows is not None and emitted >= max_rows:
                     return
@@ -566,29 +613,34 @@ def _iter_lobbying_records(
                     continue
                 obj = json.loads(ls)
                 if isinstance(obj, dict):
-                    if idx == 1:
-                        _check_lob_columns(pin_key, list(obj.keys()))
+                    unseen = [str(k) for k in obj.keys() if clean_text(k).lower() not in seen_keys]
+                    if unseen:
+                        _check_lob_columns(pin_key, unseen)
+                        seen_keys.update(clean_text(k).lower() for k in unseen)
                     emitted += 1
                     yield f"jsonl:line={idx}", _strip_pii_columns(obj)
         return
 
     if nl.endswith((".json", ".json.gz")):
-        opener = gzip.open if nl.endswith(".gz") else open
-        with opener(p, "rt", encoding="utf-8", errors="replace") as fh:
+        fh_ctx = open_bounded_gzip_text(p, encoding="utf-8") if nl.endswith(".gz") else p.open("rt", encoding="utf-8", errors="replace")
+        with fh_ctx as fh:
             payload = json.load(fh)
         items = payload if isinstance(payload, list) else [payload] if isinstance(payload, dict) else []
+        seen_keys = set()
         for idx, obj in enumerate(items, start=1):
             if max_rows is not None and emitted >= max_rows:
                 return
             if isinstance(obj, dict):
-                if idx == 1:
-                    _check_lob_columns(pin_key, list(obj.keys()))
+                unseen = [str(k) for k in obj.keys() if clean_text(k).lower() not in seen_keys]
+                if unseen:
+                    _check_lob_columns(pin_key, unseen)
+                    seen_keys.update(clean_text(k).lower() for k in unseen)
                 emitted += 1
                 yield f"json:item={idx}", _strip_pii_columns(obj)
         return
 
-    opener = gzip.open if nl.endswith(".gz") else open
-    with opener(p, "rt", encoding="utf-8-sig", errors="replace", newline="") as fh:
+    fh_ctx = open_bounded_gzip_text(p, encoding="utf-8-sig") if nl.endswith(".gz") else p.open("rt", encoding="utf-8-sig", errors="replace", newline="")
+    with fh_ctx as fh:
         reader = csv.DictReader(fh)
         if reader.fieldnames:
             _check_lob_columns(pin_key, [clean_text(c) for c in reader.fieldnames])
@@ -620,13 +672,17 @@ def _extract_names_and_bill(
     if "contribution" in rec_type or "donor" in rec_type:
         return None
 
-    st = _normalize_state_code(_g("state", "state_code", "statecode", "jurisdiction"), fallback_key=pin_key)
+    st = _normalize_state_code(
+        _g("state", "state_code", "statecode", "lobbyiststate", "jurisdiction"),
+        fallback_key=pin_key,
+    )
     if st is None or not _STATE_CODE_RE.fullmatch(st):
         return None
 
     # Lobbyist person name (supporting First+Last split columns & combined columns)
     lob_name = _g(
         "lobbyist_name",
+        "lobbyistname",
         "lobbyist_rep_name",
         "primarylobbyistname",
         "lobbyist",
@@ -646,6 +702,7 @@ def _extract_names_and_bill(
             "lobbying firm",
             "lobbying_firm",
             "firm_name",
+            "firmname",
             "employer_name",
             "employer",
         ),
@@ -655,6 +712,7 @@ def _extract_names_and_bill(
     # Client / principal name (including Louisiana upstream typo 'represenationname'!)
     client_name = _g(
         "client_name",
+        "clientname",
         "clientregistrationname",
         "principal_name",
         "represenationname",
@@ -735,7 +793,7 @@ class StateLobbying40Connector:
                 "Bounded raw visual review across CHORUS Parquets, state portals (MD, LA, ME), "
                 "municipal portals (LA City, Chicago), and explicit refusal audit on MA/MS/SD mirrors."
             ),
-            disposition="valid",
+            disposition="corrected",
         )
     )
     lineage_entry_ref: str = "evaluation/lineage.md#state-lobbying-40"
@@ -774,10 +832,7 @@ class StateLobbying40Connector:
         # Fail-closed validation pass BEFORE reading any rows.
         for pin_key in sorted(ctx.input_pins):
             pin = ctx.input_pins[pin_key]
-            _reject_remote_uri(pin.path)
-            p = Path(pin.path)
-            if p.is_symlink():
-                raise ValueError(f"StateLobbying40Connector refused symlink input pin {pin_key!r}: {p}")
+            p = assert_safe_local_path(pin.path, label=f"state_lobbying_40[{pin_key}]")
             for probe in (pin_key, pin.system, pin.scope, str(p), str(p.resolve())):
                 if _ENCLAVE_OR_CORPFAM_RE.search(probe):
                     raise ValueError(

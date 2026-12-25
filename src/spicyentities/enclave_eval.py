@@ -44,12 +44,10 @@ Hard fail-closed guards (``ss-4gai`` / ``ss-s80d`` / ``ss-cx9r`` / ``ss-k7uc``):
 from __future__ import annotations
 
 import csv
-import gzip
 import hashlib
 import io
 import json
 import re
-import zipfile
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -57,15 +55,22 @@ from pathlib import Path
 import openpyxl
 
 from spicyentities.connectors._io import (
-    _reject_remote_path,
     clean_text,
     open_bounded_duckdb,
     register_parquet_view,
+)
+from spicyentities.connectors._wave3c_archives import (
+    assert_safe_local_path,
+    iter_safe_zip_members,
+    open_bounded_gzip_text,
+    reject_remote_uri,
 )
 from spicyentities.names import normalize_name
 
 ENCLAVE_EVAL_VERSION = "enclave-eval@1.0"
 CORPFAM_EXCLUDED_PAIR_COUNT = 276
+DEFAULT_AUDIT_MAX_TEXT_BYTES = 256 * 1024 * 1024  # 256 MiB fail-closed text scan cap
+DEFAULT_LITTLESIS_MAX_JSON_BYTES = 512 * 1024 * 1024  # 512 MiB fail-closed JSON array cap
 
 # Opaque unordered SHA-256 digests (`sha256(f"{min(a,b)}|{max(a,b)}")`) of all
 # 276 USAspending CorpFam supplier benchmark pairs (ss-4gai / ss-s80d).
@@ -407,6 +412,7 @@ ENCLAVE_CONTAMINATION_MARKERS: tuple[str, ...] = (
     "odf_enclave",
     "odf-enclave",
     "sovai_ticker",
+    "marquette",
     "attorneysgeneral_multistate",
     "co_charities_associated_persons",
     "mr4v_jz8u",
@@ -482,51 +488,21 @@ def canonical_pair_sha256(left_id: str, right_id: str) -> str:
     return hashlib.sha256(f"{lo}|{hi}".encode("utf-8")).hexdigest()
 
 
-_PATH_NORMALIZED_REMOTE_RE = re.compile(
-    r"(?i)^\s*(?:https?|s3[an]?|r2|gs|gcs|hf|az|abfss?|ftp|ftps|file|oci|wasbs?|hdfs|sftp):/"
-)
-
-
-def _reject_remote_uri(path: Path | str) -> str:
-    """Refuse remote URIs even after ``pathlib.Path`` collapses ``://`` to ``:/``."""
-    raw = _reject_remote_path(path)
-    if _PATH_NORMALIZED_REMOTE_RE.match(raw):
-        raise ValueError(f"Refusing remote URI path: {raw!r}")
-    return raw
-
-
 def _assert_local_no_symlinks(path: Path | str, *, label: str) -> Path:
-    raw = _reject_remote_uri(path)
-    p = Path(raw)
-    if p.is_symlink():
-        raise ValueError(f"Refusing symlink for {label}: {p}")
-    probe = p
-    chain: list[Path] = []
-    while True:
-        chain.append(probe)
-        parent = probe.parent
-        if parent == probe:
-            break
-        probe = parent
-    for candidate in reversed(chain):
-        if candidate in _SYSTEM_SYMLINK_ROOTS:
-            continue
-        if candidate.is_symlink():
-            raise ValueError(f"Refusing symlink ancestor at {candidate} for {label}: {p}")
-    return p
+    return assert_safe_local_path(path, label=label)
 
 
 def assert_not_corpfam_path(path: Path | str | None, *, label: str = "input") -> Path | None:
     """Fail closed if ``path`` (raw or symlink-resolved) references CorpFam or is a remote URI / symlink."""
     if path is None:
         return None
-    raw = _reject_remote_uri(path)
-    p = Path(raw)
-    if _CORPFAM_PATH_RE.search(raw) or _CORPFAM_PATH_RE.search(str(p.resolve())):
+    raw = reject_remote_uri(path)
+    probe = Path(raw)
+    if _CORPFAM_PATH_RE.search(raw) or _CORPFAM_PATH_RE.search(str(probe.resolve())):
         raise CorpFamRefusedError(
             f"Zero-circularity guard (ss-4gai/ss-s80d): refused CorpFam path for {label}: {path}"
         )
-    return _assert_local_no_symlinks(p, label=label)
+    return assert_safe_local_path(probe, label=label)
 
 
 def load_corpfam_exclusion_hashes(exclusion_csv: Path | str) -> frozenset[str]:
@@ -596,10 +572,15 @@ def _scan_text_for_contamination(
             findings.append(ContaminationFinding(file_rel, "enclave_contamination", m, context_label))
 
 
+_AUDIT_TEXT_SUFFIXES: tuple[str, ...] = (".json", ".jsonl", ".csv", ".tsv", ".txt")
+_AUDIT_GZ_TEXT_SUFFIXES: tuple[str, ...] = (".json.gz", ".jsonl.gz", ".csv.gz", ".tsv.gz", ".txt.gz")
+
+
 def audit_public_export_dir(
     export_dir: Path | str,
     *,
     raise_on_violation: bool = True,
+    max_text_bytes: int = DEFAULT_AUDIT_MAX_TEXT_BYTES,
 ) -> PublicExportAuditReport:
     """Audit a candidate public export directory fail-closed for statutory-wall & enclave leaks."""
     root = _assert_local_no_symlinks(export_dir, label="public_export_dir")
@@ -623,8 +604,8 @@ def audit_public_export_dir(
         # 1. Check relative file path itself!
         _scan_text_for_contamination(rel, file_rel=rel, context_label="filename", findings=findings)
 
-        suffix = child.suffix.lower()
-        if suffix == ".parquet":
+        name_l = child.name.lower()
+        if name_l.endswith(".parquet"):
             con = open_bounded_duckdb()
             try:
                 register_parquet_view(con, "pub_tbl", child, reject_symlinks=True, require_file=True)
@@ -637,33 +618,39 @@ def audit_public_export_dir(
                 if "audience" in {c.lower() for c in cols}:
                     aud_col = next(c for c in cols if c.lower() == "audience")
                     q_col = '"' + aud_col.replace('"', '""') + '"'
-                    n_int = int(
-                        con.execute(
-                            f"SELECT COUNT(*) FROM pub_tbl WHERE lower(COALESCE(CAST({q_col} AS VARCHAR), '')) = 'internal_evidence_only'"
-                        ).fetchone()[0]
-                    )
-                    if n_int > 0:
+                    non_pub = con.execute(
+                        f"SELECT lower(COALESCE(CAST({q_col} AS VARCHAR), '<NULL>')) AS aud, COUNT(*) "
+                        f"FROM pub_tbl "
+                        f"WHERE lower(COALESCE(CAST({q_col} AS VARCHAR), '')) <> 'publishable' "
+                        f"GROUP BY 1 ORDER BY 1"
+                    ).fetchall()
+                    for aud_val, n_bad in non_pub:
                         findings.append(
                             ContaminationFinding(
                                 rel,
                                 "internal_audience_leak",
-                                "internal_evidence_only",
-                                f"{n_int} row(s) with audience='internal_evidence_only' in public export",
+                                str(aud_val),
+                                f"{int(n_bad)} row(s) with non-publishable audience={aud_val!r} in public export",
                             )
                         )
 
-                # Scan VARCHAR columns for statutory-wall & enclave markers via DuckDB!
-                varchar_cols = [c for c in cols if "VARCHAR" in col_types.get(c, "")]
+                # Scan VARCHAR, VARCHAR[], STRUCT, MAP, and JSON columns via CAST(... AS VARCHAR) in DuckDB!
+                text_like_cols = [
+                    c
+                    for c in cols
+                    if any(tok in col_types.get(c, "") for tok in ("VARCHAR", "JSON", "STRUCT", "MAP"))
+                ]
                 marker_groups = (
                     ("statutory_52_usc_30111_a_4", STATUTORY_52_USC_MARKERS),
                     ("statutory_5_usc_13107", STATUTORY_5_USC_MARKERS),
                     ("enclave_contamination", ENCLAVE_CONTAMINATION_MARKERS),
                 )
-                for col in varchar_cols:
+                for col in text_like_cols:
                     q_col = '"' + col.replace('"', '""') + '"'
+                    col_expr = f"lower(COALESCE(CAST({q_col} AS VARCHAR), ''))"
                     for cat, markers in marker_groups:
                         conds = " OR ".join(
-                            f"strpos(lower(COALESCE({q_col}, '')), '{m.replace(chr(39), chr(39) * 2)}') > 0"
+                            f"strpos({col_expr}, '{m.replace(chr(39), chr(39) * 2)}') > 0"
                             for m in markers
                         )
                         hits = con.execute(
@@ -682,12 +669,19 @@ def audit_public_export_dir(
                             )
             finally:
                 con.close()
-        elif suffix in {".json", ".jsonl", ".csv", ".tsv", ".txt"}:
+        elif name_l.endswith(_AUDIT_GZ_TEXT_SUFFIXES):
+            with open_bounded_gzip_text(child, encoding="utf-8", max_bytes=max_text_bytes) as fh:
+                for idx, line in enumerate(fh, start=1):
+                    _scan_text_for_contamination(line, file_rel=rel, context_label=f"gz_line:{idx}", findings=findings)
+        elif name_l.endswith(_AUDIT_TEXT_SUFFIXES):
+            fsize = child.stat().st_size
+            if fsize > max_text_bytes:
+                raise ValueError(
+                    f"Public export text file exceeds fail-closed audit cap ({fsize} > {max_text_bytes} bytes): {rel}"
+                )
             with child.open("rt", encoding="utf-8", errors="replace") as fh:
                 for idx, line in enumerate(fh, start=1):
                     _scan_text_for_contamination(line, file_rel=rel, context_label=f"line:{idx}", findings=findings)
-                    if idx >= 50_000:
-                        break
 
     # Deduplicate findings deterministically
     unique_findings = tuple(
@@ -878,8 +872,12 @@ class EnclaveBenchmarkEvaluator:
                 finally:
                     wb.close()
             else:
-                opener = gzip.open if nl.endswith(".gz") else open
-                with opener(p, "rt", encoding="utf-8-sig", errors="replace", newline="") as fh:
+                fh_ctx = (
+                    open_bounded_gzip_text(p, encoding="utf-8-sig")
+                    if nl.endswith(".gz")
+                    else p.open("rt", encoding="utf-8-sig", errors="replace", newline="")
+                )
+                with fh_ctx as fh:
                     for row in csv.DictReader(fh):
                         ci = {clean_text(k).lower(): v for k, v in row.items() if k is not None}
                         ein = re.sub(r"\D+", "", clean_text(ci.get("organization ein") or ci.get("ein")))
@@ -928,15 +926,42 @@ class EnclaveBenchmarkEvaluator:
         extra_hashes = self._extra_exclusion_hashes()
         cat = _load_catalog_readonly(catalog_tables, extra_excluded_hashes=extra_hashes)
 
-        opener = gzip.open if ent_p.name.lower().endswith(".gz") else open
-        with opener(ent_p, "rt", encoding="utf-8", errors="replace") as fh:
-            raw = fh.read()
-        items = json.loads(raw) if raw.lstrip().startswith("[") else [json.loads(ln) for ln in raw.splitlines() if ln.strip()]
+        def _iter_littlesis_items(path: Path) -> Iterable[object]:
+            nl = path.name.lower()
+            fh_ctx = (
+                open_bounded_gzip_text(path, encoding="utf-8", max_bytes=DEFAULT_LITTLESIS_MAX_JSON_BYTES)
+                if nl.endswith(".gz")
+                else path.open("rt", encoding="utf-8", errors="replace")
+            )
+            if not nl.endswith(".gz") and path.stat().st_size > DEFAULT_LITTLESIS_MAX_JSON_BYTES:
+                raise ValueError(
+                    f"LittleSis file exceeds fail-closed read cap ({path.stat().st_size} > {DEFAULT_LITTLESIS_MAX_JSON_BYTES}): {path.name}"
+                )
+            with fh_ctx as fh:
+                first_line = fh.readline()
+                while first_line and not first_line.strip():
+                    first_line = fh.readline()
+                if not first_line:
+                    return
+                if first_line.lstrip().startswith("["):
+                    # JSON array: stream-parse bounded payload
+                    rest = fh.read(DEFAULT_LITTLESIS_MAX_JSON_BYTES)
+                    payload = json.loads(first_line + rest)
+                    if isinstance(payload, list):
+                        for obj in payload:
+                            yield obj
+                    return
+                # JSONL: stream one object per line so max_rows_per_source stops immediately
+                yield json.loads(first_line)
+                for ln in fh:
+                    ls = ln.strip()
+                    if ls:
+                        yield json.loads(ls)
 
         evaluated = 0
         matched = 0
         concordant = 0
-        for item in items:
+        for item in _iter_littlesis_items(ent_p):
             if self.max_rows_per_source is not None and evaluated >= self.max_rows_per_source:
                 break
             attrs = item.get("attributes", item) if isinstance(item, dict) else {}
@@ -1004,14 +1029,16 @@ class EnclaveBenchmarkEvaluator:
                     concordant += 1
 
         if p.name.lower().endswith(".zip"):
-            with zipfile.ZipFile(p, "r") as zf:
-                for member in sorted(zf.namelist()):
-                    if member.endswith("/") or "nodes-entities" not in member.lower():
-                        continue
-                    if member.startswith("/") or ".." in Path(member).parts or "\\" in member:
-                        raise ValueError(f"Unsafe ZIP member in {p.name}: {member!r}")
-                    with zf.open(member, "r") as raw_fh:
-                        _consume(io.TextIOWrapper(raw_fh, encoding="utf-8-sig", errors="replace", newline=""))
+            for _member, text_fh in iter_safe_zip_members(
+                p,
+                member_filter=("nodes-entities",),
+                allowed_suffixes=(".csv", ".txt"),
+                encoding="utf-8-sig",
+            ):
+                _consume(text_fh)
+        elif p.name.lower().endswith(".gz"):
+            with open_bounded_gzip_text(p, encoding="utf-8-sig") as fh:
+                _consume(fh)
         else:
             with p.open("rt", encoding="utf-8-sig", errors="replace", newline="") as fh:
                 _consume(fh)
@@ -1053,14 +1080,16 @@ class EnclaveBenchmarkEvaluator:
                     pairs.append((sub_name, par_name))
 
         if p.name.lower().endswith(".zip"):
-            with zipfile.ZipFile(p, "r") as zf:
-                for member in sorted(zf.namelist()):
-                    if member.endswith("/") or "discern_sub_names.csv" not in member.lower():
-                        continue
-                    if member.startswith("/") or ".." in Path(member).parts or "\\" in member:
-                        raise ValueError(f"Unsafe ZIP member in {p.name}: {member!r}")
-                    with zf.open(member, "r") as raw_fh:
-                        _consume_subs(io.TextIOWrapper(raw_fh, encoding="utf-8-sig", errors="replace", newline=""))
+            for _member, text_fh in iter_safe_zip_members(
+                p,
+                member_filter=("discern_sub_names.csv",),
+                allowed_suffixes=(".csv", ".txt"),
+                encoding="utf-8-sig",
+            ):
+                _consume_subs(text_fh)
+        elif p.name.lower().endswith(".gz"):
+            with open_bounded_gzip_text(p, encoding="utf-8-sig") as fh:
+                _consume_subs(fh)
         else:
             with p.open("rt", encoding="utf-8-sig", errors="replace", newline="") as fh:
                 _consume_subs(fh)

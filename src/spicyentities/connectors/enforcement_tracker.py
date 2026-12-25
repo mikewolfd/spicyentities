@@ -38,11 +38,8 @@ Hard privacy, statutory-wall, and provenance invariants:
 from __future__ import annotations
 
 import csv
-import gzip
-import io
 import json
 import re
-import zipfile
 from collections.abc import Iterator, Mapping
 from dataclasses import dataclass, field
 from datetime import date
@@ -69,7 +66,6 @@ from spicyentities.connector_spec import (
     verify_input_pin,
 )
 from spicyentities.connectors._io import (
-    _reject_remote_path,
     clean_text,
     compact_json,
     open_bounded_duckdb,
@@ -77,6 +73,11 @@ from spicyentities.connectors._io import (
     parse_iso_date,
     register_parquet_view,
     table_from_rows,
+)
+from spicyentities.connectors._wave3c_archives import (
+    assert_safe_local_path,
+    iter_safe_zip_members,
+    open_bounded_gzip_text,
 )
 from spicyentities.connectors._wavec_common import (
     assert_no_forbidden_columns,
@@ -200,12 +201,9 @@ _EXTRA_ORG_TOKENS: frozenset[str] = frozenset(
         "airline",
         "airways",
         "aviation",
-        "bank",
         "bancorp",
         "bankshares",
         "brokerage",
-        "care",
-        "center",
         "centre",
         "clinic",
         "coal",
@@ -218,10 +216,8 @@ _EXTRA_ORG_TOKENS: frozenset[str] = frozenset(
         "finance",
         "financial",
         "foundation",
-        "group",
         "health",
         "healthcare",
-        "home",
         "hospital",
         "hospice",
         "industries",
@@ -230,7 +226,6 @@ _EXTRA_ORG_TOKENS: frozenset[str] = frozenset(
         "labs",
         "laboratory",
         "laboratories",
-        "lodge",
         "logistics",
         "manufacturing",
         "medical",
@@ -259,45 +254,45 @@ _EXTRA_ORG_TOKENS: frozenset[str] = frozenset(
         "therapeutics",
         "trading",
         "transportation",
-        "trust",
         "union",
         "utilities",
     }
 )
 
+_FEC_CMTE_RE = re.compile(r"^C[0-9]{8}$")
+_PO_BOX_ONLY_RE = re.compile(r"(?i)\bp\.?\s*o\.?\s*box\s+\d+\b")
+_KNOWN_HEADER_TOKENS: frozenset[str] = frozenset(
+    {
+        "date", "title", "name", "company", "company_name", "mfr_txt", "compname",
+        "respondent", "respondents", "entity_name", "primary_title", "c1",
+        "violator_name", "case_number", "activity_id", "busname", "provider name",
+    }
+)
 
-def _scrub_pii_text(value: object, *, max_len: int = 240) -> str:
-    """Clean text and redact any accidental personal contact PII (emails, phones, SSNs, street addresses)."""
+
+def _scrub_pii_text(value: object, *, max_len: int = 240, strip_street: bool = False) -> str:
+    """Clean text and redact personal contact PII (emails, phones, SSNs, P.O. boxes).
+
+    Street-number stripping is opt-in (``strip_street=True``) so legitimate
+    street-named corporations (e.g. ``14 LAWRENCE AVE PHARMA``) are not mangled,
+    while dedicated address columns are never read.
+    """
     text = clean_text(value)
     if not text:
         return ""
     text = _EMAIL_RE.sub("", text)
     text = _PHONE_RE.sub("", text)
     text = _SSN_RE.sub("", text)
-    text = _PO_BOX_OR_STREET_RE.sub("", text)
+    text = _PO_BOX_ONLY_RE.sub("", text)
+    if strip_street:
+        text = _PO_BOX_OR_STREET_RE.sub("", text)
     text = clean_text(text).strip(" ,;|-:")
     return text[:max_len]
 
 
-_PATH_NORMALIZED_REMOTE_RE = re.compile(
-    r"(?i)^\s*(?:https?|s3[an]?|r2|gs|gcs|hf|az|abfss?|ftp|ftps|file|oci|wasbs?|hdfs|sftp):/"
-)
-
-
-def _reject_remote_uri(path: Path | str) -> str:
-    """Refuse remote URIs even after ``pathlib.Path`` collapses ``://`` to ``:/``."""
-    raw = _reject_remote_path(path)
-    if _PATH_NORMALIZED_REMOTE_RE.match(raw):
-        raise ValueError(f"Refusing remote URI path: {raw!r}")
-    return raw
-
-
 def _assert_direct_gov_pin_safe(pin_key: str, pin: ConnectorInputPin) -> None:
-    """Fail closed on remote URIs, symlinks, statutory-wall tables, third-party mirrors, or enclave/NC files."""
-    _reject_remote_uri(pin.path)
-    p = Path(pin.path)
-    if p.is_symlink():
-        raise ValueError(f"EnforcementTrackerConnector refused symlink input pin {pin_key!r}: {p}")
+    """Fail closed on remote URIs, symlinks/symlink ancestors, statutory-wall tables, mirrors, or enclaves."""
+    p = assert_safe_local_path(pin.path, label=f"enforcement_tracker[{pin_key}]")
     for probe in (pin_key, pin.system, pin.scope, str(p), str(p.resolve()), pin.source_url or ""):
         if _DISALLOWED_SOURCE_RE.search(probe):
             raise ValueError(
@@ -388,6 +383,7 @@ def _iter_records_from_file(
     *,
     delimiter: str = ",",
     zip_member_filter: tuple[str, ...] = (),
+    headerless: bool = False,
     max_rows: int | None = None,
 ) -> Iterator[tuple[str, dict[str, Any]]]:
     """Stream ``(row_locator, record_dict)`` from CSV, CSV.GZ, JSONL(.GZ), ZIP, or Parquet."""
@@ -408,8 +404,13 @@ def _iter_records_from_file(
         return
 
     if name_l.endswith((".jsonl", ".jsonl.gz")):
-        opener = gzip.open if name_l.endswith(".gz") else open
-        with opener(path, "rt", encoding="utf-8", errors="replace") as fh:
+        fh_ctx = (
+            open_bounded_gzip_text(path, encoding="utf-8")
+            if name_l.endswith(".gz")
+            else path.open("rt", encoding="utf-8", errors="replace")
+        )
+        seen_keys: set[str] = set()
+        with fh_ctx as fh:
             for idx, line in enumerate(fh, start=1):
                 if max_rows is not None and emitted >= max_rows:
                     return
@@ -418,59 +419,113 @@ def _iter_records_from_file(
                     continue
                 obj = json.loads(line_s)
                 if isinstance(obj, dict):
-                    if idx == 1:
-                        _check_enf_columns(path.name, list(obj.keys()))
+                    unseen = [str(k) for k in obj.keys() if clean_text(k).lower() not in seen_keys]
+                    if unseen:
+                        _check_enf_columns(path.name, unseen)
+                        seen_keys.update(clean_text(k).lower() for k in unseen)
                     emitted += 1
                     yield f"jsonl:line={idx}", obj
         return
 
     if name_l.endswith(".zip"):
-        with zipfile.ZipFile(path, "r") as zf:
-            members = sorted(zf.namelist())
-            for member in members:
-                if member.endswith("/"):
-                    continue
-                if member.startswith("/") or ".." in Path(member).parts or "\\" in member:
-                    raise ValueError(f"Unsafe ZIP member path in {path.name}: {member!r}")
-                ml = member.lower()
-                if zip_member_filter and not any(tok in ml for tok in zip_member_filter):
-                    continue
-                if not ml.endswith((".csv", ".txt", ".tsv")):
-                    continue
-                with zf.open(member, "r") as raw_mf:
-                    text_mf = io.TextIOWrapper(raw_mf, encoding="utf-8-sig", errors="replace", newline="")
-                    first_line = text_mf.readline()
-                    if not first_line:
+        for member, text_mf in iter_safe_zip_members(
+            path,
+            member_filter=zip_member_filter,
+            allowed_suffixes=(".csv", ".txt", ".tsv"),
+            encoding="utf-8-sig",
+        ):
+            first_line = text_mf.readline()
+            if not first_line:
+                continue
+            ml = member.lower()
+            det_delim = delimiter
+            if ml.endswith(".tsv") or (headerless and "\t" in first_line) or (
+                "\t" in first_line and first_line.count("\t") >= first_line.count(",")
+            ):
+                det_delim = "\t"
+            elif "|" in first_line and first_line.count("|") > first_line.count(","):
+                det_delim = "|"
+            first_vals = next(csv.reader([first_line], delimiter=det_delim), [])
+            first_clean = [clean_text(h) for h in first_vals]
+            is_hdrless = headerless and not any(h.lower() in _KNOWN_HEADER_TOKENS for h in first_clean if h)
+            if is_hdrless:
+                if max_rows is not None and emitted >= max_rows:
+                    return
+                if first_vals:
+                    emitted += 1
+                    yield f"{Path(member).name}:line=1", {
+                        f"col_{i}": v for i, v in enumerate(first_vals)
+                    }
+                reader = csv.reader(text_mf, delimiter=det_delim)
+                for r_idx, vals in enumerate(reader, start=2):
+                    if max_rows is not None and emitted >= max_rows:
+                        return
+                    if not vals:
                         continue
-                    det_delim = delimiter
-                    if ml.endswith(".tsv") or ("\t" in first_line and "," not in first_line):
-                        det_delim = "\t"
-                    elif "|" in first_line and first_line.count("|") > first_line.count(","):
-                        det_delim = "|"
-                    text_stream = io.ChainMap if False else None
-                    _ = text_stream
-                    # Re-parse header + remaining lines
-                    hdr_row = next(csv.reader([first_line], delimiter=det_delim), [])
-                    hdr_clean = [clean_text(h) for h in hdr_row]
-                    if hdr_clean and any(hdr_clean):
-                        _check_enf_columns(f"{path.name}:{member}", hdr_clean)
-                    reader = csv.reader(text_mf, delimiter=det_delim)
-                    for r_idx, vals in enumerate(reader, start=2):
-                        if max_rows is not None and emitted >= max_rows:
-                            return
-                        if not vals:
-                            continue
-                        row_dict = {
-                            hdr_clean[i] if i < len(hdr_clean) and hdr_clean[i] else f"col_{i}": v
-                            for i, v in enumerate(vals)
-                        }
-                        emitted += 1
-                        yield f"{Path(member).name}:line={r_idx}", row_dict
+                    emitted += 1
+                    yield f"{Path(member).name}:line={r_idx}", {
+                        f"col_{i}": v for i, v in enumerate(vals)
+                    }
+            else:
+                if first_clean and any(first_clean):
+                    _check_enf_columns(f"{path.name}:{member}", first_clean)
+                reader = csv.reader(text_mf, delimiter=det_delim)
+                for r_idx, vals in enumerate(reader, start=2):
+                    if max_rows is not None and emitted >= max_rows:
+                        return
+                    if not vals:
+                        continue
+                    row_dict = {
+                        first_clean[i] if i < len(first_clean) and first_clean[i] else f"col_{i}": v
+                        for i, v in enumerate(vals)
+                    }
+                    emitted += 1
+                    yield f"{Path(member).name}:line={r_idx}", row_dict
         return
 
-    # Plain CSV or CSV.GZ
-    opener = gzip.open if name_l.endswith(".gz") else open
-    with opener(path, "rt", encoding="utf-8-sig", errors="replace", newline="") as fh:
+    # Plain CSV/TSV or .GZ
+    fh_ctx = (
+        open_bounded_gzip_text(path, encoding="utf-8-sig")
+        if name_l.endswith(".gz")
+        else path.open("rt", encoding="utf-8-sig", errors="replace", newline="")
+    )
+    with fh_ctx as fh:
+        if headerless:
+            first_line = fh.readline()
+            if not first_line:
+                return
+            det_delim = (
+                "\t"
+                if ("\t" in first_line and (headerless or first_line.count("\t") >= first_line.count(",")))
+                else delimiter
+            )
+            first_vals = next(csv.reader([first_line], delimiter=det_delim), [])
+            first_clean = [clean_text(h) for h in first_vals]
+            if not any(h.lower() in _KNOWN_HEADER_TOKENS for h in first_clean if h):
+                if max_rows is None or emitted < max_rows:
+                    emitted += 1
+                    yield "csv:line=1", {f"col_{i}": v for i, v in enumerate(first_vals)}
+                for idx, vals in enumerate(csv.reader(fh, delimiter=det_delim), start=2):
+                    if max_rows is not None and emitted >= max_rows:
+                        return
+                    if not vals:
+                        continue
+                    emitted += 1
+                    yield f"csv:line={idx}", {f"col_{i}": v for i, v in enumerate(vals)}
+                return
+            _check_enf_columns(path.name, first_clean)
+            for idx, vals in enumerate(csv.reader(fh, delimiter=det_delim), start=2):
+                if max_rows is not None and emitted >= max_rows:
+                    return
+                if not vals:
+                    continue
+                emitted += 1
+                yield f"csv:line={idx}", {
+                    first_clean[i] if i < len(first_clean) and first_clean[i] else f"col_{i}": v
+                    for i, v in enumerate(vals)
+                }
+            return
+
         reader = csv.DictReader(fh, delimiter=delimiter)
         if reader.fieldnames:
             _check_enf_columns(path.name, [clean_text(c) for c in reader.fieldnames])
@@ -564,8 +619,8 @@ def _extract_row_target(
                 # Allow non-US sanctioned entities/vessels/aircraft that are NOT detected as natural persons
                 if _INMATE_RE.search(raw_name) or is_natural_person_or_placeholder_org(raw_name):
                     return None
-                if rec_type == "entity" and sdp.non_person_reason(raw_name) is None and len(raw_name.split()) <= 3:
-                    # Guard against mislabeled person names in CSL entity rows
+                if rec_type == "entity" and sdp.non_person_reason(raw_name) is None:
+                    # Guard against mislabeled person names in CSL entity rows regardless of word count
                     if not has_corporate_or_institutional_marker(raw_name):
                         return None
         source_list = _get("source")
@@ -645,7 +700,8 @@ def _extract_row_target(
 
     # 5. FEC Legal Dockets (MURs / ADRs / Admin Fines — 0 contributor/Schedule A!)
     if family == "fec":
-        cmte_id = _get("committee_id").upper()
+        raw_cmte = _get("committee_id").upper()
+        cmte_id = raw_cmte if _FEC_CMTE_RE.fullmatch(raw_cmte) else ""
         case_no = _get("case_serial", "no", "doc_id", "case_number")
         name = _scrub_pii_text(_get("name", "committee_name", "respondent_name"))
         # For MURs / ADRs JSONL, respondents may be in a list field
@@ -660,7 +716,7 @@ def _extract_row_target(
             fallback=as_of,
         )
         # Note: fec_committee is not in enforcement_action_against object systems, so use org_mention
-        # unless corroborated to sam/sec/lei/ein; preserve committee_id in evidence_locator metadata!
+        # unless corroborated to sam/sec/lei/ein; preserve validated committee_id in evidence_locator metadata!
         target_name = name or (f"FEC Committee {cmte_id}" if cmte_id else "")
         if not target_name or (not cmte_id and not _is_org_respondent(target_name)):
             return None
@@ -691,27 +747,33 @@ def _extract_row_target(
     if family == "bsee" and _get("c1").lower().startswith("operator name"):
         return None
 
-    resp_raw = _get(
-        "violator_name",
-        "current_controller_name",
-        "bus_asc_name",
-        "mfr_txt",
-        "compname",
-        "company",
-        "company_name",
-        "bank name",
-        "institution_name",
-        "entity_name",
-        "respondent",
-        "respondents",
-        "primary_title",
-        "entity_or_title",
-        "mattername",
-        "title",
-        "name",
-        "c1",
-        "col_5",  # NHTSA FLAT_INV / FLAT_RCL manufacturer column fallback
-    )
+    # Headerless NHTSA FLAT_RCL (29 cols: col_7=manufacturer, col_12/15/8=date, col_1=campaign)
+    # vs FLAT_INV (11 cols: col_5=manufacturer, col_6=open_date, col_0=inv_id)
+    if family == "nhtsa" and "col_5" in ci:
+        is_rcl = "col_15" in ci or len(ci) >= 20
+        resp_raw = _get("col_7", "col_14") if is_rcl else _get("col_5")
+    else:
+        resp_raw = _get(
+            "violator_name",
+            "current_controller_name",
+            "bus_asc_name",
+            "mfr_txt",
+            "compname",
+            "company",
+            "company_name",
+            "bank name",
+            "institution_name",
+            "entity_name",
+            "respondent",
+            "respondents",
+            "primary_title",
+            "entity_or_title",
+            "mattername",
+            "title",
+            "name",
+            "c1",
+            "col_5",
+        )
     # Strip trailing release annotations like " | Release No. | ..." in SEC trading suspensions
     if "|" in resp_raw:
         resp_raw = clean_text(resp_raw.split("|", 1)[0])
@@ -743,26 +805,32 @@ def _extract_row_target(
     elif ein_digits and _EIN_RE.fullmatch(ein_digits) and ein_digits not in {"000000000", "999999999"}:
         obj_sys, obj_id, obj_mention = "ein", ein_digits, None
 
-    enf_date, vbasis = _parse_enforcement_date(
-        _get(
-            "date",
-            "action_date",
-            "matterenforcementdate",
-            "inc_date",
-            "inc_issue_date",
-            "insp_end_date",
-            "closing date",
-            "effective_date",
-            "col1",
-            "year",
-            "col_6",
-        ),
-        fallback=as_of,
-    )
+    if family == "nhtsa" and "col_5" in ci:
+        is_rcl = "col_15" in ci or len(ci) >= 20
+        date_raw = _get("col_12", "col_15", "col_16", "col_8") if is_rcl else _get("col_6", "col_7")
+        enf_date, vbasis = _parse_enforcement_date(date_raw, fallback=as_of)
+    else:
+        enf_date, vbasis = _parse_enforcement_date(
+            _get(
+                "date",
+                "action_date",
+                "matterenforcementdate",
+                "inc_date",
+                "inc_issue_date",
+                "insp_end_date",
+                "closing date",
+                "effective_date",
+                "col1",
+                "year",
+                "col_6",
+            ),
+            fallback=as_of,
+        )
     case_id = _scrub_pii_text(
         _get(
             "case_number",
             "matternumber",
+            "col_1" if (family == "nhtsa" and ("col_15" in ci or len(ci) >= 20)) else "col_0",
             "violation_no",
             "event_nbr",
             "assess_case_no",
@@ -893,6 +961,7 @@ class EnforcementTrackerConnector:
             for row_loc, record in _iter_records_from_file(
                 Path(pin.path),
                 zip_member_filter=zip_filter,
+                headerless=(family == "nhtsa"),
                 max_rows=self.max_rows_per_pin,
             ):
                 extracted = _extract_row_target(family, record, as_of=ctx.as_of)
@@ -952,11 +1021,11 @@ class EnforcementTrackerConnector:
                         existing["last_observed_on"] = vfrom
 
         rel_rows = [rel_agg[k] for k in sorted(rel_agg)]
-        # Final fail-closed PII / statutory sanity assertion across emitted rows
+        # Final fail-closed PII / statutory sanity assertion across ALL emitted text fields
         for r in rel_rows:
             for field_name in ("object_mention_text", "role_detail", "evidence_locator"):
                 val = r.get(field_name) or ""
-                if _EMAIL_RE.search(val) or _SSN_RE.search(val):
+                if _EMAIL_RE.search(val) or _PHONE_RE.search(val) or _SSN_RE.search(val):
                     raise StatutoryWallViolationError(
                         f"Personal contact PII detected in {self.name}.{field_name}: {val!r}"
                     )

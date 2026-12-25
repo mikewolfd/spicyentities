@@ -21,6 +21,11 @@ from spicyentities.connector_spec import (
     ConnectorInputPin,
     validate_connector_registration,
 )
+from spicyentities.connectors._wave3c_archives import (
+    iter_safe_tar_members,
+    iter_safe_zip_members,
+    open_bounded_gzip_text,
+)
 from spicyentities.connectors.enforcement_tracker import (
     ENFORCEMENT_TRACKER_ASSERTER,
     US_PUBLIC_DOMAIN_LICENSE,
@@ -31,6 +36,7 @@ from spicyentities.connectors.state_lobbying_40 import (
     GovSpotReconciliationReceipt,
     StateLobbying40Connector,
     ThirdPartyMirrorRefusedError,
+    _normalize_state_code,
 )
 
 AS_OF = date(2026, 12, 25)
@@ -440,3 +446,294 @@ def test_state_lobbying_40_third_party_mirror_25_row_gov_receipt_gate(tmp_path: 
         ).extract(
             ConnectorContext(as_of=AS_OF, base_tables={}, scratch_dir=tmp_path / "m7", input_pins={"state_lobbying:ma": mirror_pin})
         )
+
+    # 8. BLOCKER 3 forged-receipt bypasses ALL HARD-REFUSED!
+    # 8a. Bare https://gov/fake and https://.gov/fake URLs
+    for bad_gov_url in ("https://gov/fake", "https://.gov/fake", "https://a..gov/fake", "http://ethics.ma.gov/x"):
+        forged_url_rcpt = GovSpotReconciliationReceipt(
+            feed_key="state_lobbying:ma",
+            mirror_sha256=mirror_pin.sha256,
+            gov_source_url=bad_gov_url,
+            checked_rows=25,
+            matched_rows=25,
+            mismatch_count=0,
+            sample_locators=tuple(f"row:{i}" for i in range(1, 26)),
+            verified_at="2026-12-25T12:00:00Z",
+            verifier="audit:test",
+            status="verified",
+        )
+        with pytest.raises(ThirdPartyMirrorRefusedError, match="official https"):
+            StateLobbying40Connector(
+                mirror_reconciliation_receipts={"state_lobbying:ma": forged_url_rcpt}
+            ).extract(
+                ConnectorContext(as_of=AS_OF, base_tables={}, scratch_dir=tmp_path / "m8a", input_pins={"state_lobbying:ma": mirror_pin})
+            )
+
+    # 8b. Bool / float / string coercion on checked_rows / matched_rows / mismatch_count
+    with pytest.raises(ThirdPartyMirrorRefusedError, match="exact int"):
+        GovSpotReconciliationReceipt(
+            feed_key="state_lobbying:ma",
+            mirror_sha256=mirror_pin.sha256,
+            gov_source_url="https://lobbying.sec.state.ma.us/PublicReports",
+            checked_rows=25,
+            matched_rows=25,
+            mismatch_count=False,  # type: ignore[arg-type]
+            sample_locators=tuple(f"row:{i}" for i in range(1, 26)),
+            verified_at="2026-12-25T12:00:00Z",
+            verifier="audit:test",
+        )
+    bool_json_rcpt = tmp_path / "bool_receipt.json"
+    bool_json_rcpt.write_text(
+        json.dumps({
+            "feed_key": "state_lobbying:ma",
+            "mirror_sha256": mirror_pin.sha256,
+            "gov_source_url": "https://lobbying.sec.state.ma.us/PublicReports",
+            "checked_rows": 25.0,
+            "matched_rows": 25,
+            "mismatch_count": False,
+            "sample_locators": [f"row:{i}" for i in range(1, 26)],
+            "verified_at": "2026-12-25T12:00:00Z",
+            "verifier": "audit:test",
+            "status": "verified",
+        }),
+        encoding="utf-8",
+    )
+    with pytest.raises(ThirdPartyMirrorRefusedError, match="exact int"):
+        StateLobbying40Connector(
+            mirror_reconciliation_receipts={"state_lobbying:ma": bool_json_rcpt}
+        ).extract(
+            ConnectorContext(as_of=AS_OF, base_tables={}, scratch_dir=tmp_path / "m8b", input_pins={"state_lobbying:ma": mirror_pin})
+        )
+
+    # 8c. feed_key mismatch
+    wrong_key_rcpt = _valid_spot_receipt(mirror_pin.sha256, "state_lobbying:other_state")
+    with pytest.raises(ThirdPartyMirrorRefusedError, match="feed_key"):
+        StateLobbying40Connector(
+            mirror_reconciliation_receipts={"state_lobbying:ma": wrong_key_rcpt}
+        ).extract(
+            ConnectorContext(as_of=AS_OF, base_tables={}, scratch_dir=tmp_path / "m8c", input_pins={"state_lobbying:ma": mirror_pin})
+        )
+
+    # 8d. Symlinked ancestor directory on receipt Path
+    real_rdir = tmp_path / "real_rcpt_dir"
+    real_rdir.mkdir()
+    nested_rcpt = real_rdir / "ok.json"
+    nested_rcpt.write_text(rcpt_path.read_text(encoding="utf-8"), encoding="utf-8")
+    sym_rdir = tmp_path / "sym_rcpt_dir"
+    sym_rdir.symlink_to(real_rdir)
+    with pytest.raises(ThirdPartyMirrorRefusedError, match="symlink"):
+        StateLobbying40Connector(
+            mirror_reconciliation_receipts={"state_lobbying:ma": sym_rdir / "ok.json"}
+        ).extract(
+            ConnectorContext(as_of=AS_OF, base_tables={}, scratch_dir=tmp_path / "m8d", input_pins={"state_lobbying:ma": mirror_pin})
+        )
+
+    # 8e. Corrupt JSON and invalid UTF-8 wrapped into ThirdPartyMirrorRefusedError
+    bad_json = tmp_path / "corrupt.json"
+    bad_json.write_text("{not valid json", encoding="utf-8")
+    with pytest.raises(ThirdPartyMirrorRefusedError):
+        StateLobbying40Connector(
+            mirror_reconciliation_receipts={"state_lobbying:ma": bad_json}
+        ).extract(
+            ConnectorContext(as_of=AS_OF, base_tables={}, scratch_dir=tmp_path / "m8e", input_pins={"state_lobbying:ma": mirror_pin})
+        )
+    bad_utf8 = tmp_path / "bad_utf8.json"
+    bad_utf8.write_bytes(b"\xff\xfe\xfd")
+    with pytest.raises(ThirdPartyMirrorRefusedError):
+        StateLobbying40Connector(
+            mirror_reconciliation_receipts={"state_lobbying:ma": bad_utf8}
+        ).extract(
+            ConnectorContext(as_of=AS_OF, base_tables={}, scratch_dir=tmp_path / "m8f", input_pins={"state_lobbying:ma": mirror_pin})
+        )
+
+
+def test_wave3c_enforcement_nhtsa_headerless_csl_4word_street_name_and_jsonl_record2(tmp_path: Path) -> None:
+    """Regression coverage for BLOCKER 6, WARNING 8/9, and NIT 2/4 in EnforcementTrackerConnector."""
+    conn = EnforcementTrackerConnector()
+    assert conn.raw_visual_review_ref.disposition in {"valid", "corrected"}
+
+    # 1. Headerless NHTSA FLAT_INV.zip (11 cols) + FLAT_RCL_POST_2010.zip (29 cols) emit line 1 AND line 2!
+    inv_zip = tmp_path / "FLAT_INV.zip"
+    with zipfile.ZipFile(inv_zip, "w") as zf:
+        zf.writestr(
+            "FLAT_INV.txt",
+            "AQ08001\tPACE AMERICAN\tTRAILER\t2003\tWHEELS\tPACE AMERICAN, INC.\t20080618\t20081029\t\tSUBJ\tSUMMARY\n"
+            "EA24002\tFORD\tF150\t2024\tBRAKES\tFORD MOTOR COMPANY\t20240501\t\t\tSUBJ2\tSUMMARY2\n",
+        )
+    rcl_zip = tmp_path / "FLAT_RCL_POST_2010.zip"
+    with zipfile.ZipFile(rcl_zip, "w") as zf:
+        row1 = [""] * 29
+        row1[0], row1[1], row1[7], row1[12] = "81716", "10E045000", "BENTLEY MOTORS, INC.", "20101103"
+        zf.writestr("FLAT_RCL_POST_2010.txt", "\t".join(row1) + "\n")
+
+    # 2. CSL 4-word human name ("Carlos Alberto Morales Garcia") + ambiguous surname names ("John Bank", "Sarah Home") dropped!
+    csl_csv = _write_csv(
+        tmp_path / "csl_extra.csv",
+        ["_id", "source", "type", "name", "start_date"],
+        [
+            ["201", "OFAC SDN - Treasury Department", "Entity", "Carlos Alberto Morales Garcia", "2024-01-01"],
+            ["202", "OFAC SDN - Treasury Department", "Entity", "John Bank", "2024-01-01"],
+            ["203", "OFAC SDN - Treasury Department", "Entity", "Sarah Home", "2024-01-01"],
+            ["204", "OFAC SDN - Treasury Department", "Entity", "14 LAWRENCE AVE PHARMA LLC", "2024-01-01"],
+        ],
+    )
+
+    # 3. FEC malformed committee_id with natural person dropped; valid C00123456 kept
+    fec_jsonl = tmp_path / "fec_legal.jsonl"
+    fec_jsonl.write_text(
+        json.dumps({"doc_id": "1", "committee_id": "BAD_ID", "name": "Jane Individual", "final_determination_date": "2025-01-01"}) + "\n"
+        + json.dumps({"doc_id": "2", "committee_id": "C00123456", "name": "CIVIC ACTION COMMITTEE", "final_determination_date": "2025-02-02"}) + "\n",
+        encoding="utf-8",
+    )
+
+    out = conn.extract(
+        ConnectorContext(
+            as_of=AS_OF,
+            base_tables={},
+            scratch_dir=tmp_path / "s_nhtsa",
+            input_pins={
+                "nhtsa_enforcement:inv": _pin(inv_zip),
+                "nhtsa_enforcement:rcl": _pin(rcl_zip),
+                "trade_gov_csl": _pin(csl_csv),
+                "fec_enforcement:legal": _pin(fec_jsonl),
+            },
+        )
+    )
+    rels = out.rel_claim.to_pylist()
+    mentions = {r["object_mention_text"] for r in rels}
+    assert "PACE AMERICAN, INC." in mentions
+    assert "FORD MOTOR COMPANY" in mentions
+    assert "BENTLEY MOTORS, INC." in mentions
+    assert "14 LAWRENCE AVE PHARMA LLC" in mentions  # NOT mangled to "PHARMA LLC"!
+    assert "CIVIC ACTION COMMITTEE" in mentions
+    for dropped in ("Carlos Alberto Morales Garcia", "John Bank", "Sarah Home", "Jane Individual"):
+        assert dropped not in mentions
+
+    # 4. Forbidden column introduced on JSONL record #2 (not record #1!) CAUGHT fail-closed!
+    late_donor_jsonl = tmp_path / "fec_late_leak.jsonl"
+    late_donor_jsonl.write_text(
+        json.dumps({"doc_id": "1", "committee_id": "C00123456", "name": "CLEAN COMMITTEE"}) + "\n"
+        + json.dumps({"doc_id": "2", "contributor_name": "Jane Donor", "contribution_receipt_amount": 500}) + "\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(StatutoryWallViolationError):
+        conn.extract(
+            ConnectorContext(
+                as_of=AS_OF,
+                base_tables={},
+                scratch_dir=tmp_path / "s_late",
+                input_pins={"fec_enforcement:late": _pin(late_donor_jsonl)},
+            )
+        )
+
+    # 5. Symlinked ancestor directory on input pin refused fail-closed!
+    real_dir = tmp_path / "real_enf_dir"
+    real_dir.mkdir()
+    real_csv = _write_csv(real_dir / "cfpb.csv", ["date", "title"], [["2025-01-01", "Acme Corp"]])
+    sym_dir = tmp_path / "sym_enf_dir"
+    sym_dir.symlink_to(real_dir)
+    with pytest.raises(ValueError, match="symlink"):
+        conn.extract(
+            ConnectorContext(
+                as_of=AS_OF,
+                base_tables={},
+                scratch_dir=tmp_path / "s_sym_anc",
+                input_pins={"cfpb_enforcement": _pin(sym_dir / real_csv.name)},
+            )
+        )
+
+
+def test_wave3c_lobbying_state_inference_mirror_patterns_and_archive_bombs(tmp_path: Path) -> None:
+    """Regression coverage for WARNING 12, WARNING 9, NIT 3, and BLOCKER 5 bounded archive helpers."""
+    conn = StateLobbying40Connector()
+    assert conn.raw_visual_review_ref.disposition == "corrected"
+
+    # WARNING 12: us_md, la_city, los_angeles, LobbyistState, and space/hyphen PII columns!
+    assert _normalize_state_code("", fallback_key="state_lobbying_feed:us_md") == "md"
+    assert _normalize_state_code("", fallback_key="state_lobbying:la_city_2026") == "ca"
+    assert _normalize_state_code("", fallback_key="state_lobbying:los_angeles") == "ca"
+
+    lob_csv = _write_csv(
+        tmp_path / "state_us_md.csv",
+        ["LobbyistState", "FirmName", "ClientName", "LobbyistName", "Home Address", "Permanent-Address"],
+        [["MD", "Chesapeake Strategies LLC", "Maryland Hospital Association", "Elena Rivera", "99 Secret Ln", "100 Private Rd"]],
+    )
+    out = conn.extract(
+        ConnectorContext(
+            as_of=AS_OF,
+            base_tables={},
+            scratch_dir=tmp_path / "s_w12",
+            input_pins={"state_lobbying_feed:us_md": _pin(lob_csv, system="state_lobbying_firm")},
+        )
+    )
+    assert out.rel_claim.num_rows == 2
+    blob = json.dumps(out.entity_obs.to_pylist() + out.rel_claim.to_pylist(), default=str)
+    assert "99 Secret Ln" not in blob and "100 Private Rd" not in blob
+
+    # Broadened mirror filename detection (e.g. "mirror.csv", "tx-mirror.csv")
+    for fname in ("mirror.csv", "tx-mirror.csv"):
+        mf = _write_csv(tmp_path / fname, ["State", "FirmName", "ClientName"], [["TX", "Lone Star Strategies LLC", "Texas Energy Coalition"]])
+        with pytest.raises(ThirdPartyMirrorRefusedError):
+            conn.extract(
+                ConnectorContext(
+                    as_of=AS_OF,
+                    base_tables={},
+                    scratch_dir=tmp_path / f"s_{fname}",
+                    input_pins={"state_lobbying:tx": _pin(mf, system="state_lobbying_firm")},
+                )
+            )
+
+    # Record #2 forbidden column in JSONL caught fail-closed
+    bad_jsonl = tmp_path / "lob_late.jsonl"
+    bad_jsonl.write_text(
+        json.dumps({"state": "MD", "firm_name": "Chesapeake Strategies LLC", "client_name": "Maryland Hospital Association"}) + "\n"
+        + json.dumps({"state": "MD", "contributor_name": "Secret Donor"}) + "\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(StatutoryWallViolationError):
+        conn.extract(
+            ConnectorContext(
+                as_of=AS_OF,
+                base_tables={},
+                scratch_dir=tmp_path / "s_lob_late",
+                input_pins={"state_lobbying:md": _pin(bad_jsonl, system="state_lobbying_firm")},
+            )
+        )
+
+    # BLOCKER 5: bounded ZIP / tar / gzip helper tests (backslash, .., bomb ratio, size cap, corrupt archive!)
+    bad_bs_zip = tmp_path / "backslash.zip"
+    with zipfile.ZipFile(bad_bs_zip, "w") as zf:
+        zf.writestr("sub\\evil.csv", "a,b\n1,2\n")
+    with pytest.raises(ValueError, match="backslash"):
+        list(iter_safe_zip_members(bad_bs_zip))
+
+    bad_trav_zip = tmp_path / "traversal.zip"
+    with zipfile.ZipFile(bad_trav_zip, "w") as zf:
+        zf.writestr("../escape.csv", "a,b\n1,2\n")
+    with pytest.raises(ValueError, match="traversal"):
+        list(iter_safe_zip_members(bad_trav_zip))
+
+    bomb_zip = tmp_path / "bomb.zip"
+    with zipfile.ZipFile(bomb_zip, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("zeros.csv", "A" * 200_000)
+    with pytest.raises(ValueError, match="compression-ratio|size limit"):
+        list(iter_safe_zip_members(bomb_zip, max_compression_ratio=20.0, ratio_min_bytes=10_000))
+    with pytest.raises(ValueError, match="size limit"):
+        list(iter_safe_zip_members(bomb_zip, max_member_bytes=1024))
+
+    corrupt_zip = tmp_path / "corrupt.zip"
+    corrupt_zip.write_bytes(b"not a zip file")
+    with pytest.raises(ValueError, match="Invalid or unreadable ZIP"):
+        list(iter_safe_zip_members(corrupt_zip))
+
+    corrupt_tar = tmp_path / "corrupt.tar.gz"
+    corrupt_tar.write_bytes(b"not a tar file")
+    with pytest.raises(ValueError, match="Invalid or unreadable tar"):
+        list(iter_safe_tar_members(corrupt_tar))
+
+    bomb_gz = tmp_path / "bomb.csv.gz"
+    with gzip.open(bomb_gz, "wt", encoding="utf-8") as fh:
+        fh.write("B" * 200_000)
+    with pytest.raises(ValueError, match="size limit|compression-ratio"):
+        with open_bounded_gzip_text(bomb_gz, max_bytes=4096) as fh:
+            fh.read()

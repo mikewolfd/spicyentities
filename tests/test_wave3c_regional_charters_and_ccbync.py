@@ -18,9 +18,13 @@ import pyarrow.parquet as pq
 import pytest
 
 from spicyentities import connector_engine
+from spicyentities.base_snapshot import freeze_base_snapshot, load_base_snapshot
+from spicyentities.build import build_seed_release, write_catalog_declarations
 from spicyentities.connector_engine import (
+    EngineOptions,
     PhaseCacheCorruptionError,
     StatutoryWallViolationError,
+    run_connectors,
 )
 from spicyentities.connector_spec import (
     ConnectorContext,
@@ -34,6 +38,7 @@ from spicyentities.connectors.cc_by_nc_sources import (
     CcByNcPublicConnector,
     EnclaveOrUnverifiedSourceRefusedError,
 )
+from spicyentities.connectors.enforcement_tracker import EnforcementTrackerConnector
 from spicyentities.connectors.il_ia_la_ri_charters import (
     RING2_REGIONAL_CHARTERS_MANIFEST_FILENAME,
     RING2_REGIONAL_CHARTERS_REF_FILENAME,
@@ -41,8 +46,18 @@ from spicyentities.connectors.il_ia_la_ri_charters import (
 )
 from spicyentities.connectors.state_charters import (
     RING2_STATE_CHARTERS_REF_SCHEMA,
+    RULING_AGENT_COLLISION,
+    RULING_MANAGER_AMBIGUOUS,
     RULING_MANAGER_CYCLE,
 )
+from spicyentities.connectors.state_lobbying_40 import StateLobbying40Connector
+from spicyentities.fixtures import write_fixture_ledger
+from spicyentities.statutory_agent_stoplist import (
+    StoplistEntry,
+    StoplistLookup,
+    write_stoplist_parquet,
+)
+from tests.test_connector_gleif_rr import _OfflineDdkBackend
 
 AS_OF = date(2026, 12, 25)
 
@@ -65,35 +80,59 @@ def _make_base_tables(root: Path) -> dict[str, Path]:
 
     pq.write_table(
         pa.table({
-            "org_id": ["org:1111111111111111", "org:2222222222222222", "org:3333333333333333"],
-            "canonical_name": ["Prairie Holding LLC", "ACME TRACKER CORP", "Eliza Coffee Memorial Hospital"],
-            "status": ["active", "active", "active"],
-            "audience": ["publishable", "publishable", "publishable"],
+            "org_id": [
+                "org:1111111111111111",
+                "org:2222222222222222",
+                "org:3333333333333333",
+                "ref_org:4444444444444444",
+                "ref_org:5555555555555555",
+            ],
+            "canonical_name": [
+                "Prairie Holding LLC",
+                "ACME TRACKER CORP",
+                "Eliza Coffee Memorial Hospital",
+                "Brewer Yacht Yard Group Inc",
+                "Brewer Operating Marina LLC",
+            ],
+            "status": ["active"] * 5,
+            "audience": ["publishable"] * 5,
         }),
         orgs_p,
     )
     pq.write_table(
         pa.table({
-            "entity_kind": ["organization"] * 5,
+            "entity_kind": ["organization"] * 7,
             "org_id": [
                 "org:1111111111111111",
                 "org:1111111111111111",
                 "org:2222222222222222",
                 "org:3333333333333333",
                 "org:3333333333333333",
+                "ref_org:4444444444444444",
+                "ref_org:5555555555555555",
             ],
-            "source_system": ["sam", "gleif_ra_entity", "sam", "cms_pac_id", "cms_ccn"],
+            "source_system": [
+                "sam",
+                "gleif_ra_entity",
+                "sam",
+                "cms_pac_id",
+                "cms_ccn",
+                "state_charter",
+                "state_charter",
+            ],
             "source_identifier": [
                 "YLQMY5SGNE55",
                 "RA000608|US-IL|00000019",
                 "ZZZZ12345678",
                 "1234567890",
                 "010006",
+                "US-CT|0008766",
+                "US-CT|0006468",
             ],
-            "is_primary": [True, False, True, True, False],
-            "valid_from": pa.array([date(2020, 1, 1)] * 5, type=pa.date32()),
-            "valid_through": pa.array([None] * 5, type=pa.date32()),
-            "audience": ["publishable"] * 5,
+            "is_primary": [True, False, True, True, False, True, True],
+            "valid_from": pa.array([date(2020, 1, 1)] * 7, type=pa.date32()),
+            "valid_through": pa.array([None] * 7, type=pa.date32()),
+            "audience": ["publishable"] * 7,
         }),
         ids_p,
     )
@@ -186,16 +225,19 @@ def test_regional_state_charters_ring1_ring2_disjoint_and_privacy_wall(tmp_path:
         ti.size = len(ri_txt)
         tf.addfile(ti, io.BytesIO(ri_txt))
 
-    # Pre-stripped CT corporate managers Parquet (with planted natural-person row to verify re-filtering!)
+    # Pre-stripped CT corporate managers Parquet:
+    # - Row 1: valid admitted CT edge (US-CT|0008766 -> US-CT|0006468)
+    # - Row 2: natural person -> dropped by privacy wall!
+    # - Row 3: dangling unadmitted US-CT|9999999 -> dropped by admitted_cids gate (WARNING 10)!
     ct_mgr_pq = tmp_path / "ct_managers.parquet"
     pq.write_table(
         pa.table({
-            "charter_id": ["US-CT|0006468", "US-CT|0006468"],
-            "manager_name_raw": ["BREWER YACHT YARD GROUP, INC.", "JANE NATURAL PERSON"],
-            "manager_name_norm": ["BREWER YACHT YARD GROUP INC", "JANE NATURAL PERSON"],
-            "manager_role_raw": ["PRINCIPAL", "PRINCIPAL"],
-            "manager_charter_id_optional": ["US-CT|0008766", None],
-            "source_locator_json": ["{}", "{}"],
+            "charter_id": ["US-CT|0006468", "US-CT|0006468", "US-CT|9999999"],
+            "manager_name_raw": ["BREWER YACHT YARD GROUP, INC.", "JANE NATURAL PERSON", "DANGLING CORP INC"],
+            "manager_name_norm": ["BREWER YACHT YARD GROUP INC", "JANE NATURAL PERSON", "DANGLING CORP INC"],
+            "manager_role_raw": ["PRINCIPAL", "PRINCIPAL", "PRINCIPAL"],
+            "manager_charter_id_optional": ["US-CT|0008766", None, "US-CT|0008766"],
+            "source_locator_json": ["{}", "{}", "{}"],
         }),
         ct_mgr_pq,
     )
@@ -230,12 +272,17 @@ def test_regional_state_charters_ring1_ring2_disjoint_and_privacy_wall(tmp_path:
         allow_tier2_mint=True,
     )
 
-    # 1. GLEIF RA exact corroboration on US-IL|00000019 -> sam:YLQMY5SGNE55
+    # 1. GLEIF RA exact corroboration on US-IL|00000019 -> sam:YLQMY5SGNE55 (E2 + positive judgement!)
     assert out.id_claim.num_rows == 1
     assert out.id_claim.to_pylist()[0]["source_identifier"] == "US-IL|00000019"
     assert out.id_claim.to_pylist()[0]["anchor_identifier"] == "YLQMY5SGNE55"
+    assert out.id_claim.to_pylist()[0]["evidence_grade"] == "E2"
+    pos_jdgs = [r for r in out.judgement_or_queue.to_pylist() if r["record_kind"] == "judgement"]
+    assert len(pos_jdgs) == 1
+    assert pos_jdgs[0]["verdict_or_proposed"] == "positive"
+    assert pos_jdgs[0]["evidence_grade"] == "E2"
 
-    # 2. Corporate-only manager edges (acyclic IL + CT kept; cycle IL 41<->42 quarantined; natural persons dropped!)
+    # 2. Corporate-only manager edges (acyclic IL + admitted CT kept; dangling CT dropped; cycle quarantined with org_mention!)
     rels = out.rel_claim.to_pylist()
     edge_pairs = {(r["subject_identifier"], r["object_identifier"]) for r in rels}
     assert edge_pairs == {
@@ -244,6 +291,12 @@ def test_regional_state_charters_ring1_ring2_disjoint_and_privacy_wall(tmp_path:
     }
     cycle_holds = [r for r in out.judgement_or_queue.to_pylist() if r["ruling"] == RULING_MANAGER_CYCLE]
     assert len(cycle_holds) == 2
+    assert all(
+        h["left_source_system"] == "org_mention"
+        and h["right_source_system"] is None
+        and h["verdict_or_proposed"] == "unsure"
+        for h in cycle_holds
+    )
 
     # 3. Ring-1 vs Ring-2 strict disjointness + ZERO org_id / person_id / PII in Ring-2 Parquet!
     ring1_obs_cids = {r["anchor_identifier"] for r in out.entity_obs.to_pylist()}
@@ -438,3 +491,325 @@ def test_cc_by_nc_connector_attribution_pii_strip_and_enclave_refusal(tmp_path: 
                 input_pins={"uva_duke_prosecutions": _pin(donor_f, system="federal_agencies")},
             )
         )
+
+    # WARNING 11 + NIT 3 + WARNING 8: no dead 'permid' system; disposition='corrected'; bare 'John Smith' dropped!
+    assert "permid" not in conn.identifier_systems
+    assert conn.raw_visual_review_ref.disposition == "corrected"
+
+    uva_edge_csv = tmp_path / "uva_edge.csv"
+    with uva_edge_csv.open("wt", encoding="utf-8", newline="") as fh:
+        w = csv.writer(fh)
+        w.writerow(["COMPANY", "DISPOSITION_TYPE", "PRIMARY_CRIME_CODE", "DATE", "CASE_ID"])
+        w.writerow(["John Smith", "DP", "Fraud", "2024-01-01", "C-1"])  # Bare 2-word human -> MUST DROP!
+        w.writerow(["Midwest Logistics LLC", "NP", "Fraud", "", "C-2"])  # Missing date -> validity_basis='observed_span'!
+    out_uva = conn.extract(
+        ConnectorContext(
+            as_of=AS_OF,
+            base_tables={},
+            scratch_dir=tmp_path / "s_uva_edge",
+            input_pins={"uva_duke_prosecutions": _pin(uva_edge_csv, system="federal_agencies")},
+        )
+    )
+    uva_rels = out_uva.rel_claim.to_pylist()
+    assert len(uva_rels) == 1
+    assert uva_rels[0]["object_mention_text"] == "Midwest Logistics LLC"
+    assert uva_rels[0]["validity_basis"] == "observed_span"
+
+    # WARNING 9: JSONL forbidden column on record #2 caught fail-closed!
+    ddg_late = tmp_path / "ddg_late.jsonl"
+    ddg_late.write_text(
+        json.dumps({"name": "Acme Tracker Corp", "displayName": "Acme", "properties": ["acme.com"]}) + "\n"
+        + json.dumps({"name": "Bad Corp", "contributor_name": "Jane Donor", "properties": ["bad.com"]}) + "\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(StatutoryWallViolationError):
+        conn.extract(
+            ConnectorContext(
+                as_of=AS_OF,
+                base_tables={},
+                scratch_dir=tmp_path / "s_ddg_late",
+                input_pins={"ddg_tracker_radar": _pin(ddg_late, system="sam")},
+            )
+        )
+
+
+# ---------------------------------------------------------------------------
+# 3. BLOCKER 1 (StoplistLookup), WARNING 7 (IL COBOL dates), WARNING 10 (redirects/configs)
+# ---------------------------------------------------------------------------
+
+
+def test_regional_charters_stoplist_il_cobol_dates_and_config_guards(tmp_path: Path) -> None:
+    """Covers BLOCKER 1 (seed + pinned stoplist), WARNING 7 (IL LLC/Corp COBOL dates), and WARNING 10."""
+    # Contradictory config & non-bool guards
+    with pytest.raises(ValueError, match="linked_only_ring1 must be a bool"):
+        RegionalStateChartersConnector(linked_only_ring1=1)  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="requires linked_only_ring1=True"):
+        RegionalStateChartersConnector(linked_only_ring1=False, ring2_export_dir=tmp_path / "r2")
+
+    # Real-format IL LLC dissolved row: LL-STATUS-DATE (20151217) is dissolution_date, NOT 50-yr duration (20431231)!
+    il_mst = tmp_path / "llcallmst.zip"
+    with zipfile.ZipFile(il_mst, "w") as zf:
+        zf.writestr(
+            "llcallmst.txt",
+            "RUN DATE=20260623   FILE:LLC MASTER DATA\n"
+            "00000019006748082015121719940101204312311IL2064 N LINCOLN AVENUE                        CHICAGO                       606140000IL0000000\n"
+            "00000027006748002020010120160101000000001IL100 OFFICE ST                                CHICAGO                       606140000IL0000000\n"
+            "00000028006748002020010120170101000000001IL200 OFFICE ST                                CHICAGO                       606140000IL0000000\n"
+            "00000029006748002020010120180101000000001IL300 OFFICE ST                                CHICAGO                       606140000IL0000000\n"
+            "00000030006748002020010120190101000000001IL400 OFFICE ST                                CHICAGO                       606140000IL0000000\n",
+        )
+    il_nam = tmp_path / "llcallnam.zip"
+    with zipfile.ZipFile(il_nam, "w") as zf:
+        zf.writestr(
+            "llcallnam.txt",
+            "RUN DATE=20260822   FILE:LLC MASTER NAME DATA\n"
+            "00000019DISSOLVED PRAIRIE LLC\n"
+            "00000027C T CORPORATION SYSTEM\n"
+            "00000028PRAIRIE STATUTORY AGENT INC\n"
+            "00000029TARGET OPERATING LLC\n"
+            "00000030CLEAN HOLDING CORP\n",
+        )
+    il_mgr = tmp_path / "llcallmgr.zip"
+    with zipfile.ZipFile(il_mgr, "w") as zf:
+        def _ml(fnum: str, name: str) -> str:
+            return f"{fnum}{name:<60}{'999 HOME ST':<45}{'CHICAGO':<30}{'IL'}{'606140000'}202501011"
+        zf.writestr(
+            "llcallmgr.txt",
+            "RUN DATE=20261222   FILE:LLC MANAGER DATA\n"
+            + _ml("00000029", "C T CORPORATION SYSTEM") + "\n"          # Blocked by DEFAULT seed stoplist!
+            + _ml("00000029", "PRAIRIE STATUTORY AGENT INC") + "\n"     # Blocked ONLY when pinned stoplist is passed!
+            + _ml("00000029", "CLEAN HOLDING CORP") + "\n",             # Legitimate corporate manager!
+        )
+
+    # Real-format IL Corp master (status 07 revoked with 00000000 trans date & '01 13 23' in CORP-SEC-NAME-ADDR!)
+    cdx_mst = tmp_path / "cdxallmst.zip"
+    with zipfile.ZipFile(cdx_mst, "w") as zf:
+        pres_field = "GERRARD B SCHMID 5995 MAYFAIR RD NORTH CANTON OH 44720".ljust(60)
+        sec_field = ("       REVOKED          01 13 23").ljust(60)
+        revoked_line = f"0003126718970828000000003904507600000000{pres_field}{sec_field}"
+        zf.writestr("cdxallmst.txt", f"RUN DATE=20260518   FILE:CORP MASTER DATA\n{revoked_line}\n")
+    cdx_nam = tmp_path / "cdxallnam.zip"
+    with zipfile.ZipFile(cdx_nam, "w") as zf:
+        zf.writestr("cdxallnam.txt", "RUN DATE=20260518   FILE:CORP NAME DATA\n00031267HISTORIC STEEL CORP\n")
+
+    pins_base = {
+        "il_llc_master": _pin(il_mst),
+        "il_llc_names": _pin(il_nam),
+        "il_llc_managers": _pin(il_mgr),
+        "il_corp_master": _pin(cdx_mst),
+        "il_corp_names": _pin(cdx_nam),
+    }
+
+    # Run 1: Default seed-only stoplist blocks "C T CORPORATION SYSTEM", keeps "PRAIRIE STATUTORY AGENT INC" & "CLEAN HOLDING CORP"
+    ring2_a = tmp_path / "ring2_a"
+    conn_a = RegionalStateChartersConnector(linked_only_ring1=True, ring2_export_dir=ring2_a)
+    assert conn_a.raw_visual_review_ref.disposition == "corrected"
+    out_a = conn_a.extract(
+        ConnectorContext(as_of=AS_OF, base_tables={}, scratch_dir=tmp_path / "s_a", input_pins=pins_base)
+    )
+    edges_a = {(r["subject_identifier"], r["object_identifier"]) for r in out_a.rel_claim.to_pylist()}
+    assert ("US-IL|00000027", "US-IL|00000029") not in edges_a  # Default seed stoplist blocked CT Corp!
+    assert ("US-IL|00000028", "US-IL|00000029") in edges_a
+    assert ("US-IL|00000030", "US-IL|00000029") in edges_a
+
+    # Verify WARNING 7 exact COBOL formation & dissolution dates in Ring-2 Parquet (and 0 President/Secretary PII!)
+    r2_rows = {r["state_charter_id"]: r for r in pq.read_table(ring2_a / RING2_REGIONAL_CHARTERS_REF_FILENAME).to_pylist()}
+    assert r2_rows["US-IL|00000019"]["formation_date"] == date(1994, 1, 1)
+    assert r2_rows["US-IL|00000019"]["dissolution_date"] == date(2015, 12, 17)  # NOT 2043-12-31!
+    assert r2_rows["US-IL|00031267"]["formation_date"] == date(1897, 8, 28)
+    assert r2_rows["US-IL|00031267"]["dissolution_date"] == date(2023, 1, 13)
+    assert "GERRARD" not in json.dumps(r2_rows, default=str)
+
+    # Run 2: Pinned stoplist Parquet blocks "PRAIRIE STATUTORY AGENT INC" cleanly without crashing!
+    stoplist_pq = tmp_path / "stoplist.parquet"
+    write_stoplist_parquet(
+        StoplistLookup(
+            dynamic_agent_names=frozenset({"PRAIRIE STATUTORY AGENT"}),
+            entries=(
+                StoplistEntry(
+                    entry_kind="agent_name",
+                    normalized_key="PRAIRIE STATUTORY AGENT",
+                    distinct_charter_count=99,
+                    jurisdictions=("US-IL",),
+                    source_basis="dynamic_fanout_gt_20",
+                ),
+            ),
+        ),
+        stoplist_pq,
+    )
+    pins_with_stop = dict(pins_base)
+    pins_with_stop["state_statutory_agent_stoplist"] = _pin(stoplist_pq, system="state_charter")
+    out_b = RegionalStateChartersConnector(linked_only_ring1=True, ring2_export_dir=tmp_path / "ring2_b").extract(
+        ConnectorContext(as_of=AS_OF, base_tables={}, scratch_dir=tmp_path / "s_b", input_pins=pins_with_stop)
+    )
+    edges_b = {(r["subject_identifier"], r["object_identifier"]) for r in out_b.rel_claim.to_pylist()}
+    assert edges_b == {("US-IL|00000030", "US-IL|00000029")}
+
+    # Run 3: allow_tier2_mint=False intersects ring1_kept_cids with admitted_cids and emits 0 unminted edges/obs
+    out_nomint = RegionalStateChartersConnector(linked_only_ring1=True, ring2_export_dir=tmp_path / "ring2_c").extract(
+        ConnectorContext(
+            as_of=AS_OF,
+            base_tables={},
+            scratch_dir=tmp_path / "s_c",
+            allow_tier2_mint=False,
+            input_pins=pins_base,
+        )
+    )
+    assert out_nomint.entity_obs.num_rows == 0
+    assert out_nomint.rel_claim.num_rows == 0
+
+
+# ---------------------------------------------------------------------------
+# 4. E2E Stage 1-4 connector_engine.run_connectors() + phase_cache_dir HIT/MISS
+# ---------------------------------------------------------------------------
+
+
+def test_wave3c_e2e_run_connectors_and_phase_cache_sidecars(tmp_path: Path) -> None:
+    """Full Stage 1-4 run_connectors() proves zero open_held_keys poisoning on SCC bridges & warm phase-cache HIT/MISS."""
+    env = tmp_path / "env"
+    project = write_catalog_declarations(env / "datamap")
+    ledger_tail = write_fixture_ledger(env / "ledger")
+    fake_docspec = env / "mock-docspec"
+    fake_docspec.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    fake_docspec.chmod(0o700)
+
+    seed = build_seed_release(
+        env / "catalog",
+        backend=_OfflineDdkBackend(),
+        docspec=fake_docspec,
+        project_path=project,
+        first_release=True,
+        fixture_only=True,
+    )
+    snap_dir = env / "base_snap"
+    manifest = freeze_base_snapshot(
+        catalog_dir=seed.catalog_dir,
+        data_dir=seed.data_dir,
+        output_dir=snap_dir,
+        ledger_path=ledger_tail,
+    )
+    base = load_base_snapshot(snap_dir, expected_lock_sha256=manifest.lock_sha256)
+
+    # Plant IL LLC cycle (41 <-> 42) PLUS an acyclic inter-SCC bridge (27 -> 41)!
+    # BLOCKER 2 invariant: 41 & 42 MUST remain publishable and acyclic bridge 27 -> 41 MUST NOT be downgraded!
+    il_mst = tmp_path / "e2e_llcallmst.zip"
+    with zipfile.ZipFile(il_mst, "w") as zf:
+        zf.writestr(
+            "llcallmst.txt",
+            "RUN DATE=20260623   FILE:LLC MASTER DATA\n"
+            "00000027006748002020010120160101000000001IL100 LOOP ST                                  CHICAGO                       606140000IL0000000\n"
+            "00000041006748002020010120180101000000001IL111 LOOP ST                                  CHICAGO                       606140000IL0000000\n"
+            "00000042006748002020010120180101000000001IL222 LOOP ST                                  CHICAGO                       606140000IL0000000\n"
+            "00000099006748002020010120190101000000001IL999 ISOLATED LN                              CHICAGO                       606140000IL0000000\n",
+        )
+    il_nam = tmp_path / "e2e_llcallnam.zip"
+    with zipfile.ZipFile(il_nam, "w") as zf:
+        zf.writestr(
+            "llcallnam.txt",
+            "RUN DATE=20260822   FILE:LLC MASTER NAME DATA\n"
+            "00000027BRIDGE PARENT HOLDING CORP\n"
+            "00000041CYCLE ALPHA LLC\n"
+            "00000042CYCLE BETA LLC\n"
+            "00000099ISOLATED RING TWO LLC\n",
+        )
+    il_mgr = tmp_path / "e2e_llcallmgr.zip"
+    with zipfile.ZipFile(il_mgr, "w") as zf:
+        def _ml(fnum: str, name: str) -> str:
+            return f"{fnum}{name:<60}{'999 HOME ST':<45}{'CHICAGO':<30}{'IL'}{'606140000'}202501011"
+        zf.writestr(
+            "llcallmgr.txt",
+            "RUN DATE=20261222   FILE:LLC MANAGER DATA\n"
+            + _ml("00000041", "BRIDGE PARENT HOLDING CORP") + "\n"  # Acyclic inter-SCC bridge -> MUST STAY PUBLISHABLE!
+            + _ml("00000041", "CYCLE BETA LLC") + "\n"              # Intra-SCC cycle -> QUARANTINED!
+            + _ml("00000042", "CYCLE ALPHA LLC") + "\n",            # Intra-SCC cycle -> QUARANTINED!
+        )
+
+    # CC-BY-NC UVA/Duke pin
+    uva_csv = tmp_path / "e2e_uva.csv"
+    uva_csv.write_text("COMPANY,DISPOSITION_TYPE,PRIMARY_CRIME_CODE,DATE,CASE_ID\nCommonwealth Edison Co.,DP,Bribery,2020-07-17,1:20-cr-00368\n", encoding="utf-8")
+
+    # Direct .gov CFPB pin
+    cfpb_csv = tmp_path / "e2e_cfpb.csv"
+    cfpb_csv.write_text("title,url,date\nSynapse Financial Technologies Inc.,https://www.consumerfinance.gov/x,2025-08-21\n", encoding="utf-8")
+
+    # State lobbying pin
+    lob_csv = tmp_path / "e2e_md_lob.csv"
+    lob_csv.write_text("State,FirmName,ClientName,LobbyistName\nMD,Chesapeake Strategies LLC,Maryland Hospital Association,Elena Rivera\n", encoding="utf-8")
+
+    ring2_dir = tmp_path / "e2e_ring2"
+    attr_dir = tmp_path / "e2e_attr"
+    cache_dir = tmp_path / "e2e_phase_cache"
+
+    connectors = [
+        EnforcementTrackerConnector(),
+        StateLobbying40Connector(),
+        RegionalStateChartersConnector(linked_only_ring1=True, ring2_export_dir=ring2_dir),
+        CcByNcPublicConnector(attribution_export_dir=attr_dir),
+    ]
+    conn_pins = {
+        "enforcement_tracker": {"cfpb_enforcement": _pin(cfpb_csv, system="federal_agencies")},
+        "state_lobbying_40": {"state_lobbying:md": _pin(lob_csv, system="state_lobbying_firm")},
+        "regional_state_charters": {
+            "il_llc_master": _pin(il_mst),
+            "il_llc_names": _pin(il_nam),
+            "il_llc_managers": _pin(il_mgr),
+        },
+        "cc_by_nc_sources": {"uva_duke_prosecutions": _pin(uva_csv, system="federal_agencies")},
+    }
+
+    # Pass 1: Cold cache -> MISS, lands all tables + sidecars cleanly!
+    res1 = run_connectors(
+        base,
+        connectors,
+        output_dir=tmp_path / "e2e_out1",
+        ledger=ledger_tail,
+        options=EngineOptions(as_of=AS_OF, allow_tier2_mint=True),
+        connector_input_pins=conn_pins,
+        phase_cache_dir=cache_dir,
+    )
+    assert all(ev["status"] == "miss" for ev in res1.phase_cache_events)
+    assert (ring2_dir / RING2_REGIONAL_CHARTERS_REF_FILENAME).is_file()
+    assert (attr_dir / CC_BY_NC_ATTRIBUTION_FILENAME).is_file()
+
+    # Verify BLOCKER 2 fix: acyclic bridge 00000027 -> 00000041 stayed PUBLISHABLE (not poisoned by cycle holds on 41<->42!)
+    out_rels = pq.read_table(res1.tables_dir / "linked/entity-relationships.parquet").to_pylist()
+    mgr_rels = [r for r in out_rels if r["relationship_type"] == "state_corporate_manager_of"]
+    assert len(mgr_rels) == 1
+    assert mgr_rels[0]["subject_identifier"] == "US-IL|00000027"
+    assert mgr_rels[0]["object_identifier"] == "US-IL|00000041"
+    assert mgr_rels[0]["audience"] == "publishable"
+
+    out_orgs = pq.read_table(res1.tables_dir / "linked/organizations.parquet").to_pylist()
+    by_name = {o["canonical_name"]: o for o in out_orgs}
+    assert by_name["CYCLE ALPHA LLC"]["audience"] == "publishable"
+    assert by_name["BRIDGE PARENT HOLDING CORP"]["audience"] == "publishable"
+
+    # Pass 2: Warm cache -> HIT (exact sidecar hashes verified!)
+    res2 = run_connectors(
+        base,
+        connectors,
+        output_dir=tmp_path / "e2e_out2",
+        ledger=ledger_tail,
+        options=EngineOptions(as_of=AS_OF, allow_tier2_mint=True),
+        connector_input_pins=conn_pins,
+        phase_cache_dir=cache_dir,
+    )
+    assert all(ev["status"] == "hit" for ev in res2.phase_cache_events)
+
+    # Pass 3: Tampering with CC-BY-NC attribution sidecar triggers fail-closed cache miss/rebuild (never silent stale hit!)
+    (attr_dir / CC_BY_NC_ATTRIBUTION_FILENAME).write_text('{"tampered": true}', encoding="utf-8")
+    res3 = run_connectors(
+        base,
+        connectors,
+        output_dir=tmp_path / "e2e_out3",
+        ledger=ledger_tail,
+        options=EngineOptions(as_of=AS_OF, allow_tier2_mint=True),
+        connector_input_pins=conn_pins,
+        phase_cache_dir=cache_dir,
+    )
+    assert any(ev["status"] == "miss" for ev in res3.phase_cache_events)
+    rebuilt_attr = json.loads((attr_dir / CC_BY_NC_ATTRIBUTION_FILENAME).read_text(encoding="utf-8"))
+    assert rebuilt_attr["non_commercial_license_notice"] == NON_COMMERCIAL_LICENSE_NOTICE
+
+    # Ensure review-queue hold category constants remain wired
+    assert RULING_AGENT_COLLISION and RULING_MANAGER_AMBIGUOUS

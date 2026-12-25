@@ -24,8 +24,6 @@ import io
 import json
 import os
 import re
-import tarfile
-import zipfile
 from collections.abc import Iterator, Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime
@@ -54,7 +52,6 @@ from spicyentities.connector_spec import (
     verify_input_pin,
 )
 from spicyentities.connectors._io import (
-    _reject_remote_path,
     clean_text,
     compact_json,
     open_bounded_duckdb,
@@ -63,6 +60,12 @@ from spicyentities.connectors._io import (
     register_parquet_view,
     table_from_rows,
 )
+from spicyentities.connectors._wave3c_archives import (
+    assert_safe_local_path,
+    iter_safe_tar_members,
+    iter_safe_zip_members,
+)
+from spicyentities.relationships import mention_identifier
 from spicyentities.connectors.ror_rels import tarjan_scc_cycle_map
 from spicyentities.connectors.state_charters import (
     FLOAT_COERCED_CHARTER_RE,
@@ -74,11 +77,11 @@ from spicyentities.connectors.state_charters import (
     STATE_CHARTERS_ASSERTER,
     is_strictly_corporate_manager,
 )
+from spicyentities.guards import NON_MERGE_KEY_SYSTEMS
 from spicyentities.names import normalize_name, registered_key
 from spicyentities.statutory_agent_stoplist import (
     StoplistLookup,
     load_stoplist_parquet,
-    normalize_agent_name,
 )
 
 REGIONAL_CHARTERS_METHOD_VERSION = "regional-state-charters@1.0"
@@ -101,10 +104,11 @@ REGIONAL_GLEIF_RA_CODES: Mapping[str, frozenset[str]] = {
     "US-CT": frozenset({"RA000600"}),
 }
 
-_SYSTEM_SYMLINK_ROOTS: frozenset[Path] = frozenset({Path("/var"), Path("/tmp"), Path("/etc")})
 _BIDI_AND_WS_RE = re.compile(r"[\u200e\u200f\u202a-\u202e\u2066-\u2069\ufeff\s]+")
 _IL_LLC_ACTIVE_STATUSES: frozenset[str] = frozenset({"00", "01", "02", "03", "04"})
 _IL_CORP_ACTIVE_STATUSES: frozenset[str] = frozenset({"00", "01", "02"})
+_IL_CORP_SEC_TRANS_STATUSES: frozenset[str] = frozenset({"04", "06", "07", "08", "09", "10", "12"})
+_IL_CORP_SEC_MM_DD_YY_RE = re.compile(r"^\s*(\d{2})\s+(\d{2})\s+(\d{2})\s*$")
 _LA_CHARTER_LINE_RE = re.compile(
     r"^\s*([0-9]{6,10}[A-Z]?)\s+([0-9]{2}/[0-9]{2}/[0-9]{4})\s+(.+?)(?:\s{2,}.*)?$"
 )
@@ -132,55 +136,14 @@ def normalize_regional_charter_match(jurisdiction: str, raw_id: object) -> str:
     return cleaned
 
 
-_PATH_NORMALIZED_REMOTE_RE = re.compile(
-    r"(?i)^\s*(?:https?|s3[an]?|r2|gs|gcs|hf|az|abfss?|ftp|ftps|file|oci|wasbs?|hdfs|sftp):/"
-)
-
-
-def _reject_remote_uri(path: Path | str) -> str:
-    """Refuse remote URIs even after ``pathlib.Path`` collapses ``://`` to ``:/``."""
-    raw = _reject_remote_path(path)
-    if _PATH_NORMALIZED_REMOTE_RE.match(raw):
-        raise ValueError(f"Refusing remote URI path: {raw!r}")
-    return raw
-
-
 def _validate_local_dir(raw_dir: object, *, label: str = "ring2_export_dir") -> Path:
     """Validate a local output directory fail-closed (no remote URI, no symlinks or symlink ancestors)."""
-    if not isinstance(raw_dir, (Path, str)):
-        raise ValueError(f"{label} must be a Path or str, got {type(raw_dir).__name__}")
-    raw_str = _reject_remote_uri(raw_dir)
-    if not raw_str.strip():
-        raise ValueError(f"{label} must be a non-empty local directory path")
-    target = Path(raw_str)
-    if target.is_symlink():
-        raise ValueError(f"Refusing symlink for {label}: {target}")
-    probe = target
-    chain: list[Path] = []
-    while True:
-        chain.append(probe)
-        parent = probe.parent
-        if parent == probe:
-            break
-        probe = parent
-    for candidate in reversed(chain):
-        if candidate in _SYSTEM_SYMLINK_ROOTS:
-            continue
-        if candidate.is_symlink():
-            raise ValueError(
-                f"Refusing symlink ancestor component at {candidate} for {label}: {target}"
-            )
-    if target.exists() and not target.is_dir():
-        raise ValueError(f"{label} exists and is not a directory: {target}")
-    return target
+    return assert_safe_local_path(raw_dir, label=label, require_dir=True)  # type: ignore[arg-type]
 
 
 def _assert_safe_local_input_pin(pin_key: str, pin: ConnectorInputPin) -> Path:
-    raw = _reject_remote_uri(pin.path)
-    p = Path(raw)
-    if p.is_symlink():
-        raise ValueError(f"RegionalStateChartersConnector refused symlink input {pin_key!r}: {p}")
-    for probe in (pin_key, pin.system, pin.scope, raw, str(p.resolve())):
+    p = assert_safe_local_path(pin.path, label=f"regional_state_charters[{pin_key}]")
+    for probe in (pin_key, pin.system, pin.scope, str(p), str(p.resolve())):
         if _ENCLAVE_OR_CORPFAM_RE.search(probe):
             raise ValueError(
                 f"RegionalStateChartersConnector refused enclave/CorpFam input {pin_key!r}: {probe!r}"
@@ -212,20 +175,32 @@ def _parse_cobol_date(raw: str) -> date | None:
     return parse_iso_date(s, allow_compact_yyyymmdd=True, min_year=1800, max_year=2100)
 
 
+def _parse_il_corp_sec_trans_date(raw: str, *, inc_dt: date | None, as_of: date) -> date | None:
+    """Parse ``MM DD YY`` transaction date from positions 25-32 of ``CORP-SEC-NAME-ADDR`` on dissolved/revoked corps."""
+    m = _IL_CORP_SEC_MM_DD_YY_RE.match(raw)
+    if not m:
+        return None
+    mm, dd, yy = int(m.group(1)), int(m.group(2)), int(m.group(3))
+    # Prefer 2000+yy when <= as_of.year, otherwise 1900+yy (never earlier than inc_dt if known).
+    cand_2000 = 2000 + yy
+    year = cand_2000 if cand_2000 <= as_of.year else 1900 + yy
+    if inc_dt is not None and year < inc_dt.year and cand_2000 >= inc_dt.year:
+        year = cand_2000
+    try:
+        return date(year, mm, dd)
+    except ValueError:
+        return None
+
+
 def _iter_zip_or_text_lines(path: Path) -> Iterator[str]:
     if path.name.lower().endswith(".zip"):
-        with zipfile.ZipFile(path, "r") as zf:
-            for member in sorted(zf.namelist()):
-                if member.endswith("/"):
-                    continue
-                if member.startswith("/") or ".." in Path(member).parts or "\\" in member:
-                    raise ValueError(f"Unsafe ZIP member path in {path.name}: {member!r}")
-                if not member.lower().endswith((".txt", ".csv")):
-                    continue
-                with zf.open(member, "r") as fh:
-                    text = io.TextIOWrapper(fh, encoding="latin-1", errors="replace")
-                    for ln in text:
-                        yield ln.rstrip("\r\n")
+        for _member, text_fh in iter_safe_zip_members(
+            path,
+            allowed_suffixes=(".txt", ".csv"),
+            encoding="latin-1",
+        ):
+            for ln in text_fh:
+                yield ln.rstrip("\r\n")
         return
     with path.open("rt", encoding="latin-1", errors="replace") as fh:
         for ln in fh:
@@ -240,11 +215,21 @@ def _parse_il_cobol_charters(
     corp_master_pin: ConnectorInputPin | None,
     corp_names_pin: ConnectorInputPin | None,
     max_rows: int | None,
+    as_of: date,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     """Parse IL SOS 2026 COBOL fixed-width LLC & Corp files per official proc_llc_data/proc_corp_data specs.
 
-    Strictly strips President/Secretary residential addresses, LLC office street addresses,
-    and manager street/city/zip fields.
+    - ``LL-MASTER``: ``001-008`` file number, ``015-016`` status code, ``017-024``
+      ``LL-STATUS-DATE`` (actual status/dissolution date on dissolved LLCs),
+      ``025-032`` ``LL-ORGANIZED-DATE``; ``033-040`` is planned 50-year duration
+      expiration and is NOT treated as actual dissolution date.
+    - ``CORP-MASTER``: ``001-008`` file number, ``009-016`` ``CORP-INCORP-DATE``,
+      ``030-031`` ``CORP-STATUS``, ``033-040`` ``CORP-TRANS-DATE`` (falling back on
+      revoked/dissolved statuses ``04,06,07,08,09,10,12`` strictly to the numeric
+      ``MM DD YY`` date in positions 25-32 of ``CORP-SEC-NAME-ADDR`` per
+      ``proc_corp_data.pdf``).
+    - Strictly strips President/Secretary residential addresses, LLC office street
+      addresses, and manager street/city/zip fields.
     """
     charters: list[dict[str, Any]] = []
     managers: list[dict[str, Any]] = []
@@ -271,8 +256,10 @@ def _parse_il_cobol_charters(
                 if not fnum.isdigit():
                     continue
                 status_cd = ln[14:16].strip()
+                # Per proc_llc_data.pdf: 017-024 (ln[16:24]) is LL-STATUS-DATE (actual dissolution date),
+                # 025-032 (ln[24:32]) is LL-ORGANIZED-DATE, while 033-040 is planned 50-year duration!
+                status_dt = _parse_cobol_date(ln[16:24])
                 org_dt = _parse_cobol_date(ln[24:32])
-                diss_dt = _parse_cobol_date(ln[32:40])
                 legal_name = llc_names.get(fnum, "")
                 if not legal_name:
                     continue
@@ -289,7 +276,7 @@ def _parse_il_cobol_charters(
                         "status_norm": status_norm,
                         "status_raw": f"IL-LLC-{status_cd}",
                         "formation_date": org_dt,
-                        "dissolution_date": None if status_norm == "active" else diss_dt,
+                        "dissolution_date": None if status_norm == "active" else status_dt,
                         "release_date": None,
                         "source_sha256": llc_master_pin.sha256,
                     }
@@ -352,7 +339,11 @@ def _parse_il_cobol_charters(
                 inc_dt = _parse_cobol_date(ln[8:16])
                 status_cd = ln[29:31].strip()
                 trans_dt = _parse_cobol_date(ln[32:40])
-                # Skip cols 40..160 (President & Secretary residential name/address — 100% PII stripped!)
+                # Skip President & Secretary residential names/addresses at cols 40..160 (100% PII stripped!).
+                # For dissolved/revoked statuses (04,06,07,08,09,10,12) where CORP-TRANS-DATE is 00000000,
+                # parse strictly the numeric MM DD YY date at positions 25-32 of CORP-SEC-NAME-ADDR (ln[124:132]).
+                if trans_dt is None and status_cd in _IL_CORP_SEC_TRANS_STATUSES and len(ln) >= 132:
+                    trans_dt = _parse_il_corp_sec_trans_date(ln[124:132], inc_dt=inc_dt, as_of=as_of)
                 legal_name = corp_names.get(fnum, "")
                 if not legal_name:
                     continue
@@ -420,16 +411,14 @@ def _parse_ia_charters(pin: ConnectorInputPin, *, max_rows: int | None) -> list[
                 return
 
     if p.name.lower().endswith(".zip"):
-        with zipfile.ZipFile(p, "r") as zf:
-            for member in sorted(zf.namelist()):
-                if member.endswith("/") or not member.lower().endswith(".csv"):
-                    continue
-                if member.startswith("/") or ".." in Path(member).parts or "\\" in member:
-                    raise ValueError(f"Unsafe ZIP member path in {p.name}: {member!r}")
-                with zf.open(member, "r") as raw_fh:
-                    _consume_csv(io.TextIOWrapper(raw_fh, encoding="utf-8-sig", errors="replace", newline=""))
-                if max_rows is not None and len(out) >= max_rows:
-                    break
+        for _member, text_fh in iter_safe_zip_members(
+            p,
+            allowed_suffixes=(".csv",),
+            encoding="utf-8-sig",
+        ):
+            _consume_csv(text_fh)
+            if max_rows is not None and len(out) >= max_rows:
+                break
     else:
         with p.open("rt", encoding="utf-8-sig", errors="replace", newline="") as fh:
             _consume_csv(fh)
@@ -498,17 +487,14 @@ def _parse_la_charters(
                         )
 
     if p.name.lower().endswith((".tar.gz", ".tgz")):
-        with tarfile.open(p, "r:gz") as tf:
-            for member in sorted(tf.getmembers(), key=lambda x: x.name):
-                if not member.isfile() or not member.name.lower().endswith(".txt"):
-                    continue
-                if member.name.startswith("/") or ".." in Path(member.name).parts:
-                    raise ValueError(f"Unsafe tar member path in {p.name}: {member.name!r}")
-                raw = tf.extractfile(member)
-                if raw is not None:
-                    _consume_text(io.TextIOWrapper(raw, encoding="utf-8", errors="replace"))
-                if max_rows is not None and len(charters) >= max_rows:
-                    break
+        for _member, text_fh in iter_safe_tar_members(
+            p,
+            allowed_suffixes=(".txt",),
+            encoding="utf-8",
+        ):
+            _consume_text(text_fh)
+            if max_rows is not None and len(charters) >= max_rows:
+                break
     else:
         with p.open("rt", encoding="utf-8", errors="replace") as fh:
             _consume_text(fh)
@@ -554,17 +540,14 @@ def _parse_ri_charters(pin: ConnectorInputPin, *, max_rows: int | None) -> list[
                 return
 
     if p.name.lower().endswith((".tar.gz", ".tgz")):
-        with tarfile.open(p, "r:gz") as tf:
-            for member in sorted(tf.getmembers(), key=lambda x: x.name):
-                if not member.isfile() or not member.name.lower().endswith(".txt"):
-                    continue
-                if member.name.startswith("/") or ".." in Path(member.name).parts:
-                    raise ValueError(f"Unsafe tar member path in {p.name}: {member.name!r}")
-                raw = tf.extractfile(member)
-                if raw is not None:
-                    _consume_tsv(io.TextIOWrapper(raw, encoding="utf-8-sig", errors="replace", newline=""))
-                if max_rows is not None and len(out) >= max_rows:
-                    break
+        for _member, text_fh in iter_safe_tar_members(
+            p,
+            allowed_suffixes=(".txt", ".tsv"),
+            encoding="utf-8-sig",
+        ):
+            _consume_tsv(text_fh)
+            if max_rows is not None and len(out) >= max_rows:
+                break
     else:
         with p.open("rt", encoding="utf-8-sig", errors="replace", newline="") as fh:
             _consume_tsv(fh)
@@ -664,7 +647,7 @@ def _probe_base_ring1_state(
     *,
     as_of: date,
 ) -> tuple[set[str], set[str], set[str], set[str], dict[tuple[str, str], list[dict[str, Any]]]]:
-    """Probe base tables for existing state charters, cross-registry orgs, edges, judgements, and GLEIF RA matches."""
+    """Probe base tables for existing state charters, edges, judgements, redirects, and GLEIF RA matches."""
     existing_cids: set[str] = set()
     base_edge_cids: set[str] = set()
     base_judged_cids: set[str] = set()
@@ -675,20 +658,35 @@ def _probe_base_ring1_state(
     orgs_path = base_tables.get("linked/organizations")
     rels_path = base_tables.get("linked/entity-relationships")
     jdgs_path = base_tables.get("linked/entity-judgements")
+    redir_path = base_tables.get("linked/entity-redirects")
+
+    non_merge_sql = ", ".join(f"'{s}'" for s in sorted(NON_MERGE_KEY_SYSTEMS))
 
     con = open_bounded_duckdb()
     try:
+        has_redir = bool(redir_path and Path(redir_path).is_file())
+        if has_redir:
+            assert redir_path is not None
+            register_parquet_view(con, "b_redir", Path(redir_path), reject_symlinks=True, require_file=True)
+            redir_join = "LEFT JOIN b_redir AS r ON r.superseded_id = i.org_id"
+            res_org = "COALESCE(r.current_id, i.org_id)"
+        else:
+            redir_join = ""
+            res_org = "i.org_id"
+
         if ids_path and Path(ids_path).is_file():
             register_parquet_view(con, "b_ids", Path(ids_path), reject_symlinks=True, require_file=True)
             for (cid,) in con.execute(
                 "SELECT DISTINCT source_identifier FROM b_ids "
-                "WHERE entity_kind = 'organization' AND source_system = 'state_charter'"
+                "WHERE entity_kind = 'organization' AND source_system = 'state_charter' "
+                "AND source_identifier IS NOT NULL"
             ).fetchall():
                 if cid:
                     existing_cids.add(str(cid))
             for (oid,) in con.execute(
-                "SELECT DISTINCT org_id FROM b_ids "
-                "WHERE entity_kind = 'organization' AND source_system = 'state_charter' AND org_id IS NOT NULL"
+                f"SELECT DISTINCT {res_org} FROM b_ids AS i {redir_join} "
+                "WHERE i.entity_kind = 'organization' AND i.source_system = 'state_charter' "
+                "AND i.org_id IS NOT NULL"
             ).fetchall():
                 if oid:
                     orgs_with_charter.add(str(oid))
@@ -697,17 +695,28 @@ def _probe_base_ring1_state(
                 register_parquet_view(con, "b_orgs", Path(orgs_path), reject_symlinks=True, require_file=True)
                 prim_by_org: dict[str, tuple[str, str]] = {}
                 for oid, ssys, sid in con.execute(
-                    "SELECT org_id, source_system, source_identifier FROM b_ids "
-                    "WHERE entity_kind = 'organization' AND is_primary = TRUE AND org_id IS NOT NULL "
-                    "ORDER BY org_id, source_system, source_identifier"
+                    f"""
+                    SELECT {res_org} AS resolved_org_id, i.source_system, i.source_identifier
+                    FROM b_ids AS i
+                    {redir_join}
+                    JOIN b_orgs AS o ON o.org_id = {res_org}
+                    WHERE i.entity_kind = 'organization'
+                      AND i.is_primary = TRUE
+                      AND i.org_id IS NOT NULL
+                      AND i.source_system NOT IN ({non_merge_sql})
+                      AND o.status = 'active'
+                      AND o.audience = 'publishable'
+                    ORDER BY resolved_org_id, i.source_system, i.source_identifier
+                    """
                 ).fetchall():
                     prim_by_org.setdefault(str(oid), (str(ssys), str(sid)))
 
                 for oid, cname, ra_ent in con.execute(
-                    """
-                    SELECT i.org_id, o.canonical_name, i.source_identifier
+                    f"""
+                    SELECT {res_org} AS resolved_org_id, o.canonical_name, i.source_identifier
                     FROM b_ids AS i
-                    JOIN b_orgs AS o ON o.org_id = i.org_id
+                    {redir_join}
+                    JOIN b_orgs AS o ON o.org_id = {res_org}
                     WHERE i.entity_kind = 'organization'
                       AND i.source_system = 'gleif_ra_entity'
                       AND i.audience = 'publishable'
@@ -715,7 +724,7 @@ def _probe_base_ring1_state(
                       AND o.audience = 'publishable'
                       AND (i.valid_from IS NULL OR i.valid_from <= ?)
                       AND (i.valid_through IS NULL OR i.valid_through >= ?)
-                    ORDER BY i.org_id, i.source_identifier
+                    ORDER BY resolved_org_id, i.source_identifier
                     """,
                     [as_of, as_of],
                 ).fetchall():
@@ -936,7 +945,7 @@ class RegionalStateChartersConnector:
                 "proc_llc_data.pdf & proc_corp_data.pdf), IA CSV triple-quote names, LA weekly text "
                 "blocks, RI duplicate TSV rows, and stream_d4a pre-stripped CT corporate managers."
             ),
-            disposition="valid",
+            disposition="corrected",
         )
     )
     lineage_entry_ref: str = "evaluation/lineage.md#regional-state-charters"
@@ -1004,6 +1013,7 @@ class RegionalStateChartersConnector:
                 corp_master_pin=verified_pins.get("il_corp_master"),
                 corp_names_pin=verified_pins.get("il_corp_names"),
                 max_rows=self.max_rows_per_pin,
+                as_of=ctx.as_of,
             )
             raw_charters.extend(il_c)
             raw_managers.extend(il_m)
@@ -1037,14 +1047,16 @@ class RegionalStateChartersConnector:
                 used_pins.append(verified_pins[k])
                 raw_managers.extend(_load_prestripped_ct_managers(verified_pins[k], max_rows=self.max_rows_per_pin))
 
-        # 7. Optional statutory agent stoplist
-        stoplist_lookup: StoplistLookup | None = None
+        # 7. Statutory agent stoplist (ALWAYS enforce default seed stoplist; merge optional Parquet!)
+        stoplist_lookup: StoplistLookup = StoplistLookup.default_seed_only()
         stoplist_pin = verified_pins.get("state_statutory_agent_stoplist") or verified_pins.get(
             "statutory_agent_stoplist"
         )
         if stoplist_pin is not None:
             used_pins.append(stoplist_pin)
-            stoplist_lookup = load_stoplist_parquet(Path(stoplist_pin.path))
+            stoplist_lookup = load_stoplist_parquet(Path(stoplist_pin.path)).merge_with(
+                stoplist_lookup
+            )
 
         if not used_pins:
             raise ValueError(
@@ -1059,7 +1071,7 @@ class RegionalStateChartersConnector:
             if existing is None or (existing["status_norm"] != "active" and row["status_norm"] == "active"):
                 dedup_by_cid[cid] = row
 
-        # Probe base tables for existing charters, standing edges, judgements, and GLEIF RA matches.
+        # Probe base tables for existing charters, standing edges, judgements, redirects, and GLEIF RA matches.
         existing_cids, base_edge_cids, base_judged_cids, orgs_with_charter, gleif_matches = (
             _probe_base_ring1_state(ctx.base_tables, as_of=ctx.as_of)
         )
@@ -1069,27 +1081,48 @@ class RegionalStateChartersConnector:
         jq_rows: list[dict[str, Any]] = []
         corroborated_cids: set[str] = set()
 
+        # Pre-count unique GLEIF target org hits so two distinct charters NEVER collide on one spine org.
+        def _gleif_matched_for_charter(ch: Mapping[str, Any]) -> list[dict[str, Any]]:
+            key = (ch["jurisdiction"], ch["charter_number_match"])
+            candidates = gleif_matches.get(key)
+            if not candidates:
+                return []
+            ch_reg = registered_key(ch["norm_name"]) if ch["norm_name"] else ""
+            return [
+                c
+                for c in candidates
+                if c["norm_name"] == ch["norm_name"] or (ch_reg and c["reg_key"] == ch_reg)
+            ]
+
+        gleif_org_hit_counts: dict[str, int] = {}
+        for cid in sorted(dedup_by_cid):
+            ch = dedup_by_cid[cid]
+            if ch["status_norm"] != "active" or cid in existing_cids:
+                continue
+            matched = _gleif_matched_for_charter(ch)
+            if len(matched) == 1:
+                oid = matched[0]["org_id"]
+                gleif_org_hit_counts[oid] = gleif_org_hit_counts.get(oid, 0) + 1
+
         # GLEIF RA exact corroboration (never bare-name merge!)
         for cid in sorted(dedup_by_cid):
             ch = dedup_by_cid[cid]
-            if ch["status_norm"] != "active":
+            if ch["status_norm"] != "active" or cid in existing_cids:
                 continue
             key = (ch["jurisdiction"], ch["charter_number_match"])
             candidates = gleif_matches.get(key)
             if not candidates:
                 continue
-            ch_reg = registered_key(ch["norm_name"]) if ch["norm_name"] else ""
-            matched = [
-                c
-                for c in candidates
-                if (c["norm_name"] == ch["norm_name"] or (ch_reg and c["reg_key"] == ch_reg))
-                and c["org_id"] not in orgs_with_charter
-            ]
+            matched = _gleif_matched_for_charter(ch)
             loc = (
                 f"spicy-regs:state_business_charters@sha256:{ch['source_sha256']}#"
                 f"{compact_json({'jurisdiction': ch['jurisdiction'], 'state_charter_id': cid, 'gleif_match': key[1]})}"
             )
-            if len(matched) == 1:
+            if (
+                len(matched) == 1
+                and matched[0]["org_id"] not in orgs_with_charter
+                and gleif_org_hit_counts.get(matched[0]["org_id"], 0) == 1
+            ):
                 tgt = matched[0]
                 corroborated_cids.add(cid)
                 orgs_with_charter.add(tgt["org_id"])
@@ -1104,31 +1137,66 @@ class RegionalStateChartersConnector:
                         "valid_from": ch["formation_date"],
                         "valid_through": None,
                         "audience": "publishable",
-                        "evidence_grade": "E1",
+                        "evidence_grade": "E2",
                         "method_version": REGIONAL_CHARTERS_METHOD_VERSION,
                         "source_sha256": ch["source_sha256"],
                         "evidence_locator": loc,
                     }
                 )
-            elif len(matched) > 1:
+                jq_rows.append(
+                    {
+                        "record_kind": "judgement",
+                        "entity_kind": "organization",
+                        "left_source_system": "state_charter",
+                        "left_source_identifier": cid,
+                        "right_source_system": tgt["primary_system"],
+                        "right_source_identifier": tgt["primary_identifier"],
+                        "verdict_or_proposed": "positive",
+                        "evidence_grade": "E2",
+                        "method_version": REGIONAL_CHARTERS_METHOD_VERSION,
+                        "actor": REGIONAL_CHARTERS_ACTOR,
+                        "created_at": now_utc,
+                        "retracted_at": None,
+                        "rationale_or_detail": (
+                            f"Exact GLEIF state-SOS RA corroboration ({tgt['gleif_ra_entity']}) + "
+                            f"normalized legal name match + active status; "
+                            f"locators=[{loc},gleif_ra_entity:{tgt['gleif_ra_entity']}]"
+                        ),
+                        "audience": "publishable",
+                        "category": None,
+                        "reason": None,
+                        "locator": loc,
+                        "disposition": None,
+                        "ruling": None,
+                        "source_sha256": ch["source_sha256"],
+                    }
+                )
+            elif len(matched) > 1 or (
+                len(matched) == 1 and gleif_org_hit_counts.get(matched[0]["org_id"], 0) > 1
+            ):
+                handle = mention_identifier("regional-gleif-collision", cid)
+                cand_ids = ",".join(c["gleif_ra_entity"] for c in matched[:5])
                 jq_rows.append(
                     {
                         "record_kind": "review_queue",
                         "entity_kind": "organization",
-                        "left_source_system": "state_charter",
-                        "left_source_identifier": cid,
+                        "left_source_system": "org_mention",
+                        "left_source_identifier": handle,
                         "right_source_system": None,
                         "right_source_identifier": None,
-                        "verdict_or_proposed": "held",
+                        "verdict_or_proposed": "unsure",
                         "evidence_grade": None,
                         "method_version": REGIONAL_CHARTERS_METHOD_VERSION,
                         "actor": REGIONAL_CHARTERS_ACTOR,
                         "created_at": now_utc,
                         "retracted_at": None,
-                        "rationale_or_detail": f"Ambiguous GLEIF state-SOS RA match for {cid} ({len(matched)} targets)",
+                        "rationale_or_detail": (
+                            f"Ambiguous or colliding GLEIF state-SOS RA match for {cid} "
+                            f"(matches={len(matched)}; candidates={cand_ids})"
+                        ),
                         "audience": "internal_evidence_only",
                         "category": "state-charter-agent-collision",
-                        "reason": "ambiguous GLEIF state-SOS RA corroboration",
+                        "reason": "ambiguous or colliding GLEIF state-SOS RA corroboration",
                         "locator": loc,
                         "disposition": "held",
                         "ruling": RULING_AGENT_COLLISION,
@@ -1136,22 +1204,29 @@ class RegionalStateChartersConnector:
                     }
                 )
 
+        # Admitted state_charter IDs eligible to appear as endpoints of state_corporate_manager_of edges.
+        admitted_cids: set[str] = (
+            (set(dedup_by_cid.keys()) | existing_cids | corroborated_cids)
+            if ctx.allow_tier2_mint
+            else (existing_cids | corroborated_cids)
+        )
+
         # Build active charter lookup by (jurisdiction, norm_name) for corporate-only manager resolution.
         active_by_jur_name: dict[tuple[str, str], list[str]] = {}
         for cid, ch in dedup_by_cid.items():
-            if ch["status_norm"] == "active":
+            if ch["status_norm"] == "active" and cid in admitted_cids:
                 active_by_jur_name.setdefault((ch["jurisdiction"], ch["norm_name"]), []).append(cid)
 
-        # Resolve corporate-only manager edges + stoplist + Tarjan SCC cycle protection!
+        # Resolve corporate-only manager edges + stoplist + admitted-endpoint gate + Tarjan SCC cycle protection!
         candidate_edges: list[dict[str, Any]] = []
         seen_edge_pairs: set[tuple[str, str]] = set()
         for mgr in raw_managers:
             obj_cid = mgr["charter_id"]
+            if obj_cid not in admitted_cids:
+                continue
             jur = mgr["jurisdiction"]
             mname = mgr["manager_name_raw"]
-            if stoplist_lookup is not None and stoplist_lookup.is_blocked_agent_name(
-                normalize_agent_name(mname)
-            ):
+            if stoplist_lookup.is_statutory_agent_name(mname):
                 continue
             subj_cid: str | None = mgr["manager_charter_id_optional"]
             if subj_cid is None:
@@ -1164,21 +1239,25 @@ class RegionalStateChartersConnector:
                         f"spicy-regs:state_corporate_managers@sha256:{mgr['source_sha256']}#"
                         f"{compact_json({'managed': obj_cid, 'manager': mname})}"
                     )
+                    handle = mention_identifier("regional-mgr-ambig", f"{obj_cid}|{mnorm}")
                     jq_rows.append(
                         {
                             "record_kind": "review_queue",
                             "entity_kind": "organization",
-                            "left_source_system": "state_charter",
-                            "left_source_identifier": obj_cid,
+                            "left_source_system": "org_mention",
+                            "left_source_identifier": handle,
                             "right_source_system": None,
                             "right_source_identifier": None,
-                            "verdict_or_proposed": "held",
+                            "verdict_or_proposed": "unsure",
                             "evidence_grade": None,
                             "method_version": REGIONAL_CHARTERS_METHOD_VERSION,
                             "actor": REGIONAL_CHARTERS_ACTOR,
                             "created_at": now_utc,
                             "retracted_at": None,
-                            "rationale_or_detail": f"Ambiguous corporate manager {mname!r} for {obj_cid} ({len(hits)} matches)",
+                            "rationale_or_detail": (
+                                f"managed={obj_cid}; manager_name={mname}; "
+                                f"ambiguous_matches={','.join(sorted(hits)[:5])}"
+                            ),
                             "audience": "internal_evidence_only",
                             "category": "state-charter-manager-ambiguous",
                             "reason": "corporate manager matched multiple active state charters",
@@ -1189,7 +1268,7 @@ class RegionalStateChartersConnector:
                         }
                     )
                     continue
-            if subj_cid is None or subj_cid == obj_cid:
+            if subj_cid is None or subj_cid == obj_cid or subj_cid not in admitted_cids:
                 continue
             if (subj_cid, obj_cid) in seen_edge_pairs:
                 continue
@@ -1216,21 +1295,25 @@ class RegionalStateChartersConnector:
         for edge in sorted(candidate_edges, key=lambda x: (x["subj"], x["obj"])):
             subj, obj = edge["subj"], edge["obj"]
             if subj in scc_map and obj in scc_map and scc_map[subj] == scc_map[obj]:
+                handle = mention_identifier("regional-mgr-cycle", f"{subj}|{obj}")
                 jq_rows.append(
                     {
                         "record_kind": "review_queue",
                         "entity_kind": "organization",
-                        "left_source_system": "state_charter",
-                        "left_source_identifier": subj,
-                        "right_source_system": "state_charter",
-                        "right_source_identifier": obj,
-                        "verdict_or_proposed": "held",
+                        "left_source_system": "org_mention",
+                        "left_source_identifier": handle,
+                        "right_source_system": None,
+                        "right_source_identifier": None,
+                        "verdict_or_proposed": "unsure",
                         "evidence_grade": None,
                         "method_version": REGIONAL_CHARTERS_METHOD_VERSION,
                         "actor": REGIONAL_CHARTERS_ACTOR,
                         "created_at": now_utc,
                         "retracted_at": None,
-                        "rationale_or_detail": f"Tarjan SCC cycle quarantined: {subj} -> {obj} (scc={scc_map[subj]})",
+                        "rationale_or_detail": (
+                            f"Tarjan SCC cycle quarantined: subject={subj} -> object={obj} "
+                            f"(scc={scc_map[subj]})"
+                        ),
                         "audience": "internal_evidence_only",
                         "category": "state-charter-manager-cycle",
                         "reason": "corporate manager edge participates in a directed SCC cycle",
@@ -1270,10 +1353,11 @@ class RegionalStateChartersConnector:
                 }
             )
 
-        # Partition Ring-1 vs external Ring-2 with strict disjointness.
+        # Partition Ring-1 vs external Ring-2 with strict disjointness (gated on admitted_cids when allow_tier2_mint=False).
         ring1_kept_cids: set[str] = (
             (corroborated_cids | existing_cids | base_edge_cids | base_judged_cids | current_edge_cids)
             & set(dedup_by_cid.keys())
+            & admitted_cids
         )
 
         entity_obs_rows: list[dict[str, Any]] = []

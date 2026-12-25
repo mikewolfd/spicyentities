@@ -13,7 +13,7 @@ Supported verified non-commercial sources:
    drops 100% of ``Person``/``Address``/``CryptoWallet``/``Security`` rows,
    blocks ``LegalEntity`` human-name bleed (e.g. FINRA/BIS individuals tagged
    ``LegalEntity``), strips ``birth_date``/``addresses``/``phones``/``emails``,
-   and emits validated ``lei``/``permid``/``opencorporates_id`` claims plus
+   and emits validated ``lei``/``opencorporates_id`` claims plus
    ``enforcement_action_against`` edges with explicit attribution metadata.
 2. **DuckDuckGo Tracker Radar** (``ddg_tracker_radar``,
    ``ddg_tracker_radar_entities.jsonl.gz``, ``CC-BY-NC-SA 4.0``): corporate
@@ -51,7 +51,6 @@ Hard fail-closed governance invariants:
 from __future__ import annotations
 
 import csv
-import gzip
 import json
 import os
 import re
@@ -83,7 +82,6 @@ from spicyentities.connector_spec import (
     verify_input_pin,
 )
 from spicyentities.connectors._io import (
-    _reject_remote_path,
     clean_text,
     compact_json,
     open_bounded_duckdb,
@@ -92,12 +90,17 @@ from spicyentities.connectors._io import (
     register_parquet_view,
     table_from_rows,
 )
+from spicyentities.connectors._wave3c_archives import (
+    assert_safe_local_path,
+    open_bounded_gzip_text,
+)
 from spicyentities.connectors._wavec_common import (
     assert_no_forbidden_columns,
     assert_statutory_walls_on_pin,
     has_corporate_or_institutional_marker,
     is_natural_person_or_placeholder_org,
 )
+from spicyentities.guards import NON_MERGE_KEY_SYSTEMS
 from spicyentities.names import normalize_name
 from spicyentities.relationships import mention_identifier
 
@@ -181,9 +184,7 @@ _FORBIDDEN_ENCLAVE_OR_MIRROR_RE = re.compile(
     r"openamend|bunkum|labordata|codesydney|datadesk|_mirror\b)"
 )
 
-_SYSTEM_SYMLINK_ROOTS: frozenset[Path] = frozenset({Path("/var"), Path("/tmp"), Path("/etc")})
 _LEI_RE = re.compile(r"^[A-Z0-9]{18}[0-9]{2}$")
-_PERMID_RE = re.compile(r"^[0-9]{10}$")
 _FED_RSSD_RE = re.compile(r"^[1-9][0-9]{0,9}$")
 _EIN_RE = re.compile(r"^[0-9]{9}$")
 _CMS_CCN_RE = re.compile(r"^[0-9A-Z]{6}$")
@@ -212,44 +213,8 @@ class EnclaveOrUnverifiedSourceRefusedError(ValueError):
     """Raised fail-closed when a local_validation-only enclave or unverified mirror is passed to CcByNcPublicConnector."""
 
 
-_PATH_NORMALIZED_REMOTE_RE = re.compile(
-    r"(?i)^\s*(?:https?|s3[an]?|r2|gs|gcs|hf|az|abfss?|ftp|ftps|file|oci|wasbs?|hdfs|sftp):/"
-)
-
-
-def _reject_remote_uri(path: Path | str) -> str:
-    """Refuse remote URIs even after ``pathlib.Path`` collapses ``://`` to ``:/``."""
-    raw = _reject_remote_path(path)
-    if _PATH_NORMALIZED_REMOTE_RE.match(raw):
-        raise ValueError(f"Refusing remote URI path: {raw!r}")
-    return raw
-
-
 def _validate_local_dir(raw_dir: object, *, label: str) -> Path:
-    if not isinstance(raw_dir, (Path, str)):
-        raise ValueError(f"{label} must be a Path or str, got {type(raw_dir).__name__}")
-    raw_str = _reject_remote_uri(raw_dir)
-    if not raw_str.strip():
-        raise ValueError(f"{label} must be a non-empty local directory path")
-    target = Path(raw_str)
-    if target.is_symlink():
-        raise ValueError(f"Refusing symlink for {label}: {target}")
-    probe = target
-    chain: list[Path] = []
-    while True:
-        chain.append(probe)
-        parent = probe.parent
-        if parent == probe:
-            break
-        probe = parent
-    for candidate in reversed(chain):
-        if candidate in _SYSTEM_SYMLINK_ROOTS:
-            continue
-        if candidate.is_symlink():
-            raise ValueError(f"Refusing symlink ancestor at {candidate} for {label}: {target}")
-    if target.exists() and not target.is_dir():
-        raise ValueError(f"{label} exists and is not a directory: {target}")
-    return target
+    return assert_safe_local_path(raw_dir, label=label, require_dir=True)  # type: ignore[arg-type]
 
 
 def _scrub_pii(value: object, *, max_len: int = 200) -> str:
@@ -264,10 +229,7 @@ def _scrub_pii(value: object, *, max_len: int = 200) -> str:
 
 def _detect_cc_by_nc_source(pin_key: str, pin: ConnectorInputPin) -> str:
     """Resolve pin_key to one of the 5 verified CC-BY-NC sources or fail closed."""
-    _reject_remote_uri(pin.path)
-    p = Path(pin.path)
-    if p.is_symlink():
-        raise ValueError(f"CcByNcPublicConnector refused symlink input {pin_key!r}: {p}")
+    p = assert_safe_local_path(pin.path, label=f"cc_by_nc_sources[{pin_key}]")
 
     # 1. Fail-closed refusal of enclave-only, CorpFam, PSLF, LittleSis, ICIJ, DISCERN, or unverified mirrors!
     for probe in (pin_key, pin.system, pin.scope, str(p), str(p.resolve()), pin.source_url or ""):
@@ -290,6 +252,8 @@ def _detect_cc_by_nc_source(pin_key: str, pin: ConnectorInputPin) -> str:
 
 
 def _is_verified_org_name(raw_name: object, *, strict_for_legal_entity: bool = False) -> bool:
+    """Return True iff ``raw_name`` carries verifiable organizational markers (never bare human names)."""
+    _ = strict_for_legal_entity
     cleaned = _scrub_pii(raw_name)
     if not cleaned or len(cleaned) < 2 or _INMATE_RE.search(cleaned):
         return False
@@ -302,9 +266,7 @@ def _is_verified_org_name(raw_name: object, *, strict_for_legal_entity: bool = F
         return True
     if sdp.non_person_reason(cleaned) == "organization":
         return True
-    if strict_for_legal_entity:
-        return False
-    return len(norm.split()) >= 2
+    return False
 
 
 def _iter_tabular_rows(path: Path, *, max_rows: int | None) -> Iterator[tuple[str, dict[str, Any]]]:
@@ -330,8 +292,13 @@ def _iter_tabular_rows(path: Path, *, max_rows: int | None) -> Iterator[tuple[st
         return
 
     if nl.endswith((".jsonl", ".jsonl.gz")):
-        opener = gzip.open if nl.endswith(".gz") else open
-        with opener(path, "rt", encoding="utf-8", errors="replace") as fh:
+        fh_ctx = (
+            open_bounded_gzip_text(path, encoding="utf-8")
+            if nl.endswith(".gz")
+            else path.open("rt", encoding="utf-8", errors="replace")
+        )
+        seen_keys: set[str] = set()
+        with fh_ctx as fh:
             for idx, line in enumerate(fh, start=1):
                 if max_rows is not None and emitted >= max_rows:
                     return
@@ -340,12 +307,18 @@ def _iter_tabular_rows(path: Path, *, max_rows: int | None) -> Iterator[tuple[st
                     continue
                 obj = json.loads(ls)
                 if isinstance(obj, dict):
-                    if idx == 1:
+                    unseen = {
+                        clean_text(c).lower()
+                        for c in obj.keys()
+                        if clean_text(c) and clean_text(c).lower() not in seen_keys
+                    }
+                    if unseen:
                         assert_no_forbidden_columns(
-                            {clean_text(c).lower() for c in obj.keys() if clean_text(c)},
+                            unseen,
                             connector_name="cc_by_nc_sources",
                             view_name=path.name,
                         )
+                        seen_keys |= unseen
                     emitted += 1
                     yield f"jsonl:line={idx}", obj
         return
@@ -378,8 +351,12 @@ def _iter_tabular_rows(path: Path, *, max_rows: int | None) -> Iterator[tuple[st
             wb.close()
         return
 
-    opener = gzip.open if nl.endswith(".gz") else open
-    with opener(path, "rt", encoding="utf-8-sig", errors="replace", newline="") as fh:
+    fh_ctx = (
+        open_bounded_gzip_text(path, encoding="utf-8-sig")
+        if nl.endswith(".gz")
+        else path.open("rt", encoding="utf-8-sig", errors="replace", newline="")
+    )
+    with fh_ctx as fh:
         reader = csv.DictReader(fh)
         if reader.fieldnames:
             assert_no_forbidden_columns(
@@ -397,25 +374,64 @@ def _iter_tabular_rows(path: Path, *, max_rows: int | None) -> Iterator[tuple[st
 def _probe_base_lookup(
     base_tables: Mapping[str, Path],
 ) -> tuple[dict[str, tuple[str, str]], dict[str, tuple[str, str]], set[str]]:
-    """Build lightweight base lookups: norm_name -> (primary_sys, primary_id), ccn -> (primary_sys, primary_id), existing leis."""
+    """Build lightweight base lookups over active publishable orgs (resolving redirects, excluding non-merge keys)."""
     by_norm_name: dict[str, list[tuple[str, str]]] = {}
     by_ccn: dict[str, list[tuple[str, str]]] = {}
     existing_leis: set[str] = set()
 
     ids_path = base_tables.get("linked/entity-identifiers")
     orgs_path = base_tables.get("linked/organizations")
+    redir_path = base_tables.get("linked/entity-redirects")
     if not ids_path or not Path(ids_path).is_file():
         return {}, {}, set()
+
+    non_merge_sql = ", ".join(f"'{s}'" for s in sorted(NON_MERGE_KEY_SYSTEMS))
 
     con = open_bounded_duckdb()
     try:
         register_parquet_view(con, "b_ids", Path(ids_path), reject_symlinks=True, require_file=True)
+        has_redir = bool(redir_path and Path(redir_path).is_file())
+        if has_redir:
+            assert redir_path is not None
+            register_parquet_view(con, "b_redir", Path(redir_path), reject_symlinks=True, require_file=True)
+            redir_join = "LEFT JOIN b_redir AS r ON r.superseded_id = i.org_id"
+            res_org = "COALESCE(r.current_id, i.org_id)"
+        else:
+            redir_join = ""
+            res_org = "i.org_id"
+
+        has_orgs = bool(orgs_path and Path(orgs_path).is_file())
+        if has_orgs:
+            assert orgs_path is not None
+            register_parquet_view(con, "b_orgs", Path(orgs_path), reject_symlinks=True, require_file=True)
+
         prim_by_org: dict[str, tuple[str, str]] = {}
-        for oid, ssys, sid in con.execute(
-            "SELECT org_id, source_system, source_identifier FROM b_ids "
-            "WHERE entity_kind = 'organization' AND is_primary = TRUE AND org_id IS NOT NULL "
-            "ORDER BY org_id, source_system, source_identifier"
-        ).fetchall():
+        if has_orgs:
+            prim_sql = f"""
+                SELECT {res_org} AS resolved_org_id, i.source_system, i.source_identifier
+                FROM b_ids AS i
+                {redir_join}
+                JOIN b_orgs AS o ON o.org_id = {res_org}
+                WHERE i.entity_kind = 'organization'
+                  AND i.is_primary = TRUE
+                  AND i.org_id IS NOT NULL
+                  AND i.source_system NOT IN ({non_merge_sql})
+                  AND o.status = 'active'
+                  AND o.audience = 'publishable'
+                ORDER BY resolved_org_id, i.source_system, i.source_identifier
+            """
+        else:
+            prim_sql = f"""
+                SELECT {res_org} AS resolved_org_id, i.source_system, i.source_identifier
+                FROM b_ids AS i
+                {redir_join}
+                WHERE i.entity_kind = 'organization'
+                  AND i.is_primary = TRUE
+                  AND i.org_id IS NOT NULL
+                  AND i.source_system NOT IN ({non_merge_sql})
+                ORDER BY resolved_org_id, i.source_system, i.source_identifier
+            """
+        for oid, ssys, sid in con.execute(prim_sql).fetchall():
             prim_by_org.setdefault(str(oid), (str(ssys), str(sid)))
 
         for (lei,) in con.execute(
@@ -425,16 +441,24 @@ def _probe_base_lookup(
             if lei:
                 existing_leis.add(str(lei).upper())
 
-        for oid, ccn in con.execute(
-            "SELECT org_id, source_identifier FROM b_ids "
-            "WHERE entity_kind = 'organization' AND source_system = 'cms_ccn' AND org_id IS NOT NULL"
-        ).fetchall():
-            prim = prim_by_org.get(str(oid))
-            if prim and ccn:
-                by_ccn.setdefault(str(ccn).upper(), []).append(prim)
+        if has_orgs:
+            for oid, ccn in con.execute(
+                f"""
+                SELECT {res_org} AS resolved_org_id, i.source_identifier
+                FROM b_ids AS i
+                {redir_join}
+                JOIN b_orgs AS o ON o.org_id = {res_org}
+                WHERE i.entity_kind = 'organization'
+                  AND i.source_system = 'cms_ccn'
+                  AND i.org_id IS NOT NULL
+                  AND o.status = 'active'
+                  AND o.audience = 'publishable'
+                """
+            ).fetchall():
+                prim = prim_by_org.get(str(oid))
+                if prim and ccn:
+                    by_ccn.setdefault(str(ccn).upper(), []).append(prim)
 
-        if orgs_path and Path(orgs_path).is_file():
-            register_parquet_view(con, "b_orgs", Path(orgs_path), reject_symlinks=True, require_file=True)
             for oid, cname in con.execute(
                 "SELECT org_id, canonical_name FROM b_orgs "
                 "WHERE status = 'active' AND audience = 'publishable'"
@@ -453,10 +477,9 @@ def _probe_base_lookup(
     return unique_by_name, unique_by_ccn, existing_leis
 
 
-def _extract_os_identifiers(raw_ids: str) -> tuple[str | None, str | None, str | None]:
-    """Extract validated (lei, permid, opencorporates_id) from OpenSanctions semicolon-separated identifiers."""
+def _extract_os_identifiers(raw_ids: str) -> tuple[str | None, str | None]:
+    """Extract validated (lei, opencorporates_id) from OpenSanctions semicolon-separated identifiers."""
     lei_val: str | None = None
-    permid_val: str | None = None
     oc_val: str | None = None
     for tok in raw_ids.split(";"):
         t = clean_text(tok)
@@ -465,11 +488,9 @@ def _extract_os_identifiers(raw_ids: str) -> tuple[str | None, str | None, str |
         tu = t.upper()
         if lei_val is None and _LEI_RE.fullmatch(tu):
             lei_val = tu
-        elif permid_val is None and _PERMID_RE.fullmatch(t) and t != "0000000000":
-            permid_val = t
         elif oc_val is None and "/" in t and _OPENCORP_RE.fullmatch(t.lower()):
             oc_val = t.lower()
-    return lei_val, permid_val, oc_val
+    return lei_val, oc_val
 
 
 def _write_attribution_manifest(
@@ -535,14 +556,13 @@ class CcByNcPublicConnector:
                 "DDG Tracker Radar JSONL corporate properties, UVA/Duke CSV, Philly Fed HMDA LEI/EIN/RSSD "
                 "sheet, and Kim 2026 PE Hospital CCN deals."
             ),
-            disposition="valid",
+            disposition="corrected",
         )
     )
     lineage_entry_ref: str = "evaluation/lineage.md#cc-by-nc-public-sources"
     identifier_systems: tuple[str, ...] = (
         "federal_agencies",
         "lei",
-        "permid",
         "opencorporates_id",
         "fed_rssd",
         "ein",
@@ -630,7 +650,7 @@ class CcByNcPublicConnector:
                         continue
 
                     os_id = clean_text(ci.get("id"))
-                    lei, permid, oc_id = _extract_os_identifiers(clean_text(ci.get("identifiers")))
+                    lei, oc_id = _extract_os_identifiers(clean_text(ci.get("identifiers")))
                     sanctions_txt = _scrub_pii(ci.get("sanctions"), max_len=120)
                     prog_ids = _scrub_pii(ci.get("program_ids"), max_len=100)
                     vfrom = (
@@ -834,11 +854,12 @@ class CcByNcPublicConnector:
                     disp = _scrub_pii(ci.get("disposition_type"), max_len=40) or "prosecution"
                     crime = _scrub_pii(ci.get("primary_crime_code"), max_len=80)
                     case_id = _scrub_pii(ci.get("case_id"), max_len=60)
-                    vfrom = (
+                    parsed_uva_dt = (
                         parse_iso_date(ci.get("date") or ci.get("judgment_date") or ci.get("plea_date"), min_year=1950, max_year=2100)
                         or parse_date(ci.get("date"), min_date=date(1950, 1, 1))
-                        or ctx.as_of
                     )
+                    vfrom = parsed_uva_dt if parsed_uva_dt is not None else ctx.as_of
+                    uva_vbasis = "stated" if parsed_uva_dt is not None else "observed_span"
                     base_anchor = unique_by_name.get(normalize_name(company))
                     if base_anchor is not None and base_anchor[0] in {"sam", "sec", "lei", "fdic_cert", "fed_rssd", "state_charter"}:
                         obj_sys, obj_id, obj_mention = base_anchor[0], base_anchor[1], None
@@ -874,7 +895,7 @@ class CcByNcPublicConnector:
                             "object_mention_text": obj_mention,
                             "valid_from": vfrom,
                             "valid_through": None,
-                            "validity_basis": "stated",
+                            "validity_basis": uva_vbasis,
                             "first_observed_on": vfrom,
                             "last_observed_on": vfrom,
                             "observation_count": 1,
@@ -1087,22 +1108,31 @@ class CcByNcPublicConnector:
         rel_rows = [rel_agg[k] for k in sorted(rel_agg)]
         lbl_rows = [label_claims[k] for k in sorted(label_claims)]
 
-        # Final fail-closed PII + attribution presence check across EVERY emitted locator.
-        for tbl_label, rows_list, loc_col in (
-            ("entity_obs", obs_rows, "evidence_locator"),
-            ("id_claim", id_rows, "evidence_locator"),
-            ("rel_claim", rel_rows, "evidence_locator"),
+        # Final fail-closed PII + attribution presence check across ALL emitted text fields.
+        for tbl_label, rows_list, text_cols, require_attr_col in (
+            ("entity_obs", obs_rows, ("canonical_name", "evidence_locator"), "evidence_locator"),
+            ("id_claim", id_rows, ("evidence_locator",), "evidence_locator"),
+            (
+                "rel_claim",
+                rel_rows,
+                ("subject_mention_text", "object_mention_text", "role_detail", "evidence_locator"),
+                "evidence_locator",
+            ),
+            ("label_claim", lbl_rows, ("label",), None),
         ):
             for r in rows_list:
-                loc = str(r.get(loc_col) or "")
-                if _EMAIL_RE.search(loc) or _PHONE_RE.search(loc) or _SSN_RE.search(loc):
-                    raise StatutoryWallViolationError(
-                        f"Personal contact PII leaked into {self.name}.{tbl_label}.{loc_col}: {loc!r}"
-                    )
-                if '"license":' not in loc or '"attribution":' not in loc:
-                    raise ValueError(
-                        f"Missing mandatory CC-BY-NC license/attribution metadata in {self.name}.{tbl_label}: {loc!r}"
-                    )
+                for col_name in text_cols:
+                    val = str(r.get(col_name) or "")
+                    if val and (_EMAIL_RE.search(val) or _PHONE_RE.search(val) or _SSN_RE.search(val)):
+                        raise StatutoryWallViolationError(
+                            f"Personal contact PII leaked into {self.name}.{tbl_label}.{col_name}: {val!r}"
+                        )
+                if require_attr_col is not None:
+                    loc = str(r.get(require_attr_col) or "")
+                    if '"license":' not in loc or '"attribution":' not in loc:
+                        raise ValueError(
+                            f"Missing mandatory CC-BY-NC license/attribution metadata in {self.name}.{tbl_label}: {loc!r}"
+                        )
 
         # Write cc_by_nc_attribution.json atomically.
         attribution_doc: dict[str, Any] = {

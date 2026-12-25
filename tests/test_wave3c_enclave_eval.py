@@ -302,3 +302,58 @@ def test_audit_public_export_dir_catches_planted_statutory_enclave_internal_and_
 
     with pytest.raises(ValueError, match="remote URI"):
         audit_public_export_dir("https://data.spicygov.ai/spicyentities/")
+
+    # 6. BLOCKER 4: VARCHAR[] list column (search_entities.identifiers) scans cleanly without BinderException & catches leaks!
+    d6_clean = tmp_path / "exp_list_clean"
+    d6_clean.mkdir()
+    pq.write_table(
+        pa.table({
+            "org_id": ["org:1111111111111111"],
+            "identifiers": pa.array([["sam:ABC123456789", "lei:5493001KJTIIGC8Y1R12"]], type=pa.list_(pa.string())),
+            "audience": ["publishable"],
+        }),
+        d6_clean / "search_entities.parquet",
+    )
+    rep6 = audit_public_export_dir(d6_clean)
+    assert rep6.clean
+
+    d6_dirty = tmp_path / "exp_list_dirty"
+    d6_dirty.mkdir()
+    pq.write_table(
+        pa.table({
+            "org_id": ["org:1111111111111111"],
+            "identifiers": pa.array([["littlesis:12345"]], type=pa.list_(pa.string())),
+            "audience": ["publishable"],
+        }),
+        d6_dirty / "search_entities.parquet",
+    )
+    with pytest.raises(PublicExportContaminationError, match="enclave_contamination"):
+        audit_public_export_dir(d6_dirty)
+
+    # 7. BLOCKER 4: non-publishable audience ('enclave_only' and NULL) caught fail-closed!
+    for bad_aud in ("enclave_only", None):
+        d7 = tmp_path / f"exp_bad_aud_{bad_aud}"
+        d7.mkdir()
+        pq.write_table(
+            pa.table({"org_id": ["org:1111111111111111"], "audience": pa.array([bad_aud], type=pa.string())}),
+            d7 / "orgs.parquet",
+        )
+        with pytest.raises(PublicExportContaminationError, match="internal_audience_leak"):
+            audit_public_export_dir(d7)
+
+    # 8. BLOCKER 4 + NIT 4: compressed .jsonl.gz leak (including 'marquette') AND >50,000-line tail leak CAUGHT!
+    d8_gz = tmp_path / "exp_gz_leak"
+    d8_gz.mkdir()
+    with gzip.open(d8_gz / "manifest.jsonl.gz", "wt", encoding="utf-8") as fh:
+        fh.write('{"source": "marquette_donor_table"}\n')
+    with pytest.raises(PublicExportContaminationError, match="enclave_contamination"):
+        audit_public_export_dir(d8_gz)
+
+    d8_long = tmp_path / "exp_long_tail"
+    d8_long.mkdir()
+    with (d8_long / "big.jsonl").open("wt", encoding="utf-8") as fh:
+        for _ in range(50_005):
+            fh.write('{"ok":1}\n')
+        fh.write('{"source":"littlesis_enclave_tail"}\n')
+    with pytest.raises(PublicExportContaminationError, match="enclave_contamination"):
+        audit_public_export_dir(d8_long)

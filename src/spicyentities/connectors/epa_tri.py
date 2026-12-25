@@ -15,7 +15,13 @@ Hard invariants:
 
 from __future__ import annotations
 
+import csv
+import io
 import re
+import struct
+import tempfile
+import xml.etree.ElementTree as ET
+import zipfile
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime
@@ -32,11 +38,13 @@ from spicyentities.connector_spec import (
     LABEL_CLAIM_SCHEMA,
     REL_CLAIM_SCHEMA,
     ConnectorContext,
+    ConnectorInputPin,
     ConnectorOutput,
     ExportTier,
     MintTier,
     RawVisualReviewRef,
     StatutoryWallAttestation,
+    stream_file_sha256_and_size,
     validate_arrow_table_schema,
     verify_input_pin,
 )
@@ -83,6 +91,17 @@ _EPA_TRI_EXTENDED_PARENT_SYSTEMS: tuple[str, ...] = (
 EPA_TRI_FACILITY_RE = re.compile(r"^[0-9]{4}[0-9A-Z][A-Z0-9]{10}$")
 EPA_FRS_RE = re.compile(r"^1100[0-9]{8}$")
 _DUNS_RE = re.compile(r"^[0-9]{9}$")
+_SEC_CIK_RE = re.compile(r"^[0-9]{10}$")
+_LEI_RE = re.compile(r"^[A-Z0-9]{18}[0-9]{2}$")
+_STATE_US_RE = re.compile(r"^[A-Z]{2}$")
+_ZIP5_RE = re.compile(r"^[0-9]{5}$")
+_REMOTE_SCHEME_RE = re.compile(r"(?i)^\s*(?:[a-z][a-z0-9+.-]+:/{1,2}|(?:md|motherduck):)")
+_EXACT_ZENODO_EDGAR_TIERS: frozenset[str] = frozenset(
+    {"uspto_own_assignee_exact", "company_name_exact_edgar"}
+)
+_EXACT_ZENODO_GLEIF_TIERS: frozenset[str] = frozenset(
+    {"edgar_name_exact_gleif", "uspto_own_exact_gleif"}
+)
 _FORBIDDEN_CHEMICAL_COLS = frozenset(
     {
         "chemical_name",
@@ -92,6 +111,450 @@ _FORBIDDEN_CHEMICAL_COLS = frozenset(
         "unit_of_measure",
     }
 )
+
+
+@dataclass(frozen=True, slots=True)
+class GhgpParentRecord:
+    """Single EPA GHGRP facility -> parent company HQ ownership record."""
+
+    frs_id: str
+    reporting_year: int
+    parent_name: str
+    parent_hq_state: str | None
+    parent_hq_zip5: str | None
+    ownership_pct: float | None
+
+
+def _assert_safe_local_aux_path(path: Path | str, *, label: str) -> Path:
+    raw = str(path)
+    if _REMOTE_SCHEME_RE.match(raw):
+        raise ValueError(f"EpaTriConnector refuses remote URI path on {label}: {raw!r}")
+    resolved = Path(raw)
+    if resolved.is_symlink():
+        raise ValueError(f"EpaTriConnector refuses symlink path on {label}: {resolved}")
+    if not resolved.is_file():
+        raise FileNotFoundError(f"EpaTriConnector missing {label} file: {resolved}")
+    return resolved
+
+
+def _read_biff12_records(data: bytes) -> list[tuple[int, bytes]]:
+    records: list[tuple[int, bytes]] = []
+    pos = 0
+    n = len(data)
+    while pos < n:
+        b = data[pos]
+        pos += 1
+        rec_id = b & 0x7F
+        if b & 0x80:
+            if pos >= n:
+                break
+            b2 = data[pos]
+            pos += 1
+            rec_id |= (b2 & 0x7F) << 7
+        rec_len = 0
+        shift = 0
+        for _ in range(4):
+            if pos >= n:
+                break
+            lb = data[pos]
+            pos += 1
+            rec_len |= (lb & 0x7F) << shift
+            if not (lb & 0x80):
+                break
+            shift += 7
+        records.append((rec_id, data[pos : pos + rec_len]))
+        pos += rec_len
+    return records
+
+
+def _read_xlwidestring(buf: bytes, off: int) -> tuple[str, int]:
+    if off + 4 > len(buf):
+        return "", len(buf)
+    cch = struct.unpack_from("<I", buf, off)[0]
+    off += 4
+    end = off + cch * 2
+    return buf[off:end].decode("utf-16-le", errors="replace"), end
+
+
+def _decode_rk(val: int) -> float:
+    is_int = bool(val & 2)
+    div100 = bool(val & 1)
+    if is_int:
+        num: float = float((val >> 2) - (0x40000000 if (val & 0x80000000) else 0))
+    else:
+        num = struct.unpack("<d", struct.pack("<Q", (val & 0xFFFFFFFC) << 32))[0]
+    return num / 100.0 if div100 else num
+
+
+def _normalize_ghgp_frs(raw: Any) -> str | None:
+    if raw is None:
+        return None
+    if isinstance(raw, (int, float)):
+        if raw != raw:  # NaN
+            return None
+        s = str(int(raw))
+    else:
+        s = str(raw).strip()
+        if s.endswith(".0") and s[:-2].isdigit():
+            s = s[:-2]
+    return s if EPA_FRS_RE.fullmatch(s) else None
+
+
+def _normalize_ghgp_zip5(raw: Any) -> str | None:
+    if raw is None:
+        return None
+    if isinstance(raw, (int, float)):
+        if raw != raw:
+            return None
+        digits = str(int(raw)).zfill(5)
+    else:
+        digits = re.sub(r"[^0-9]", "", str(raw).strip())
+    if not digits:
+        return None
+    zip5 = digits[:5].zfill(5) if len(digits) < 5 else digits[:5]
+    return zip5 if _ZIP5_RE.fullmatch(zip5) and zip5 != "00000" else None
+
+
+def _normalize_ghgp_pct(raw: Any) -> float | None:
+    if raw is None:
+        return None
+    if isinstance(raw, (int, float)):
+        return None if raw != raw else float(raw)
+    s = str(raw).strip().rstrip("%").strip()
+    if not s:
+        return None
+    try:
+        return float(s)
+    except ValueError:
+        return None
+
+
+def _add_ghgp_record(
+    index: dict[str, list[GhgpParentRecord]],
+    *,
+    frs_raw: Any,
+    year_raw: Any,
+    parent_raw: Any,
+    state_raw: Any,
+    zip_raw: Any,
+    pct_raw: Any,
+    fallback_year: int | None = None,
+) -> None:
+    frs_id = _normalize_ghgp_frs(frs_raw)
+    parent_name = str(parent_raw or "").strip()
+    if not frs_id or not parent_name:
+        return
+    year: int | None = None
+    if isinstance(year_raw, (int, float)) and year_raw == year_raw:
+        year = int(year_raw)
+    else:
+        ys = str(year_raw or "").strip()
+        if ys.endswith(".0") and ys[:-2].isdigit():
+            ys = ys[:-2]
+        if ys.isdigit():
+            year = int(ys)
+    if year is None:
+        year = fallback_year
+    if year is None or not (1990 <= year <= 2035):
+        return
+    st_s = str(state_raw or "").strip().upper()
+    hq_state = st_s if _STATE_US_RE.fullmatch(st_s) else None
+    hq_zip5 = _normalize_ghgp_zip5(zip_raw)
+    pct = _normalize_ghgp_pct(pct_raw)
+    index.setdefault(frs_id, []).append(
+        GhgpParentRecord(
+            frs_id=frs_id,
+            reporting_year=year,
+            parent_name=parent_name,
+            parent_hq_state=hq_state,
+            parent_hq_zip5=hq_zip5,
+            ownership_pct=pct,
+        )
+    )
+
+
+def load_ghgp_parent_index(path: Path) -> dict[str, list[GhgpParentRecord]]:
+    """Read EPA GHGRP parent-company workbook (``.xlsb``, ``.parquet``, or ``.csv``) keyed by ``epa_frs``.
+
+    Implements a zero-dependency pure-stdlib BIFF12 reader for ``.xlsb`` workbooks
+    (such as ``epa_ghgp_data_parent_company.xlsb``) while refusing symlinks and
+    remote URIs fail-closed.
+    """
+    safe_path = _assert_safe_local_aux_path(path, label="ghgp_parent_path")
+    index: dict[str, list[GhgpParentRecord]] = {}
+    suffix = safe_path.suffix.lower()
+
+    if suffix == ".xlsb":
+        with zipfile.ZipFile(safe_path) as zf:
+            sheets: list[tuple[str, str]] = []
+            for rec_id, payload in _read_biff12_records(zf.read("xl/workbook.bin")):
+                if rec_id == 0x009C:  # BrtBundleSh
+                    rel_id, off = _read_xlwidestring(payload, 8)
+                    sname, _ = _read_xlwidestring(payload, off)
+                    sheets.append((rel_id, sname))
+            rel_map = {
+                el.attrib.get("Id", ""): el.attrib.get("Target", "")
+                for el in ET.fromstring(zf.read("xl/_rels/workbook.bin.rels"))
+            }
+            sst: list[str] = []
+            if "xl/sharedStrings.bin" in zf.namelist():
+                for rec_id, payload in _read_biff12_records(zf.read("xl/sharedStrings.bin")):
+                    if rec_id == 0x0013:  # BrtSSTItem
+                        s, _ = _read_xlwidestring(payload, 1)
+                        sst.append(s)
+
+            for rel_id, sname in sheets:
+                target_rel = rel_map.get(rel_id, "").lstrip("/")
+                if not target_rel:
+                    continue
+                target = target_rel if target_rel.startswith("xl/") else f"xl/{target_rel}"
+                if target not in zf.namelist():
+                    continue
+                fallback_yr = int(sname.strip()) if sname.strip().isdigit() else None
+                cur_row = -1
+                headers: dict[str, int] = {}
+                row_cells: dict[int, Any] = {}
+
+                def _flush(r_idx: int, cells: dict[int, Any], hdrs: dict[str, int], fb_yr: int | None) -> None:
+                    if r_idx == 0:
+                        for c_idx, val in cells.items():
+                            hdrs[str(val or "").strip().upper()] = c_idx
+                        return
+                    frs_c = hdrs.get("FRS ID (FACILITY)")
+                    if frs_c is None:
+                        frs_c = hdrs.get("FRS ID")
+                    pname_c = hdrs.get("PARENT COMPANY NAME")
+                    if frs_c is None or pname_c is None:
+                        return
+                    yr_c = hdrs.get("REPORTING YEAR")
+                    st_c = hdrs.get("PARENT CO. STATE")
+                    zip_c = hdrs.get("PARENT CO. ZIP")
+                    pct_c = hdrs.get("PARENT CO. PERCENT OWNERSHIP")
+                    _add_ghgp_record(
+                        index,
+                        frs_raw=cells.get(frs_c),
+                        year_raw=cells.get(yr_c) if yr_c is not None else fb_yr,
+                        parent_raw=cells.get(pname_c),
+                        state_raw=cells.get(st_c) if st_c is not None else None,
+                        zip_raw=cells.get(zip_c) if zip_c is not None else None,
+                        pct_raw=cells.get(pct_c) if pct_c is not None else None,
+                        fallback_year=fb_yr,
+                    )
+
+                for rec_id, payload in _read_biff12_records(zf.read(target)):
+                    if rec_id == 0x0000:  # BrtRowHdr
+                        if cur_row >= 0:
+                            _flush(cur_row, row_cells, headers, fallback_yr)
+                        cur_row = struct.unpack_from("<I", payload, 0)[0]
+                        row_cells = {}
+                    elif cur_row >= 0 and rec_id in (0x0002, 0x0005, 0x0006, 0x0007, 0x0008, 0x0009):
+                        col = struct.unpack_from("<I", payload, 0)[0]
+                        if rec_id == 0x0007:  # BrtCellIsst
+                            isst = struct.unpack_from("<I", payload, 8)[0]
+                            val: Any = sst[isst] if isst < len(sst) else ""
+                        elif rec_id == 0x0002:  # BrtCellRk
+                            val = _decode_rk(struct.unpack_from("<I", payload, 8)[0])
+                        elif rec_id in (0x0005, 0x0009):  # BrtCellReal / BrtFmlaNum
+                            val = struct.unpack_from("<d", payload, 8)[0]
+                        else:  # BrtCellSt / BrtFmlaString
+                            val, _ = _read_xlwidestring(payload, 8)
+                        row_cells[col] = val
+                if cur_row >= 0:
+                    _flush(cur_row, row_cells, headers, fallback_yr)
+    elif suffix == ".parquet":
+        con = _open_duckdb()
+        try:
+            _register_parquet_literal(con, "ghgp_src", safe_path, reject_symlinks=True)
+            cols = {str(r[0]).upper(): str(r[0]) for r in con.execute("DESCRIBE ghgp_src").fetchall()}
+            frs_c = cols.get("FRS ID (FACILITY)") or cols.get("FRS_ID") or cols.get("FRS ID")
+            yr_c = cols.get("REPORTING YEAR") or cols.get("REPORTING_YEAR")
+            pn_c = cols.get("PARENT COMPANY NAME") or cols.get("PARENT_COMPANY_NAME")
+            st_c = cols.get("PARENT CO. STATE") or cols.get("PARENT_HQ_STATE") or cols.get("PARENT_STATE")
+            zp_c = cols.get("PARENT CO. ZIP") or cols.get("PARENT_HQ_ZIP") or cols.get("PARENT_ZIP")
+            pc_c = cols.get("PARENT CO. PERCENT OWNERSHIP") or cols.get("OWNERSHIP_PCT")
+            if frs_c and pn_c:
+                sel = [
+                    f'"{frs_c}"',
+                    f'"{yr_c}"' if yr_c else "NULL",
+                    f'"{pn_c}"',
+                    f'"{st_c}"' if st_c else "NULL",
+                    f'"{zp_c}"' if zp_c else "NULL",
+                    f'"{pc_c}"' if pc_c else "NULL",
+                ]
+                for row in con.execute(f"SELECT {', '.join(sel)} FROM ghgp_src").fetchall():
+                    _add_ghgp_record(
+                        index,
+                        frs_raw=row[0],
+                        year_raw=row[1],
+                        parent_raw=row[2],
+                        state_raw=row[3],
+                        zip_raw=row[4],
+                        pct_raw=row[5],
+                    )
+        finally:
+            con.close()
+    elif suffix == ".csv":
+        with safe_path.open("r", encoding="utf-8-sig", errors="replace", newline="") as fh:
+            reader = csv.DictReader(fh)
+            if reader.fieldnames:
+                reader.fieldnames = [f.strip().upper() for f in reader.fieldnames]
+                for rec in reader:
+                    _add_ghgp_record(
+                        index,
+                        frs_raw=rec.get("FRS ID (FACILITY)") or rec.get("FRS_ID") or rec.get("FRS ID"),
+                        year_raw=rec.get("REPORTING YEAR") or rec.get("REPORTING_YEAR"),
+                        parent_raw=rec.get("PARENT COMPANY NAME") or rec.get("PARENT_COMPANY_NAME"),
+                        state_raw=rec.get("PARENT CO. STATE") or rec.get("PARENT_HQ_STATE") or rec.get("PARENT_STATE"),
+                        zip_raw=rec.get("PARENT CO. ZIP") or rec.get("PARENT_HQ_ZIP") or rec.get("PARENT_ZIP"),
+                        pct_raw=rec.get("PARENT CO. PERCENT OWNERSHIP") or rec.get("OWNERSHIP_PCT"),
+                    )
+    else:
+        raise ValueError(f"Unsupported GHGRP parent file format (expected .xlsb, .parquet, or .csv): {safe_path.name}")
+
+    for frs_id, recs in index.items():
+        recs.sort(
+            key=lambda r: (
+                -r.reporting_year,
+                -(r.ownership_pct if r.ownership_pct is not None else -1.0),
+                r.parent_name,
+            )
+        )
+    return index
+
+
+def load_zenodo_parent_bridge(path: Path) -> dict[str, set[tuple[str, str]]]:
+    """Load exact Zenodo 25470584 ``corp_match_key -> {(sec/lei, id)}`` bridge for EPA GHGRP corroboration."""
+    safe_path = _assert_safe_local_aux_path(path, label="zenodo_crosswalk_path")
+    raw_rows: list[tuple[str, str, str, str, str, str]] = []
+
+    def _from_parquet(pq_path: Path) -> None:
+        con = _open_duckdb()
+        try:
+            _register_parquet_literal(con, "z_dir", pq_path, reject_symlinks=True)
+            cols = {str(r[0]).lower(): str(r[0]) for r in con.execute("DESCRIBE z_dir").fetchall()}
+            req = ("edgar_cik_10", "edgar_official_name", "edgar_match_tier", "gleif_lei", "gleif_legal_name", "gleif_match_tier")
+            sel = [f'CAST("{cols[c]}" AS VARCHAR)' if c in cols else "CAST(NULL AS VARCHAR)" for c in req]
+            for row in con.execute(f"SELECT {', '.join(sel)} FROM z_dir").fetchall():
+                raw_rows.append(tuple(str(x or "").strip() for x in row))  # type: ignore[arg-type]
+        finally:
+            con.close()
+
+    if safe_path.suffix.lower() == ".zip":
+        with zipfile.ZipFile(safe_path) as zf:
+            pq_mems = [m for m in zf.namelist() if m.endswith("01_firm_directory.parquet")]
+            if pq_mems:
+                with tempfile.TemporaryDirectory() as td:
+                    ext = Path(td) / "01_firm_directory.parquet"
+                    ext.write_bytes(zf.read(pq_mems[0]))
+                    _from_parquet(ext)
+            else:
+                csv_mems = [m for m in zf.namelist() if m.endswith("01_firm_directory.csv")]
+                if csv_mems:
+                    with zf.open(csv_mems[0]) as fh:
+                        rd = csv.DictReader(io.TextIOWrapper(fh, encoding="utf-8-sig", errors="replace", newline=""))
+                        for rec in rd:
+                            raw_rows.append(
+                                (
+                                    (rec.get("edgar_cik_10") or "").strip(),
+                                    (rec.get("edgar_official_name") or "").strip(),
+                                    (rec.get("edgar_match_tier") or "").strip(),
+                                    (rec.get("gleif_lei") or "").strip(),
+                                    (rec.get("gleif_legal_name") or "").strip(),
+                                    (rec.get("gleif_match_tier") or "").strip(),
+                                )
+                            )
+    elif safe_path.suffix.lower() == ".parquet":
+        _from_parquet(safe_path)
+    elif safe_path.suffix.lower() == ".csv":
+        with safe_path.open("r", encoding="utf-8-sig", errors="replace", newline="") as fh:
+            for rec in csv.DictReader(fh):
+                raw_rows.append(
+                    (
+                        (rec.get("edgar_cik_10") or "").strip(),
+                        (rec.get("edgar_official_name") or "").strip(),
+                        (rec.get("edgar_match_tier") or "").strip(),
+                        (rec.get("gleif_lei") or "").strip(),
+                        (rec.get("gleif_legal_name") or "").strip(),
+                        (rec.get("gleif_match_tier") or "").strip(),
+                    )
+                )
+
+    ckey_to_ids: dict[str, set[tuple[str, str]]] = {}
+    for cik_r, e_name, e_tier, lei_r, g_name, g_tier in raw_rows:
+        if e_tier and e_tier not in _EXACT_ZENODO_EDGAR_TIERS:
+            continue
+        if g_tier and g_tier not in _EXACT_ZENODO_GLEIF_TIERS:
+            continue
+        cik_digits = re.sub(r"[^0-9]", "", cik_r)
+        cik = cik_digits.zfill(10) if cik_digits and len(cik_digits) <= 10 and int(cik_digits) > 0 else None
+        lei = lei_r.upper() if _LEI_RE.fullmatch(lei_r.upper()) else None
+        if not cik and not lei:
+            continue
+        for nm in (e_name, g_name):
+            ck = corp_match_key(nm)
+            if not ck:
+                continue
+            if cik and _SEC_CIK_RE.fullmatch(cik):
+                ckey_to_ids.setdefault(ck, set()).add(("sec", cik))
+            if lei:
+                ckey_to_ids.setdefault(ck, set()).add(("lei", lei))
+    return ckey_to_ids
+
+
+def _names_agree_for_ghgp(tri_parent: str, ghgp_parent: str) -> bool:
+    """Return True when EPA TRI parent and EPA GHGRP parent describe the same corporate parent."""
+    t_ck = corp_match_key(tri_parent)
+    g_ck = corp_match_key(ghgp_parent)
+    if not t_ck or not g_ck:
+        return False
+    if t_ck == g_ck:
+        return True
+    t_stem = corp_stem_key(tri_parent)
+    g_stem = corp_stem_key(ghgp_parent)
+    if t_stem and g_stem and t_stem == g_stem and (len(t_stem.split()) >= 2 or len(t_stem) >= 6):
+        return True
+    # Handles TRI parenthetical abbreviations like "GENERAL ELECTRIC CO (GE CO)" vs GHGRP "GENERAL ELECTRIC CO".
+    t_toks = t_ck.split()
+    g_toks = g_ck.split()
+    if len(g_toks) >= 2 and len(t_toks) > len(g_toks) and t_toks[: len(g_toks)] == g_toks:
+        return True
+    if len(t_toks) >= 2 and len(g_toks) > len(t_toks) and g_toks[: len(t_toks)] == t_toks:
+        return True
+    return False
+
+
+def _select_ghgp_parent(
+    records: list[GhgpParentRecord] | None,
+    *,
+    tri_year: int,
+    tri_parent: str,
+) -> GhgpParentRecord | None:
+    """Pick the most relevant controlling GHGRP parent record for ``(frs_id, tri_year)``."""
+    if not records:
+        return None
+    # 1. Exact TRI parent agreement (newest year first, controlling ownership preferred).
+    if tri_parent:
+        agreeing = [r for r in records if _names_agree_for_ghgp(tri_parent, r.parent_name)]
+        if agreeing:
+            exact_yr = [r for r in agreeing if r.reporting_year == tri_year]
+            return exact_yr[0] if exact_yr else agreeing[0]
+    # 2. Recent controlling owner (within <= 2 years of TRI reporting year, majority >= 50% ownership).
+    recent = [
+        r
+        for r in records
+        if abs(tri_year - r.reporting_year) <= 2
+        and (r.ownership_pct is None or r.ownership_pct >= 50.0)
+    ]
+    if recent:
+        recent.sort(
+            key=lambda r: (
+                abs(tri_year - r.reporting_year),
+                -(r.ownership_pct if r.ownership_pct is not None else -1.0),
+                -r.reporting_year,
+            )
+        )
+        return recent[0]
+    return None
 
 
 def _allowed_epa_parent_systems() -> tuple[str, ...]:
@@ -541,6 +1004,8 @@ class EpaTriConnector:
     lineage_entry_ref: str = "evaluation/lineage.md#epa-tri"
     relationship_types: tuple[str, ...] = ("epa_tri_parent_of",)
     asserters: tuple[str, ...] = ("epa:tri-basic",)
+    ghgp_parent_path: Path | None = None
+    zenodo_crosswalk_path: Path | None = None
 
     @property
     def identifier_systems(self) -> tuple[str, ...]:
@@ -567,10 +1032,67 @@ class EpaTriConnector:
         pin_sha, _ = verify_input_pin(pin)
 
         duns_pin = ctx.input_pins.get("sam_duns_crosswalk")
+        ghgp_pin = ctx.input_pins.get("epa_ghgp_parents")
+        zenodo_pin = ctx.input_pins.get("zenodo_corporate_crosswalk")
         used_pins = [pin]
         if duns_pin is not None:
             verify_input_pin(duns_pin)
             used_pins.append(duns_pin)
+
+        resolved_ghgp_path: Path | None = None
+        if ghgp_pin is not None:
+            verify_input_pin(ghgp_pin)
+            used_pins.append(ghgp_pin)
+            resolved_ghgp_path = _assert_safe_local_aux_path(ghgp_pin.path, label="epa_ghgp_parents")
+        elif self.ghgp_parent_path is not None:
+            resolved_ghgp_path = _assert_safe_local_aux_path(
+                self.ghgp_parent_path, label="ghgp_parent_path"
+            )
+            ghgp_sha, _ = stream_file_sha256_and_size(resolved_ghgp_path)
+            used_pins.append(
+                ConnectorInputPin(
+                    system="epa_frs",
+                    provenance="retained",
+                    path=resolved_ghgp_path,
+                    sha256=ghgp_sha,
+                    observed_at=f"{ctx.as_of.isoformat()}T00:00:00Z",
+                    scope="epa:ghgp-parent-company",
+                )
+            )
+
+        resolved_zenodo_path: Path | None = None
+        if zenodo_pin is not None:
+            verify_input_pin(zenodo_pin)
+            used_pins.append(zenodo_pin)
+            resolved_zenodo_path = _assert_safe_local_aux_path(
+                zenodo_pin.path, label="zenodo_corporate_crosswalk"
+            )
+        elif self.zenodo_crosswalk_path is not None:
+            resolved_zenodo_path = _assert_safe_local_aux_path(
+                self.zenodo_crosswalk_path, label="zenodo_crosswalk_path"
+            )
+            zen_sha, _ = stream_file_sha256_and_size(resolved_zenodo_path)
+            used_pins.append(
+                ConnectorInputPin(
+                    system="lei",
+                    provenance="retained",
+                    path=resolved_zenodo_path,
+                    sha256=zen_sha,
+                    observed_at=f"{ctx.as_of.isoformat()}T00:00:00Z",
+                    scope="zenodo:25470584-cik-lei",
+                )
+            )
+
+        ghgp_by_frs: dict[str, list[GhgpParentRecord]] = (
+            load_ghgp_parent_index(resolved_ghgp_path)
+            if resolved_ghgp_path is not None
+            else {}
+        )
+        zenodo_ckey_to_ids: dict[str, set[tuple[str, str]]] = (
+            load_zenodo_parent_bridge(resolved_zenodo_path)
+            if resolved_zenodo_path is not None
+            else {}
+        )
 
         # P0-1: Read TRI facilities FIRST to collect candidate parent keys/DUNS before
         # querying base tables via DuckDB SQL SEMI JOIN (eliminates multi-million-row OOM).
@@ -609,6 +1131,15 @@ class EpaTriConnector:
                 st_k = corp_stem_key(sp)
                 if st_k:
                     cand_stems.add(st_k)
+            frs_v = str(row[2] or "").strip()
+            if frs_v and frs_v in ghgp_by_frs:
+                for grec in ghgp_by_frs[frs_v]:
+                    g_ck = corp_match_key(grec.parent_name)
+                    if g_ck:
+                        cand_ckeys.add(g_ck)
+                    g_st = corp_stem_key(grec.parent_name)
+                    if g_st:
+                        cand_stems.add(g_st)
             dv = str(row[8] or "").strip()
             if dv and _DUNS_RE.fullmatch(dv) and int(dv) > 0:
                 cand_duns.add(dv)
@@ -630,6 +1161,76 @@ class EpaTriConnector:
             cand_duns=cand_duns,
             duns_crosswalk_path=Path(duns_pin.path) if duns_pin is not None else None,
         )
+        # Optional direct base anchor lookup for Zenodo CIK/LEI corroboration (bounded to Zenodo IDs).
+        base_zenodo_anchors: dict[tuple[str, str], tuple[str, str, str, str]] = {}
+        if zenodo_ckey_to_ids:
+            orgs_p = ctx.base_tables.get("linked/organizations")
+            ids_p = ctx.base_tables.get("linked/entity-identifiers")
+            redir_p = ctx.base_tables.get("linked/entity-redirects")
+            cand_z_ids = sorted(
+                {
+                    sid
+                    for ck in cand_ckeys
+                    for _sys, sid in zenodo_ckey_to_ids.get(ck, ())
+                }
+            )
+            if (
+                cand_z_ids
+                and orgs_p
+                and ids_p
+                and Path(orgs_p).is_file()
+                and Path(ids_p).is_file()
+            ):
+                zcon = _open_duckdb()
+                try:
+                    _register_parquet_literal(zcon, "zb_orgs", Path(orgs_p), reject_symlinks=True)
+                    _register_parquet_literal(zcon, "zb_ids", Path(ids_p), reject_symlinks=True)
+                    zcon.register(
+                        "cand_z_ids",
+                        pa.table({"sid": pa.array(cand_z_ids, type=pa.string())}),
+                    )
+                    if redir_p and Path(redir_p).is_file():
+                        _register_parquet_literal(zcon, "zb_redir", Path(redir_p), reject_symlinks=True)
+                        z_rj = "LEFT JOIN zb_redir AS r ON r.superseded_id = i.org_id"
+                        z_oid = "COALESCE(r.current_id, i.org_id)"
+                    else:
+                        z_rj = ""
+                        z_oid = "i.org_id"
+                    for ssys, sid, oid, st_r, p_sys, p_id in zcon.execute(
+                        f"""
+                        WITH active_ids AS (
+                            SELECT {z_oid} AS org_id, i.source_system, i.source_identifier, i.is_primary
+                            FROM zb_ids AS i
+                            {z_rj}
+                            JOIN zb_orgs AS o ON o.org_id = {z_oid}
+                            WHERE i.entity_kind = 'organization'
+                              AND o.status IN ('active', 'inactive')
+                              AND o.audience = 'publishable'
+                        ),
+                        prim AS (
+                            SELECT org_id, source_system AS p_sys, source_identifier AS p_id
+                            FROM active_ids
+                            WHERE is_primary = TRUE
+                        )
+                        SELECT a.source_system, a.source_identifier, a.org_id,
+                               UPPER(COALESCE(o.state, '')) AS st, p.p_sys, p.p_id
+                        FROM active_ids AS a
+                        JOIN prim AS p ON p.org_id = a.org_id
+                        JOIN zb_orgs AS o ON o.org_id = a.org_id
+                        WHERE a.source_system IN ('sec', 'lei')
+                          AND a.source_identifier IN (SELECT sid FROM cand_z_ids)
+                        """
+                    ).fetchall():
+                        if str(p_sys) in allowed_systems:
+                            base_zenodo_anchors[(str(ssys), str(sid))] = (
+                                str(oid),
+                                str(p_sys),
+                                str(p_id),
+                                str(st_r or ""),
+                            )
+                finally:
+                    zcon.close()
+
         fa_index = (
             load_federal_agency_index(ctx.base_tables)
             if "federal_agencies" in allowed_systems
@@ -671,69 +1272,166 @@ class EpaTriConnector:
             duns = str(duns_raw or "").strip() or None
             if duns and (not _DUNS_RE.fullmatch(duns) or int(duns) == 0):
                 duns = None
-            if not std_parent:
+
+            ghgp_rec = (
+                _select_ghgp_parent(
+                    ghgp_by_frs.get(frs_id) if frs_id else None,
+                    tri_year=year,
+                    tri_parent=std_parent,
+                )
+                if ghgp_by_frs
+                else None
+            )
+            if not std_parent and ghgp_rec is None:
                 continue
 
-            norm_parent = normalize_name(std_parent)
-            ckey_parent = corp_match_key(std_parent)
+            effective_parent = std_parent or (ghgp_rec.parent_name if ghgp_rec is not None else "")
+            norm_parent = normalize_name(effective_parent)
+            ckey_parent = corp_match_key(effective_parent)
             if not norm_parent or not ckey_parent:
                 continue
 
-            # J0-5 Tiered Parent Resolution:
+            # J0-5 + ss-8ap4 KILL-5 Tiered Parent Resolution:
             # 0) Authoritative federal agency match (e.g. US DEPARTMENT OF DEFENSE -> defense-department).
             # 1) Exact normalized corporate name + facility state match.
             # 2) Exact normalized corporate name + verified DUNS crosswalk match.
             # 3) Unambiguous cross-state Fortune 500 / multi-state corporate parent across
             #    SEC -> Tier-1 SAM -> all-tier SAM -> LEI -> PUDL (guarded by generic-token
             #    rejection + DUNS non-contradiction so conflicting DUNS still hold!).
+            # 4) ss-8ap4 GHGRP FRS parent HQ state/ZIP & legal name corroboration (plus optional Zenodo CIK<->LEI).
             matched_target: tuple[str, str] | None = None
             corroboration_mode = ""
+            ghgp_meta_tag = ""
 
-            if "federal_agencies" in allowed_systems and base_fa_anchors:
-                fa_hit = resolve_federal_agency_anchor(
-                    [std_parent],
-                    index=fa_index,
-                    base_anchors=base_fa_anchors,
-                    has_base=True,
-                    allow_oig_parent=False,
-                    allow_eop_suboffice_strip=False,
-                    allow_legislative_judicial=False,
-                )
-                if fa_hit is not None and fa_hit[0] == "federal_agencies":
-                    matched_target = fa_hit
-                    corroboration_mode = "exact_federal_agency_parent"
+            if std_parent:
+                if "federal_agencies" in allowed_systems and base_fa_anchors:
+                    fa_hit = resolve_federal_agency_anchor(
+                        [std_parent],
+                        index=fa_index,
+                        base_anchors=base_fa_anchors,
+                        has_base=True,
+                        allow_oig_parent=False,
+                        allow_eop_suboffice_strip=False,
+                        allow_legislative_judicial=False,
+                    )
+                    if fa_hit is not None and fa_hit[0] == "federal_agencies":
+                        matched_target = fa_hit
+                        corroboration_mode = "exact_federal_agency_parent"
 
-            if matched_target is None:
-                state_hits = by_ckey_state.get((ckey_parent, st), []) if st else []
-                if len(state_hits) == 1:
-                    s_oid, tsys, tid = state_hits[0]
-                    # P1-2: Enforce DUNS non-contradiction on Tier 1 exact+state match too!
-                    known_duns = org_verified_duns.get(s_oid)
-                    if duns is None or not known_duns or duns in known_duns:
+                if matched_target is None:
+                    state_hits = by_ckey_state.get((ckey_parent, st), []) if st else []
+                    if len(state_hits) == 1:
+                        s_oid, tsys, tid = state_hits[0]
+                        # P1-2: Enforce DUNS non-contradiction on Tier 1 exact+state match too!
+                        known_duns = org_verified_duns.get(s_oid)
+                        if duns is None or not known_duns or duns in known_duns:
+                            matched_target = (tsys, tid)
+                            corroboration_mode = "exact_standardized_parent+state"
+
+                if matched_target is None and duns is not None and duns in verified_duns_orgs:
+                    duns_orgs = verified_duns_orgs[duns]
+                    duns_confirmed = [
+                        h for h in by_ckey.get(ckey_parent, []) if h[0] in duns_orgs
+                    ]
+                    if len({h[0] for h in duns_confirmed}) == 1:
+                        _oid, tsys, tid, _hq_st, _t1 = duns_confirmed[0]
                         matched_target = (tsys, tid)
-                        corroboration_mode = "exact_standardized_parent+state"
+                        corroboration_mode = "exact_standardized_parent+verified_duns"
 
-            if matched_target is None and duns is not None and duns in verified_duns_orgs:
-                duns_orgs = verified_duns_orgs[duns]
-                duns_confirmed = [
-                    h for h in by_ckey.get(ckey_parent, []) if h[0] in duns_orgs
-                ]
-                if len({h[0] for h in duns_confirmed}) == 1:
-                    _oid, tsys, tid, _hq_st, _t1 = duns_confirmed[0]
-                    matched_target = (tsys, tid)
-                    corroboration_mode = "exact_standardized_parent+verified_duns"
+                if matched_target is None:
+                    cross_hit = _resolve_cross_state_parent(
+                        std_parent,
+                        duns=duns,
+                        by_ckey=by_ckey,
+                        by_sec_canon_stem=by_sec_canon_stem,
+                        org_verified_duns=org_verified_duns,
+                        allowed_systems=allowed_systems,
+                    )
+                    if cross_hit is not None:
+                        matched_target, corroboration_mode = cross_hit
 
-            if matched_target is None:
-                cross_hit = _resolve_cross_state_parent(
-                    std_parent,
-                    duns=duns,
-                    by_ckey=by_ckey,
-                    by_sec_canon_stem=by_sec_canon_stem,
-                    org_verified_duns=org_verified_duns,
-                    allowed_systems=allowed_systems,
-                )
-                if cross_hit is not None:
-                    matched_target, corroboration_mode = cross_hit
+            # Tier 4 (ss-8ap4 KILL-5): EPA GHGRP parent HQ State/ZIP + clean legal name corroboration!
+            if matched_target is None and ghgp_rec is not None:
+                g_ckey = corp_match_key(ghgp_rec.parent_name)
+                g_hq_st = ghgp_rec.parent_hq_state
+                g_hq_zip = ghgp_rec.parent_hq_zip5
+                tag_parts = [f"ghgp_year={ghgp_rec.reporting_year}"]
+                if g_hq_st:
+                    tag_parts.append(f"ghgp_hq_state={g_hq_st}")
+                if g_hq_zip:
+                    tag_parts.append(f"ghgp_hq_zip={g_hq_zip}")
+                if ghgp_rec.ownership_pct is not None:
+                    tag_parts.append(f"ghgp_pct={ghgp_rec.ownership_pct:g}")
+                ghgp_tag_candidate = ";".join(tag_parts)
+
+                # 4a) Exact TRI standardized parent + GHGRP parent HQ state (solves facility-state != HQ-state!)
+                if std_parent and g_hq_st:
+                    hq_hits = by_ckey_state.get((ckey_parent, g_hq_st), [])
+                    if len(hq_hits) == 1:
+                        s_oid, tsys, tid = hq_hits[0]
+                        known_duns = org_verified_duns.get(s_oid)
+                        if duns is None or not known_duns or duns in known_duns:
+                            matched_target = (tsys, tid)
+                            corroboration_mode = "ghgp_frs+std_parent+hq_state"
+                            ghgp_meta_tag = ghgp_tag_candidate
+
+                # 4b) Exact GHGRP parent legal name + GHGRP parent HQ state
+                if matched_target is None and g_ckey and g_hq_st:
+                    ghq_hits = by_ckey_state.get((g_ckey, g_hq_st), [])
+                    if len(ghq_hits) == 1:
+                        s_oid, tsys, tid = ghq_hits[0]
+                        known_duns = org_verified_duns.get(s_oid)
+                        if duns is None or not known_duns or duns in known_duns:
+                            matched_target = (tsys, tid)
+                            corroboration_mode = "ghgp_frs+ghgp_parent+hq_state"
+                            ghgp_meta_tag = ghgp_tag_candidate
+
+                # 4c) Zenodo 25470584 exact CIK/LEI bridge corroborated by GHGRP parent HQ state (non-contradictory)
+                if matched_target is None and zenodo_ckey_to_ids:
+                    z_cands: dict[str, tuple[str, str, str]] = {}
+                    for probe_ck in (g_ckey, ckey_parent):
+                        if not probe_ck:
+                            continue
+                        for z_sys, z_id in zenodo_ckey_to_ids.get(probe_ck, ()):
+                            hit = base_zenodo_anchors.get((z_sys, z_id))
+                            if hit is None:
+                                continue
+                            z_oid, p_sys, p_id, b_st = hit
+                            if g_hq_st and b_st and b_st != g_hq_st:
+                                continue
+                            known_duns = org_verified_duns.get(z_oid)
+                            if duns is not None and known_duns and duns not in known_duns:
+                                continue
+                            z_cands[z_oid] = (p_sys, p_id, b_st)
+                    if len(z_cands) == 1:
+                        p_sys, p_id, _b_st = next(iter(z_cands.values()))
+                        matched_target = (p_sys, p_id)
+                        corroboration_mode = "ghgp_frs+zenodo_cik_lei"
+                        ghgp_meta_tag = ghgp_tag_candidate
+
+                # 4d) Unambiguous cross-state SEC/SAM/LEI on clean GHGRP legal name (with HQ state non-contradiction!)
+                if matched_target is None and g_ckey and g_ckey != ckey_parent:
+                    cross_g = _resolve_cross_state_parent(
+                        ghgp_rec.parent_name,
+                        duns=duns,
+                        by_ckey=by_ckey,
+                        by_sec_canon_stem=by_sec_canon_stem,
+                        org_verified_duns=org_verified_duns,
+                        allowed_systems=allowed_systems,
+                    )
+                    if cross_g is not None:
+                        (tsys, tid), cmode = cross_g
+                        # Require HQ-state non-contradiction when base org carries a non-empty state.
+                        hq_ok = True
+                        if g_hq_st:
+                            for _oid, h_sys, h_id, h_st, _t1 in by_ckey.get(g_ckey, []):
+                                if (h_sys, h_id) == (tsys, tid) and h_st and h_st != g_hq_st:
+                                    hq_ok = False
+                                    break
+                        if hq_ok:
+                            matched_target = (tsys, tid)
+                            corroboration_mode = f"ghgp_frs+{cmode}"
+                            ghgp_meta_tag = ghgp_tag_candidate
 
             if matched_target is None:
                 qkey = f"{tri_id}|{norm_parent}"
@@ -756,7 +1454,7 @@ class EpaTriConnector:
                             "created_at": now_utc,
                             "retracted_at": None,
                             "rationale_or_detail": (
-                                f"tri_facility_id={tri_id}; standardized_parent={std_parent}; "
+                                f"tri_facility_id={tri_id}; standardized_parent={effective_parent}; "
                                 f"state={st}; duns={duns}; no unique state/DUNS corroborated SAM/SEC match"
                             ),
                             "audience": "internal_evidence_only",
@@ -829,6 +1527,7 @@ class EpaTriConnector:
                     "count": 1,
                     "naics": str(naics_raw or "").strip() or None,
                     "corroboration": corroboration_mode,
+                    "ghgp_meta": ghgp_meta_tag,
                     "locator": fac_loc,
                 }
             else:
@@ -841,6 +1540,8 @@ class EpaTriConnector:
             valid_from = date(agg["min_year"], 1, 1)
             valid_through = date(agg["max_year"], 12, 31)
             detail = f"corroboration={agg['corroboration']}" + (
+                f";{agg['ghgp_meta']}" if agg.get("ghgp_meta") else ""
+            ) + (
                 f";naics={agg['naics']}" if agg["naics"] else ""
             )
             rel_claim_rows.append(

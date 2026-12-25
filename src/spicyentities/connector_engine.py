@@ -26,7 +26,9 @@ from __future__ import annotations
 
 import contextlib
 import gc
+import hashlib
 import json
+import logging
 import os
 import shutil
 import tempfile
@@ -56,6 +58,7 @@ from spicyentities.connector_spec import (
     ConnectorOutput,
     ConnectorSpec,
     is_hex64,
+    is_safe_relative_path,
     validate_arrow_table_schema,
     validate_connector_registration,
     verify_input_pin,
@@ -191,6 +194,12 @@ _OBS_MINT_EXEMPT_HOLD_CATEGORIES: frozenset[str] = _NON_IDENTITY_HOLD_CATEGORIES
 })
 
 
+logger = logging.getLogger(__name__)
+
+PHASE_CACHE_SCHEMA_VERSION = "spicyentities.phase_cache.v1"
+PHASE_CACHE_MANIFEST_FILENAME = "manifest.json"
+
+
 class ConnectorEngineError(ValueError):
     """Base error raised by ``connector_engine`` when a fail-closed gate rejects execution."""
 
@@ -201,6 +210,14 @@ class ConnectorRegistrationError(ConnectorEngineError):
 
 class StatutoryWallViolationError(ConnectorEngineError):
     """Raised when a connector violates Layer 1/2 statutory walls, EIN rules, or Daniel Anderl protections."""
+
+
+class PhaseCacheCorruptionError(ConnectorEngineError):
+    """Raised when a content-addressed phase cache entry is corrupt, mismatched, or contains a symlink."""
+
+    def __init__(self, message: str, *, is_symlink_violation: bool = False) -> None:
+        self.is_symlink_violation = is_symlink_violation
+        super().__init__(message)
 
 
 class UnissuedAnchorError(ConnectorEngineError):
@@ -234,6 +251,10 @@ class EngineOptions:
     org_audit_receipts: Any = None
     input_pins: Mapping[str, ConnectorInputPin] | None = None
     connector_input_pins: Mapping[str, Mapping[str, ConnectorInputPin]] | None = None
+    phase_cache_dir: Path | None = None
+    fail_on_corrupt_phase_cache: bool = False
+    allow_synthetic_calibration: bool = False
+    require_calibration_provenance: bool = False
 
     def __post_init__(self) -> None:
         if not isinstance(self.as_of, date) or isinstance(self.as_of, datetime):
@@ -246,6 +267,9 @@ class EngineOptions:
             "run_precision_gate",
             "two_phase",
             "run_phase2_reconciliation",
+            "fail_on_corrupt_phase_cache",
+            "allow_synthetic_calibration",
+            "require_calibration_provenance",
         ):
             if not isinstance(getattr(self, flag_name), bool):
                 raise ConnectorEngineError(
@@ -260,6 +284,18 @@ class EngineOptions:
                 "EngineOptions.connector_input_pins must be a Mapping or None, "
                 f"got {type(self.connector_input_pins).__name__}"
             )
+        if self.phase_cache_dir is not None:
+            if isinstance(self.phase_cache_dir, str):
+                if not self.phase_cache_dir.strip():
+                    raise ConnectorEngineError(
+                        "EngineOptions.phase_cache_dir must be a non-empty path"
+                    )
+                object.__setattr__(self, "phase_cache_dir", Path(self.phase_cache_dir))
+            elif not isinstance(self.phase_cache_dir, Path):
+                raise ConnectorEngineError(
+                    "EngineOptions.phase_cache_dir must be a Path, str, or None, "
+                    f"got {type(self.phase_cache_dir).__name__}"
+                )
 
 
 @dataclass(frozen=True, slots=True)
@@ -270,6 +306,7 @@ class EngineBuildResult:
     source_specs: tuple[dict[str, Any], ...]
     connector_summaries: tuple[dict[str, Any], ...]
     l1_holder_index_path: Path
+    phase_cache_events: tuple[dict[str, Any], ...] = ()
 
     @property
     def prior_judgements_path(self) -> Path:
@@ -1209,6 +1246,547 @@ def _make_intermediate_base_snapshot(
     )
 
 
+def _merge_input_pins(
+    options: EngineOptions,
+    input_pins: Mapping[str, ConnectorInputPin] | None,
+    connector_input_pins: Mapping[str, Mapping[str, ConnectorInputPin]] | None,
+) -> tuple[dict[str, ConnectorInputPin], dict[str, dict[str, ConnectorInputPin]]]:
+    """Merge global and per-connector pins from ``EngineOptions`` and explicit call arguments."""
+    merged_global_pins: dict[str, ConnectorInputPin] = {}
+    if options.input_pins:
+        merged_global_pins.update(options.input_pins)
+    if input_pins is not None:
+        if not isinstance(input_pins, Mapping):
+            raise ConnectorEngineError(
+                f"input_pins must be a Mapping or None, got {type(input_pins).__name__}"
+            )
+        merged_global_pins.update(input_pins)
+
+    merged_per_connector_pins: dict[str, dict[str, ConnectorInputPin]] = {}
+    if options.connector_input_pins:
+        for cname, cmap in options.connector_input_pins.items():
+            if not isinstance(cmap, Mapping):
+                raise ConnectorEngineError(
+                    f"options.connector_input_pins[{cname!r}] must be a Mapping, "
+                    f"got {type(cmap).__name__}"
+                )
+            merged_per_connector_pins[cname] = dict(cmap)
+    if connector_input_pins is not None:
+        if not isinstance(connector_input_pins, Mapping):
+            raise ConnectorEngineError(
+                "connector_input_pins must be a Mapping or None, "
+                f"got {type(connector_input_pins).__name__}"
+            )
+        for cname, cmap in connector_input_pins.items():
+            if not isinstance(cmap, Mapping):
+                raise ConnectorEngineError(
+                    f"connector_input_pins[{cname!r}] must be a Mapping, "
+                    f"got {type(cmap).__name__}"
+                )
+            merged_per_connector_pins.setdefault(cname, {}).update(cmap)
+    merged_per_connector_pins = _propagate_shared_per_connector_pins(
+        merged_per_connector_pins
+    )
+    return merged_global_pins, merged_per_connector_pins
+
+
+def partition_connector_phases(
+    connectors: Sequence[ConnectorSpec],
+    *,
+    two_phase: bool = True,
+) -> list[tuple[tuple[int, int], list[ConnectorSpec]]]:
+    """Group connectors into deterministic execution phases ``(0,0), (1,0), (1,1), (2,0)``."""
+    if not connectors:
+        return []
+    if not two_phase:
+        return [((0, 0), list(connectors))]
+    buckets: dict[tuple[int, int], list[ConnectorSpec]] = {
+        (0, 0): [],
+        (1, 0): [],
+        (1, 1): [],
+        (2, 0): [],
+    }
+    for conn in connectors:
+        sub = 1 if conn.name in _PHASE1C_CONNECTOR_NAMES else 0
+        buckets[(connector_phase(conn), sub)].append(conn)
+    return [(bkey, grp) for bkey, grp in sorted(buckets.items()) if grp]
+
+
+def _extract_receipt_digests(receipts: Any) -> list[str]:
+    """Extract sorted SHA-256 digests from BlindAuditReceipt(s) if attached to a Phase-2 connector."""
+    if receipts is None:
+        return []
+    items: list[Any]
+    if isinstance(receipts, Mapping):
+        items = list(receipts.values())
+    elif isinstance(receipts, (list, tuple, set, frozenset)):
+        items = list(receipts)
+    else:
+        items = [receipts]
+    digests: list[str] = []
+    for item in items:
+        sha = getattr(item, "expected_sha256", None)
+        stratum = getattr(item, "stratum", "")
+        if isinstance(sha, str) and sha:
+            digests.append(f"{stratum}:{sha}")
+    return sorted(set(digests))
+
+
+def _connector_config_digest(connector: ConnectorSpec) -> str:
+    """Compute a deterministic fingerprint of execution-affecting connector config attributes."""
+    cfg_payload: dict[str, Any] = {
+        "name": connector.name,
+        "version": connector.version,
+        "export_tier": connector.export_tier,
+        "mint_tier": connector.mint_tier,
+        "lineage_entry_ref": connector.lineage_entry_ref,
+        "visual_review_sha256": connector.raw_visual_review_ref.original_sha256,
+    }
+    if hasattr(connector, "defer_unverified_crosslinks"):
+        cfg_payload["defer_unverified_crosslinks"] = bool(
+            getattr(connector, "defer_unverified_crosslinks")
+        )
+    if hasattr(connector, "org_audit_receipts"):
+        cfg_payload["org_audit_receipts"] = _extract_receipt_digests(
+            getattr(connector, "org_audit_receipts")
+        )
+    if hasattr(connector, "calibration_artifact"):
+        art = getattr(connector, "calibration_artifact")
+        if art is not None:
+            cfg_payload["calibration_artifact_sha256"] = str(
+                getattr(art, "artifact_sha256", "")
+            )
+    if hasattr(connector, "calibration_source"):
+        cfg_payload["calibration_source"] = getattr(connector, "calibration_source")
+    if hasattr(connector, "allow_synthetic_calibration"):
+        cfg_payload["allow_synthetic_calibration"] = bool(
+            getattr(connector, "allow_synthetic_calibration")
+        )
+    if hasattr(connector, "blind_audit_receipt"):
+        cfg_payload["blind_audit_receipts"] = _extract_receipt_digests(
+            getattr(connector, "blind_audit_receipt")
+        )
+    cascade_cfg = getattr(connector, "config", None)
+    if cascade_cfg is not None and hasattr(cascade_cfg, "emit_mode"):
+        cfg_payload["emit_mode"] = str(getattr(cascade_cfg, "emit_mode"))
+        cfg_payload["max_ece"] = float(getattr(cascade_cfg, "max_ece", 0.03))
+    raw = json.dumps(cfg_payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(raw).hexdigest()
+
+
+def _collect_phase_input_pins(
+    connectors: Sequence[ConnectorSpec],
+    *,
+    global_pins: Mapping[str, ConnectorInputPin],
+    per_connector_pins: Mapping[str, Mapping[str, ConnectorInputPin]],
+) -> tuple[list[list[str]], list[ConnectorInputPin]]:
+    """Collect sorted digest tuples (NEVER paths/timestamps) and concrete pins for a phase."""
+    digest_records: set[tuple[str, str, str, str, str, str]] = set()
+    concrete_pins: list[ConnectorInputPin] = []
+    seen_pin_ids: set[tuple[str, str, str]] = set()
+
+    def _record_pin(cname: str, pin_key: str, pin: ConnectorInputPin) -> None:
+        digest_records.add((cname, pin_key, pin.system, pin.provenance, pin.sha256, pin.scope))
+        dedup_key = (pin.system, str(pin.path), pin.sha256)
+        if dedup_key not in seen_pin_ids:
+            seen_pin_ids.add(dedup_key)
+            concrete_pins.append(pin)
+
+    for conn in sorted(connectors, key=lambda c: c.name):
+        resolved = _resolve_connector_input_pins(
+            conn.name,
+            global_pins=global_pins,
+            per_connector_pins=per_connector_pins,
+        )
+        for pkey, pin in sorted(resolved.items()):
+            _record_pin(conn.name, pkey, pin)
+
+        attr_source_pins = getattr(conn, "source_pins", None)
+        if isinstance(attr_source_pins, Sequence) and not isinstance(attr_source_pins, (str, bytes)):
+            for pin in attr_source_pins:
+                if isinstance(pin, ConnectorInputPin):
+                    _record_pin(conn.name, "__attr_source_pin__", pin)
+
+        for single_pin_attr in ("pin", "calibration_artifact_pin"):
+            maybe_pin = getattr(conn, single_pin_attr, None)
+            if isinstance(maybe_pin, ConnectorInputPin):
+                _record_pin(conn.name, f"__attr_{single_pin_attr}__", maybe_pin)
+
+    sorted_digests = [list(rec) for rec in sorted(digest_records)]
+    return sorted_digests, concrete_pins
+
+
+def compute_phase_key(
+    *,
+    phase_index: int,
+    prior_key: str,
+    connectors: Sequence[ConnectorSpec],
+    global_pins: Mapping[str, ConnectorInputPin],
+    per_connector_pins: Mapping[str, Mapping[str, ConnectorInputPin]],
+    as_of: date,
+    phase_bucket: tuple[int, int] = (0, 0),
+    include_enclave_sources: bool = False,
+    allow_tier2_mint: bool = True,
+    run_precision_gate: bool = True,
+    is_last_phase: bool = False,
+    schema_version: str = PHASE_CACHE_SCHEMA_VERSION,
+) -> tuple[str, list[list[str]], list[ConnectorInputPin]]:
+    """Compute a strict deterministic SHA-256 phase key over content digests & execution controls.
+
+    Never uses filenames, row counts, or filesystem timestamps alone.
+    Returns ``(phase_key_hex64, sorted_input_pin_digests, concrete_phase_pins)``.
+    """
+    if isinstance(phase_index, bool) or not isinstance(phase_index, int) or phase_index < 0:
+        raise ConnectorEngineError(f"phase_index must be a non-negative int, got {phase_index!r}")
+    if not isinstance(prior_key, str) or not is_hex64(prior_key):
+        raise ConnectorEngineError(
+            f"prior_key must be a 64-char lowercase hex SHA-256, got {prior_key!r}"
+        )
+    if not isinstance(as_of, date) or isinstance(as_of, datetime):
+        raise ConnectorEngineError(f"as_of must be a datetime.date, got {as_of!r}")
+
+    conn_entries = sorted(
+        [
+            [c.name, c.version, _connector_config_digest(c)]
+            for c in connectors
+        ]
+    )
+    input_pin_digests, concrete_pins = _collect_phase_input_pins(
+        connectors,
+        global_pins=global_pins,
+        per_connector_pins=per_connector_pins,
+    )
+    payload = {
+        "schema_version": schema_version,
+        "phase_index": phase_index,
+        "phase_bucket": [int(phase_bucket[0]), int(phase_bucket[1])],
+        "prior_phase_key_or_base_lock_sha256": prior_key,
+        "connector_names_and_versions": conn_entries,
+        "input_pin_digests_sorted": input_pin_digests,
+        "as_of_iso": as_of.isoformat(),
+        "engine_flags": {
+            "include_enclave_sources": bool(include_enclave_sources),
+            "allow_tier2_mint": bool(allow_tier2_mint),
+            "run_precision_gate": bool(run_precision_gate),
+            "is_last_phase": bool(is_last_phase),
+        },
+    }
+    raw = json.dumps(
+        payload,
+        sort_keys=True,
+        separators=(",", ":"),
+        allow_nan=False,
+    ).encode("utf-8")
+    return hashlib.sha256(raw).hexdigest(), input_pin_digests, concrete_pins
+
+
+def _expected_phase_cache_files(table_aliases: Sequence[str]) -> tuple[str, ...]:
+    files = [f"tables/{alias}.parquet" for alias in sorted(set(table_aliases))]
+    files.extend(
+        (
+            "prior/entity-judgements.parquet",
+            "prior/review-queue.parquet",
+            "provenance/l1_holder_index.parquet",
+            "provenance/seed-manifest.json",
+        )
+    )
+    return tuple(sorted(files))
+
+
+def _assert_safe_cache_file(root: Path, rel_path: str, *, label: str) -> Path:
+    """Resolve ``rel_path`` strictly under ``root``, refusing any symlink or escape fail-closed."""
+    if not is_safe_relative_path(rel_path):
+        raise PhaseCacheCorruptionError(f"{label}: unsafe relative path {rel_path!r}")
+    root_resolved = root.resolve(strict=True)
+    current = root_resolved
+    for part in rel_path.split("/"):
+        current = current / part
+        if current.is_symlink():
+            raise PhaseCacheCorruptionError(
+                f"{label}: symbolic link refused inside phase cache at {rel_path!r}",
+                is_symlink_violation=True,
+            )
+    if not current.is_file():
+        raise PhaseCacheCorruptionError(f"{label}: missing regular file at {rel_path!r}")
+    resolved = current.resolve(strict=True)
+    if not resolved.is_relative_to(root_resolved):
+        raise PhaseCacheCorruptionError(
+            f"{label}: path escapes phase cache directory: {rel_path!r}",
+            is_symlink_violation=True,
+        )
+    return resolved
+
+
+def _scan_dir_for_symlinks_and_files(root: Path, *, label: str) -> set[str]:
+    """Walk ``root`` refusing ANY symlink anywhere and returning all regular relative POSIX paths."""
+    found: set[str] = set()
+    stack: list[tuple[Path, str]] = [(root, "")]
+    while stack:
+        cur_dir, rel_prefix = stack.pop()
+        for entry in sorted(cur_dir.iterdir(), key=lambda p: p.name):
+            rel = f"{rel_prefix}/{entry.name}" if rel_prefix else entry.name
+            if entry.is_symlink():
+                raise PhaseCacheCorruptionError(
+                    f"{label}: symbolic link refused inside phase cache at {rel!r}",
+                    is_symlink_violation=True,
+                )
+            if entry.is_dir():
+                stack.append((entry, rel))
+            elif entry.is_file():
+                found.add(rel)
+            else:
+                raise PhaseCacheCorruptionError(
+                    f"{label}: unsupported non-regular entry inside phase cache at {rel!r}"
+                )
+    return found
+
+
+def _compute_manifest_receipt_sha256(manifest: Mapping[str, Any]) -> str:
+    body = {k: v for k, v in manifest.items() if k != "receiptSha256"}
+    raw = json.dumps(
+        body,
+        sort_keys=True,
+        separators=(",", ":"),
+        allow_nan=False,
+    ).encode("utf-8")
+    return hashlib.sha256(raw).hexdigest()
+
+
+def _seal_phase_cache_entry(
+    tmp_phase_dir: Path,
+    phase_dir: Path,
+    *,
+    phase_key: str,
+    phase_index: int,
+    phase_bucket: tuple[int, int],
+    prior_key: str,
+    as_of: date,
+    connectors: Sequence[ConnectorSpec],
+    input_pin_digests: Sequence[Sequence[str]],
+    phase_res: EngineBuildResult,
+    expected_table_aliases: Sequence[str],
+) -> dict[str, Any]:
+    """Hash every flushed phase artifact with ``file_digest``, write ``manifest.json``, and atomically commit."""
+    expected_files = _expected_phase_cache_files(expected_table_aliases)
+    actual_files = _scan_dir_for_symlinks_and_files(
+        tmp_phase_dir, label=f"phase_cache[{phase_key[:12]}]"
+    )
+    expected_set = set(expected_files)
+    if actual_files != expected_set:
+        missing = sorted(expected_set - actual_files)
+        extra = sorted(actual_files - expected_set)
+        raise PhaseCacheCorruptionError(
+            f"Phase cache staging mismatch for {phase_key[:12]}: "
+            f"missing={missing[:5]}, extra={extra[:5]}"
+        )
+
+    files_meta: dict[str, dict[str, Any]] = {}
+    for rel_path in expected_files:
+        fpath = _assert_safe_cache_file(
+            tmp_phase_dir, rel_path, label=f"phase_cache[{phase_key[:12]}]"
+        )
+        byte_size = fpath.stat().st_size
+        with fpath.open("rb") as fh:
+            digest = hashlib.file_digest(fh, "sha256").hexdigest()
+        files_meta[rel_path] = {"bytes": int(byte_size), "sha256": digest}
+
+    manifest: dict[str, Any] = {
+        "schemaVersion": PHASE_CACHE_SCHEMA_VERSION,
+        "phaseKey": phase_key,
+        "phaseIndex": int(phase_index),
+        "phaseBucket": [int(phase_bucket[0]), int(phase_bucket[1])],
+        "priorKey": prior_key,
+        "asOf": as_of.isoformat(),
+        "connectors": [
+            {"name": c.name, "version": c.version}
+            for c in sorted(connectors, key=lambda item: item.name)
+        ],
+        "inputPinDigests": [list(entry) for entry in input_pin_digests],
+        "connectorSummaries": [dict(s) for s in phase_res.connector_summaries],
+        "sourceSpecs": [dict(s) for s in phase_res.source_specs],
+        "files": files_meta,
+    }
+    manifest["receiptSha256"] = _compute_manifest_receipt_sha256(manifest)
+
+    manifest_path = tmp_phase_dir / PHASE_CACHE_MANIFEST_FILENAME
+    manifest_bytes = (
+        json.dumps(manifest, indent=2, sort_keys=True, allow_nan=False) + "\n"
+    ).encode("utf-8")
+    with manifest_path.open("wb") as fh:
+        fh.write(manifest_bytes)
+        fh.flush()
+        os.fsync(fh.fileno())
+
+    os.replace(tmp_phase_dir, phase_dir)
+    return manifest
+
+
+def verify_phase_cache_entry(
+    phase_dir: Path,
+    *,
+    expected_phase_key: str,
+    expected_table_aliases: Sequence[str],
+    phase_cache_root: Path | None = None,
+) -> dict[str, Any]:
+    """Fail-closed verification of a cached phase directory (symlink refusal + exact bytes + SHA-256)."""
+    phase_dir = Path(phase_dir)
+    if phase_cache_root is not None:
+        cache_root = Path(phase_cache_root)
+        if cache_root.is_symlink():
+            raise PhaseCacheCorruptionError(
+                f"Phase cache root is a symbolic link (refused): {cache_root}",
+                is_symlink_violation=True,
+            )
+    if phase_dir.is_symlink():
+        raise PhaseCacheCorruptionError(
+            f"Phase cache entry is a symbolic link (refused): {phase_dir}",
+            is_symlink_violation=True,
+        )
+    if not phase_dir.is_dir():
+        raise PhaseCacheCorruptionError(f"Phase cache entry missing or not a directory: {phase_dir}")
+    if phase_cache_root is not None:
+        root_res = Path(phase_cache_root).resolve(strict=True)
+        entry_res = phase_dir.resolve(strict=True)
+        if not entry_res.is_relative_to(root_res):
+            raise PhaseCacheCorruptionError(
+                f"Phase cache entry escapes phase_cache_dir: {phase_dir}",
+                is_symlink_violation=True,
+            )
+
+    label = f"phase_cache[{expected_phase_key[:12]}]"
+    present_files = _scan_dir_for_symlinks_and_files(phase_dir, label=label)
+    if PHASE_CACHE_MANIFEST_FILENAME not in present_files:
+        raise PhaseCacheCorruptionError(
+            f"{label}: missing {PHASE_CACHE_MANIFEST_FILENAME} in {phase_dir}"
+        )
+
+    manifest_path = _assert_safe_cache_file(
+        phase_dir, PHASE_CACHE_MANIFEST_FILENAME, label=label
+    )
+    try:
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise PhaseCacheCorruptionError(
+            f"{label}: failed to parse {PHASE_CACHE_MANIFEST_FILENAME}: {exc}"
+        ) from exc
+    if not isinstance(manifest, dict):
+        raise PhaseCacheCorruptionError(
+            f"{label}: {PHASE_CACHE_MANIFEST_FILENAME} root must be a JSON object"
+        )
+    if manifest.get("schemaVersion") != PHASE_CACHE_SCHEMA_VERSION:
+        raise PhaseCacheCorruptionError(
+            f"{label}: unexpected schemaVersion {manifest.get('schemaVersion')!r}"
+        )
+    if manifest.get("phaseKey") != expected_phase_key:
+        raise PhaseCacheCorruptionError(
+            f"{label}: manifest phaseKey {manifest.get('phaseKey')!r} != expected {expected_phase_key!r}"
+        )
+
+    recorded_receipt_sha = manifest.get("receiptSha256")
+    if not is_hex64(recorded_receipt_sha):
+        raise PhaseCacheCorruptionError(f"{label}: missing or malformed receiptSha256")
+    recomputed_receipt_sha = _compute_manifest_receipt_sha256(manifest)
+    if recorded_receipt_sha != recomputed_receipt_sha:
+        raise PhaseCacheCorruptionError(
+            f"{label}: manifest receiptSha256 mismatch "
+            f"(recorded={recorded_receipt_sha[:12]}, recomputed={recomputed_receipt_sha[:12]})"
+        )
+
+    files_meta = manifest.get("files")
+    if not isinstance(files_meta, Mapping):
+        raise PhaseCacheCorruptionError(f"{label}: manifest files must be a JSON object")
+
+    expected_files = _expected_phase_cache_files(expected_table_aliases)
+    expected_set = set(expected_files)
+    listed_set = set(files_meta.keys())
+    if listed_set != expected_set:
+        missing = sorted(expected_set - listed_set)
+        extra = sorted(listed_set - expected_set)
+        raise PhaseCacheCorruptionError(
+            f"{label}: manifest file inventory mismatch (missing={missing[:5]}, extra={extra[:5]})"
+        )
+    actual_non_manifest = present_files - {PHASE_CACHE_MANIFEST_FILENAME}
+    if actual_non_manifest != expected_set:
+        missing = sorted(expected_set - actual_non_manifest)
+        extra = sorted(actual_non_manifest - expected_set)
+        raise PhaseCacheCorruptionError(
+            f"{label}: on-disk cache files differ from manifest (missing={missing[:5]}, extra={extra[:5]})"
+        )
+
+    for rel_path in expected_files:
+        meta = files_meta[rel_path]
+        if not isinstance(meta, Mapping):
+            raise PhaseCacheCorruptionError(f"{label}: malformed file entry for {rel_path!r}")
+        exp_bytes = meta.get("bytes")
+        exp_sha = meta.get("sha256")
+        if (
+            isinstance(exp_bytes, bool)
+            or not isinstance(exp_bytes, int)
+            or exp_bytes < 0
+            or not is_hex64(exp_sha)
+        ):
+            raise PhaseCacheCorruptionError(
+                f"{label}: invalid bytes/sha256 metadata for {rel_path!r}"
+            )
+        fpath = _assert_safe_cache_file(phase_dir, rel_path, label=label)
+        actual_bytes = fpath.stat().st_size
+        if actual_bytes != exp_bytes:
+            raise PhaseCacheCorruptionError(
+                f"{label}: byte size mismatch for {rel_path!r} "
+                f"(expected {exp_bytes}, got {actual_bytes})"
+            )
+        with fpath.open("rb") as fh:
+            actual_sha = hashlib.file_digest(fh, "sha256").hexdigest()
+        if actual_sha != exp_sha:
+            raise PhaseCacheCorruptionError(
+                f"{label}: SHA-256 mismatch for {rel_path!r} "
+                f"(expected {exp_sha[:12]}, got {actual_sha[:12]})"
+            )
+
+    for list_field in ("connectorSummaries", "sourceSpecs"):
+        val = manifest.get(list_field)
+        if not isinstance(val, list) or not all(isinstance(item, dict) for item in val):
+            raise PhaseCacheCorruptionError(
+                f"{label}: manifest {list_field!r} must be a list of JSON objects"
+            )
+
+    return manifest
+
+
+def _materialize_verified_phase_to_output(
+    phase_dir: Path,
+    manifest: Mapping[str, Any],
+    output_dir: Path,
+) -> None:
+    """Copy verified cached phase artifacts atomically into ``output_dir`` (leaving cache immutable)."""
+    output_dir.parent.mkdir(parents=True, exist_ok=True)
+    stage_dir = output_dir.parent / f".{output_dir.name}.{uuid4().hex[:10]}.tmp"
+    stage_dir.mkdir(parents=True)
+    try:
+        for rel_path in sorted(manifest["files"].keys()):
+            src = _assert_safe_cache_file(phase_dir, rel_path, label="phase_cache_materialize")
+            _copy_file_verbatim(src, stage_dir / rel_path)
+        _commit_stage_dir(stage_dir, output_dir)
+    except BaseException:
+        shutil.rmtree(stage_dir, ignore_errors=True)
+        raise
+
+
+def _quarantine_and_remove_corrupt_phase_dir(phase_dir: Path, cache_root: Path, phase_key: str) -> None:
+    """Atomically move aside and remove a content-corrupted phase cache entry before clean rebuild."""
+    if phase_dir.is_symlink():
+        raise PhaseCacheCorruptionError(
+            f"Refusing to remove symlinked phase cache entry: {phase_dir}",
+            is_symlink_violation=True,
+        )
+    corrupt_tmp = cache_root / f".corrupt.{phase_key[:16]}.{uuid4().hex[:8]}"
+    try:
+        os.replace(phase_dir, corrupt_tmp)
+    except FileNotFoundError:
+        return
+    shutil.rmtree(corrupt_tmp, ignore_errors=True)
+
+
 def run_connectors(
     base: VerifiedBaseSnapshot,
     connectors: Sequence[ConnectorSpec],
@@ -1218,6 +1796,7 @@ def run_connectors(
     options: EngineOptions,
     input_pins: Mapping[str, ConnectorInputPin] | None = None,
     connector_input_pins: Mapping[str, Mapping[str, ConnectorInputPin]] | None = None,
+    phase_cache_dir: Path | None = None,
 ) -> EngineBuildResult:
     """Execute declarative connectors fail-closed against ``base`` using DuckDB/Arrow.
 
@@ -1225,9 +1804,11 @@ def run_connectors(
       Phase 1A spine/ID-minters materialize into an intermediate snapshot before Phase 1B
       downstream cross-linkers (``pudl_ex21``, ``state_charters``) and Phase 2 reconcilers
       (``cross-connector-reconcile``, ``er-cascade``) execute over the FULL catalog.
+    - Supports optional content-addressed resumable phase caching via ``phase_cache_dir``
+      (or ``options.phase_cache_dir``; default ``None`` preserves exact legacy behavior).
     - Never mutates ``ledger``; missing Tier-1 anchors raise ``UnissuedAnchorError``.
     - Enforces registration, export-tier, statutory-wall, Daniel Anderl, visual-review,
-      and REF-035 no-grade-based multi-target tie-breaking gates fail-closed.
+      synthetic-calibration ban, and REF-035 no-grade-based multi-target tie-breaking gates fail-closed.
     - Guarantees bit-identical zero-connector parity when ``connectors`` is empty.
     """
     output_dir = Path(output_dir)
@@ -1239,6 +1820,29 @@ def run_connectors(
         raise ConnectorEngineError(
             f"EngineOptions.as_of must be a datetime.date (not datetime), got {options.as_of!r}"
         )
+
+    if phase_cache_dir is not None:
+        if isinstance(phase_cache_dir, str):
+            if not phase_cache_dir.strip():
+                raise ConnectorEngineError("phase_cache_dir must be a non-empty path")
+            resolved_arg_cache: Path | None = Path(phase_cache_dir)
+        elif isinstance(phase_cache_dir, Path):
+            resolved_arg_cache = phase_cache_dir
+        else:
+            raise ConnectorEngineError(
+                f"phase_cache_dir must be a Path, str, or None, got {type(phase_cache_dir).__name__}"
+            )
+    else:
+        resolved_arg_cache = None
+
+    if resolved_arg_cache is not None and options.phase_cache_dir is not None:
+        if resolved_arg_cache != options.phase_cache_dir:
+            raise ConnectorEngineError(
+                "Conflicting phase_cache_dir supplied on both EngineOptions and run_connectors()"
+            )
+    effective_phase_cache_dir = (
+        resolved_arg_cache if resolved_arg_cache is not None else options.phase_cache_dir
+    )
 
     effective_connectors: list[ConnectorSpec] = list(connectors)
     existing_reconcilers = [
@@ -1268,7 +1872,7 @@ def run_connectors(
         return _run_zero_connectors(base, output_dir=output_dir, as_of=options.as_of)
 
     # ------------------------------------------------------------------
-    # Stage 1: Registration & Attestation Gate (fail-closed pre-extract)
+    # Stage 1: Registration, Attestation & Synthetic-Calibration Gate (fail-closed)
     # ------------------------------------------------------------------
     seen_names: set[str] = set()
     for connector in effective_connectors:
@@ -1285,65 +1889,243 @@ def run_connectors(
             raise ConnectorRegistrationError(f"Duplicate connector name: {connector.name!r}")
         seen_names.add(connector.name)
 
-    if options.two_phase:
-        buckets: dict[tuple[int, int], list[ConnectorSpec]] = {
-            (0, 0): [],
-            (1, 0): [],
-            (1, 1): [],
-            (2, 0): [],
-        }
-        for conn in effective_connectors:
-            sub = 1 if conn.name in _PHASE1C_CONNECTOR_NAMES else 0
-            buckets[(connector_phase(conn), sub)].append(conn)
-        phase_groups = [grp for _, grp in sorted(buckets.items()) if grp]
-    else:
-        phase_groups = [effective_connectors]
+        # Fail-closed ban on synthetic/unit-test ErCascade calibration provenance in GA/engine runs.
+        if (
+            connector.name == "er-cascade"
+            or hasattr(connector, "calibration_source")
+            or hasattr(connector, "allow_synthetic_calibration")
+        ):
+            from spicyentities.er_cascade.runner import validate_calibration_provenance
 
-    if len(phase_groups) == 1:
-        return _run_connectors_single_phase(
-            base,
-            phase_groups[0],
-            output_dir=output_dir,
-            ledger=ledger,
-            options=options,
-            input_pins=input_pins,
-            connector_input_pins=connector_input_pins,
-        )
+            conn_allow_synth = bool(getattr(connector, "allow_synthetic_calibration", False))
+            if conn_allow_synth and not options.allow_synthetic_calibration:
+                raise ConnectorRegistrationError(
+                    f"Connector {connector.name!r} sets allow_synthetic_calibration=True, "
+                    "which is refused unless EngineOptions.allow_synthetic_calibration=True."
+                )
+            try:
+                validate_calibration_provenance(
+                    calibration_artifact=getattr(connector, "calibration_artifact", None),
+                    calibration_source=getattr(connector, "calibration_source", None),
+                    calibration_artifact_pin=getattr(connector, "calibration_artifact_pin", None),
+                    allow_synthetic_calibration=(
+                        options.allow_synthetic_calibration and conn_allow_synth
+                    ),
+                    require_calibration_provenance=(
+                        options.require_calibration_provenance
+                        or bool(getattr(connector, "require_calibration_provenance", False))
+                    ),
+                )
+            except ValueError as exc:
+                raise ConnectorRegistrationError(str(exc)) from exc
 
-    with tempfile.TemporaryDirectory(prefix="spicyentities-phases-") as phase_root_str:
-        phase_root = Path(phase_root_str)
-        cur_base = base
-        all_summaries: list[dict[str, Any]] = []
-        last_res: EngineBuildResult | None = None
-        for idx, group in enumerate(phase_groups):
-            is_last = idx == len(phase_groups) - 1
-            phase_out = output_dir if is_last else (phase_root / f"phase_{idx}")
-            phase_opts = replace(
-                options,
-                run_precision_gate=(options.run_precision_gate if is_last else False),
-                two_phase=False,
-                run_phase2_reconciliation=False,
-            )
-            res = _run_connectors_single_phase(
-                cur_base,
-                group,
-                output_dir=phase_out,
+    phase_buckets = partition_connector_phases(
+        effective_connectors, two_phase=options.two_phase
+    )
+
+    if effective_phase_cache_dir is None:
+        if len(phase_buckets) == 1:
+            return _run_connectors_single_phase(
+                base,
+                phase_buckets[0][1],
+                output_dir=output_dir,
                 ledger=ledger,
-                options=phase_opts,
+                options=options,
                 input_pins=input_pins,
                 connector_input_pins=connector_input_pins,
             )
-            all_summaries.extend(res.connector_summaries)
-            last_res = res
-            if not is_last:
-                cur_base = _make_intermediate_base_snapshot(base, phase_out, res)
-        assert last_res is not None
-        return EngineBuildResult(
-            tables_dir=last_res.tables_dir,
-            source_specs=last_res.source_specs,
-            connector_summaries=tuple(all_summaries),
-            l1_holder_index_path=last_res.l1_holder_index_path,
+
+        with tempfile.TemporaryDirectory(prefix="spicyentities-phases-") as phase_root_str:
+            phase_root = Path(phase_root_str)
+            cur_base = base
+            all_summaries: list[dict[str, Any]] = []
+            last_res: EngineBuildResult | None = None
+            for idx, (_bkey, group) in enumerate(phase_buckets):
+                is_last = idx == len(phase_buckets) - 1
+                phase_out = output_dir if is_last else (phase_root / f"phase_{idx}")
+                phase_opts = replace(
+                    options,
+                    run_precision_gate=(options.run_precision_gate if is_last else False),
+                    two_phase=False,
+                    run_phase2_reconciliation=False,
+                    phase_cache_dir=None,
+                )
+                res = _run_connectors_single_phase(
+                    cur_base,
+                    group,
+                    output_dir=phase_out,
+                    ledger=ledger,
+                    options=phase_opts,
+                    input_pins=input_pins,
+                    connector_input_pins=connector_input_pins,
+                )
+                all_summaries.extend(res.connector_summaries)
+                last_res = res
+                if not is_last:
+                    cur_base = _make_intermediate_base_snapshot(base, phase_out, res)
+            assert last_res is not None
+            return EngineBuildResult(
+                tables_dir=last_res.tables_dir,
+                source_specs=last_res.source_specs,
+                connector_summaries=tuple(all_summaries),
+                l1_holder_index_path=last_res.l1_holder_index_path,
+            )
+
+    # ------------------------------------------------------------------
+    # Resumable Content-Addressed Phase Cache Orchestration
+    # ------------------------------------------------------------------
+    if effective_phase_cache_dir.is_symlink():
+        raise PhaseCacheCorruptionError(
+            f"phase_cache_dir is a symbolic link (refused): {effective_phase_cache_dir}",
+            is_symlink_violation=True,
         )
+    if effective_phase_cache_dir.exists() and not effective_phase_cache_dir.is_dir():
+        raise ConnectorEngineError(
+            f"phase_cache_dir exists and is not a directory: {effective_phase_cache_dir}"
+        )
+    effective_phase_cache_dir.mkdir(parents=True, exist_ok=True)
+
+    merged_global_pins, merged_per_connector_pins = _merge_input_pins(
+        options, input_pins, connector_input_pins
+    )
+    expected_table_aliases = tuple(sorted(base.tables.keys()))
+    cur_base = base
+    prior_key = base.manifest.lock_sha256
+    all_summaries = []
+    cache_events: list[dict[str, Any]] = []
+    last_res = None
+    last_phase_dir: Path | None = None
+    last_manifest: dict[str, Any] | None = None
+
+    for idx, (bkey, group) in enumerate(phase_buckets):
+        is_last = idx == len(phase_buckets) - 1
+        phase_run_precision = options.run_precision_gate if is_last else False
+        phase_key, input_pin_digests, concrete_pins = compute_phase_key(
+            phase_index=idx,
+            prior_key=prior_key,
+            connectors=group,
+            global_pins=merged_global_pins,
+            per_connector_pins=merged_per_connector_pins,
+            as_of=options.as_of,
+            phase_bucket=bkey,
+            include_enclave_sources=options.include_enclave_sources,
+            allow_tier2_mint=options.allow_tier2_mint,
+            run_precision_gate=phase_run_precision,
+            is_last_phase=is_last,
+        )
+        phase_dir = effective_phase_cache_dir / phase_key
+        cache_status = "miss"
+        verified_manifest: dict[str, Any] | None = None
+
+        if phase_dir.exists() or phase_dir.is_symlink():
+            try:
+                verified_manifest = verify_phase_cache_entry(
+                    phase_dir,
+                    expected_phase_key=phase_key,
+                    expected_table_aliases=expected_table_aliases,
+                    phase_cache_root=effective_phase_cache_dir,
+                )
+                # Always verify pinned input bytes on disk before accepting a cache hit.
+                for pin in concrete_pins:
+                    verify_input_pin(pin)
+                cache_status = "hit"
+            except PhaseCacheCorruptionError as exc:
+                if exc.is_symlink_violation or options.fail_on_corrupt_phase_cache:
+                    raise
+                logger.warning(
+                    "Phase cache verification failed for phase %d (%s); rebuilding cleanly: %s",
+                    idx,
+                    phase_key[:12],
+                    exc,
+                )
+                _quarantine_and_remove_corrupt_phase_dir(
+                    phase_dir, effective_phase_cache_dir, phase_key
+                )
+                verified_manifest = None
+                cache_status = "rebuilt_after_corruption"
+
+        if verified_manifest is not None:
+            res = EngineBuildResult(
+                tables_dir=phase_dir / "tables",
+                source_specs=tuple(dict(s) for s in verified_manifest["sourceSpecs"]),
+                connector_summaries=tuple(
+                    dict(s) for s in verified_manifest["connectorSummaries"]
+                ),
+                l1_holder_index_path=phase_dir / "provenance/l1_holder_index.parquet",
+            )
+            phase_manifest = verified_manifest
+        else:
+            tmp_phase_dir = (
+                effective_phase_cache_dir / f".{phase_key}.{uuid4().hex[:10]}.tmp"
+            )
+            phase_opts = replace(
+                options,
+                run_precision_gate=phase_run_precision,
+                two_phase=False,
+                run_phase2_reconciliation=False,
+                phase_cache_dir=None,
+            )
+            try:
+                res = _run_connectors_single_phase(
+                    cur_base,
+                    group,
+                    output_dir=tmp_phase_dir,
+                    ledger=ledger,
+                    options=phase_opts,
+                    input_pins=input_pins,
+                    connector_input_pins=connector_input_pins,
+                )
+                phase_manifest = _seal_phase_cache_entry(
+                    tmp_phase_dir,
+                    phase_dir,
+                    phase_key=phase_key,
+                    phase_index=idx,
+                    phase_bucket=bkey,
+                    prior_key=prior_key,
+                    as_of=options.as_of,
+                    connectors=group,
+                    input_pin_digests=input_pin_digests,
+                    phase_res=res,
+                    expected_table_aliases=expected_table_aliases,
+                )
+                res = EngineBuildResult(
+                    tables_dir=phase_dir / "tables",
+                    source_specs=res.source_specs,
+                    connector_summaries=res.connector_summaries,
+                    l1_holder_index_path=phase_dir / "provenance/l1_holder_index.parquet",
+                )
+            except BaseException:
+                shutil.rmtree(tmp_phase_dir, ignore_errors=True)
+                raise
+
+        cache_events.append(
+            {
+                "phaseIndex": idx,
+                "phaseBucket": [int(bkey[0]), int(bkey[1])],
+                "phaseKey": phase_key,
+                "priorKey": prior_key,
+                "status": cache_status,
+                "connectors": [c.name for c in group],
+                "cacheDir": str(phase_dir),
+            }
+        )
+        all_summaries.extend(res.connector_summaries)
+        last_res = res
+        last_phase_dir = phase_dir
+        last_manifest = phase_manifest
+        prior_key = phase_key
+        if not is_last:
+            cur_base = _make_intermediate_base_snapshot(base, phase_dir, res)
+
+    assert last_res is not None and last_phase_dir is not None and last_manifest is not None
+    _materialize_verified_phase_to_output(last_phase_dir, last_manifest, output_dir)
+    return EngineBuildResult(
+        tables_dir=output_dir / "tables",
+        source_specs=last_res.source_specs,
+        connector_summaries=tuple(all_summaries),
+        l1_holder_index_path=output_dir / "provenance/l1_holder_index.parquet",
+        phase_cache_events=tuple(cache_events),
+    )
 
 
 def _run_connectors_single_phase(
@@ -1389,35 +2171,8 @@ def _run_connectors_single_phase(
         seen_pin_shas: set[str] = set(base_source_shas)
         connector_summaries: list[dict[str, Any]] = []
 
-        merged_global_pins: dict[str, ConnectorInputPin] = {}
-        if options.input_pins:
-            merged_global_pins.update(options.input_pins)
-        if input_pins is not None:
-            if not isinstance(input_pins, Mapping):
-                raise ConnectorEngineError(f"input_pins must be a Mapping or None, got {type(input_pins).__name__}")
-            merged_global_pins.update(input_pins)
-
-        merged_per_connector_pins: dict[str, dict[str, ConnectorInputPin]] = {}
-        if options.connector_input_pins:
-            for cname, cmap in options.connector_input_pins.items():
-                if not isinstance(cmap, Mapping):
-                    raise ConnectorEngineError(
-                        f"options.connector_input_pins[{cname!r}] must be a Mapping, got {type(cmap).__name__}"
-                    )
-                merged_per_connector_pins[cname] = dict(cmap)
-        if connector_input_pins is not None:
-            if not isinstance(connector_input_pins, Mapping):
-                raise ConnectorEngineError(
-                    f"connector_input_pins must be a Mapping or None, got {type(connector_input_pins).__name__}"
-                )
-            for cname, cmap in connector_input_pins.items():
-                if not isinstance(cmap, Mapping):
-                    raise ConnectorEngineError(
-                        f"connector_input_pins[{cname!r}] must be a Mapping, got {type(cmap).__name__}"
-                    )
-                merged_per_connector_pins.setdefault(cname, {}).update(cmap)
-        merged_per_connector_pins = _propagate_shared_per_connector_pins(
-            merged_per_connector_pins
+        merged_global_pins, merged_per_connector_pins = _merge_input_pins(
+            options, input_pins, connector_input_pins
         )
 
         with tempfile.TemporaryDirectory(prefix="spicyentities-connectors-") as run_scratch:
@@ -3772,11 +4527,18 @@ def _run_connectors_single_phase(
 
 
 __all__ = [
+    "PHASE_CACHE_MANIFEST_FILENAME",
+    "PHASE_CACHE_SCHEMA_VERSION",
     "ConnectorEngineError",
     "ConnectorRegistrationError",
     "EngineBuildResult",
     "EngineOptions",
+    "PhaseCacheCorruptionError",
     "StatutoryWallViolationError",
     "UnissuedAnchorError",
+    "compute_phase_key",
+    "connector_phase",
+    "partition_connector_phases",
     "run_connectors",
+    "verify_phase_cache_entry",
 ]

@@ -30,6 +30,7 @@ Commit Boundary Invariants:
 
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import re
@@ -67,6 +68,9 @@ from spicyentities.er_cascade.calibration import (
     DEFAULT_MAX_ECE,
     CalibrationArtifact,
     CalibrationGateError,
+    CalibrationMetrics,
+    InterpretableDecisionModel,
+    QuarantineReport,
     default_challenge_jsonl_path,
     verify_calibration_artifact,
 )
@@ -2987,6 +2991,353 @@ class CrossConnectorReconciler:
 
 
 # ---------------------------------------------------------------------------
+# Fail-Closed Synthetic / Unit-Test Calibration Provenance Guard
+# ---------------------------------------------------------------------------
+
+SYNTHETIC_CALIBRATION_RE = re.compile(
+    r"(?i)("
+    r"(?:^|[^a-z0-9])tests(?:\.|/)"
+    r"|(?:^|[^a-z0-9])test_[a-z0-9_]+"
+    r"|pytest"
+    r"|unittest"
+    r"|synthetic"
+    r"|_generate_calibrated_training_dataset"
+    r"|seed-fixture@"
+    r"|fixture[-_]?only"
+    r"|unit[-_]?test"
+    r"|mock[-_]?calibrat"
+    r"|dummy[-_]?calibrat"
+    r"|fake[-_]?calibrat"
+    r")"
+)
+
+
+def is_synthetic_calibration_source(value: str) -> bool:
+    """Return True if ``value`` names a synthetic, fixture, or ``tests.*`` calibration source."""
+    if not isinstance(value, str):
+        return True
+    stripped = value.strip()
+    if not stripped:
+        return True
+    return bool(SYNTHETIC_CALIBRATION_RE.search(stripped))
+
+
+def validate_calibration_provenance(
+    *,
+    calibration_artifact: CalibrationArtifact | None = None,
+    calibration_source: str | None = None,
+    calibration_artifact_pin: ConnectorInputPin | None = None,
+    allow_synthetic_calibration: bool = False,
+    require_calibration_provenance: bool = False,
+) -> None:
+    """Fail closed if ER cascade calibration provenance is synthetic, test-sourced, or missing in GA mode.
+
+    Raises ``ValueError`` (or ``CascadeGateError``) whenever:
+    - ``allow_synthetic_calibration`` or ``require_calibration_provenance`` is not a ``bool``;
+    - ``calibration_source``, ``calibration_artifact_pin`` metadata/filename, or
+      ``calibration_artifact.model.model_version`` references ``tests.*``, synthetic,
+      fixture, or unit-test calibration datasets while ``allow_synthetic_calibration=False``;
+    - ``require_calibration_provenance=True`` (GA/production mode) and neither a non-blank
+      ``calibration_source`` nor a digest-pinned ``calibration_artifact_pin`` is supplied.
+    """
+    if not isinstance(allow_synthetic_calibration, bool):
+        raise ValueError(
+            "allow_synthetic_calibration must be a bool, "
+            f"got {type(allow_synthetic_calibration).__name__}"
+        )
+    if not isinstance(require_calibration_provenance, bool):
+        raise ValueError(
+            "require_calibration_provenance must be a bool, "
+            f"got {type(require_calibration_provenance).__name__}"
+        )
+
+    if calibration_source is not None:
+        if not isinstance(calibration_source, str) or not calibration_source.strip():
+            raise ValueError("calibration_source must be a non-empty string when provided")
+        if is_synthetic_calibration_source(calibration_source) and not allow_synthetic_calibration:
+            raise ValueError(
+                "Refusing synthetic or unit-test ErCascade calibration source "
+                f"{calibration_source!r} in non-test/GA mode "
+                "(pass allow_synthetic_calibration=True ONLY in isolated unit-test fixtures)."
+            )
+
+    if calibration_artifact_pin is not None:
+        if not isinstance(calibration_artifact_pin, ConnectorInputPin):
+            raise ValueError(
+                "calibration_artifact_pin must be a ConnectorInputPin, "
+                f"got {type(calibration_artifact_pin).__name__}"
+            )
+        pin_fields = (
+            ("system", calibration_artifact_pin.system),
+            ("scope", calibration_artifact_pin.scope),
+            ("filename", Path(calibration_artifact_pin.path).name),
+            ("source_url", calibration_artifact_pin.source_url or ""),
+        )
+        for field_name, field_val in pin_fields:
+            if (
+                field_val
+                and is_synthetic_calibration_source(field_val)
+                and not allow_synthetic_calibration
+            ):
+                raise ValueError(
+                    "Refusing synthetic or unit-test ErCascade calibration_artifact_pin "
+                    f"({field_name}={field_val!r}) in non-test/GA mode."
+                )
+
+    if calibration_artifact is not None:
+        model_version = getattr(getattr(calibration_artifact, "model", None), "model_version", "")
+        if (
+            isinstance(model_version, str)
+            and model_version
+            and is_synthetic_calibration_source(model_version)
+            and not allow_synthetic_calibration
+        ):
+            raise ValueError(
+                "Refusing synthetic or unit-test ErCascade CalibrationArtifact "
+                f"(model_version={model_version!r}) in non-test/GA mode."
+            )
+
+    if (
+        require_calibration_provenance
+        and not allow_synthetic_calibration
+        and calibration_source is None
+        and calibration_artifact_pin is None
+    ):
+        raise ValueError(
+            "Production/GA ErCascade build requires explicit non-synthetic "
+            "calibration_source or digest-pinned calibration_artifact_pin."
+        )
+
+
+def serialize_calibration_artifact(
+    artifact: CalibrationArtifact,
+    *,
+    calibration_source: str,
+    synthetic: bool = False,
+) -> dict[str, Any]:
+    """Serialize a verified ``CalibrationArtifact`` with explicit provenance metadata.
+
+    Re-computes ``artifact_sha256`` from the round-tripped quantized ``InterpretableDecisionModel``
+    so serialized JSON files match ``verify_calibration_artifact()`` after ``from_dict()`` reload.
+    """
+    if not isinstance(calibration_source, str) or not calibration_source.strip():
+        raise ValueError("calibration_source must be a non-empty string")
+    if not isinstance(synthetic, bool):
+        raise ValueError(f"synthetic must be a bool, got {type(synthetic).__name__}")
+    payload = artifact.canonical_payload()
+    roundtripped_model = InterpretableDecisionModel.from_dict(payload["model"])
+    canonical_for_disk = CalibrationArtifact(
+        model=roundtripped_model,
+        metrics=CalibrationMetrics(
+            n_samples=int(payload["metrics"]["n_samples"]),
+            n_bins=int(payload["metrics"]["n_bins"]),
+            ece=float(payload["metrics"]["ece"]),
+            nll_uncalibrated=float(payload["metrics"]["nll_uncalibrated"]),
+            nll_calibrated=float(payload["metrics"]["nll_calibrated"]),
+            brier_calibrated=float(payload["metrics"]["brier_calibrated"]),
+            bins=(),
+        ),
+        quarantine_report=artifact.quarantine_report,
+        fold_assignments=(),
+        oof_logits=(),
+        oof_calibrated_probs=(),
+        oof_labels=(),
+        max_ece_threshold=artifact.max_ece_threshold,
+        gate_passed=artifact.gate_passed,
+        artifact_sha256="",
+    )
+    out = canonical_for_disk.canonical_payload()
+    out["artifact_sha256"] = canonical_for_disk.recompute_sha256()
+    out["calibration_source"] = calibration_source.strip()
+    out["synthetic"] = synthetic
+    return out
+
+
+def load_verified_calibration_artifact(
+    path: Path,
+    *,
+    expected_file_sha256: str | None = None,
+    calibration_source: str | None = None,
+    allow_synthetic_calibration: bool = False,
+    max_ece: float = DEFAULT_MAX_ECE,
+) -> tuple[CalibrationArtifact, str]:
+    """Load, verify digest & provenance, and validate ``ECE <= max_ece`` for a JSON calibration artifact.
+
+    Refuses symlinks, SHA-256 mismatches, malformed schemas, synthetic/test provenance
+    (unless ``allow_synthetic_calibration=True``), and failed calibration gates fail-closed.
+    """
+    artifact_path = Path(path)
+    if artifact_path.is_symlink():
+        raise ValueError(
+            f"Refusing symlink for ErCascade calibration artifact: {artifact_path}"
+        )
+    if not artifact_path.is_file():
+        raise ValueError(f"ErCascade calibration artifact file missing: {artifact_path}")
+    if not isinstance(allow_synthetic_calibration, bool):
+        raise ValueError(
+            "allow_synthetic_calibration must be a bool, "
+            f"got {type(allow_synthetic_calibration).__name__}"
+        )
+    if expected_file_sha256 is not None:
+        if not is_hex64(expected_file_sha256):
+            raise ValueError(
+                f"expected_file_sha256 must be 64 lowercase hex chars, got {expected_file_sha256!r}"
+            )
+        with artifact_path.open("rb") as fh:
+            actual_sha = hashlib.file_digest(fh, "sha256").hexdigest()
+        if actual_sha != expected_file_sha256:
+            raise ValueError(
+                f"ErCascade calibration artifact SHA-256 mismatch for {artifact_path}: "
+                f"expected {expected_file_sha256}, got {actual_sha}"
+            )
+
+    if is_synthetic_calibration_source(artifact_path.name) and not allow_synthetic_calibration:
+        raise ValueError(
+            f"Refusing synthetic or unit-test ErCascade calibration filename {artifact_path.name!r} "
+            "in non-test/GA mode."
+        )
+
+    try:
+        payload = json.loads(artifact_path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise ValueError(
+            f"Failed to parse ErCascade calibration artifact JSON {artifact_path}: {exc}"
+        ) from exc
+    if not isinstance(payload, Mapping):
+        raise ValueError(
+            f"ErCascade calibration artifact root must be a JSON object: {artifact_path}"
+        )
+    if payload.get("schema") != "er_cascade_calibration.v1":
+        raise ValueError(
+            f"Unsupported ErCascade calibration artifact schema {payload.get('schema')!r}; "
+            "expected 'er_cascade_calibration.v1'"
+        )
+
+    for synth_key in ("synthetic", "is_synthetic"):
+        synth_val = payload.get(synth_key)
+        if synth_val is not None and not isinstance(synth_val, bool):
+            raise ValueError(
+                f"ErCascade calibration artifact field {synth_key!r} must be a bool, "
+                f"got {type(synth_val).__name__}"
+            )
+        if synth_val is True and not allow_synthetic_calibration:
+            raise ValueError(
+                f"Refusing ErCascade calibration artifact flagged {synth_key}=True "
+                f"({artifact_path}) in non-test/GA mode."
+            )
+
+    # Check every embedded provenance descriptor inside the JSON file.
+    embedded_source: str | None = None
+    for prov_key in (
+        "calibration_source",
+        "training_source",
+        "dataset_source",
+        "provenance",
+        "source_module",
+    ):
+        raw_val = payload.get(prov_key)
+        if raw_val is None:
+            continue
+        if not isinstance(raw_val, str) or not raw_val.strip():
+            raise ValueError(
+                f"ErCascade calibration artifact field {prov_key!r} must be a non-empty string"
+            )
+        validate_calibration_provenance(
+            calibration_source=raw_val,
+            allow_synthetic_calibration=allow_synthetic_calibration,
+        )
+        if prov_key == "calibration_source":
+            embedded_source = raw_val.strip()
+
+    if calibration_source is not None:
+        validate_calibration_provenance(
+            calibration_source=calibration_source,
+            allow_synthetic_calibration=allow_synthetic_calibration,
+        )
+        if embedded_source is not None and embedded_source != calibration_source.strip():
+            raise ValueError(
+                f"ErCascade calibration_source mismatch between caller ({calibration_source.strip()!r}) "
+                f"and artifact JSON ({embedded_source!r})"
+            )
+
+    effective_source = (
+        calibration_source.strip()
+        if calibration_source is not None
+        else embedded_source
+    )
+    if effective_source is None:
+        raise ValueError(
+            f"ErCascade calibration artifact {artifact_path} is missing explicit "
+            "non-synthetic calibration_source provenance."
+        )
+
+    model_doc = payload.get("model")
+    metrics_doc = payload.get("metrics")
+    q_doc = payload.get("quarantine_report")
+    art_sha = payload.get("artifact_sha256")
+    if (
+        not isinstance(model_doc, Mapping)
+        or not isinstance(metrics_doc, Mapping)
+        or not isinstance(q_doc, Mapping)
+        or not is_hex64(art_sha)
+    ):
+        raise ValueError(
+            f"ErCascade calibration artifact {artifact_path} is missing required "
+            "model, metrics, quarantine_report, or 64-hex artifact_sha256."
+        )
+
+    try:
+        model = InterpretableDecisionModel.from_dict(model_doc)
+        metrics = CalibrationMetrics(
+            n_samples=int(metrics_doc["n_samples"]),
+            n_bins=int(metrics_doc["n_bins"]),
+            ece=float(metrics_doc["ece"]),
+            nll_uncalibrated=float(metrics_doc["nll_uncalibrated"]),
+            nll_calibrated=float(metrics_doc["nll_calibrated"]),
+            brier_calibrated=float(metrics_doc["brier_calibrated"]),
+            bins=(),
+        )
+        quarantine = QuarantineReport(
+            input_count=int(q_doc["input_count"]),
+            admitted_count=int(q_doc["admitted_count"]),
+            dropped_challenge_entity=int(q_doc["dropped_challenge_entity"]),
+            dropped_corpfam=int(q_doc["dropped_corpfam"]),
+            dropped_seed_fixture=int(q_doc["dropped_seed_fixture"]),
+            dropped_circular_audit=int(q_doc["dropped_circular_audit"]),
+            dropped_retracted=int(q_doc["dropped_retracted"]),
+        )
+        gate_passed = payload.get("gate_passed")
+        if not isinstance(gate_passed, bool):
+            raise ValueError("gate_passed must be a bool")
+        max_ece_thr = float(payload["max_ece_threshold"])
+    except (KeyError, TypeError, ValueError) as exc:
+        raise ValueError(
+            f"Malformed ErCascade calibration artifact {artifact_path}: {exc}"
+        ) from exc
+
+    artifact = CalibrationArtifact(
+        model=model,
+        metrics=metrics,
+        quarantine_report=quarantine,
+        fold_assignments=(),
+        oof_logits=(),
+        oof_calibrated_probs=(),
+        oof_labels=(),
+        max_ece_threshold=max_ece_thr,
+        gate_passed=gate_passed,
+        artifact_sha256=str(art_sha),
+    )
+    validate_calibration_provenance(
+        calibration_artifact=artifact,
+        calibration_source=effective_source,
+        allow_synthetic_calibration=allow_synthetic_calibration,
+        require_calibration_provenance=True,
+    )
+    verify_calibration_artifact(artifact, max_ece=max_ece)
+    return artifact, effective_source
+
+
+# ---------------------------------------------------------------------------
 # Declarative ConnectorSpec Implementation (Zero Direct Spine Mutations!)
 # ---------------------------------------------------------------------------
 
@@ -3003,6 +3354,10 @@ class ErCascadeConnector:
 
     cards: Sequence[EntityCard] = ()
     calibration_artifact: CalibrationArtifact | None = None
+    calibration_source: str | None = None
+    calibration_artifact_pin: ConnectorInputPin | None = None
+    allow_synthetic_calibration: bool = False
+    require_calibration_provenance: bool = False
     config: CascadeConfig = field(default_factory=CascadeConfig)
     stoplist: StoplistProvider | None = None
     prior_negatives: frozenset[tuple[str, str, str, str, str]] = frozenset()
@@ -3047,13 +3402,41 @@ class ErCascadeConnector:
     relationship_types: tuple[str, ...] = ()
     asserters: tuple[str, ...] = ()
 
+    def __post_init__(self) -> None:
+        validate_calibration_provenance(
+            calibration_artifact=self.calibration_artifact,
+            calibration_source=self.calibration_source,
+            calibration_artifact_pin=self.calibration_artifact_pin,
+            allow_synthetic_calibration=self.allow_synthetic_calibration,
+            require_calibration_provenance=self.require_calibration_provenance,
+        )
+
     def extract(self, ctx: ConnectorContext) -> ConnectorOutput:
         """Run Stages 1-5 and emit strictly ``ConnectorOutput(judgement_or_queue=...)``."""
-        if self.calibration_artifact is None:
+        validate_calibration_provenance(
+            calibration_artifact=self.calibration_artifact,
+            calibration_source=self.calibration_source,
+            calibration_artifact_pin=self.calibration_artifact_pin,
+            allow_synthetic_calibration=self.allow_synthetic_calibration,
+            require_calibration_provenance=self.require_calibration_provenance,
+        )
+        active_pins: list[ConnectorInputPin] = list(self.source_pins)
+        active_artifact = self.calibration_artifact
+        if active_artifact is None and self.calibration_artifact_pin is not None:
+            verify_input_pin(self.calibration_artifact_pin)
+            active_artifact, _ = load_verified_calibration_artifact(
+                self.calibration_artifact_pin.path,
+                expected_file_sha256=self.calibration_artifact_pin.sha256,
+                calibration_source=self.calibration_source,
+                allow_synthetic_calibration=self.allow_synthetic_calibration,
+                max_ece=self.config.max_ece,
+            )
+            if self.calibration_artifact_pin not in active_pins:
+                active_pins.append(self.calibration_artifact_pin)
+        if active_artifact is None:
             raise ValueError(
                 "ErCascadeConnector requires a verified CalibrationArtifact before extract()"
             )
-        active_pins: list[ConnectorInputPin] = list(self.source_pins)
         stop = self.stoplist
 
         # Bind 4A's mined statutory-agent stoplist cleanly via ConnectorContext.input_pins if present.
@@ -3149,7 +3532,7 @@ class ErCascadeConnector:
 
         result = run_er_cascade(
             active_cards,
-            calibration_artifact=self.calibration_artifact,
+            calibration_artifact=active_artifact,
             config=self.config,
             stoplist=stop,
             prior_negatives=frozenset(negatives),
@@ -3189,6 +3572,7 @@ __all__ = [
     "STRUCTURED_POSITIVE_RATIONALE_RE",
     "STRUCTURED_RATIONALE_PATTERN",
     "STRUCTURED_RATIONALE_RE",
+    "SYNTHETIC_CALIBRATION_RE",
     "BlindAuditReceipt",
     "BlindAuditVerification",
     "BoundMethod",
@@ -3202,11 +3586,15 @@ __all__ = [
     "ErCascadeConnector",
     "clopper_pearson_one_sided_95_lb",
     "is_distinctive_legal_org_name",
+    "is_synthetic_calibration_source",
     "load_entity_cards_from_tables",
     "load_entity_identifier_index",
+    "load_verified_calibration_artifact",
     "org_precision_gate",
     "run_er_cascade",
+    "serialize_calibration_artifact",
     "stratum_key_for_pair",
+    "validate_calibration_provenance",
     "verify_blind_audit_receipt",
     "verify_challenge_zero_regressions",
     "wilson_lower_bound",

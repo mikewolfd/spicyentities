@@ -16,14 +16,29 @@ import sqlite3
 import stat
 import threading
 import time
-from typing import Any
+from types import MappingProxyType
+from typing import TYPE_CHECKING, Any
 
-import duckdb
-import pyarrow.dataset as ds
 import spicy_docs_persons as persons
 
-from .guards import MENTION_SYSTEMS
 from .names import NAME_RULE, normalize_name, registered_key
+
+if TYPE_CHECKING:
+    import duckdb
+
+_STANDALONE_MENTION_SYSTEMS: Mapping[str, str] = MappingProxyType(
+    {"org_mention": "organization", "person_mention": "person"}
+)
+try:
+    from .guards import MENTION_SYSTEMS as MENTION_SYSTEMS
+except ModuleNotFoundError as exc:
+    if exc.name not in {
+        f"{__package__}.guards",
+        "spicyentities.guards",
+        "guards",
+    } and not (exc.name or "").startswith("spicyentities."):
+        raise
+    MENTION_SYSTEMS = _STANDALONE_MENTION_SYSTEMS
 
 FORMAT_V1 = "spicyentities.resolver.v1"
 FORMAT_V2 = "spicyentities.resolver.v2"
@@ -1726,6 +1741,8 @@ class ParquetRing2ExactIdLookup:
 
     def _ensure_con(self) -> duckdb.DuckDBPyConnection:
         if self._con is None:
+            import duckdb
+
             con = duckdb.connect(":memory:", config={"threads": 1})
             self._con = con
         return self._con
@@ -1750,6 +1767,8 @@ class ParquetRing2ExactIdLookup:
         self, con: duckdb.DuckDBPyConnection, reg_name: str, paths: list[Path]
     ) -> str:
         if any(_has_glob_metachars(p) for p in paths):
+            import pyarrow.dataset as ds
+
             con.register(reg_name, ds.dataset([p.as_posix() for p in paths], format="parquet"))
             return reg_name
         if len(paths) == 1:

@@ -10,6 +10,8 @@ import os
 from pathlib import Path
 import shutil
 import sqlite3
+import subprocess
+import sys
 from typing import Any
 
 import backports.zstd as bzstd
@@ -2000,3 +2002,159 @@ def test_warning6_8_and_nit9_pack_guards_zst_rollback_tenure_and_pack_error(
     with Resolver(mut_dir, seal_sha256=hashlib.sha256(mut_seal).hexdigest()) as r_mut:
         with pytest.raises(PackError, match="Corrupt resolver v2 entity"):
             r_mut.resolve(source_system="entity_id", source_identifier="org:0000000000000001")
+
+
+def test_standalone_mcp_resolver_slice_imports_and_queries_without_pyarrow_duckdb_or_guards(
+    tmp_path: Path,
+) -> None:
+    """Standalone 5-file MCP runtime slice (__init__.py, names.py, resolver.py) imports and queries
+    a real v2 SQLite resolver pack with pyarrow, duckdb, and spicyentities.guards completely absent."""
+    import spicyentities.guards as guards
+    import spicyentities.resolver as resolver_mod
+
+    # Parity between full-package guards.MENTION_SYSTEMS and standalone fallback.
+    assert resolver_mod.MENTION_SYSTEMS == guards.MENTION_SYSTEMS == resolver_mod._STANDALONE_MENTION_SYSTEMS
+    assert frozenset(resolver_mod._STANDALONE_MENTION_SYSTEMS) == frozenset({"org_mention", "person_mention"})
+
+    # Build a real v2 SQLite resolver pack in-process.
+    pub_dir = tmp_path / "pub_standalone"
+    pin = _write_publication(pub_dir, _rich_v2_tables(), version=2, partition_identifiers_by_kind=True)
+    pack_dir = tmp_path / "pack_standalone"
+    receipt = build(pub_dir, pack_dir, publication_sha256=pin)
+
+    # Also verify lazy pyarrow.dataset import inside ParquetRing2ExactIdLookup on glob-metachar paths.
+    glob_pub_dir = tmp_path / "pub[glob]"
+    glob_pin = _write_publication(glob_pub_dir, _rich_v2_tables(), version=2)
+    with ParquetRing2ExactIdLookup(glob_pub_dir, publication_sha256=glob_pin, verify_files=True) as ring2_glob:
+        glob_hit = ring2_glob.resolve_exact_id(
+            source_system="state_charter", source_identifier="US-CT|0009001"
+        )
+        assert glob_hit["verdict"] == "MATCH"
+        assert glob_hit["entity_id"] == "ref_org:2000000000000001"
+
+    # Stage ONLY the 3 standalone Python files (__init__.py, names.py, resolver.py).
+    src_pkg = Path(resolver_mod.__file__).resolve().parent
+    standalone_pkg = tmp_path / "standalone_pkg"
+    pkg_dir = standalone_pkg / "spicyentities"
+    pkg_dir.mkdir(parents=True)
+    for filename in ("__init__.py", "names.py", "resolver.py"):
+        shutil.copy2(src_pkg / filename, pkg_dir / filename)
+    assert sorted(p.name for p in pkg_dir.iterdir()) == ["__init__.py", "names.py", "resolver.py"]
+
+    probe_script = r"""
+import importlib.abc
+import json
+from pathlib import Path
+import sys
+
+standalone_pkg = Path(sys.argv[1]).resolve()
+pack_dir = Path(sys.argv[2]).resolve()
+seal_sha256 = sys.argv[3]
+
+# Strip any editable repo checkout containing spicyentities/guards.py from sys.path
+# so only the staged standalone package can satisfy `spicyentities`.
+sys.path = [
+    entry
+    for entry in sys.path
+    if not (
+        entry
+        and Path(entry).resolve() != standalone_pkg
+        and (Path(entry) / "spicyentities" / "guards.py").is_file()
+    )
+]
+
+_BLOCKED = ("pyarrow", "duckdb", "spicyentities.guards")
+
+
+class _BlockHeavyImports(importlib.abc.MetaPathFinder):
+    def find_spec(self, fullname, path=None, target=None):
+        for prefix in _BLOCKED:
+            if fullname == prefix or fullname.startswith(prefix + "."):
+                raise ModuleNotFoundError(f"Blocked in standalone MCP runtime: {fullname}", name=fullname)
+        return None
+
+
+sys.meta_path.insert(0, _BlockHeavyImports())
+
+import spicyentities
+import spicyentities.names
+import spicyentities.resolver as resolver_mod
+from spicyentities.resolver import (
+    FORMAT,
+    FORMAT_V1,
+    FORMAT_V2,
+    RUNTIME,
+    SUPPORTED_FORMATS,
+    PackError,
+    Resolver,
+)
+
+assert Path(spicyentities.__file__).resolve() == standalone_pkg / "spicyentities" / "__init__.py"
+assert Path(spicyentities.names.__file__).resolve() == standalone_pkg / "spicyentities" / "names.py"
+assert Path(resolver_mod.__file__).resolve() == standalone_pkg / "spicyentities" / "resolver.py"
+assert FORMAT == FORMAT_V2
+assert SUPPORTED_FORMATS == frozenset({FORMAT_V1, FORMAT_V2})
+assert isinstance(RUNTIME, list) and len(RUNTIME) == 3
+assert issubclass(PackError, RuntimeError)
+assert resolver_mod.MENTION_SYSTEMS == resolver_mod._STANDALONE_MENTION_SYSTEMS
+assert "pyarrow" not in sys.modules
+assert "duckdb" not in sys.modules
+assert "spicyentities.guards" not in sys.modules
+
+with Resolver(pack_dir, seal_sha256=seal_sha256) as r:
+    # Exact identifier lookup (entity_id, external system, and mention-system fail-closed guard)
+    id_hit = r.resolve(source_system="entity_id", source_identifier="org:0000000000000001")
+    assert id_hit["verdict"] == "MATCH" and id_hit["entity_id"] == "org:0000000000000001"
+    ein_hit = r.resolve(source_system="ein", source_identifier="111111111")
+    assert ein_hit["verdict"] == "MATCH" and ein_hit["entity_id"] == "org:0000000000000003"
+    mention_refusal = r.resolve(source_system="org_mention", source_identifier="lda:0123456789abcdef")
+    assert mention_refusal["verdict"] == "ABSTAIN" and mention_refusal["reason"] == "mention_key_not_assignable"
+    person_mention = r.resolve(source_system="person_mention", source_identifier="witness:0123456789abcdef")
+    assert person_mention["verdict"] == "ABSTAIN" and person_mention["reason"] == "mention_key_not_assignable"
+
+    # Name resolution (organization, person via spicy_docs_persons, gov_unit, homonym AMBIGUOUS)
+    org_hit = r.resolve("Hart InterCivic")
+    assert org_hit["verdict"] == "MATCH" and org_hit["entity_id"] == "org:0000000000000001"
+    person_hit = r.resolve("Sen. Chuck Example", role="legislator")
+    assert person_hit["verdict"] == "MATCH" and person_hit["entity_id"] == "person:0000000000000001"
+    gov_hit = r.resolve("State of Vermont", entity_kind="gov_unit")
+    assert gov_hit["verdict"] == "MATCH" and gov_hit["entity_id"] == "gov_unit:0000000000000001"
+    homonym = r.resolve("Summit Health Group")
+    assert homonym["verdict"] == "AMBIGUOUS" and homonym["candidate_count"] == 2
+
+    # Ranked BM25 search
+    search_hit = r.search("Election Assistance", entity_kind="organization", limit=5)
+    assert search_hit["verdict"] == "MATCH"
+    assert search_hit["results"][0]["entity_id"] == "org:0000000000000005"
+    assert search_hit["results"][0]["match_stage"] == "bm25_and"
+    assert search_hit["results"][0]["raw_bm25"] < -0.5
+
+# Confirm bad seal still raises PackError in standalone runtime.
+try:
+    Resolver(pack_dir, seal_sha256="0" * 64)
+except PackError:
+    pass
+else:
+    raise AssertionError("Expected PackError on bad seal")
+
+# Confirm none of the blocked modules entered sys.modules during open/resolve/search.
+assert not any(m == "pyarrow" or m.startswith("pyarrow.") for m in sys.modules)
+assert not any(m == "duckdb" or m.startswith("duckdb.") for m in sys.modules)
+assert "spicyentities.guards" not in sys.modules
+
+print(json.dumps({"ok": True, "format": FORMAT, "search_top": search_hit["results"][0]["entity_id"]}))
+"""
+
+    env = os.environ.copy()
+    env["PYTHONPATH"] = str(standalone_pkg)
+    proc = subprocess.run(
+        [sys.executable, "-c", probe_script, str(standalone_pkg), str(pack_dir), receipt["sealSha256"]],
+        env=env,
+        cwd=str(tmp_path),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, f"Standalone subprocess failed:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+    payload = json.loads(proc.stdout.strip())
+    assert payload == {"ok": True, "format": FORMAT_V2, "search_top": "org:0000000000000005"}

@@ -78,6 +78,18 @@ WEIGHTED_DIRECT_PREDICATES: frozenset[str] = frozenset(
     }
 )
 
+# Unweighted direct corporate equity-control predicates (weight = 1.0).
+# Every SCC predicate in schema_contract.v1.json MUST belong to exactly one of the four
+# explicit partition sets below (fail-closed against future schema_contract additions).
+UNWEIGHTED_DIRECT_PREDICATES: frozenset[str] = frozenset(
+    {
+        "bank_holding_subsidiary_of",
+        "controlled_by_exempt_org",
+        "gleif_direct_parent",
+        "telecom_holding_subsidiary_of",
+    }
+)
+
 # Strictly separate DIRECT ownership predicates from TRANSITIVE ultimate-parent predicates (P0-2).
 TRANSITIVE_ULTIMATE_PREDICATES: frozenset[str] = frozenset(
     {
@@ -128,26 +140,49 @@ def _build_alpha_icon_predicate_tables() -> tuple[
     scc_preds = _contract_scc_predicates()
     orientations = _contract_ownership_orientation()
 
-    unknown_excluded = sorted(ALPHA_ICON_EXCLUDED_SCC_PREDICATES - scc_preds)
-    if unknown_excluded:
+    named_sets = (
+        ("WEIGHTED_DIRECT_PREDICATES", WEIGHTED_DIRECT_PREDICATES),
+        ("UNWEIGHTED_DIRECT_PREDICATES", UNWEIGHTED_DIRECT_PREDICATES),
+        ("TRANSITIVE_ULTIMATE_PREDICATES", TRANSITIVE_ULTIMATE_PREDICATES),
+        ("ALPHA_ICON_EXCLUDED_SCC_PREDICATES", ALPHA_ICON_EXCLUDED_SCC_PREDICATES),
+    )
+    for idx, (name_a, set_a) in enumerate(named_sets):
+        for name_b, set_b in named_sets[idx + 1 :]:
+            overlap = sorted(set_a & set_b)
+            if overlap:
+                raise RuntimeError(
+                    f"alpha_icon predicate partition overlap between {name_a} and {name_b}: {overlap}"
+                )
+
+    partitioned = (
+        WEIGHTED_DIRECT_PREDICATES
+        | UNWEIGHTED_DIRECT_PREDICATES
+        | TRANSITIVE_ULTIMATE_PREDICATES
+        | ALPHA_ICON_EXCLUDED_SCC_PREDICATES
+    )
+    unclassified = sorted(scc_preds - partitioned)
+    if unclassified:
         raise RuntimeError(
-            f"alpha_icon excluded SCC predicate(s) missing from schema_contract: {unknown_excluded}"
+            "alpha_icon schema_contract drift: unclassified SCC predicate(s) must be assigned to "
+            "WEIGHTED_DIRECT_PREDICATES, UNWEIGHTED_DIRECT_PREDICATES, "
+            f"TRANSITIVE_ULTIMATE_PREDICATES, or ALPHA_ICON_EXCLUDED_SCC_PREDICATES: {unclassified}"
+        )
+    unknown = sorted(partitioned - scc_preds)
+    if unknown:
+        raise RuntimeError(
+            f"alpha_icon predicate(s) missing from schema_contract SCC set: {unknown}"
         )
 
-    admitted = scc_preds - ALPHA_ICON_EXCLUDED_SCC_PREDICATES
-    missing_transitive = sorted(TRANSITIVE_ULTIMATE_PREDICATES - admitted)
-    if missing_transitive:
+    direct = WEIGHTED_DIRECT_PREDICATES | UNWEIGHTED_DIRECT_PREDICATES
+    controlling_unweighted = UNWEIGHTED_DIRECT_PREDICATES | TRANSITIVE_ULTIMATE_PREDICATES
+    admitted = direct | TRANSITIVE_ULTIMATE_PREDICATES
+
+    missing_orient = sorted(admitted - set(orientations))
+    if missing_orient:
         raise RuntimeError(
-            f"alpha_icon transitive ultimate predicate(s) missing from schema_contract SCC set: {missing_transitive}"
-        )
-    missing_weighted = sorted(WEIGHTED_DIRECT_PREDICATES - admitted)
-    if missing_weighted:
-        raise RuntimeError(
-            f"alpha_icon weighted direct predicate(s) missing from schema_contract SCC set: {missing_weighted}"
+            f"alpha_icon admitted predicate(s) missing orientation in schema_contract: {missing_orient}"
         )
 
-    direct = admitted - TRANSITIVE_ULTIMATE_PREDICATES
-    controlling_unweighted = admitted - WEIGHTED_DIRECT_PREDICATES
     orientation_map = MappingProxyType(
         {
             pred: _normalize_alpha_icon_orientation(orientations[pred])
@@ -1345,6 +1380,7 @@ __all__ = [
     "PREDICATE_ORIENTATION",
     "SEC_ADV_OWNERSHIP_CODE_WEIGHTS",
     "TRANSITIVE_ULTIMATE_PREDICATES",
+    "UNWEIGHTED_DIRECT_PREDICATES",
     "WEIGHTED_DIRECT_PREDICATES",
     "AlphaIconConfig",
     "_build_csr_from_edges",

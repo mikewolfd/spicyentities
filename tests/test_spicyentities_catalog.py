@@ -902,9 +902,18 @@ def test_dated_successions_land_and_the_walk_matches_the_view(seed_release) -> N
     def org(slug: str) -> str:
         return ledger.id_for("organization", "federal_agencies", slug)
 
-    agencies = {row["org_id"]: row for row in pq.read_table(tables / "linked/organizations.parquet", filters=[
-        ("org_kind", "=", "federal_agency")]).to_pylist()}
-    assert len(agencies) == 464  # The original FR entities and the FH-only CISA component.
+    federal_agencies = pq.read_table(
+        tables / "linked/organizations.parquet",
+        filters=[("org_kind", "=", "federal_agency")],
+    ).to_pylist()
+    legislative_bodies = pq.read_table(
+        tables / "linked/organizations.parquet",
+        filters=[("org_kind", "=", "legislative_body")],
+    ).to_pylist()
+    assert len(federal_agencies) == 463
+    assert [row["org_id"] for row in legislative_bodies] == [org("u-s-house-of-representatives")]
+    agencies = {row["org_id"]: row for row in (*federal_agencies, *legislative_bodies)}
+    assert len(agencies) == 464  # 463 federal_agency (FR + FH-only CISA) + 1 legislative_body (U.S. House).
     resolution = {row["entity_id"]: row for row in pq.read_table(tables / "answers/entity-resolution.parquet", filters=[
         ("entity_id", "in", sorted(agencies))]).to_pylist()}
     identifiers = pq.read_table(tables / "linked/entity-identifiers.parquet", filters=[

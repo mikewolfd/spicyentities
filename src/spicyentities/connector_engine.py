@@ -45,8 +45,7 @@ import pyarrow as pa
 import pyarrow.dataset as ds
 import pyarrow.parquet as pq
 
-from spicyentities import irs_roster
-from spicyentities._seed_data import LEGISLATIVE_BODY_AGENCY_SLUGS
+from spicyentities import _seed_data, irs_roster
 from spicyentities.base_snapshot import (
     L1_HOLDER_INDEX_SCHEMA,
     VerifiedBaseSnapshot,
@@ -1755,6 +1754,7 @@ def compute_phase_key(
             "run_precision_gate": bool(run_precision_gate),
             "is_last_phase": bool(is_last_phase),
         },
+        "legislative_body_agency_slugs": sorted(_seed_data.LEGISLATIVE_BODY_AGENCY_SLUGS),
     }
     raw = json.dumps(
         payload,
@@ -3282,10 +3282,10 @@ def _run_connectors_single_phase(
                   AND entity_id NOT IN (SELECT person_id FROM base_people)
                 """
             )
-            legislative_slugs_in = _sql_in(tuple(sorted(LEGISLATIVE_BODY_AGENCY_SLUGS)))
-            con.execute(
-                f"""
-                CREATE TABLE merged_orgs AS
+            legislative_slugs = tuple(sorted(_seed_data.LEGISLATIVE_BODY_AGENCY_SLUGS))
+            if legislative_slugs:
+                legislative_slugs_in = _sql_in(legislative_slugs)
+                base_orgs_select = f"""
                 WITH legislative_body_base_ids AS (
                     SELECT DISTINCT entity_id
                     FROM base_anchor_res
@@ -3308,6 +3308,16 @@ def _run_connectors_single_phase(
                     b.audience
                 FROM base_orgs AS b
                 LEFT JOIN legislative_body_base_ids AS lb ON lb.entity_id = b.org_id
+                """
+            else:
+                base_orgs_select = """
+                SELECT org_id, canonical_name, org_kind, parent_org_id, state, country, status, audience
+                FROM base_orgs
+                """
+            con.execute(
+                f"""
+                CREATE TABLE merged_orgs AS
+                {base_orgs_select}
                 UNION ALL
                 SELECT
                     entity_id AS org_id,

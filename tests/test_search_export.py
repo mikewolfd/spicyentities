@@ -1203,19 +1203,23 @@ def test_ring1_entity_centric_search_export_single_and_sharded_parity(tmp_path: 
                 "org:0000000000000001",
                 "org:0000000000000001",
                 "org:0000000000000001",
+                "org:0000000000000001",
+                "org:0000000000000001",
                 "person:0000000000000001",
                 "person:0000000000000001",
             ],
-            "label_kind": ["dba", "former", "matching_alias", "alias", "matching_alias"],
+            "label_kind": ["canonical", "dba", "dba", "former", "matching_alias", "alias", "matching_alias"],
             "label": [
+                "Alpha Holdings Corp",       # canonical -> MUST NOT duplicate canonical_name in body
+                "alpha holdings corp",       # case-insensitive duplicate of canonical_name -> MUST NOT duplicate
                 "Alpha Global Ventures",
                 "Old Alpha Systems",
                 "SECRET_MATCHING_ALIAS_ORG",
                 "J. Q. Doe",
                 "SECRET_MATCHING_ALIAS_PERSON",
             ],
-            "tenure": pa.array([0, 1, 0, 0, 0], type=pa.int64()),
-            "entity_kind": ["organization", "organization", "organization", "person", "person"],
+            "tenure": pa.array([0, 0, 0, 1, 0, 0, 0], type=pa.int64()),
+            "entity_kind": ["organization"] * 5 + ["person", "person"],
         }
     )
     identifiers = pa.table(
@@ -1293,8 +1297,9 @@ def test_ring1_entity_centric_search_export_single_and_sharded_parity(tmp_path: 
         "ref_org:1000000000000002",
         "person:0000000000000001",
     }
-    # Aliases folded into body; matching_alias strictly excluded; identifiers preserved!
+    # Aliases folded into body; canonical_name NOT duplicated; matching_alias strictly excluded; identifiers preserved!
     org1 = rows_by_id["org:0000000000000001"]
+    assert org1["body"].lower().count("alpha holdings corp") == 1
     assert "Alpha Global Ventures" in org1["body"]
     assert "Old Alpha Systems" in org1["body"]
     assert "SECRET_MATCHING_ALIAS_ORG" not in org1["body"]
@@ -1306,6 +1311,52 @@ def test_ring1_entity_centric_search_export_single_and_sharded_parity(tmp_path: 
     assert "SECRET_MATCHING_ALIAS_PERSON" not in p1["body"]
     assert p1["identifier_schemes"] == ["bioguide"]
     assert "bioguide:D000001" in p1["identifiers"]
+
+    # P0 #2b: Recursive redirect closure brings cold ref_orgs linked via multi-hop redirects into Ring 1!
+    redirects = pa.table(
+        {
+            "superseded_id": ["ref_org:2000000000000002", "ref_org:2000000000000001"],
+            "entity_kind": ["organization", "organization"],
+            "current_id": ["ref_org:2000000000000001", "org:0000000000000001"],
+            "reason": ["merged", "merged"],
+            "since": pa.array([date(2025, 1, 1), date(2026, 1, 1)], type=pa.date32()),
+        }
+    )
+    closed_single = se.write_search_entities_duckdb(
+        orgs,
+        labels,
+        people,
+        tmp_path / "ring1_closed_single",
+        entity_identifiers=identifiers,
+        entity_redirects=redirects,
+        projected_relationships=projected,
+        ring1_entity_centric=True,
+    )
+    closed_sharded = se.write_search_entities_sharded(
+        orgs,
+        labels,
+        people,
+        tmp_path / "ring1_closed_sharded",
+        entity_identifiers=identifiers,
+        entity_redirects=redirects,
+        projected_relationships=projected,
+        ring1_entity_centric=True,
+    )
+    assert closed_single["rows"] == closed_sharded["rows"] == 6  # all 5 orgs (2 via 2-hop redirect closure) + 1 person
+    assert pq.read_table(closed_single["path"]).equals(
+        pa.concat_tables([pq.read_table(s["path"]) for s in closed_sharded["shards"]])
+    )
+
+    # P1 #6: Strict bool validation and missing projected_relationships columns fail closed
+    with pytest.raises(ValueError, match="ring1_only must be a bool"):
+        se.write_search_entities_duckdb(orgs, labels, people, tmp_path / "bad_b1", ring1_only="false")  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="ring1_entity_centric must be a bool"):
+        se.write_search_entities_duckdb(orgs, labels, people, tmp_path / "bad_b2", ring1_entity_centric="true")  # type: ignore[arg-type]
+    bad_proj = pa.table({"subject_entity_id": ["org:0000000000000001"], "audience": ["publishable"]})
+    with pytest.raises(KeyError, match="object_entity_id"):
+        se.write_search_entities_duckdb(
+            orgs, labels, people, tmp_path / "bad_proj", projected_relationships=bad_proj, ring1_only=True
+        )
 
     # Invalid sources validation fails closed
     with pytest.raises(ValueError, match="non-empty"):

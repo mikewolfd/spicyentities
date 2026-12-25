@@ -58,6 +58,7 @@ _TAG_TO_PREFIX: dict[int, str] = {v: k for k, v in _PREFIX_TO_TAG.items()}
 _ESCAPE_TAG = 0xFF
 _HEX16_RE = re.compile(r"^[0-9a-f]{16}$")
 _HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
+_SAFE_ZST_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*\.zst$")
 _GLOB_METACHARS = frozenset("*?[]")
 
 
@@ -158,10 +159,8 @@ def _validate_compressed_meta(raw: Any) -> dict[str, Any] | None:
     if (
         codec != "zstd"
         or not isinstance(rel_path, str)
-        or not rel_path
-        or "/" in rel_path
-        or "\\" in rel_path
         or ".." in rel_path
+        or not _SAFE_ZST_NAME_RE.fullmatch(rel_path)
         or not isinstance(size, int)
         or isinstance(size, bool)
         or size <= 0
@@ -369,6 +368,49 @@ class Resolver:
             return None
         return self._hydrate_v2_entity(owner)
 
+    def _has_unfiltered_exact_label(self, key: str, *, entity_kind: str | None) -> bool:
+        """Lightweight O(log N) existence check for exact org/gov_unit labels ignoring caller filters."""
+        if not self._is_v2:
+            if entity_kind in (None, "organization"):
+                keys = [key] if key.endswith(_ENDINGS) else [key] + [key + suffix for suffix in _ENDINGS]
+                marks = ",".join("?" for _ in keys)
+                if self._con.execute(
+                    f"""SELECT 1 FROM label l JOIN entity e ON e.rowid = l.owner
+                        WHERE l.k IN ({marks}) AND e.kind = 'organization' LIMIT 1""",
+                    keys,
+                ).fetchone():
+                    return True
+            if entity_kind in (None, "gov_unit"):
+                if self._con.execute(
+                    """SELECT 1 FROM label l JOIN entity e ON e.rowid = l.owner
+                       WHERE l.k = ? AND e.kind = 'gov_unit' LIMIT 1""",
+                    [key],
+                ).fetchone():
+                    return True
+            return False
+
+        if entity_kind in (None, "organization"):
+            org_kind_id = self._kind_to_id.get("organization")
+            if org_kind_id is not None:
+                keys = [key] if key.endswith(_ENDINGS) else [key] + [key + suffix for suffix in _ENDINGS]
+                marks = ",".join("?" for _ in keys)
+                if self._con.execute(
+                    f"""SELECT 1 FROM label l JOIN entity e ON e.rowid = l.owner
+                        WHERE l.k IN ({marks}) AND e.kind_id = ? LIMIT 1""",
+                    [*keys, org_kind_id],
+                ).fetchone():
+                    return True
+        if entity_kind in (None, "gov_unit"):
+            gov_kind_id = self._kind_to_id.get("gov_unit")
+            if gov_kind_id is not None:
+                if self._con.execute(
+                    """SELECT 1 FROM label l JOIN entity e ON e.rowid = l.owner
+                       WHERE l.k = ? AND e.kind_id = ? LIMIT 1""",
+                    [key, gov_kind_id],
+                ).fetchone():
+                    return True
+        return False
+
     def _fetch_stage0_exact_rows(
         self,
         text: str,
@@ -378,12 +420,15 @@ class Resolver:
         state: str | None,
         role: str | None,
         max_hits: int,
+        truncate_on_overflow: bool = False,
     ) -> tuple[list[dict[str, Any]], bool]:
         """Run Stage-0 exact label lookup (and person_name FTS5 + PersonMentionIndex) for v1 or v2.
 
-        Returns (rows, overflowed).
+        Returns (rows, overflowed). When `truncate_on_overflow=True`, preserves up to `max_hits`
+        rows and signals `overflowed=True` instead of discarding hits.
         """
         hits: list[dict[str, Any]] = []
+        overflowed = False
         if not self._is_v2:
             filters: list[str] = []
             bindings: list[Any] = []
@@ -404,10 +449,6 @@ class Resolver:
                         [key, *bindings],
                     )
                 )
-            elif kind is None:
-                # Preserve exact v1 behavior for gov_unit when kind is None (v1 checked kind=='gov_unit' only
-                # for resolve(), keep exact parity here and also allow gov_unit exact hits in search() caller).
-                pass
             if kind in (None, "organization"):
                 keys = [key] if key.endswith(_ENDINGS) else [key] + [key + suffix for suffix in _ENDINGS]
                 marks = ",".join("?" for _ in keys)
@@ -420,13 +461,19 @@ class Resolver:
                     )
                 )
             if kind in (None, "person"):
-                person_hits, overflowed = self._fetch_v1_person_rows(text, columns, ties, bindings, max_hits)
-                if overflowed:
-                    return [], True
+                person_hits, p_overflow = self._fetch_v1_person_rows(
+                    text, columns, ties, bindings, max_hits, truncate_on_overflow=truncate_on_overflow
+                )
+                if p_overflow:
+                    if not truncate_on_overflow:
+                        return [], True
+                    overflowed = True
                 hits.extend(person_hits)
             if len(hits) > max_hits:
+                if truncate_on_overflow:
+                    return hits[:max_hits], True
                 return [], True
-            return hits, False
+            return hits, overflowed
 
         # --- v2 path ---
         possible, criteria, bindings = self._v2_filter_clause(kind, state, role)
@@ -456,16 +503,29 @@ class Resolver:
                 ).fetchall()
                 hits.extend(self._hydrate_v2_label_row(r) for r in raw_rows)
         if kind in (None, "person"):
-            person_hits, overflowed = self._fetch_v2_person_rows(text, kind, criteria, bindings, max_hits)
-            if overflowed:
-                return [], True
+            person_hits, p_overflow = self._fetch_v2_person_rows(
+                text, kind, criteria, bindings, max_hits, truncate_on_overflow=truncate_on_overflow
+            )
+            if p_overflow:
+                if not truncate_on_overflow:
+                    return [], True
+                overflowed = True
             hits.extend(person_hits)
         if len(hits) > max_hits:
+            if truncate_on_overflow:
+                return hits[:max_hits], True
             return [], True
-        return hits, False
+        return hits, overflowed
 
     def _fetch_v1_person_rows(
-        self, text: str, columns: str, ties: str, bindings: list[Any], max_hits: int
+        self,
+        text: str,
+        columns: str,
+        ties: str,
+        bindings: list[Any],
+        max_hits: int,
+        *,
+        truncate_on_overflow: bool = False,
     ) -> tuple[list[dict[str, Any]], bool]:
         expr = _person_fts_expr(text)
         if not expr:
@@ -478,12 +538,22 @@ class Resolver:
                 JOIN entity e ON e.rowid=l.owner WHERE person_name MATCH ? AND e.kind='person'""" + ties,
             [expr] + bindings,
         ).fetchall()
-        if len(rows) > max_hits:
-            return [], True
-        return [dict(r) for r in _resolve_people(text, [dict(r) for r in rows])], False
+        overflowed = len(rows) > max_hits
+        if overflowed:
+            if not truncate_on_overflow:
+                return [], True
+            rows = rows[:max_hits]
+        return [dict(r) for r in _resolve_people(text, [dict(r) for r in rows])], overflowed
 
     def _fetch_v2_person_rows(
-        self, text: str, kind: str | None, criteria: str, bindings: list[Any], max_hits: int
+        self,
+        text: str,
+        kind: str | None,
+        criteria: str,
+        bindings: list[Any],
+        max_hits: int,
+        *,
+        truncate_on_overflow: bool = False,
     ) -> tuple[list[dict[str, Any]], bool]:
         person_kind_id = self._kind_to_id.get("person")
         if person_kind_id is None:
@@ -503,8 +573,11 @@ class Resolver:
         ).fetchall()
         if not matched_rows:
             return [], False
-        if len(matched_rows) > max_hits:
-            return [], True
+        overflowed = len(matched_rows) > max_hits
+        if overflowed:
+            if not truncate_on_overflow:
+                return [], True
+            matched_rows = matched_rows[:max_hits]
         owners = [int(r["owner"]) for r in matched_rows]
         marks = ",".join("?" for _ in owners)
         if self._chamber_system_ids:
@@ -526,7 +599,7 @@ class Resolver:
                 owners,
             ).fetchall()
         ]
-        return _resolve_people(text, hydrated), False
+        return _resolve_people(text, hydrated), overflowed
 
     def resolve(
         self,
@@ -789,22 +862,32 @@ class Resolver:
         # --- Stage 0: Exact label match (plus gov_unit exact when entity_kind is None) & PersonMentionIndex ---
         # Dead-End #26 (Pre-Withholding Invariant): probe unfiltered exact org/gov_unit presence first so
         # a caller filter (e.g. state/role) that withholds an exact match never silently falls through
-        # into unrelated fuzzy BM25 results.
+        # into unrelated fuzzy BM25 results (even when >= 2 homonyms exist).
         unfiltered_exact_exists = False
-        if (state is not None or role is not None) and entity_kind in (None, "organization"):
-            unfiltered_org_hits, _ = self._fetch_stage0_exact_rows(
-                query_text, key, kind="organization", state=None, role=None, max_hits=1
-            )
-            unfiltered_exact_exists = bool(unfiltered_org_hits)
+        if (state is not None or role is not None) and entity_kind in (None, "organization", "gov_unit"):
+            unfiltered_exact_exists = self._has_unfiltered_exact_label(key, entity_kind=entity_kind)
 
-        stage0_raw, _overflow = self._fetch_stage0_exact_rows(
-            query_text, key, kind=entity_kind, state=state, role=role, max_hits=oversample
+        stage0_raw, stage0_overflow = self._fetch_stage0_exact_rows(
+            query_text,
+            key,
+            kind=entity_kind,
+            state=state,
+            role=role,
+            max_hits=oversample,
+            truncate_on_overflow=True,
         )
         if entity_kind is None:
-            gov_raw, _ = self._fetch_stage0_exact_rows(
-                query_text, key, kind="gov_unit", state=state, role=role, max_hits=oversample
+            gov_raw, gov_overflow = self._fetch_stage0_exact_rows(
+                query_text,
+                key,
+                kind="gov_unit",
+                state=state,
+                role=role,
+                max_hits=oversample,
+                truncate_on_overflow=True,
             )
             stage0_raw.extend(gov_raw)
+            stage0_overflow = stage0_overflow or gov_overflow
 
         by_current: dict[str, dict[str, Any]] = {}
         stage0_exact_ids: set[str] = set()
@@ -880,9 +963,9 @@ class Resolver:
             ),
         )
 
-        # MHER homonym ambiguity flag: True when >= 2 active Stage-0 exact hits collide
+        # MHER homonym ambiguity flag: True when Stage 0 overflowed, >= 2 active Stage-0 exact hits collide,
         # or top candidates share the exact same normalized canonical name.
-        ambiguous = len(stage0_exact_ids) >= 2
+        ambiguous = stage0_overflow or len(stage0_exact_ids) >= 2
         if not ambiguous and len(ordered) >= 2:
             if (
                 ordered[0]["match_stage"] == ordered[1]["match_stage"]
@@ -993,42 +1076,39 @@ class Resolver:
                 LIMIT ?""",
             [and_expr, *bindings, oversample],
         ).fetchall()
+        stage1a_owners = {int(r["owner_rowid"]) for r in and_rows}
         _admit_rows(and_rows, "bm25_and")
 
         # Stage 1b: Partial min-should-match >= ceil(0.75 * n) ONLY for n >= 4 when more hits needed.
         if n_tokens >= 4 and len(by_current) < limit:
             min_req = math.ceil(0.75 * n_tokens)
-            or_expr = " OR ".join(quoted)
             if n_tokens <= 7:
-                sub_expr = " OR ".join(
-                    "(" + " AND ".join(comb) + ")" for comb in combinations(quoted, min_req)
-                )
-                cand_ids = [
-                    int(r["owner"])
-                    for r in self._con.execute(
-                        f"""SELECT f.rowid AS owner
-                            FROM org_name f
-                            JOIN entity e ON e.rowid = f.rowid
-                            WHERE org_name MATCH ?{criteria}
-                            ORDER BY bm25(org_name) ASC
-                            LIMIT ?""",
-                        [sub_expr, *bindings, oversample],
-                    ).fetchall()
-                ]
-                if cand_ids:
-                    marks = ",".join("?" for _ in cand_ids)
-                    # Re-score qualifying rowids with single-occurrence OR expression so raw_bm25
-                    # is never inflated by repeated tokens across C(n, min_req) clauses.
-                    partial_rows = self._con.execute(
+                # For 4 <= n <= 7, min_req == n - 1, so there are only n pure AND clauses with each
+                # token appearing at most once -> zero token-repetition BM25 inflation and zero IN-loop scan.
+                best_by_owner: dict[int, sqlite3.Row] = {}
+                for comb in combinations(quoted, min_req):
+                    clause_expr = " AND ".join(comb)
+                    clause_rows = self._con.execute(
                         f"""SELECT {_V2_FIELDS}, bm25(org_name) AS raw_bm25
                             FROM org_name f
                             JOIN entity e ON e.rowid = f.rowid
-                            WHERE org_name MATCH ? AND f.rowid IN ({marks})
-                            ORDER BY raw_bm25 ASC""",
-                        [or_expr, *cand_ids],
+                            WHERE org_name MATCH ?{criteria}
+                            ORDER BY raw_bm25 ASC
+                            LIMIT ?""",
+                        [clause_expr, *bindings, oversample],
                     ).fetchall()
-                    _admit_rows(partial_rows, "bm25_partial")
+                    for row in clause_rows:
+                        owner_id = int(row["owner_rowid"])
+                        if owner_id in stage1a_owners:
+                            continue
+                        prev = best_by_owner.get(owner_id)
+                        if prev is None or float(row["raw_bm25"]) < float(prev["raw_bm25"]):
+                            best_by_owner[owner_id] = row
+                if best_by_owner:
+                    partial_rows = sorted(best_by_owner.values(), key=lambda r: float(r["raw_bm25"]))
+                    _admit_rows(partial_rows[:oversample], "bm25_partial")
             else:
+                or_expr = " OR ".join(quoted)
                 partial_rows = self._con.execute(
                     f"""SELECT {_V2_FIELDS}, bm25(org_name) AS raw_bm25
                         FROM org_name f
@@ -1157,6 +1237,8 @@ class ParquetRing2ExactIdLookup:
     """Read-only exact-ID companion lookup over publication.v2 (or v1) Parquet shards for Ring-2 cold charters.
 
     Strictly external to `Resolver`'s closed `{SEAL, DATABASE}` directory.
+    Verifies every accessed Parquet shard lazily against its pinned manifest SHA-256 and byte size
+    (cached by `(path, _identity(path))`, re-checked on every query to defeat TOCTOU tampering).
     """
 
     def __init__(
@@ -1164,9 +1246,13 @@ class ParquetRing2ExactIdLookup:
         public_dir: Path,
         *,
         publication_sha256: str | None = None,
-        verify_files: bool = False,
+        verify_files: bool = True,
     ) -> None:
+        if not isinstance(verify_files, bool):
+            raise ValueError("verify_files must be a bool")
         self._root = Path(public_dir).resolve(strict=True)
+        self._verify_files = verify_files
+        self._verified_identities: dict[Path, tuple[int, ...]] = {}
         self._lock = threading.Lock()
         self._con: duckdb.DuckDBPyConnection | None = None
 
@@ -1174,9 +1260,16 @@ class ParquetRing2ExactIdLookup:
         self._manifest_path = manifest_path
         self.publication_sha256 = manifest_sha
         manifest = json.loads(manifest_bytes)
+        expected_schema = (
+            "spicyentities.publication.v2"
+            if manifest_path.name == "publication.v2.json"
+            else "spicyentities.publication.v1"
+        )
         schema_version = manifest.get("schemaVersion")
-        if schema_version not in ("spicyentities.publication.v1", "spicyentities.publication.v2"):
-            raise ValueError(f"Unsupported publication schemaVersion: {schema_version!r}")
+        if schema_version != expected_schema:
+            raise ValueError(
+                f"Manifest {manifest_path.name} schemaVersion mismatch: got {schema_version!r}, expected {expected_schema!r}"
+            )
         if not isinstance(manifest.get("privacyAudit"), Mapping) or manifest["privacyAudit"].get("passed") is not True:
             raise ValueError("Expected an audited public release")
         self.schema_version: str = schema_version
@@ -1186,8 +1279,9 @@ class ParquetRing2ExactIdLookup:
         if not isinstance(raw_tables, Mapping):
             raise ValueError("Publication manifest missing tables mapping")
 
-        # Parse table parts for required + optional lookup tables.
-        self._table_parts: dict[str, list[tuple[Path, dict[str, str]]]] = {}
+        # Parse and unconditionally validate table part metadata for required + optional lookup tables.
+        # Each part tuple is (path, expected_bytes, expected_sha256, partition_values).
+        self._table_parts: dict[str, list[tuple[Path, int, str, dict[str, str]]]] = {}
         wanted = ("organizations", "people", "entity_resolution", "entity_identifiers")
         optional = ("government_units", "government_unit_codes")
         for name in wanted + optional:
@@ -1198,24 +1292,43 @@ class ParquetRing2ExactIdLookup:
             entry = raw_tables[name]
             if not isinstance(entry, Mapping) or entry.get("audience") != "publishable":
                 raise ValueError(f"Invalid or non-publishable table entry: {name}")
-            parts: list[tuple[Path, dict[str, str]]] = []
+            parts: list[tuple[Path, int, str, dict[str, str]]] = []
             if schema_version == "spicyentities.publication.v2":
                 raw_parts = entry.get("parts")
                 if not isinstance(raw_parts, list) or not raw_parts:
                     raise ValueError(f"Publication v2 table {name!r} missing parts[]")
                 for idx, part in enumerate(raw_parts):
+                    if not isinstance(part, Mapping):
+                        raise ValueError(f"Invalid part metadata for {name}.parts[{idx}]")
+                    p_bytes = part.get("bytes")
+                    p_sha = part.get("sha256")
+                    if (
+                        not isinstance(p_bytes, int)
+                        or isinstance(p_bytes, bool)
+                        or p_bytes <= 0
+                        or not isinstance(p_sha, str)
+                        or not _HEX64_RE.fullmatch(p_sha)
+                    ):
+                        raise ValueError(f"Invalid bytes/sha256 metadata for {name}.parts[{idx}]")
                     p_path = _safe_local_rel_path(self._root, part.get("path"), label=f"{name}.parts[{idx}]")
-                    if verify_files:
-                        if p_path.stat().st_size != part["bytes"] or digest(p_path) != part["sha256"]:
-                            raise ValueError(f"Checksum mismatch for {name}.parts[{idx}]")
-                    pvals = {str(k): str(v) for k, v in (part.get("partitionValues") or {}).items()}
-                    parts.append((p_path, pvals))
+                    raw_pvals = part.get("partitionValues")
+                    if raw_pvals is not None and not isinstance(raw_pvals, Mapping):
+                        raise ValueError(f"Invalid partitionValues for {name}.parts[{idx}]")
+                    pvals = {str(k): str(v) for k, v in (raw_pvals or {}).items()}
+                    parts.append((p_path, p_bytes, p_sha, pvals))
             else:
+                p_bytes = entry.get("bytes")
+                p_sha = entry.get("sha256")
+                if (
+                    not isinstance(p_bytes, int)
+                    or isinstance(p_bytes, bool)
+                    or p_bytes <= 0
+                    or not isinstance(p_sha, str)
+                    or not _HEX64_RE.fullmatch(p_sha)
+                ):
+                    raise ValueError(f"Invalid bytes/sha256 metadata for {name}")
                 p_path = _safe_local_rel_path(self._root, entry.get("path"), label=name)
-                if verify_files:
-                    if p_path.stat().st_size != entry["bytes"] or digest(p_path) != entry["sha256"]:
-                        raise ValueError(f"Checksum mismatch for {name}")
-                parts.append((p_path, {}))
+                parts.append((p_path, p_bytes, p_sha, {}))
             self._table_parts[name] = parts
 
         self.as_of: date = self._read_as_of()
@@ -1245,6 +1358,22 @@ class ParquetRing2ExactIdLookup:
             self._con = con
         return self._con
 
+    def _verify_part_unlocked(self, p_path: Path, expected_bytes: int, expected_sha: str) -> Path:
+        """Lazily verify a Parquet shard against pinned size/sha256, caching by file identity (TOCTOU-safe)."""
+        if p_path.is_symlink() or p_path.resolve() != p_path:
+            raise ValueError(f"Symlink or path escape refused for {p_path.name}")
+        if not self._verify_files:
+            return p_path
+        ident = _identity(p_path)
+        if self._verified_identities.get(p_path) == ident:
+            return p_path
+        if p_path.stat().st_size != expected_bytes or digest(p_path) != expected_sha:
+            raise ValueError(f"Checksum mismatch for {p_path.name}")
+        if _identity(p_path) != ident:
+            raise ValueError(f"File changed during verification: {p_path.name}")
+        self._verified_identities[p_path] = ident
+        return p_path
+
     def _parquet_relation_sql(
         self, con: duckdb.DuckDBPyConnection, reg_name: str, paths: list[Path]
     ) -> str:
@@ -1259,9 +1388,8 @@ class ParquetRing2ExactIdLookup:
     def _read_as_of(self) -> date:
         with self._lock:
             con = self._ensure_con()
-            src = self._parquet_relation_sql(
-                con, "__r2_er_asof", [p for p, _ in self._table_parts["entity_resolution"]]
-            )
+            er_paths = self._select_parts("entity_resolution")
+            src = self._parquet_relation_sql(con, "__r2_er_asof", er_paths)
             dates = con.execute(f"SELECT DISTINCT as_of FROM {src}").fetchall()
             if len(dates) != 1 or not isinstance(dates[0][0], date):
                 raise ValueError("Expected one release date in entity_resolution")
@@ -1269,14 +1397,12 @@ class ParquetRing2ExactIdLookup:
 
     def _select_parts(self, table: str, *, entity_kind: str | None = None) -> list[Path]:
         parts = self._table_parts.get(table, [])
-        if entity_kind is None:
-            return [p for p, _ in parts]
-        filtered = [
-            p
-            for p, pvals in parts
-            if pvals.get("entity_kind") in (None, entity_kind)
-        ]
-        return filtered
+        selected: list[Path] = []
+        for p_path, p_bytes, p_sha, pvals in parts:
+            if entity_kind is not None and pvals.get("entity_kind") not in (None, entity_kind):
+                continue
+            selected.append(self._verify_part_unlocked(p_path, p_bytes, p_sha))
+        return selected
 
     def close(self) -> None:
         with self._lock:

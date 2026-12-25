@@ -355,7 +355,11 @@ def _resolve_active_sources(
     ring1_only: bool,
     ring1_entity_centric: bool,
 ) -> tuple[tuple[str, ...], bool]:
-    effective_ring1 = bool(ring1_only or ring1_entity_centric)
+    if not isinstance(ring1_only, bool):
+        raise ValueError("ring1_only must be a bool")
+    if not isinstance(ring1_entity_centric, bool):
+        raise ValueError("ring1_entity_centric must be a bool")
+    effective_ring1 = ring1_only or ring1_entity_centric
     if sources is None:
         raw_sources: Sequence[str] = (
             SEARCH_ENTITIES_RING1_SOURCES if effective_ring1 else SEARCH_ENTITIES_SOURCES_ORDERED
@@ -862,11 +866,13 @@ def _prepare_search_context(
         rd_kept = n_rd_in
 
     # 6. Ring-1 organization filter (when ring1_only=True):
-    #    Keep org:* OR orgs with degree >= 1 in projected_relationships OR orgs with any non-state_charter identifier.
+    #    Keep org:* OR orgs with degree >= 1 in projected_relationships OR orgs with any non-state_charter identifier,
+    #    recursively closed under entity_redirects when supplied (parity with resolver_pack.py).
     if ring1_only:
         ring1_clauses = ["starts_with(CAST(org_id AS VARCHAR), 'org:')"]
         if n_proj_in > 0:
             proj_schema = schemas["projected_relationships"]
+            _require_columns(proj_schema, ("subject_entity_id", "object_entity_id"), "projected_relationships")
             subj_e = _col_varchar(proj_schema, "subject_entity_id")
             obj_e = _col_varchar(proj_schema, "object_entity_id")
             ring1_clauses.append(
@@ -884,9 +890,49 @@ def _prepare_search_context(
                 )"""
             )
         ring1_predicate = " OR ".join(ring1_clauses)
-        con.execute(
-            f"CREATE TEMP VIEW __active_organizations AS SELECT * FROM __src_organizations WHERE {ring1_predicate}"
-        )
+        if rd_schema is not None and n_rd_in > 0:
+            sup_e = _col_varchar(rd_schema, "superseded_id")
+            cur_e = _col_varchar(rd_schema, "current_id")
+            con.execute(
+                f"""
+                CREATE TEMP VIEW __ring1_org_seed AS
+                SELECT CAST(org_id AS VARCHAR) AS id FROM __src_organizations WHERE {ring1_predicate}
+                UNION
+                SELECT person_id AS id FROM __pub_people
+                """
+            )
+            con.execute(
+                f"""
+                CREATE TEMP VIEW __ring1_rd_links AS
+                SELECT {sup_e} AS src, {cur_e} AS dst FROM __src_entity_redirects
+                WHERE {sup_e} IS NOT NULL AND {cur_e} IS NOT NULL AND {sup_e} <> {cur_e}
+                UNION
+                SELECT {cur_e} AS src, {sup_e} AS dst FROM __src_entity_redirects
+                WHERE {sup_e} IS NOT NULL AND {cur_e} IS NOT NULL AND {sup_e} <> {cur_e}
+                """
+            )
+            con.execute(
+                """
+                CREATE TEMP VIEW __ring1_closed_ids AS
+                WITH RECURSIVE closed(id) AS (
+                    SELECT id FROM __ring1_org_seed WHERE id IS NOT NULL AND id <> ''
+                    UNION
+                    SELECT l.dst FROM closed c JOIN __ring1_rd_links l ON l.src = c.id
+                )
+                SELECT DISTINCT id FROM closed
+                """
+            )
+            con.execute(
+                """
+                CREATE TEMP VIEW __active_organizations AS
+                SELECT * FROM __src_organizations
+                WHERE CAST(org_id AS VARCHAR) IN (SELECT id FROM __ring1_closed_ids)
+                """
+            )
+        else:
+            con.execute(
+                f"CREATE TEMP VIEW __active_organizations AS SELECT * FROM __src_organizations WHERE {ring1_predicate}"
+            )
         n_orgs_emitted = int(con.execute("SELECT COUNT(*) FROM __active_organizations").fetchone()[0])
     else:
         con.execute("CREATE TEMP VIEW __active_organizations AS SELECT * FROM __src_organizations")
@@ -1007,7 +1053,7 @@ def _ensure_ident_enrichment(ctx: _PreparedSearchContext) -> None:
 
 
 def _ensure_alias_enrichment(ctx: _PreparedSearchContext) -> None:
-    """Build per-entity alias text from non-matching_alias labels for Ring-1 entity-centric docs."""
+    """Build per-entity alias text from Ring-1 non-canonical, non-matching_alias labels."""
     if ctx.alias_enrichment_ready:
         return
     if not ctx.ring1_only or ctx.valid_label_count == 0:
@@ -1021,23 +1067,39 @@ def _ensure_alias_enrichment(ctx: _PreparedSearchContext) -> None:
             """
         )
     else:
+        org_id_e = _col_varchar(ctx.schemas["organizations"], "org_id")
+        ppl_id_e = _col_varchar(ctx.schemas["people"], "person_id")
+        org_cname = _col_varchar(ctx.schemas["organizations"], "canonical_name")
+        ppl_cname = _col_varchar(ctx.schemas["people"], "canonical_name")
+        ctx.con.execute(
+            f"""
+            CREATE OR REPLACE TEMP VIEW __ring1_entity_names AS
+            SELECT {org_id_e} AS eid, lower(_se_clean_text({org_cname})) AS cname_lower
+            FROM __active_organizations
+            UNION ALL
+            SELECT {ppl_id_e} AS eid, lower(_se_clean_text({ppl_cname})) AS cname_lower
+            FROM __src_people
+            """
+        )
         n_buckets = max(
             1, (ctx.valid_label_count + _ENRICHMENT_ROWS_PER_BUCKET - 1) // _ENRICHMENT_ROWS_PER_BUCKET
         )
         alias_paths: list[Path] = []
         for bucket_idx in range(n_buckets):
             alias_path = ctx.spill_dir / f"alias_enrichment_{bucket_idx:04d}.parquet"
-            bucket_filter = f"AND (hash(eid) % {n_buckets}) = {bucket_idx}" if n_buckets > 1 else ""
+            bucket_filter = f"AND (hash(l.eid) % {n_buckets}) = {bucket_idx}" if n_buckets > 1 else ""
             ctx.con.execute(
                 f"""
                 COPY (
                   WITH clean_lbls AS (
                     SELECT DISTINCT
-                      eid,
-                      _se_clean_text(lbl) AS lbl_clean
-                    FROM __labels_deduped
-                    WHERE _se_clean_text(lbl) IS NOT NULL
-                      AND lower(lkind) <> 'matching_alias'
+                      l.eid,
+                      _se_clean_text(l.lbl) AS lbl_clean
+                    FROM __labels_deduped l
+                    JOIN __ring1_entity_names r ON r.eid = l.eid
+                    WHERE _se_clean_text(l.lbl) IS NOT NULL
+                      AND lower(l.lkind) NOT IN ('matching_alias', 'canonical')
+                      AND (r.cname_lower IS NULL OR lower(_se_clean_text(l.lbl)) != r.cname_lower)
                       {bucket_filter}
                   ),
                   ranked AS (

@@ -404,7 +404,8 @@ def test_v2_schema_ring1_split_dedup_labels_and_authority_rank(tmp_path: Path) -
     receipt = build(pub_dir, pack_dir, publication_sha256=pin, emit_zst=True, zst_path=zst_file)
     assert receipt["format"] == FORMAT_V2
     assert receipt["compressed"]["codec"] == "zstd"
-    assert receipt["compressed"]["path"] == zst_file.name
+    assert receipt["compressed"]["path"] == f"{DATABASE}.zst"
+    assert receipt["zstPath"] == str(zst_file)
     assert receipt["zstSha256"] == receipt["compressed"]["sha256"] == digest(zst_file)
     assert zst_file.is_file()
     # Closed {SEAL, DATABASE} directory invariant strictly preserved even with emit_zst=True!
@@ -712,3 +713,287 @@ def test_v1_and_v2_dual_format_compatibility_and_full_universe_validation(tmp_pa
     with pytest.raises(ValueError, match="Dangling entity_labels"):
         build(corrupt_pub, tmp_path / "pack_corrupt", publication_sha256=corrupt_pin)
     assert not (tmp_path / "pack_corrupt").exists()
+
+
+def test_p0_pre_withholding_on_homonyms_and_stage0_overflow_truncation(tmp_path: Path) -> None:
+    """P0 #1: (a) >= 2 exact homonyms withheld by state filter MUST ABSTAIN (never fall through to fuzzy BM25),
+    and (b) >oversample exact homonyms MUST return Stage-0 'exact' hits with ambiguous=True."""
+    tables = _rich_v2_tables()
+    # Add a fuzzy-matching neighbor in TX so a broken pre-withholding probe would fall through to it!
+    tables["organizations"].append(
+        dict(
+            org_id="org:0000000000000090",
+            canonical_name="Summit Health Group Services",
+            org_kind="corporation",
+            state="TX",
+            audience="publishable",
+        )
+    )
+    tables["entity_resolution"].append(
+        dict(
+            entity_id="org:0000000000000090",
+            entity_kind="organization",
+            status="active",
+            audience="publishable",
+            as_of=DAY,
+            current_entity_id="org:0000000000000090",
+            current_successor_entity_ids=None,
+        )
+    )
+    tables["entity_labels"].append(
+        dict(
+            entity_id="org:0000000000000090",
+            entity_kind="organization",
+            label="Summit Health Group Services",
+            label_kind="canonical",
+            tenure=0,
+            valid_from=DAY,
+            valid_through=None,
+        )
+    )
+    # Add 40 active orgs sharing the exact same canonical name (> default oversample=32 for limit=5).
+    for i in range(40):
+        eid = f"org:000000000001{i:04x}"
+        tables["organizations"].append(
+            dict(
+                org_id=eid,
+                canonical_name="Common Civic Alliance",
+                org_kind="nonprofit",
+                state="VA",
+                audience="publishable",
+            )
+        )
+        tables["entity_resolution"].append(
+            dict(
+                entity_id=eid,
+                entity_kind="organization",
+                status="active",
+                audience="publishable",
+                as_of=DAY,
+                current_entity_id=eid,
+                current_successor_entity_ids=None,
+            )
+        )
+        tables["entity_labels"].append(
+            dict(
+                entity_id=eid,
+                entity_kind="organization",
+                label="Common Civic Alliance",
+                label_kind="canonical",
+                tenure=0,
+                valid_from=DAY,
+                valid_through=None,
+            )
+        )
+    # Also add a fuzzy neighbor for Common Civic Alliance so overflow fallback would be exposed!
+    tables["organizations"].append(
+        dict(
+            org_id="org:0000000000020001",
+            canonical_name="Common Civic Alliance Partners",
+            org_kind="corporation",
+            state="VA",
+            audience="publishable",
+        )
+    )
+    tables["entity_resolution"].append(
+        dict(
+            entity_id="org:0000000000020001",
+            entity_kind="organization",
+            status="active",
+            audience="publishable",
+            as_of=DAY,
+            current_entity_id="org:0000000000020001",
+            current_successor_entity_ids=None,
+        )
+    )
+    tables["entity_labels"].append(
+        dict(
+            entity_id="org:0000000000020001",
+            entity_kind="organization",
+            label="Common Civic Alliance Partners",
+            label_kind="canonical",
+            tenure=0,
+            valid_from=DAY,
+            valid_through=None,
+        )
+    )
+
+    pub_dir = tmp_path / "pub"
+    pin = _write_publication(pub_dir, tables, version=2)
+    pack_dir = tmp_path / "pack"
+    receipt = build(pub_dir, pack_dir, publication_sha256=pin)
+
+    with Resolver(pack_dir, seal_sha256=receipt["sealSha256"]) as r:
+        # (a) Homonym orgs (CA + NY) queried with non-matching state="TX" MUST ABSTAIN
+        #     and MUST NOT fall through to BM25 on "Summit Health Group Services" (TX)!
+        withheld = r.search("Summit Health Group", state="TX")
+        assert withheld["verdict"] == "ABSTAIN"
+        assert withheld["results"] == []
+
+        # (b) 40 exact homonyms (> oversample=32 for limit=5) MUST return Stage-0 'exact' hits with ambiguous=True!
+        overflow_res = r.search("Common Civic Alliance", limit=5)
+        assert overflow_res["verdict"] == "AMBIGUOUS"
+        assert overflow_res["ambiguous"] is True
+        assert len(overflow_res["results"]) == 5
+        assert all(hit["match_stage"] == "exact" for hit in overflow_res["results"])
+        assert all(hit["canonical_name"] == "Common Civic Alliance" for hit in overflow_res["results"])
+
+
+def test_p0_recursive_fixed_point_ring1_closure_split_to_merged(tmp_path: Path) -> None:
+    """P0 #2: Multi-hop split -> merged closure across Ring-2 ref_orgs succeeds without dangling resolution."""
+    tables = _rich_v2_tables()
+    # Ring-1 org:99 splits into two cold state_charter ref_orgs; one of them (3001) is merged into cold ref_org 3003!
+    extra_orgs = [
+        ("org:0000000000000099", "Split Parent Corp", "corporation", "DE", "split", "org:0000000000000099", "ref_org:3000000000000001 ref_org:3000000000000002"),
+        ("ref_org:3000000000000001", "Split Child Merged LLC", "state_registered_entity", "CT", "merged", "ref_org:3000000000000003", "ref_org:3000000000000003"),
+        ("ref_org:3000000000000002", "Split Child Active LLC", "state_registered_entity", "CT", "active", "ref_org:3000000000000002", None),
+        ("ref_org:3000000000000003", "Split Grandchild Target LLC", "state_registered_entity", "CT", "active", "ref_org:3000000000000003", None),
+    ]
+    for eid, name, role, st, status, cur, succ in extra_orgs:
+        tables["organizations"].append(
+            dict(org_id=eid, canonical_name=name, org_kind=role, state=st, audience="publishable")
+        )
+        tables["entity_resolution"].append(
+            dict(
+                entity_id=eid,
+                entity_kind="organization",
+                status=status,
+                audience="publishable",
+                as_of=DAY,
+                current_entity_id=cur,
+                current_successor_entity_ids=succ,
+            )
+        )
+        tables["entity_labels"].append(
+            dict(
+                entity_id=eid,
+                entity_kind="organization",
+                label=name,
+                label_kind="canonical",
+                tenure=0,
+                valid_from=DAY,
+                valid_through=None,
+            )
+        )
+    tables["entity_redirects"].append(
+        dict(superseded_id="ref_org:3000000000000001", current_id="ref_org:3000000000000003")
+    )
+    for idx, eid in enumerate(("ref_org:3000000000000001", "ref_org:3000000000000002", "ref_org:3000000000000003"), start=1):
+        tables["entity_identifiers"].append(
+            dict(
+                entity_kind="organization",
+                person_id=None,
+                org_id=eid,
+                source_system="state_charter",
+                source_identifier=f"US-CT|SPLIT0{idx}",
+                valid_from=DAY,
+                valid_through=None,
+            )
+        )
+
+    pub_dir = tmp_path / "pub"
+    pin = _write_publication(pub_dir, tables, version=2)
+    pack_dir = tmp_path / "pack"
+    receipt = build(pub_dir, pack_dir, publication_sha256=pin)
+
+    with Resolver(pack_dir, seal_sha256=receipt["sealSha256"]) as r:
+        hit = r.resolve("Split Child Merged LLC")
+        assert hit["verdict"] == "MATCH"
+        assert hit["entity_id"] == "ref_org:3000000000000003"
+        assert hit["matched_entity_id"] == "ref_org:3000000000000001"
+
+
+def test_p0_zst_reproducible_seal_and_symlink_closed_dir_guard(tmp_path: Path) -> None:
+    """P0 #3: sealSha256 is invariant to target.name with emit_zst=True, symlink into target is refused,
+    and compressed metadata validation rejects invalid filenames."""
+    from spicyentities.resolver import _validate_compressed_meta
+
+    pub_dir = tmp_path / "pub"
+    pin = _write_publication(pub_dir, _rich_v2_tables(), version=2)
+
+    rec_a = build(pub_dir, tmp_path / "pack_a", publication_sha256=pin, emit_zst=True)
+    rec_b = build(pub_dir, tmp_path / "pack_b", publication_sha256=pin, emit_zst=True)
+    assert rec_a["sealSha256"] == rec_b["sealSha256"]
+    assert rec_a["zstSha256"] == rec_b["zstSha256"]
+    assert rec_a["compressed"]["path"] == f"{DATABASE}.zst"
+    assert rec_b["compressed"]["path"] == f"{DATABASE}.zst"
+
+    # Symlink alias to tmp_path trying to place zst inside target/ MUST be refused!
+    sym_parent = tmp_path / "sym_alias"
+    sym_parent.symlink_to(tmp_path)
+    with pytest.raises(ValueError, match="outside the closed resolver directory"):
+        build(
+            pub_dir,
+            tmp_path / "pack_sym",
+            publication_sha256=pin,
+            emit_zst=True,
+            zst_path=sym_parent / "pack_sym" / "inside.zst",
+        )
+    assert not (tmp_path / "pack_sym").exists()
+
+    # Non-bool emit_zst fails closed (P1 #6)
+    with pytest.raises(ValueError, match="emit_zst must be a bool"):
+        build(pub_dir, tmp_path / "pack_bad_bool", publication_sha256=pin, emit_zst="false")  # type: ignore[arg-type]
+
+    # Tightened _validate_compressed_meta rejects bad paths
+    for bad_path in ("resolver.sqlite3", "resolver.sqlite3.zst ", "bad\nname.zst", "../a.zst", ".hidden.zst"):
+        with pytest.raises(ValueError, match="Invalid compressed metadata"):
+            _validate_compressed_meta({"codec": "zstd", "path": bad_path, "bytes": 10, "sha256": "a" * 64})
+
+
+def test_p1_ring2_default_verify_files_lazy_toctou_and_null_label_guard(tmp_path: Path) -> None:
+    """P1 #5 & #6: ParquetRing2ExactIdLookup defaults to verify_files=True with lazy TOCTOU detection,
+    rejects non-bool verify_files & manifest schema mismatch, and build() refuses NULL label_kind."""
+    pub_dir = tmp_path / "pub_v2"
+    pin = _write_publication(pub_dir, _rich_v2_tables(), version=2, partition_identifiers_by_kind=True)
+
+    # Rejects non-bool verify_files
+    with pytest.raises(ValueError, match="verify_files must be a bool"):
+        ParquetRing2ExactIdLookup(pub_dir, publication_sha256=pin, verify_files="false")  # type: ignore[arg-type]
+
+    # Default constructor (verify_files=True) verifies lazily on first shard access and catches TOCTOU tampering!
+    ident_org_part = pub_dir / "releases/test-v73/entity_identifiers/entity_kind=organization/part-00.parquet"
+    with ParquetRing2ExactIdLookup(pub_dir, publication_sha256=pin) as ring2:
+        ok = ring2.resolve_exact_id(
+            source_system="state_charter", source_identifier="US-CT|0009001", entity_kind="organization"
+        )
+        assert ok["verdict"] == "MATCH" and ok["entity_id"] == "ref_org:2000000000000001"
+        # Tamper with already-cached shard after first query -> TOCTOU check MUST catch it on next call!
+        ident_org_part.write_bytes(ident_org_part.read_bytes() + b"tampered")
+        with pytest.raises(ValueError, match="Checksum mismatch"):
+            ring2.resolve_exact_id(
+                source_system="state_charter", source_identifier="US-CT|0009001", entity_kind="organization"
+            )
+
+    # Fresh default instance also refuses already-tampered shard on first access
+    with ParquetRing2ExactIdLookup(pub_dir, publication_sha256=pin) as ring2_fresh:
+        with pytest.raises(ValueError, match="Checksum mismatch"):
+            ring2_fresh.resolve_exact_id(
+                source_system="state_charter", source_identifier="US-CT|0009001", entity_kind="organization"
+            )
+
+    # Manifest filename-to-schemaVersion mismatch fails closed
+    bad_schema_dir = tmp_path / "bad_schema"
+    _write_publication(bad_schema_dir, _rich_v2_tables(), version=1)
+    (bad_schema_dir / "publication.v2.json").write_bytes((bad_schema_dir / "publication.v1.json").read_bytes())
+    with pytest.raises(ValueError, match="schemaVersion mismatch"):
+        ParquetRing2ExactIdLookup(bad_schema_dir)
+
+    # NULL label_kind in entity_labels fails closed in v2 build()
+    null_lk_tables = _rich_v2_tables()
+    null_lk_tables["entity_labels"].append(
+        dict(
+            entity_id="org:0000000000000001",
+            entity_kind="organization",
+            label="Null Kind Label",
+            label_kind=None,
+            tenure=0,
+            valid_from=DAY,
+            valid_through=None,
+        )
+    )
+    null_lk_pub = tmp_path / "pub_null_lk"
+    null_lk_pin = _write_publication(null_lk_pub, null_lk_tables, version=2)
+    with pytest.raises(ValueError, match="NULL label or label_kind"):
+        build(null_lk_pub, tmp_path / "pack_null_lk", publication_sha256=null_lk_pin)
+    assert not (tmp_path / "pack_null_lk").exists()

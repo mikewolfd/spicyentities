@@ -305,7 +305,7 @@ def _build_ring1_ids(
     has_projected: bool,
     work_dir: Path,
 ) -> Path:
-    """Compute exact Ring-1 membership closed under entity_resolution / entity_redirects."""
+    """Compute exact Ring-1 membership via recursive fixed-point closure under entity_resolution & entity_redirects."""
     proj_clause = (
         """
         OR o.org_id IN (
@@ -320,42 +320,56 @@ def _build_ring1_ids(
     ring1_pq = work_dir / "ring1_ids.parquet"
     ring1_sql = _sql_quote(ring1_pq.as_posix())
     con.execute(f"""
+        CREATE OR REPLACE TEMP VIEW _ring1_seed AS
+        SELECT person_id AS id FROM people
+        UNION ALL
+        SELECT gov_unit_id AS id FROM government_units
+        UNION ALL
+        SELECT o.org_id AS id
+        FROM organizations o
+        WHERE starts_with(o.org_id, 'org:')
+           {proj_clause}
+           OR o.org_id IN (
+               SELECT org_id FROM entity_identifiers
+               WHERE org_id IS NOT NULL AND source_system <> 'state_charter'
+           )
+    """)
+    con.execute("""
+        CREATE OR REPLACE TEMP VIEW _ring1_closure_links AS
+        WITH raw_pairs AS (
+            SELECT entity_id AS a, current_entity_id AS b
+            FROM entity_resolution
+            WHERE entity_id IS NOT NULL AND current_entity_id IS NOT NULL AND entity_id <> current_entity_id
+            UNION
+            SELECT entity_id AS a, unnest(string_split(current_successor_entity_ids, ' ')) AS b
+            FROM entity_resolution
+            WHERE entity_id IS NOT NULL
+              AND current_successor_entity_ids IS NOT NULL
+              AND current_successor_entity_ids <> ''
+            UNION
+            SELECT superseded_id AS a, current_id AS b
+            FROM entity_redirects
+            WHERE superseded_id IS NOT NULL AND current_id IS NOT NULL AND superseded_id <> current_id
+        ),
+        clean_pairs AS (
+            SELECT a, b FROM raw_pairs WHERE a IS NOT NULL AND a <> '' AND b IS NOT NULL AND b <> ''
+        )
+        SELECT a AS src, b AS dst FROM clean_pairs
+        UNION
+        SELECT b AS src, a AS dst FROM clean_pairs
+    """)
+    con.execute(f"""
         COPY (
-            WITH seed AS (
-                SELECT person_id AS id FROM people
-                UNION ALL
-                SELECT gov_unit_id AS id FROM government_units
-                UNION ALL
-                SELECT o.org_id AS id
-                FROM organizations o
-                WHERE starts_with(o.org_id, 'org:')
-                   {proj_clause}
-                   OR o.org_id IN (
-                       SELECT org_id FROM entity_identifiers
-                       WHERE org_id IS NOT NULL AND source_system <> 'state_charter'
-                   )
-            ),
-            closed AS (
-                SELECT id FROM seed
+            WITH RECURSIVE closed(id) AS (
+                SELECT DISTINCT id FROM _ring1_seed WHERE id IS NOT NULL AND id <> ''
                 UNION
-                SELECT r.current_entity_id FROM entity_resolution r JOIN seed s ON r.entity_id = s.id
-                WHERE r.current_entity_id IS NOT NULL
-                UNION
-                SELECT r.entity_id FROM entity_resolution r JOIN seed s ON r.current_entity_id = s.id
-                UNION
-                SELECT unnest(string_split(r.current_successor_entity_ids, ' '))
-                FROM entity_resolution r JOIN seed s ON r.entity_id = s.id
-                WHERE r.current_successor_entity_ids IS NOT NULL AND r.current_successor_entity_ids <> ''
-                UNION
-                SELECT d.current_id FROM entity_redirects d JOIN seed s ON d.superseded_id = s.id
-                WHERE d.current_id IS NOT NULL
-                UNION
-                SELECT d.superseded_id FROM entity_redirects d JOIN seed s ON d.current_id = s.id
-                WHERE d.superseded_id IS NOT NULL
+                SELECT l.dst FROM closed c JOIN _ring1_closure_links l ON l.src = c.id
             )
             SELECT DISTINCT id FROM closed WHERE id IS NOT NULL AND id <> ''
         ) TO {ring1_sql} (FORMAT PARQUET, COMPRESSION ZSTD, ROW_GROUP_SIZE 65536)
     """)
+    con.execute("DROP VIEW IF EXISTS _ring1_closure_links")
+    con.execute("DROP VIEW IF EXISTS _ring1_seed")
     con.execute(f"CREATE OR REPLACE VIEW ring1_ids AS SELECT id FROM read_parquet({ring1_sql})")
     return ring1_pq
 
@@ -615,6 +629,12 @@ def _populate_v2(
         LIMIT 1
     """).fetchone():
         raise ValueError("Dangling entity_labels row")
+    if con.execute(f"""
+        SELECT 1 FROM entity_labels l
+        WHERE {current} AND (l.label IS NULL OR l.label_kind IS NULL)
+        LIMIT 1
+    """).fetchone():
+        raise ValueError("NULL label or label_kind in entity_labels")
 
     # 2. Compute Ring-1 membership closed under entity_resolution / entity_redirects, then assign dense rowids 1..N_ring1.
     ring1_pq = _build_ring1_ids(con, has_projected=has_projected, work_dir=work_dir)
@@ -1055,26 +1075,26 @@ def _finalize_indexes_v2(
 
 
 def _compress_zstd(src: Path, dst: Path, *, level: int = _DEFAULT_ZSTD_LEVEL) -> tuple[str, int]:
-    """Deterministically stream-compress `src` to `dst` using zstd (backports.zstd / zstandard)."""
-    zstd_mod: Any = None
+    """Deterministically stream-compress `src` to `dst` using pinned `backports.zstd` primary backend."""
+    bzstd: Any = None
     try:
-        import zstandard as zstd_mod  # type: ignore[import-not-found]
+        import backports.zstd as bzstd  # type: ignore[import-not-found]
     except ImportError:
-        zstd_mod = None
+        bzstd = None
 
     hasher = hashlib.sha256()
-    if zstd_mod is not None:
+    if bzstd is not None:
+        with src.open("rb") as inp, bzstd.open(dst, "wb", level=level) as out:
+            while chunk := inp.read(_ZSTD_CHUNK_BYTES):
+                out.write(chunk)
+    else:
+        import zstandard as zstd_mod  # type: ignore[import-not-found]
+
         cctx = zstd_mod.ZstdCompressor(level=level)
         with src.open("rb") as inp, dst.open("wb") as out:
             with cctx.stream_writer(out, closefd=False) as writer:
                 while chunk := inp.read(_ZSTD_CHUNK_BYTES):
                     writer.write(chunk)
-    else:
-        import backports.zstd as bzstd  # type: ignore[import-not-found]
-
-        with src.open("rb") as inp, bzstd.open(dst, "wb", level=level) as out:
-            while chunk := inp.read(_ZSTD_CHUNK_BYTES):
-                out.write(chunk)
 
     with dst.open("rb") as f:
         while chunk := f.read(_ZSTD_CHUNK_BYTES):
@@ -1147,11 +1167,14 @@ def build(
     """Build to a new directory. A failed build leaves the selected version intact."""
     if format_version not in SUPPORTED_FORMATS:
         raise ValueError(f"Unsupported resolver format_version: {format_version!r}")
+    if not isinstance(emit_zst, bool):
+        raise ValueError("emit_zst must be a bool")
     target = target.absolute()
     if target.exists() or target.is_symlink():
         raise FileExistsError(target)
     export_resolved = export.resolve()
-    if target.resolve().is_relative_to(export_resolved):
+    target_resolved = target.resolve()
+    if target_resolved.is_relative_to(export_resolved):
         raise ValueError("Keep the pack outside the source export")
 
     final_zst_path: Path | None = None
@@ -1163,7 +1186,7 @@ def build(
         )
         if final_zst_path.exists() or final_zst_path.is_symlink():
             raise FileExistsError(final_zst_path)
-        if final_zst_path.resolve().is_relative_to(target):
+        if final_zst_path.resolve().is_relative_to(target_resolved):
             raise ValueError("Keep the .zst sidecar outside the closed resolver directory")
 
     mem_limit = _read_duckdb_size_env("SPICYENTITIES_RESOLVER_DUCKDB_MEMORY_LIMIT", "8GB")
@@ -1240,9 +1263,11 @@ def build(
         if emit_zst and final_zst_path is not None:
             staged_zst = Path(tmp) / f"{DATABASE}.zst"
             zst_sha, zst_bytes = _compress_zstd(path, staged_zst, level=zst_level)
+            # Always record canonical wire filename inside resolver.json so sealSha256 is
+            # invariant to local target.name / zst_path and matches consumer expectations.
             meta["compressed"] = {
                 "codec": "zstd",
-                "path": final_zst_path.name,
+                "path": f"{DATABASE}.zst",
                 "bytes": zst_bytes,
                 "sha256": zst_sha,
             }

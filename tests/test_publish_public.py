@@ -547,14 +547,14 @@ def test_export_audit_verify_and_duckdb_query(tmp_path: Path) -> None:
     assert manifest["privacyAudit"]["publishablePeople"] == 2
     assert manifest["privacyAudit"]["publishableOrganizations"] == 2
     assert manifest["privacyAudit"]["publishableRelationships"] == 2
-    assert manifest["privacyAudit"]["publishableSearchEntities"] == 14
+    assert manifest["privacyAudit"]["publishableSearchEntities"] == 4
     assert manifest["privacyAudit"]["searchEntitiesAudited"] is True
     assert manifest["privacyAudit"]["internalRowsDropped"] > 0
     assert "52 U.S.C. 30111(a)(4)" in manifest["statutoryNotice"]
     assert "5 U.S.C. 13107" in manifest["statutoryNotice"]
     assert len(manifest["duckdbExamples"]) >= 4
 
-    # Verify additive searchEntities pack metadata, Parquet page index, ZSTD-3, sort order, and dataset.json
+    # Verify additive Ring-1 entity-centric searchEntities pack metadata, ZSTD-3, sort order, and dataset.json
     se = manifest["searchEntities"]
     assert se["collection"] == "spicy_entities"
     assert se["audience"] == "publishable"
@@ -565,22 +565,16 @@ def test_export_audit_verify_and_duckdb_query(tmp_path: Path) -> None:
     assert se["keyEncoding"] == {
         "organizations": "raw",
         "people": "raw",
-        "entity_labels": "at",
-        "entity_identifiers": "at",
-        "entity_redirects": "raw",
     }
     assert se["sources"] == [
-        "entity_identifiers",
-        "entity_labels",
-        "entity_redirects",
         "organizations",
         "people",
     ]
-    assert se["rows"] == 14
+    assert se["rows"] == 4
     assert se["rowsBySource"] == {
-        "entity_identifiers": 7,
-        "entity_labels": 2,
-        "entity_redirects": 1,
+        "entity_identifiers": 0,
+        "entity_labels": 0,
+        "entity_redirects": 0,
         "organizations": 2,
         "people": 2,
     }
@@ -604,10 +598,7 @@ def test_export_audit_verify_and_duckdb_query(tmp_path: Path) -> None:
     by_source: dict[str, list[dict[str, Any]]] = {}
     for row in se_rows:
         by_source.setdefault(row["source_id"], []).append(row)
-    assert [r["member_key"] for r in by_source["entity_labels"]] == [
-        "org:0000000000000001@canonical@Alpha Holdings Corp@",
-        "person:0000000000000002@canonical@Pelosi, Nancy@",
-    ]
+    assert set(by_source) == {"organizations", "people"}
     assert [r["member_key"] for r in by_source["organizations"]] == [
         "org:0000000000000001",
         "org:0000000000000002",
@@ -616,8 +607,6 @@ def test_export_audit_verify_and_duckdb_query(tmp_path: Path) -> None:
         "person:0000000000000001",
         "person:0000000000000002",
     ]
-    assert [r["member_key"] for r in by_source["entity_redirects"]] == ["org:0000000000000002"]
-    assert len(by_source["entity_identifiers"]) == 7
     assert all(r["entity_id"] in r["identifiers"] for r in se_rows)
 
     # Canonical organizations & people carry enriched external identifiers and clean titles
@@ -639,27 +628,9 @@ def test_export_audit_verify_and_duckdb_query(tmp_path: Path) -> None:
     assert "bioguide:P000197" in ppl2["identifiers"]
     assert "P000197" in ppl2["identifiers"]
     assert "bioguide" in ppl2["identifier_schemes"]
-
-    # Labels distinguish themselves from canonical titles so org/person rows aren't drowned out
-    lbl0 = by_source["entity_labels"][0]
-    assert lbl0["title"] == "Alpha Holdings Corp (canonical label)"
-    assert lbl0["entity_kinds"] == ["label"]
-    assert lbl0["org_kinds"] == ["canonical"]
-    assert lbl0["states"] == []
-
-    # Identifiers & redirects rows carry plural facets and exact ODCS PK fields
-    id_row = next(r for r in by_source["entity_identifiers"] if r["source_identifier"] == "P000197")
-    assert id_row["member_key"] == "person@bioguide@P000197"
-    assert id_row["entity_kinds"] == ["identifier"]
-    assert id_row["identifier_schemes"] == ["bioguide"]
-    assert "bioguide:P000197" in id_row["identifiers"]
-    assert "P000197" in id_row["identifiers"]
-
-    redir_row = by_source["entity_redirects"][0]
-    assert redir_row["superseded_id"] == "org:0000000000000002"
-    assert redir_row["current_id"] == "org:0000000000000001"
-    assert redir_row["entity_kinds"] == ["redirect"]
-    assert set(redir_row["identifiers"]) == {"org:0000000000000002", "org:0000000000000001"}
+    assert "entity_labels" not in by_source
+    assert "entity_identifiers" not in by_source
+    assert "entity_redirects" not in by_source
 
     dm = se["datasetManifest"]
     dm_path = out_dir / dm["path"]
@@ -1946,11 +1917,21 @@ def test_search_entities_privacy_audit_fails_closed_on_every_violation(tmp_path:
 
     # 3. Colon-delimited entity_labels member_key (regression from '@' to ':') fails audit_export_dir
     _, rel_dir_colon = _fresh_release_dir(tmp_path / "case_colon")
-    se_rows = pq.read_table(next((rel_dir_colon / pp.SEARCH_ENTITIES_DIR).glob("part-*.parquet"))).to_pylist()
+    full_5_tbl, _ = pp.build_search_entities_table(
+        pq.read_table(rel_dir_colon / "organizations.parquet"),
+        pq.read_table(rel_dir_colon / "entity_labels.parquet"),
+        pq.read_table(rel_dir_colon / "people.parquet"),
+        entity_identifiers=pq.read_table(rel_dir_colon / "entity_identifiers.parquet"),
+        entity_redirects=pq.read_table(rel_dir_colon / "entity_redirects.parquet"),
+    )
+    se_rows = full_5_tbl.to_pylist()
+    mutated = False
     for r in se_rows:
         if r["source_id"] == "entity_labels":
             r["member_key"] = r["member_key"].replace("@", ":")
+            mutated = True
             break
+    assert mutated is True
     colon_tbl = pa.Table.from_pylist(se_rows, schema=pp.SEARCH_ENTITIES_SCHEMA).sort_by(
         [("source_id", "ascending"), ("member_key", "ascending")]
     )
@@ -2125,7 +2106,7 @@ def test_search_entities_duckdb_standalone_row_validation(tmp_path: Path) -> Non
         ).fetchone()
         assert row is not None
         dups, invalid, total = row
-        assert total == 14
+        assert total == 4
         assert dups == 0
         assert invalid == 0
     finally:
@@ -2205,7 +2186,7 @@ def test_search_entities_spicyengine_contract_validation(tmp_path: Path) -> None
             # Verify generated view_sql executes cleanly in DuckDB
             view_query = se_dataset.view_sql(local_source, fields)
             view_rows = asyncio.run(_run(view_query))
-            assert len(view_rows) == 14
+            assert len(view_rows) == 4
 
             # Full native spicyengine.indexing.dataset.validate_rows() check
             asyncio.run(se_dataset.validate_rows(_run, se_dataset.reader(local_source), fields))

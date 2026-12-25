@@ -425,52 +425,22 @@ def test_active_csr_rel_type_vocab_metadata_audit_and_constants(tmp_path: Path) 
     )
     rel_dir = export_dir / v1["prefix"]
 
-    from spicyentities import entity_graph as eg
-
-    nodes_active_schema = getattr(eg, "GRAPH_NODES_ACTIVE_SCHEMA", pp._FALLBACK_GRAPH_NODES_ACTIVE_SCHEMA)
-    orgs_tbl = pq.read_table(rel_dir / "organizations.parquet")
-    e0, e1 = orgs_tbl["org_id"].to_pylist()[:2]
-
-    act_nodes = pa.table(
-        {
-            "node_idx": pa.array([0, 1], type=pa.int32()),
-            "entity_id": pa.array(sorted([e0, e1]), type=pa.string()),
-            "entity_kind": pa.array([0, 0], type=pa.int8()),
-            "out_offset": pa.array([0, 1], type=pa.int32()),
-            "current_out_degree": pa.array([1, 0], type=pa.int32()),
-            "out_degree": pa.array([1, 0], type=pa.int32()),
-            "in_degree": pa.array([0, 1], type=pa.int32()),
-            "link_degree": pa.array([1, 1], type=pa.int32()),
-            "strict_degree": pa.array([1, 1], type=pa.int32()),
-            "hub_class": pa.array(["none", "none"], type=pa.string()),
-            "canonical_name": pa.array(["Org A", "Org B"], type=pa.string()),
-        },
-        schema=nodes_active_schema,
-    )
-    act_topo_no_vocab = pa.table(
-        {
-            "edge_idx": pa.array([0], type=pa.int32()),
-            "src_idx": pa.array([0], type=pa.int32()),
-            "dst_idx": pa.array([1], type=pa.int32()),
-            "rel_type_id": pa.array([0], type=pa.int16()),
-            "flags": pa.array([1 | 32 | 64], type=pa.uint8()),
-            "valid_from": pa.array([None], type=pa.date32()),
-            "valid_through": pa.array([None], type=pa.date32()),
-            "episode_count": pa.array([1], type=pa.int32()),
-        },
-        schema=eg.GRAPH_TOPOLOGY_SCHEMA,
-    )
-    pq.write_table(act_nodes, rel_dir / "graph_nodes_active.parquet", compression="zstd")
-    pq.write_table(act_topo_no_vocab, rel_dir / "graph_topology_active.parquet", compression="zstd")
+    # Export already emits valid CSR v2 graph_nodes_active.parquet + graph_topology_active.parquet.
+    # Strip b"spicyentities.rel_type_vocab" from the real active topology -> audit must fail closed!
+    act_topo_path = rel_dir / "graph_topology_active.parquet"
+    assert (rel_dir / "graph_nodes_active.parquet").is_file()
+    assert act_topo_path.is_file()
+    real_act_topo = pq.read_table(act_topo_path)
+    real_meta = dict(real_act_topo.schema.metadata or {})
+    assert b"spicyentities.rel_type_vocab" in real_meta
+    no_vocab_meta = {k: v for k, v in real_meta.items() if k != b"spicyentities.rel_type_vocab"}
+    pq.write_table(real_act_topo.replace_schema_metadata(no_vocab_meta), act_topo_path, compression="zstd")
 
     with pytest.raises(pp.PrivacyAuditError, match="missing spicyentities\\.rel_type_vocab"):
         pp.audit_export_dir(rel_dir)
 
-    # Now attach valid b"spicyentities.rel_type_vocab" metadata -> audit passes!
-    act_topo_valid = act_topo_no_vocab.replace_schema_metadata(
-        {b"spicyentities.rel_type_vocab": json.dumps(["ultimate_parent"]).encode("utf-8")}
-    )
-    pq.write_table(act_topo_valid, rel_dir / "graph_topology_active.parquet", compression="zstd")
+    # Restore valid b"spicyentities.rel_type_vocab" + v2 CSR metadata -> audit passes!
+    pq.write_table(real_act_topo, act_topo_path, compression="zstd")
     assert pp.audit_export_dir(rel_dir)["passed"] is True
 
 
@@ -523,6 +493,7 @@ def test_ddk_sidecar_v2_default_rejects_null_sources_and_forged_part_source_id(t
     rel_dir = export_dir / v2_doc["prefix"]
     real_topo = rel_dir / "graph_topology.parquet"
     sym_act_topo = rel_dir / "graph_topology_active.parquet"
+    sym_act_topo.unlink(missing_ok=True)
     sym_act_topo.symlink_to(real_topo)
     bad_active_sym = copy.deepcopy(v2_doc)
     bad_active_sym["graphArtifacts"]["active"] = {
@@ -900,10 +871,11 @@ def test_standalone_v2_publish_catalog_and_export_to_r2_e2e_moto(
     """BLOCKER 1 + WARNINGs 1-2: Standalone v2 (seed-v68+) publishes cleanly to Moto R2 with ContentMD5 & strict verification."""
     cat_dir, _ = _build_synthetic_v68_catalog(tmp_path / "compiled")
 
-    # Upfront fail-closed when emit_legacy_v1=False + include_resolver_pack=True (fails fast before export!)
+    # Upfront fail-closed when emit_legacy_v1=False + include_resolver_pack=True and builder lacks v2-only support!
     def _forbid_export(*args: Any, **kwargs: Any) -> Any:
         raise AssertionError("publish_catalog must fail fast before export_public_release")
 
+    monkeypatch.setattr(resolver_pack, "SUPPORTS_V2_ONLY_EXPORT", False)
     monkeypatch.setattr(pp, "export_public_release", _forbid_export)
     with pytest.raises(ValueError, match="include_resolver_pack=False"):
         pp.publish_catalog(
@@ -964,7 +936,9 @@ def test_standalone_v2_publish_catalog_and_export_to_r2_e2e_moto(
     assert "resolver-seal-sha256" not in head_v2["Metadata"]
     assert pp._head_object_or_none(s3, "spicygov-v2-only", "spicyentities/publication.v1.json") is None
 
-    # Standalone v2 export_dir with include_resolver_pack=True also fails closed upfront in publish_export_to_r2!
+    # Standalone v2 export_dir with include_resolver_pack=True fails closed when builder lacks v2-only support,
+    # and succeeds end-to-end (with resolver-seal-sha256 + zst) when SUPPORTS_V2_ONLY_EXPORT is True!
+    monkeypatch.setattr(resolver_pack, "SUPPORTS_V2_ONLY_EXPORT", False)
     with pytest.raises(ValueError, match="include_resolver_pack=False"):
         pp.publish_export_to_r2(
             stage_dir,
@@ -973,6 +947,23 @@ def test_standalone_v2_publish_catalog_and_export_to_r2_e2e_moto(
             dry_run=False,
             include_resolver_pack=True,
         )
+    monkeypatch.undo()
+
+    v2_with_res = pp.publish_export_to_r2(
+        stage_dir,
+        client=s3,
+        bucket="spicygov-v2-only",
+        dry_run=False,
+        include_resolver_pack=True,
+        emit_resolver_zst=True,
+    )
+    assert v2_with_res["selectionV2Verified"] is True
+    assert v2_with_res["resolver"] is not None
+    assert "zstPath" not in v2_with_res["resolver"]
+    assert v2_with_res["resolver"]["zstKey"].endswith("/resolver.sqlite3.zst")
+    head_v2_res = s3.head_object(Bucket="spicygov-v2-only", Key="spicyentities/publication.v2.json")
+    assert head_v2_res["Metadata"]["resolver-seal-sha256"] == v2_with_res["resolver"]["sealSha256"]
+    assert "publication-v1-sha256" not in head_v2_res["Metadata"]
 
     # WARNING 2: ddk_sidecar.load_publication_manifest(public_dir=..., verify_local_export=True) verifies standalone v2!
     verify_calls = 0
@@ -1238,6 +1229,7 @@ def test_track1_resolver_pack_build_signature_interop_without_zst_path(
             seal_doc = json.loads(seal_file.read_text(encoding="utf-8"))
             seal_doc["compressed"] = {
                 "codec": "zstd",
+                "path": f"{resolver.DATABASE}.zst",
                 "sha256": zst_dig.sha256,
                 "bytes": zst_dig.size,
             }

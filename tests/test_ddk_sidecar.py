@@ -1121,7 +1121,18 @@ def test_search_entities_ddk_serenedb_policy_pk_disclosed_all_five_sources(tmp_p
     # 1. Verify against installed ddk.serenedb_policy (runs in CI and local)
     maps = installed_policy._build_catalog_maps(cat_doc, "public")
     assert set(maps["source_to_alias"]) == set(expected_sources)
-    rows = pq.read_table(pq_path).to_pylist()
+    ring1_rows = pq.read_table(pq_path).to_pylist()
+    assert {r["source_id"] for r in ring1_rows} == {"organizations", "people"}
+    rel_dir = (export_dir / manifest["prefix"]).resolve()
+    full_5_pack = pp.write_search_entities_duckdb(
+        rel_dir / "organizations.parquet",
+        rel_dir / "entity_labels.parquet",
+        rel_dir / "people.parquet",
+        tmp_path / "full5_policy_pack",
+        entity_identifiers=rel_dir / "entity_identifiers.parquet",
+        entity_redirects=rel_dir / "entity_redirects.parquet",
+    )
+    rows = pq.read_table(full_5_pack["path"]).to_pylist()
     for sid in expected_sources:
         alias = maps["source_to_alias"][sid]
         allowed = installed_policy._get_allowed(maps, alias, catalog_meta)
@@ -3101,7 +3112,10 @@ def test_v2_multipart_sharded_sidecar_csr_and_duckdb_iceberg_scan(tmp_path: Path
 
         se_v2 = v2["searchEntities"]
         assert se_v2["partitionKeys"] == ["source_id", "shard_bucket"]
-        assert len(se_v2["parts"]) >= 5
+        assert se_v2["sources"] == ["organizations", "people"]
+        assert se_v2["keyEncoding"] == {"organizations": "raw", "people": "raw"}
+        assert len(se_v2["parts"]) >= 2
+        assert {p["partitionValues"]["source_id"] for p in se_v2["parts"]} == {"organizations", "people"}
 
         ga = v2["graphArtifacts"]
         assert ga["audience"] == "publishable"
@@ -3109,6 +3123,11 @@ def test_v2_multipart_sharded_sidecar_csr_and_duckdb_iceberg_scan(tmp_path: Path
         assert (export_dir / ga["nodes"]["path"]).is_file()
         assert ga["topology"]["rows"] == 3
         assert ga["nodes"]["rows"] == 3
+        assert "active" in ga
+        assert (export_dir / ga["active"]["topology"]["path"]).is_file()
+        assert (export_dir / ga["active"]["nodes"]["path"]).is_file()
+        assert "grants_payments" in ga["familyShards"]
+        assert len(ga["familyShards"]) == 6
 
         # 2. Stage all v2 Parquet parts + publication.v2.json into loopback Moto S3
         for tentry in v2["tables"].values():

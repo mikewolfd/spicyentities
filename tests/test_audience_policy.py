@@ -368,6 +368,19 @@ def test_audience_policy_constants_and_discovery_classification() -> None:
         "lobbied_bill_sponsored_by",
         "state_official_dual_employment",
         "sponsored_official_travel",
+        # Wave v73 predicates (99/99 parity with schema_contract.v1.json)
+        "audited_by",
+        "bank_holding_subsidiary_of",
+        "broadcast_licensee_of",
+        "enforcement_action_against",
+        "faca_committee_member_of",
+        "fed_reserve_director_of",
+        "nuclear_licensee_of",
+        "plan_service_provider_for",
+        "telecom_holding_subsidiary_of",
+        "union_persuader_for",
+        "university_president_of",
+        "utility_interlock_director_of",
     }
     assert set(RELATIONSHIP_AUDIENCE_RULES) == expected_types
     assert set(RELATIONSHIP_AUDIENCE_RULES) <= set(RELATIONSHIP_TYPES)

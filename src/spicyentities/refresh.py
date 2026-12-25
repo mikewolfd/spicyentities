@@ -835,9 +835,9 @@ def _try_publish_sidecar(
     if stage_dir is not None:
         v2_candidate = stage_dir / "publication.v2.json"
         v1_candidate = stage_dir / "publication.v1.json"
-        if v2_candidate.is_file():
+        if not v2_candidate.is_symlink() and v2_candidate.is_file():
             pub_manifest_path = v2_candidate
-        elif v1_candidate.is_file():
+        elif not v1_candidate.is_symlink() and v1_candidate.is_file():
             pub_manifest_path = v1_candidate
     if (
         stage_dir is not None

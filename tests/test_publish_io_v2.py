@@ -17,7 +17,7 @@ import pytest
 
 from spicyentities import build, ddk_sidecar, dossier, publish_public as pp, refresh, resolver, resolver_pack, schema_contract
 from tests.test_build_hygiene import _FixtureStubBackend
-from tests.test_publish_public import _build_synthetic_catalog, _sha256_file
+from tests.test_publish_public import _build_synthetic_catalog, _build_synthetic_v68_catalog, _sha256_file
 
 
 # ---------------------------------------------------------------------------
@@ -885,5 +885,541 @@ def test_export_duckdb_streaming_filters_and_unsupported_resolver_format(
             bucket="spicygov-bad-fmt",
             dry_run=True,
         )
+
+
+# ---------------------------------------------------------------------------
+# 8. Round-2 Blind-Review Regression Tests (BLOCKERs 1-6, WARNINGs 1-4, NITs 1-3)
+# ---------------------------------------------------------------------------
+
+
+@mock_aws
+def test_standalone_v2_publish_catalog_and_export_to_r2_e2e_moto(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """BLOCKER 1 + WARNINGs 1-2: Standalone v2 (seed-v68+) publishes cleanly to Moto R2 with ContentMD5 & strict verification."""
+    cat_dir, _ = _build_synthetic_v68_catalog(tmp_path / "compiled")
+
+    # Upfront fail-closed when emit_legacy_v1=False + include_resolver_pack=True (fails fast before export!)
+    def _forbid_export(*args: Any, **kwargs: Any) -> Any:
+        raise AssertionError("publish_catalog must fail fast before export_public_release")
+
+    monkeypatch.setattr(pp, "export_public_release", _forbid_export)
+    with pytest.raises(ValueError, match="include_resolver_pack=False"):
+        pp.publish_catalog(
+            cat_dir,
+            client=object(),
+            bucket="spicygov-v2-only",
+            dry_run=False,
+            emit_v2=True,
+            emit_legacy_v1=False,
+            include_resolver_pack=True,
+        )
+    monkeypatch.undo()
+
+    s3 = boto3.client("s3", region_name="us-east-1")
+    s3.create_bucket(Bucket="spicygov-v2-only")
+
+    put_calls: list[dict[str, Any]] = []
+    orig_put = s3.put_object
+
+    def _spy_put(**kwargs: Any) -> Any:
+        put_calls.append(dict(kwargs))
+        return orig_put(**kwargs)
+
+    s3.put_object = _spy_put  # type: ignore[method-assign]
+
+    stage_dir = tmp_path / "stage-v2-only"
+    receipt = pp.publish_catalog(
+        cat_dir,
+        staging_dir=stage_dir,
+        client=s3,
+        bucket="spicygov-v2-only",
+        dry_run=False,
+        emit_v2=True,
+        emit_legacy_v1=False,
+        include_resolver_pack=False,
+        shard_max_bytes=1,
+    )
+    assert receipt["dryRun"] is False
+    assert receipt["selectionVerified"] is True
+    assert receipt["selectionV2Verified"] is True
+    assert receipt["manifestKey"] is None
+    assert receipt["manifestV2Key"] == "spicyentities/publication.v2.json"
+    assert receipt["resolver"] is None
+    assert "spicyentities/publication.v2.json" in receipt["uploaded"]
+    assert "spicyentities/publication.v1.json" not in receipt["uploaded"]
+
+    # WARNING 1: Every immutable/mutable single-part upload carried ContentMD5!
+    data_puts = [c for c in put_calls if c["Key"] != "spicyentities/publication.v2.json"]
+    assert data_puts, "Expected immutable object uploads"
+    assert all(isinstance(c.get("ContentMD5"), str) and len(c["ContentMD5"]) == 24 for c in data_puts)
+
+    # Confirm S3 state: publication.v2.json exists with expected metadata, publication.v1.json absent!
+    head_v2 = s3.head_object(Bucket="spicygov-v2-only", Key="spicyentities/publication.v2.json")
+    assert "sha256" in head_v2["Metadata"]
+    assert "release-id" in head_v2["Metadata"]
+    assert "lock-sha256" in head_v2["Metadata"]
+    assert "publication-v1-sha256" not in head_v2["Metadata"]
+    assert "resolver-seal-sha256" not in head_v2["Metadata"]
+    assert pp._head_object_or_none(s3, "spicygov-v2-only", "spicyentities/publication.v1.json") is None
+
+    # Standalone v2 export_dir with include_resolver_pack=True also fails closed upfront in publish_export_to_r2!
+    with pytest.raises(ValueError, match="include_resolver_pack=False"):
+        pp.publish_export_to_r2(
+            stage_dir,
+            client=s3,
+            bucket="spicygov-v2-only",
+            dry_run=False,
+            include_resolver_pack=True,
+        )
+
+    # WARNING 2: ddk_sidecar.load_publication_manifest(public_dir=..., verify_local_export=True) verifies standalone v2!
+    verify_calls = 0
+    orig_verify = pp.verify_export_dir
+
+    def _spy_verify(export_dir: Path) -> dict[str, Any]:
+        nonlocal verify_calls
+        verify_calls += 1
+        return orig_verify(export_dir)
+
+    monkeypatch.setattr(pp, "verify_export_dir", _spy_verify)
+    loaded_v2 = ddk_sidecar.load_publication_manifest(
+        public_dir=stage_dir,
+        verify_local_export=True,
+    )
+    assert verify_calls == 1
+    assert loaded_v2.schema_version == pp.SCHEMA_VERSION_V2
+
+    # WARNING 2: deleting/tampering root coverage_ledger.json or omitting coverageLedger on standalone v2 seed-v68+ fails!
+    root_cl = stage_dir / pp.COVERAGE_LEDGER_FILENAME
+    orig_cl_bytes = root_cl.read_bytes()
+    root_cl.unlink()
+    with pytest.raises(FileNotFoundError, match="coverage_ledger\\.json"):
+        pp.verify_export_dir(stage_dir)
+    root_cl.write_bytes(orig_cl_bytes + b" ")
+    with pytest.raises(ValueError, match="disagrees with release"):
+        pp.verify_export_dir(stage_dir)
+    root_cl.write_bytes(orig_cl_bytes)
+
+    v2_path = stage_dir / "publication.v2.json"
+    orig_v2_text = v2_path.read_text(encoding="utf-8")
+    v2_no_cl = json.loads(orig_v2_text)
+    v2_no_cl.pop("coverageLedger", None)
+    v2_path.write_text(json.dumps(v2_no_cl, indent=2), encoding="utf-8")
+    with pytest.raises(ValueError, match="missing required coverageLedger"):
+        pp.verify_export_dir(stage_dir)
+    v2_path.write_text(orig_v2_text, encoding="utf-8")
+
+    # WARNING 2: standalone v2 entity_identifiers missing 'audience' column fails verify_export_dir!
+    v2_doc = json.loads(orig_v2_text)
+    ei_part = v2_doc["tables"]["entity_identifiers"]["parts"][0]
+    ei_path = stage_dir / ei_part["path"]
+    ei_tbl = pq.read_table(ei_path)
+    assert "audience" in ei_tbl.column_names
+    no_aud_tbl = ei_tbl.drop(["audience"])
+    pq.write_table(no_aud_tbl, ei_path, compression="zstd")
+    ei_raw = ei_path.read_bytes()
+    ei_part["bytes"] = len(ei_raw)
+    ei_part["sha256"] = hashlib.sha256(ei_raw).hexdigest()
+    v2_doc["tables"]["entity_identifiers"]["bytes"] = sum(
+        p["bytes"] for p in v2_doc["tables"]["entity_identifiers"]["parts"]
+    )
+    v2_path.write_text(json.dumps(v2_doc, indent=2), encoding="utf-8")
+    with pytest.raises(ValueError, match="missing required 'audience' column"):
+        pp.verify_export_dir(stage_dir)
+
+
+def test_wide_42_column_table_streaming_sharding_and_multi_rg_peel(tmp_path: Path) -> None:
+    """BLOCKER 2 + WARNING 3: 42-col wide table shards cleanly under tight 96 KiB cap with exact SHA-256/row parity."""
+    num_rows = 80
+    cols: dict[str, pa.Array] = {
+        "org_kind": pa.array(["company"] * num_rows, type=pa.string()),
+        "org_id": pa.array([f"org:{i:016x}" for i in range(num_rows)], type=pa.string()),
+    }
+    # Add 40 wide high-entropy string columns (120-char unique strings per cell -> 42 total columns).
+    for c_idx in range(40):
+        vals = [
+            (hashlib.sha256(f"col{c_idx}-row{r_idx}".encode()).hexdigest() * 2)[:120]
+            for r_idx in range(num_rows)
+        ]
+        cols[f"wide_col_{c_idx:02d}"] = pa.array(vals, type=pa.string())
+    wide_tbl = pa.table(cols)
+    assert len(wide_tbl.schema) == 42
+
+    release_dir = tmp_path / "releases" / "wide-test"
+    release_dir.mkdir(parents=True)
+    written_hashes: dict[Path, str] = {}
+    max_shard_bytes = 98_304  # 96 KiB tight cap!
+
+    res = pp._write_sharded_public_table(
+        wide_tbl,
+        table_name="organization_crosswalk",
+        domain_col="org_kind",
+        sort_keys=("org_id",),
+        release_dir=release_dir,
+        rel_prefix="releases/wide-test",
+        clean_base="https://data.spicygov.ai/spicyentities",
+        max_shard_bytes=max_shard_bytes,
+        written_hashes=written_hashes,
+        max_row_group_rows=10,
+    )
+
+    parts = res["parts"]
+    assert len(parts) >= 2, f"Expected multiple shards for 42-col wide table at 96 KiB, got {len(parts)}"
+    reloaded: list[pa.Table] = []
+    for p in parts:
+        disk_path = tmp_path / p["path"]
+        assert disk_path.is_file()
+        raw = disk_path.read_bytes()
+        assert p["bytes"] == len(raw)
+        assert p["bytes"] <= max_shard_bytes, f"Shard {p['partId']} ({p['bytes']}B) exceeded cap {max_shard_bytes}"
+        assert p["sha256"] == hashlib.sha256(raw).hexdigest()
+        assert written_hashes[disk_path.resolve()] == p["sha256"]
+        reloaded.append(pq.read_table(disk_path))
+
+    assert pa.concat_tables(reloaded).equals(wide_tbl.sort_by([("org_id", "ascending", "at_end")]))
+    # WARNING 3: Zero orphan .tmp files left behind anywhere in release_dir!
+    assert not list(release_dir.rglob("*.tmp"))
+
+    # Multi-RG peel stress: compressible prefix rows followed by sudden incompressible payload spike!
+    spike_rows = 400
+    payloads = [
+        ("A" * 64) if i < 200 else hashlib.sha256(f"spike-{i}".encode()).hexdigest() * 8
+        for i in range(spike_rows)
+    ]
+    spike_tbl = pa.table(
+        {
+            "org_kind": pa.array(["company"] * spike_rows, type=pa.string()),
+            "org_id": pa.array([f"org:{i:016x}" for i in range(spike_rows)], type=pa.string()),
+            "payload": pa.array(payloads, type=pa.string()),
+        }
+    )
+    spike_dir = tmp_path / "releases" / "spike-test"
+    spike_dir.mkdir(parents=True)
+    spike_res = pp._write_sharded_public_table(
+        spike_tbl,
+        table_name="organizations",
+        domain_col="org_kind",
+        sort_keys=("org_id",),
+        release_dir=spike_dir,
+        rel_prefix="releases/spike-test",
+        clean_base="https://data.spicygov.ai/spicyentities",
+        max_shard_bytes=24 * 1024,
+        written_hashes={},
+        max_row_group_rows=20,
+    )
+    assert len(spike_res["parts"]) >= 2
+    assert all(p["bytes"] <= 24 * 1024 for p in spike_res["parts"])
+    spike_reloaded = pa.concat_tables([pq.read_table(tmp_path / p["path"]) for p in spike_res["parts"]])
+    assert spike_reloaded.equals(spike_tbl.sort_by([("org_id", "ascending", "at_end")]))
+    assert not list(spike_dir.rglob("*.tmp"))
+
+
+def test_resolver_pack_dir_rejects_remote_uris_and_symlinked_ancestors_before_mkdir(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """BLOCKER 4 + WARNING 4: remote URIs and symlinked ancestor dirs refused before mkdir; corrupt challenge rebuilds."""
+    cat_dir, _ = _build_synthetic_catalog(tmp_path / "compiled")
+    export_dir = tmp_path / "export"
+    pp.export_public_release(cat_dir, export_dir, published_at="2026-12-25T00:00:00Z")
+
+    monkeypatch.chdir(tmp_path)
+    for bad_uri in (
+        "s3://bucket/cache",
+        "https://example.com/cache",
+        "md:mydb",
+        "motherduck:mydb",
+        "file:///tmp/cache",
+        "",
+        "   ",
+    ):
+        with pytest.raises(ValueError, match="local path|remote URI"):
+            pp.publish_export_to_r2(
+                export_dir,
+                client=None,
+                bucket="spicygov-uri-test",
+                dry_run=True,
+                resolver_pack_dir=bad_uri,  # type: ignore[arg-type]
+            )
+    assert not (tmp_path / "s3:").exists()
+    assert not (tmp_path / "https:").exists()
+
+    # Symlinked ancestor directory MUST be refused BEFORE mkdir creates any nested child!
+    real_parent = tmp_path / "real-parent"
+    real_parent.mkdir()
+    sym_parent = tmp_path / "sym-parent"
+    sym_parent.symlink_to(real_parent)
+    nested_target = sym_parent / "nested" / "cache"
+    with pytest.raises(ValueError, match="symlink"):
+        pp.publish_export_to_r2(
+            export_dir,
+            client=None,
+            bucket="spicygov-uri-test",
+            dry_run=True,
+            resolver_pack_dir=nested_target,
+        )
+    assert not (real_parent / "nested").exists(), "mkdir must NOT run before ancestor symlink check"
+
+    # WARNING 4: corrupt cache_meta["challenge"] = None forces rebuild; regular file at entry_dir is cleaned up!
+    cache_dir = tmp_path / "valid-cache"
+    build_count = 0
+    orig_build = resolver_pack.build
+
+    def _counting_build(export: Path, target: Path, **kwargs: Any) -> dict[str, Any]:
+        nonlocal build_count
+        build_count += 1
+        return orig_build(export, target, **kwargs)
+
+    monkeypatch.setattr(resolver_pack, "build", _counting_build)
+
+    pub_sha = _sha256_file(export_dir / "publication.v1.json")
+    entry_dir = cache_dir / f"{pp._resolver_format_slug(resolver.FORMAT)}-{pub_sha[:16]}"
+    cache_dir.mkdir()
+    # Plant a regular file at entry_dir -> must be replaced cleanly with zero leftover .stale-* files!
+    entry_dir.write_text("stale file", encoding="utf-8")
+
+    dry1 = pp.publish_export_to_r2(
+        export_dir,
+        client=None,
+        bucket="spicygov-uri-test",
+        dry_run=True,
+        resolver_pack_dir=cache_dir,
+    )
+    assert build_count == 1
+    assert isinstance(dry1["resolver"]["challenge"], dict)
+    assert not list(cache_dir.glob(".stale-*"))
+
+    # Corrupt challenge to None -> MUST fail closed on cache read and rebuild!
+    meta_file = entry_dir / pp._RESOLVER_CACHE_META_FILENAME
+    meta_doc = json.loads(meta_file.read_text(encoding="utf-8"))
+    meta_doc["challenge"] = None
+    meta_file.write_text(json.dumps(meta_doc, indent=2), encoding="utf-8")
+
+    dry2 = pp.publish_export_to_r2(
+        export_dir,
+        client=None,
+        bucket="spicygov-uri-test",
+        dry_run=True,
+        resolver_pack_dir=cache_dir,
+    )
+    assert build_count == 2, "Corrupt cache_meta['challenge']=None must force rebuild"
+    assert isinstance(dry2["resolver"]["challenge"], dict)
+
+
+@mock_aws
+def test_track1_resolver_pack_build_signature_interop_without_zst_path(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """BLOCKER 5: Track 1 build(export, target, *, publication_sha256, emit_zst=False) works cleanly without zst_path."""
+    cat_dir, _ = _build_synthetic_catalog(tmp_path / "compiled")
+    export_dir = tmp_path / "export"
+    pp.export_public_release(cat_dir, export_dir, published_at="2026-12-25T00:00:00Z")
+
+    orig_build = resolver_pack.build
+    calls: list[bool] = []
+
+    def _track1_build(
+        export: Path,
+        target: Path,
+        *,
+        publication_sha256: str,
+        emit_zst: bool = False,
+    ) -> dict[str, Any]:
+        calls.append(emit_zst)
+        res = orig_build(export, target, publication_sha256=publication_sha256)
+        if emit_zst:
+            # Track 1 emits resolver.sqlite3.zst inside target, seals compressed metadata, and returns zstPath.
+            zst_file = target / f"{resolver.DATABASE}.zst"
+            zst_dig = pp._compress_resolver_zstd_fallback(target / resolver.DATABASE, zst_file)
+            seal_file = target / resolver.SEAL
+            seal_doc = json.loads(seal_file.read_text(encoding="utf-8"))
+            seal_doc["compressed"] = {
+                "codec": "zstd",
+                "sha256": zst_dig.sha256,
+                "bytes": zst_dig.size,
+            }
+            seal_file.write_text(json.dumps(seal_doc, sort_keys=True) + "\n", encoding="utf-8")
+            new_seal_sha = resolver.digest(seal_file)
+            res = {
+                **res,
+                "compressed": seal_doc["compressed"],
+                "sealSha256": new_seal_sha,
+                "zstPath": str(zst_file),
+                "zstSha256": zst_dig.sha256,
+                "zstBytes": zst_dig.size,
+            }
+        return res
+
+    monkeypatch.setattr(resolver_pack, "build", _track1_build)
+
+    s3 = boto3.client("s3", region_name="us-east-1")
+    s3.create_bucket(Bucket="spicygov-track1")
+    cache_dir = tmp_path / "track1-cache"
+
+    receipt = pp.publish_export_to_r2(
+        export_dir,
+        client=s3,
+        bucket="spicygov-track1",
+        dry_run=False,
+        emit_resolver_zst=True,
+        resolver_pack_dir=cache_dir,
+    )
+    assert calls == [True]
+    assert receipt["selectionVerified"] is True
+    assert "zstPath" not in receipt["resolver"]
+    assert receipt["resolver"]["zstKey"].endswith("/resolver.sqlite3.zst")
+    assert receipt["resolver"]["zstKey"] in receipt["uploaded"]
+    head_zst = s3.head_object(Bucket="spicygov-track1", Key=receipt["resolver"]["zstKey"])
+    assert head_zst["ContentType"] == "application/zstd"
+    assert head_zst["Metadata"]["sha256"] == receipt["resolver"]["zstSha256"]
+
+    # Retry hits cache cleanly with 0 rebuilds (verifying pack_dir has only {seal, db} and zst moved cleanly)!
+    dry_retry = pp.publish_export_to_r2(
+        export_dir,
+        client=None,
+        bucket="spicygov-track1",
+        dry_run=True,
+        emit_resolver_zst=True,
+        resolver_pack_dir=cache_dir,
+    )
+    assert calls == [True], f"Expected cached retry with 0 rebuilds, got calls={calls}"
+    assert "zstPath" not in dry_retry["resolver"]
+    assert dry_retry["resolver"]["zstKey"] == receipt["resolver"]["zstKey"]
+
+
+def test_track2_export_csr_parquet_emit_active_csr_forwarded(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """BLOCKER 6: _emit_publication_v2 forwards emit_active_csr=True whenever export_csr_parquet accepts it."""
+    from spicyentities import entity_graph as eg
+
+    orig_export_csr = eg.export_csr_parquet
+    seen_emit_active: list[bool] = []
+
+    def _track2_export_csr(
+        export_root: Path,
+        release_dir: Path,
+        *,
+        emit_family_shards: bool = False,
+        max_family_shard_bytes: int = 64 * 1024 * 1024,
+        emit_active_csr: bool = False,
+    ) -> dict[str, Any]:
+        seen_emit_active.append(emit_active_csr)
+        return orig_export_csr(
+            export_root,
+            release_dir,
+            emit_family_shards=emit_family_shards,
+            max_family_shard_bytes=max_family_shard_bytes,
+        )
+
+    monkeypatch.setattr(eg, "export_csr_parquet", _track2_export_csr)
+
+    cat_dir, _ = _build_synthetic_catalog(tmp_path / "compiled", use_canonical_rel_keys=True)
+    export_dir = tmp_path / "export-track2"
+    pp.export_public_release(
+        cat_dir,
+        export_dir,
+        published_at="2026-12-25T00:00:00Z",
+        emit_v2=True,
+        emit_graph_artifacts=True,
+    )
+    assert seen_emit_active == [True]
+
+
+def test_nits_duckdb_memory_limit_active_rel_type_bounds_and_refresh_symlink(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """NITs 1-3: DuckDB memory_limit/temp_dir validation, active rel_type_id bounds, and refresh symlink skip."""
+    # NIT 1: invalid SPICYENTITIES_EXPORT_DUCKDB_MEMORY_LIMIT fails closed
+    for bad_mem in ("invalid", "0GB", "-4GB", "4GB; SELECT 1", "   "):
+        monkeypatch.setenv("SPICYENTITIES_EXPORT_DUCKDB_MEMORY_LIMIT", bad_mem)
+        with pytest.raises(ValueError, match="SPICYENTITIES_EXPORT_DUCKDB_MEMORY_LIMIT"):
+            pp._open_bounded_export_duckdb(tmp_path / "duckdb-tmp")
+    monkeypatch.delenv("SPICYENTITIES_EXPORT_DUCKDB_MEMORY_LIMIT", raising=False)
+    with pytest.raises(ValueError, match="local path|remote URI"):
+        pp._open_bounded_export_duckdb("s3://bucket/tmp")  # type: ignore[arg-type]
+
+    # NIT 2: out-of-range rel_type_id on graph_topology_active.parquet fails audit_export_dir!
+    cat_dir, _ = _build_synthetic_catalog(tmp_path / "compiled", use_canonical_rel_keys=True)
+    export_dir = tmp_path / "export-nit2"
+    v1 = pp.export_public_release(
+        cat_dir, export_dir, published_at="2026-12-25T00:00:00Z", emit_v2=True, emit_graph_artifacts=True
+    )
+    rel_dir = export_dir / v1["prefix"]
+    from spicyentities import entity_graph as eg
+
+    nodes_active_schema = getattr(eg, "GRAPH_NODES_ACTIVE_SCHEMA", pp._FALLBACK_GRAPH_NODES_ACTIVE_SCHEMA)
+    orgs_tbl = pq.read_table(rel_dir / "organizations.parquet")
+    e0, e1 = orgs_tbl["org_id"].to_pylist()[:2]
+    act_nodes = pa.table(
+        {
+            "node_idx": pa.array([0, 1], type=pa.int32()),
+            "entity_id": pa.array(sorted([e0, e1]), type=pa.string()),
+            "entity_kind": pa.array([0, 0], type=pa.int8()),
+            "out_offset": pa.array([0, 1], type=pa.int32()),
+            "current_out_degree": pa.array([1, 0], type=pa.int32()),
+            "out_degree": pa.array([1, 0], type=pa.int32()),
+            "in_degree": pa.array([0, 1], type=pa.int32()),
+            "link_degree": pa.array([1, 1], type=pa.int32()),
+            "strict_degree": pa.array([1, 1], type=pa.int32()),
+            "hub_class": pa.array(["none", "none"], type=pa.string()),
+            "canonical_name": pa.array(["Org A", "Org B"], type=pa.string()),
+        },
+        schema=nodes_active_schema,
+    )
+    act_topo_oob = pa.table(
+        {
+            "edge_idx": pa.array([0], type=pa.int32()),
+            "src_idx": pa.array([0], type=pa.int32()),
+            "dst_idx": pa.array([1], type=pa.int32()),
+            "rel_type_id": pa.array([5], type=pa.int16()),  # Out of bounds for 1-element vocab!
+            "flags": pa.array([1 | 32 | 64], type=pa.uint8()),
+            "valid_from": pa.array([None], type=pa.date32()),
+            "valid_through": pa.array([None], type=pa.date32()),
+            "episode_count": pa.array([1], type=pa.int32()),
+        },
+        schema=eg.GRAPH_TOPOLOGY_SCHEMA,
+    ).replace_schema_metadata(
+        {b"spicyentities.rel_type_vocab": json.dumps(["ultimate_parent"]).encode("utf-8")}
+    )
+    pq.write_table(act_nodes, rel_dir / "graph_nodes_active.parquet", compression="zstd")
+    pq.write_table(act_topo_oob, rel_dir / "graph_topology_active.parquet", compression="zstd")
+    with pytest.raises(pp.PrivacyAuditError, match="rel_type_id out of range"):
+        pp.audit_export_dir(rel_dir)
+
+    # NIT 3: symlinked publication.v2.json is skipped in refresh._try_publish_sidecar (falls back to real v1)!
+    export_v1_v2 = tmp_path / "export-nit3"
+    pp.export_public_release(cat_dir, export_v1_v2, published_at="2026-12-25T00:00:00Z", emit_v2=True)
+    moved_v2 = tmp_path / "moved-v2.json"
+    (export_v1_v2 / "publication.v2.json").rename(moved_v2)
+    (export_v1_v2 / "publication.v2.json").symlink_to(moved_v2)
+    loaded_manifests: list[Path] = []
+    orig_load = ddk_sidecar.load_publication_manifest
+
+    def _spy_load(*args: Any, **kwargs: Any) -> Any:
+        if kwargs.get("publication_manifest") is not None:
+            loaded_manifests.append(Path(kwargs["publication_manifest"]))
+        return orig_load(*args, **kwargs)
+
+    monkeypatch.setattr(ddk_sidecar, "load_publication_manifest", _spy_load)
+    res_sidecar = refresh._try_publish_sidecar(
+        catalog_dir=cat_dir,
+        data_dir=cat_dir,
+        stage_dir=export_v1_v2,
+        client=None,
+        bucket="spicy-regs",
+        prefix="ddk-catalogs/spicyentities",
+        base_url="https://data.spicygov.ai/spicyentities",
+        expected_lock_sha256="a" * 64,
+        dry_run=True,
+    )
+    assert res_sidecar["status"] == "dry-run"
+    assert loaded_manifests[-1].name == "publication.v1.json"
+
 
 

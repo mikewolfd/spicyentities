@@ -1733,7 +1733,7 @@ def load_publication_manifest(
     elif public_dir is not None:
         pdir = Path(public_dir).resolve(strict=True)
         v2, v1 = pdir / "publication.v2.json", pdir / "publication.v1.json"
-        if verify_local_export and v1.is_file():
+        if verify_local_export and (v1.is_file() or v2.is_file()):
             verified = pp.verify_export_dir(pdir)
             raw = json.loads(v2.read_text(encoding="utf-8")) if v2.is_file() else verified["manifest"]
         else:

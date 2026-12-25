@@ -192,8 +192,8 @@ def _reject_symlinks_on_path(path: Path, *, field_name: str, must_exist: bool) -
     """Refuse symlinks on the target path or any existing ancestor component within it."""
     if path.is_symlink():
         raise ReleaseConfigError(f"{field_name}: symbolic link refused: {path}")
-    # Inspect existing path components up from path without tripping macOS /var -> /private/var
-    # or /tmp -> /private/tmp system roots.
+    # Inspect existing path components up from path without tripping macOS /var
+    # or /tmp system-root symlinks.
     system_symlink_roots = frozenset({Path("/var"), Path("/tmp"), Path("/etc")})
     probe = path
     checked: list[Path] = []

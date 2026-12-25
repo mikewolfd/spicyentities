@@ -77,8 +77,8 @@ def _write_json_atomic(path: Path, payload: Mapping[str, Any]) -> None:
 def _canonical_non_symlink_parent(path: Path) -> Path:
     """Resolve `path.parent` (creating it if needed) without dereferencing `path` itself.
 
-    On macOS `/tmp` and `/var` are symlinks to `/private/tmp` and `/private/var`; resolving
-    the parent keeps `build._resolve_without_symlinks` happy while preserving builder-owned
+    On macOS `/tmp` and `/var` are system-root symlinks; resolving the parent
+    keeps `build._resolve_without_symlinks` happy while preserving builder-owned
     generation selector symlinks at `path` itself when `--overwrite` is passed.
     """
     raw = Path(path)

@@ -205,8 +205,8 @@ def register_parquet_view(
 
     Symlink semantics when ``reject_symlinks=True``:
     - For a single file without ``root_dir``, checks the leaf path itself (so
-      macOS ``/tmp`` -> ``/private/tmp`` and ``/var`` -> ``/private/var``
-      prefixes do not cause spurious failures).
+      macOS system-root ``/tmp`` and ``/var`` symlink prefixes do not cause
+      spurious failures).
     - When ``root_dir`` is supplied, also enforces strict containment under
       ``root_dir.resolve()`` and rejects any intermediate symlink directory
       between ``root_dir`` and ``path``.

@@ -43,6 +43,8 @@ from typing import Any, Literal
 import duckdb
 import pyarrow.dataset as pa_ds
 
+from . import schema_contract as _schema_contract
+
 SCHEMA_VERSION = "spicyentities.dossier.v1"
 SUPPORTED_PUBLICATION_SCHEMAS = frozenset(
     {
@@ -59,38 +61,14 @@ DEFAULT_STATUTORY_NOTICE = (
     "(5 U.S.C. 13107) are excluded and enforced fail-closed."
 )
 
-# Synced with publish_public.FORBIDDEN_INTERNAL_TABLES and ddk_sidecar.FORBIDDEN_SIDECAR_NAMES.
-_FORBIDDEN_INTERNAL_TABLES = frozenset(
-    {
-        "identity_review_events",
-        "identity-review-events",
-        "ct_witness_appearances",
-        "ct-witness-appearances",
-        "review_queue",
-        "review-queue",
-        "bundle_identifier_claims",
-        "bundle-identifier-claims",
-        "relationship_mentions",
-        "relationship-mentions",
-        "entity_overrides",
-        "entity-overrides",
-        "entity_matches",
-        "entity-matches",
-        "ct_meetings",
-        "ct-meetings",
-        "witness_public_mint_admissions",
-        "witness-public-mint-admissions",
-        "entity_relationships",
-        "entity-relationships",
-        "identifier_attributes",
-        "identifier-attributes",
-        "acquisitions",
-        "originals",
-        "normalized_entity_names",
-        "normalized-entity-names",
-    }
-)
-_FORBIDDEN_TABLE_PREFIXES = ("quarantine",)
+_CONTRACT = _schema_contract.load_schema_contract()
+_CONTRACT_ORIENTATION = _schema_contract.ownership_predicate_orientation(_CONTRACT)
+_CONTRACT_DOSSIER_BUCKETS = _schema_contract.predicate_dossier_bucket(_CONTRACT)
+
+# Synced from canonical spicyentities.schema_contract (union across all repos).
+FORBIDDEN_INTERNAL_TABLES = _schema_contract.forbidden_internal_tables(_CONTRACT)
+_FORBIDDEN_INTERNAL_TABLES = FORBIDDEN_INTERNAL_TABLES
+_FORBIDDEN_TABLE_PREFIXES = _schema_contract.forbidden_table_prefixes(_CONTRACT)
 
 # Tables that MUST carry an explicit `audience` column in SpicyEntities exports.
 _AUDIENCE_REQUIRED_TABLES = frozenset(
@@ -117,30 +95,32 @@ _MAX_MANIFEST_BYTES = 32 * 1024 * 1024
 _DEFAULT_HTTP_TIMEOUT = 30.0
 _SOURCE_CACHE_MAX = 16
 
-# Relationship bucket classifiers shared with power_diff.py.
+# Relationship bucket classifiers shared with power_diff.py, wired from schema_contract.v1.json.
+# Strictly oriented (subject = child, object = parent): includes bank_holding_subsidiary_of and
+# telecom_holding_subsidiary_of, excludes retired *_parent_of aliases, and strictly excludes
+# cms_managing_control_of from ownership (classified under leadership).
 CHILD_TO_PARENT_PREDICATES = frozenset(
-    {
-        "ultimate_parent",
+    {p for p, orient in _CONTRACT_ORIENTATION.items() if orient == "child_to_parent"}
+    | {
         "subsidiary_of",
         "owned_by",
         "majority_owned_by",
     }
 )
-PARENT_TO_CHILD_PREDICATES = frozenset({"parent_of"})
+PARENT_TO_CHILD_PREDICATES = frozenset(
+    {p for p, orient in _CONTRACT_ORIENTATION.items() if orient == "parent_to_child"}
+    | {"parent_of"}
+)
 OWNERSHIP_TREE_PREDICATES = CHILD_TO_PARENT_PREDICATES | PARENT_TO_CHILD_PREDICATES
 OWNERSHIP_BUCKET_PREDICATES = OWNERSHIP_TREE_PREDICATES | frozenset(
-    {
-        "ten_percent_owner_of",
-        "beneficial_owner_of",
-    }
+    {p for p, bucket in _CONTRACT_DOSSIER_BUCKETS.items() if bucket == "ownership"}
+    | {"beneficial_owner_of"}
 )
 LEADERSHIP_PREDICATES = frozenset(
-    {
-        "director_of",
-        "officer_of",
-        "insider_other_role_of",
-        "former_insider_role_of",
+    {p for p, bucket in _CONTRACT_DOSSIER_BUCKETS.items() if bucket == "leadership"}
+    | {
         "committee_member",
+        "faca_committee_member_of",
         "judge_of",
         "appointed_by",
         "appointed_to",
@@ -153,12 +133,8 @@ LEADERSHIP_PREDICATES = frozenset(
     }
 )
 LOBBYING_AND_FARA_PREDICATES = frozenset(
-    {
-        "lobbies_for",
-        "lobbyist_at",
-        "lobbied_for",
-        "affiliated_organization",
-        "foreign_entity_interest",
+    {p for p, bucket in _CONTRACT_DOSSIER_BUCKETS.items() if bucket == "lobbying"}
+    | {
         "fara_agent_for",
         "fara_foreign_principal",
         "fara_registered_for",
@@ -166,7 +142,8 @@ LOBBYING_AND_FARA_PREDICATES = frozenset(
     }
 )
 SANCTIONS_AND_EXCLUSIONS_PREDICATES = frozenset(
-    {
+    {p for p, bucket in _CONTRACT_DOSSIER_BUCKETS.items() if bucket == "sanctions"}
+    | {
         "sanctioned_by",
         "excluded_by",
         "debarred_by",

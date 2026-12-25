@@ -593,16 +593,17 @@ class SeedCatalogBackend(Protocol):
 # organizations further to 21.2M+ (7 states + 998K SEC EDGAR + Wave C),
 # entity_identifiers to 23.4M+, entity_labels to 22.2M+, and entity_relationships
 # to 12.0M+, requiring 24 GiB memory (12 GiB DataFusion fair pool for 22M-row
-# HashJoin guards) + 32 GiB ephemeral scratch + 64 MiB metadata cap
-# (21.2M rows x 41-col organization_crosswalk reserves ~27.4 MiB across 325 row groups).
+# HashJoin guards) + 48 GiB ephemeral scratch + 128 MiB metadata cap across the
+# 5 sequential DocSpec materialization batches (entities, episodes, projections,
+# person-crosswalk, org-crosswalk) at v73 scale.
 SEED_JOB_LIMITS: dict[str, int] = {
     **DEFAULT_DOCSPEC_LIMITS,
     "compute_threads": 1,
     "memory_bytes": 24 << 30,
-    "scratch_bytes": 32 << 30,
-    "max_metadata_bytes": 64 << 20,
+    "scratch_bytes": 48 << 30,
+    "max_metadata_bytes": 128 << 20,
 }
-SEED_JOB_TIMEOUT = 1200
+SEED_JOB_TIMEOUT = 2400
 
 
 # The runtime the sibling catalogs (spicygov, spicycongress) also fall back to.
@@ -1718,24 +1719,31 @@ def _execute_docspec_batches(
     fixture_only: bool,
     parameters: Mapping[str, str] = SEED_PARAMETERS,
 ) -> tuple[tuple[tuple[str, dict[str, _SeedRecipe]], ...], list[tuple[Path, datetime, datetime, list[str], list[str]]]]:
-    """Run the 3 sequential DocSpec L2/L4 materialization batches and verify every ODCS quality counter."""
+    """Run the 5 sequential DocSpec L2/L4 materialization batches and verify every ODCS quality counter."""
     from spicyentities.history.runner import digest as stream_digest
 
+    episodes = {"answers/relationship-episodes"}
     projections = {"answers/projected-relationships"}
-    crosswalks = {"answers/person-crosswalk", "answers/organization-crosswalk"}
+    person_crosswalk = {"answers/person-crosswalk"}
+    org_crosswalk = {"answers/organization-crosswalk"}
+    non_entity_aliases = episodes | projections | person_crosswalk | org_crosswalk
     batches: tuple[tuple[str, dict[str, _SeedRecipe]], ...] = (
-        ("seed-materialize", {a: r for a, r in recipes.items() if a not in projections and a not in crosswalks}),
+        ("seed-materialize-entities", {a: r for a, r in recipes.items() if a not in non_entity_aliases}),
+        ("seed-materialize-episodes", {a: r for a, r in recipes.items() if a in episodes}),
         ("seed-projections", {a: r for a, r in recipes.items() if a in projections}),
-        ("seed-crosswalks", {a: r for a, r in recipes.items() if a in crosswalks}),
+        ("seed-crosswalk-people", {a: r for a, r in recipes.items() if a in person_crosswalk}),
+        ("seed-crosswalk-orgs", {a: r for a, r in recipes.items() if a in org_crosswalk}),
     )
     batch_dirs = {
-        "seed-materialize": ("scratch", "job"),
+        "seed-materialize-entities": ("scratch", "job"),
+        "seed-materialize-episodes": ("episodes-scratch", "episodes-job"),
         "seed-projections": ("projection-scratch", "projection-job"),
-        "seed-crosswalks": ("crosswalk-scratch", "crosswalk-job"),
+        "seed-crosswalk-people": ("person-crosswalk-scratch", "person-crosswalk-job"),
+        "seed-crosswalk-orgs": ("crosswalk-scratch", "crosswalk-job"),
     }
     runs: list[tuple[Path, datetime, datetime, list[str], list[str]]] = []
     for job_name, batch in batches:
-        first = job_name == "seed-materialize"
+        first = job_name == "seed-materialize-entities"
         job_inputs_map: dict[str, dict[str, str]] = {}
         job_steps: list[dict[str, Any]] = []
         job_outputs: list[dict[str, Any]] = []
@@ -1788,7 +1796,7 @@ def _execute_docspec_batches(
                         "delta_columns": [],
                         "key_column": None,
                         "created_by": "spicyentities",
-                        "footer_limit": (1 << 20) if fixture_only else (16 << 20),
+                        "footer_limit": (1 << 20) if fixture_only else (32 << 20),
                     },
                 }
             )
@@ -2691,8 +2699,9 @@ def _materialize_seed(
     input_digests[str(prior_queue)] = sha256(prior_queue.read_bytes()).hexdigest()
 
     # Parameterized DocSpec views are re-evaluated at each reference. Materialize
-    # base answers (including relationship-episodes) first, pin those bytes for
-    # projected-relationships, then pin projected-relationships for the crosswalks.
+    # base entity answers first, then relationship-episodes, pin those bytes for
+    # projected-relationships, then materialize person-crosswalk and organization-crosswalk
+    # in separate sequential batches to keep peak scratch and metadata bounded.
     batches, runs = _execute_docspec_batches(
         backing_dir,
         tables_dir,

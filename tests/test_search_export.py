@@ -1155,6 +1155,403 @@ def test_missing_required_columns_fail_closed(tmp_path: Path) -> None:
         assert list(out.glob("*")) == []
 
 
+def test_ring1_entity_centric_search_export_single_and_sharded_parity(tmp_path: Path) -> None:
+    """Ring-1 entity-centric mode emits only Ring-1 orgs + all people, folds non-matching_alias aliases into body,
+    preserves exact 27-column SEARCH_ENTITIES_SCHEMA, and matches single vs sharded 100%."""
+    orgs = pa.table(
+        {
+            "org_id": [
+                "org:0000000000000001",      # Ring 1: Tier-1 org:*
+                "ref_org:1000000000000001",  # Ring 1: ref_org with non-state_charter (EIN)
+                "ref_org:1000000000000002",  # Ring 1: ref_org with state_charter only, but degree>=1 in projected_relationships
+                "ref_org:2000000000000001",  # Ring 2: cold state_charter-only degree==0 -> EXCLUDED
+                "ref_org:2000000000000002",  # Ring 2: no identifiers, degree==0 -> EXCLUDED
+            ],
+            "canonical_name": [
+                "Alpha Holdings Corp",
+                "Beacon Research Institute",
+                "Graph Linked Charter LLC",
+                "Cold Charter One LLC",
+                "Cold Unlinked Ref Org",
+            ],
+            "org_kind": [
+                "corporation",
+                "nonprofit",
+                "state_registered_entity",
+                "state_registered_entity",
+                "state_registered_entity",
+            ],
+            "state": ["DE", "MA", "CT", "CT", "WY"],
+            "country": ["US"] * 5,
+            "status": ["active"] * 5,
+            "audience": ["publishable"] * 5,
+        }
+    )
+    people = pa.table(
+        {
+            "person_id": ["person:0000000000000001"],
+            "canonical_name": ["Doe, Jane"],
+            "normalized_name": ["jane doe"],
+            "primary_role": ["legislator"],
+            "status": ["active"],
+            "audience": ["publishable"],
+        }
+    )
+    labels = pa.table(
+        {
+            "entity_id": [
+                "org:0000000000000001",
+                "org:0000000000000001",
+                "org:0000000000000001",
+                "org:0000000000000001",
+                "org:0000000000000001",
+                "person:0000000000000001",
+                "person:0000000000000001",
+            ],
+            "label_kind": ["canonical", "dba", "dba", "former", "matching_alias", "alias", "matching_alias"],
+            "label": [
+                "Alpha Holdings Corp",       # canonical -> MUST NOT duplicate canonical_name in body
+                "alpha holdings corp",       # case-insensitive duplicate of canonical_name -> MUST NOT duplicate
+                "Alpha Global Ventures",
+                "Old Alpha Systems",
+                "SECRET_MATCHING_ALIAS_ORG",
+                "J. Q. Doe",
+                "SECRET_MATCHING_ALIAS_PERSON",
+            ],
+            "tenure": pa.array([0, 0, 0, 1, 0, 0, 0], type=pa.int64()),
+            "entity_kind": ["organization"] * 5 + ["person", "person"],
+        }
+    )
+    identifiers = pa.table(
+        {
+            "entity_kind": ["organization", "organization", "organization", "organization", "person"],
+            "source_system": ["sam", "ein", "state_charter", "state_charter", "bioguide"],
+            "source_identifier": ["SAM0001", "123456789", "US-CT|7777", "US-CT|9999", "D000001"],
+            "person_id": [None, None, None, None, "person:0000000000000001"],
+            "org_id": [
+                "org:0000000000000001",
+                "ref_org:1000000000000001",
+                "ref_org:1000000000000002",
+                "ref_org:2000000000000001",
+                None,
+            ],
+            "audience": ["publishable"] * 5,
+        }
+    )
+    projected = pa.table(
+        {
+            "subject_entity_id": ["ref_org:1000000000000002"],
+            "object_entity_id": ["org:0000000000000001"],
+            "relationship_type": ["subsidiary_of"],
+            "audience": ["publishable"],
+        }
+    )
+
+    # Test both ring1_entity_centric=True and ring1_only=True + sources=SEARCH_ENTITIES_RING1_SOURCES
+    single = se.write_search_entities_duckdb(
+        orgs,
+        labels,
+        people,
+        tmp_path / "ring1_single",
+        entity_identifiers=identifiers,
+        projected_relationships=projected,
+        ring1_entity_centric=True,
+    )
+    sharded = se.write_search_entities_sharded(
+        orgs,
+        labels,
+        people,
+        tmp_path / "ring1_sharded",
+        entity_identifiers=identifiers,
+        projected_relationships=projected,
+        sources=se.SEARCH_ENTITIES_RING1_SOURCES,
+        ring1_only=True,
+    )
+
+    assert single["ring1Only"] is True
+    assert sharded["ring1Only"] is True
+    assert single["sources"] == ["organizations", "people"]
+    assert sharded["sources"] == ["organizations", "people"]
+    assert single["keyEncoding"] == {"organizations": "raw", "people": "raw"}
+    assert sharded["keyEncoding"] == {"organizations": "raw", "people": "raw"}
+    assert single["rows"] == sharded["rows"] == 4  # 3 Ring-1 orgs + 1 person
+    assert single["rowsBySource"] == {
+        "entity_identifiers": 0,
+        "entity_labels": 0,
+        "entity_redirects": 0,
+        "organizations": 3,
+        "people": 1,
+    }
+    assert sharded["rowsBySource"] == single["rowsBySource"]
+
+    tbl_single = pq.read_table(single["path"])
+    tbl_sharded = pa.concat_tables([pq.read_table(s["path"]) for s in sharded["shards"]])
+    assert tbl_single.schema == pp.SEARCH_ENTITIES_SCHEMA
+    assert tbl_sharded.schema == pp.SEARCH_ENTITIES_SCHEMA
+    assert tbl_single.equals(tbl_sharded)
+
+    rows_by_id = {r["entity_id"]: r for r in tbl_single.to_pylist()}
+    assert set(rows_by_id) == {
+        "org:0000000000000001",
+        "ref_org:1000000000000001",
+        "ref_org:1000000000000002",
+        "person:0000000000000001",
+    }
+    # Aliases folded into body; canonical_name NOT duplicated; matching_alias strictly excluded; identifiers preserved!
+    org1 = rows_by_id["org:0000000000000001"]
+    assert org1["body"].lower().count("alpha holdings corp") == 1
+    assert "Alpha Global Ventures" in org1["body"]
+    assert "Old Alpha Systems" in org1["body"]
+    assert "SECRET_MATCHING_ALIAS_ORG" not in org1["body"]
+    assert org1["identifier_schemes"] == ["sam"]
+    assert "sam:SAM0001" in org1["identifiers"]
+
+    p1 = rows_by_id["person:0000000000000001"]
+    assert "J. Q. Doe" in p1["body"]
+    assert "SECRET_MATCHING_ALIAS_PERSON" not in p1["body"]
+    assert p1["identifier_schemes"] == ["bioguide"]
+    assert "bioguide:D000001" in p1["identifiers"]
+
+    # P0 #2b: Recursive redirect closure brings cold ref_orgs linked via multi-hop redirects into Ring 1!
+    redirects = pa.table(
+        {
+            "superseded_id": ["ref_org:2000000000000002", "ref_org:2000000000000001"],
+            "entity_kind": ["organization", "organization"],
+            "current_id": ["ref_org:2000000000000001", "org:0000000000000001"],
+            "reason": ["merged", "merged"],
+            "since": pa.array([date(2025, 1, 1), date(2026, 1, 1)], type=pa.date32()),
+        }
+    )
+    closed_single = se.write_search_entities_duckdb(
+        orgs,
+        labels,
+        people,
+        tmp_path / "ring1_closed_single",
+        entity_identifiers=identifiers,
+        entity_redirects=redirects,
+        projected_relationships=projected,
+        ring1_entity_centric=True,
+    )
+    closed_sharded = se.write_search_entities_sharded(
+        orgs,
+        labels,
+        people,
+        tmp_path / "ring1_closed_sharded",
+        entity_identifiers=identifiers,
+        entity_redirects=redirects,
+        projected_relationships=projected,
+        ring1_entity_centric=True,
+    )
+    assert closed_single["rows"] == closed_sharded["rows"] == 6  # all 5 orgs (2 via 2-hop redirect closure) + 1 person
+    assert pq.read_table(closed_single["path"]).equals(
+        pa.concat_tables([pq.read_table(s["path"]) for s in closed_sharded["shards"]])
+    )
+
+    # P1 #6: Strict bool validation and missing projected_relationships columns fail closed
+    with pytest.raises(ValueError, match="ring1_only must be a bool"):
+        se.write_search_entities_duckdb(orgs, labels, people, tmp_path / "bad_b1", ring1_only="false")  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="ring1_entity_centric must be a bool"):
+        se.write_search_entities_duckdb(orgs, labels, people, tmp_path / "bad_b2", ring1_entity_centric="true")  # type: ignore[arg-type]
+    bad_proj = pa.table({"subject_entity_id": ["org:0000000000000001"], "audience": ["publishable"]})
+    with pytest.raises(KeyError, match="object_entity_id"):
+        se.write_search_entities_duckdb(
+            orgs, labels, people, tmp_path / "bad_proj", projected_relationships=bad_proj, ring1_only=True
+        )
+
+    # Invalid sources validation fails closed
+    with pytest.raises(ValueError, match="non-empty"):
+        se.write_search_entities_duckdb(orgs, labels, people, tmp_path / "bad_empty", sources=[])
+    with pytest.raises(ValueError, match="Unknown search_entities source"):
+        se.write_search_entities_duckdb(orgs, labels, people, tmp_path / "bad_src", sources=["bogus"])
+
+
+def test_ring1_3hop_redirect_chain_cycle_and_disconnected_ring2_exclusion(tmp_path: Path) -> None:
+    """KILL-3 tiny-graph redirect closure captures a 4-hop chain, a TRUE directed cycle (A <-> B),
+    and self-loops (A -> A) touching Ring-1, excludes disconnected Ring-2 redirect cycles/self-loops,
+    and preserves 0 matching_alias leaks."""
+    orgs = pa.table(
+        {
+            "org_id": [
+                "org:0000000000000001",      # Ring-1 seed (org:*) — anchor of 4-hop chain
+                "org:0000000000000002",      # Ring-1 seed (org:*) — member A of true directed cycle A <-> B
+                "org:0000000000000003",      # Ring-1 seed (org:*) — self-loop C -> C
+                "ref_org:3000000000000001",  # Hop 1 -> org:1
+                "ref_org:3000000000000002",  # Hop 2 -> ref_org:3001
+                "ref_org:3000000000000003",  # Hop 3 -> ref_org:3002
+                "ref_org:3000000000000004",  # Hop 4 -> ref_org:3003 (4-hop chain!)
+                "ref_org:3000000000000005",  # Member B of true directed cycle (org:2 -> 3005 -> org:2)
+                "ref_org:4000000000000001",  # Disconnected Ring-2 cycle A <-> B -> MUST stay excluded!
+                "ref_org:4000000000000002",  # Disconnected Ring-2 cycle B <-> A -> MUST stay excluded!
+                "ref_org:4000000000000003",  # Disconnected Ring-2 self-loop -> MUST stay excluded!
+            ],
+            "canonical_name": [
+                "Root Anchor Corp",
+                "Cycle Anchor A Corp",
+                "Self Loop Anchor Corp",
+                "Hop One LLC",
+                "Hop Two LLC",
+                "Hop Three LLC",
+                "Hop Four LLC",
+                "Cycle Peer B LLC",
+                "Isolated Cold Cycle A LLC",
+                "Isolated Cold Cycle B LLC",
+                "Isolated Self Loop LLC",
+            ],
+            "org_kind": ["corporation"] * 3 + ["state_registered_entity"] * 8,
+            "state": ["DE"] * 11,
+            "country": ["US"] * 11,
+            "status": ["active"] * 11,
+            "audience": ["publishable"] * 11,
+        }
+    )
+    people = pa.table(
+        {
+            "person_id": ["person:0000000000000001"],
+            "canonical_name": ["Smith, Alex"],
+            "primary_role": ["witness"],
+            "status": ["active"],
+            "audience": ["publishable"],
+        }
+    )
+    labels = pa.table(
+        {
+            "entity_id": [
+                "ref_org:3000000000000003",
+                "ref_org:3000000000000003",
+                "ref_org:4000000000000001",
+            ],
+            "label_kind": ["former", "matching_alias", "dba"],
+            "label": [
+                "Hop Three Original Name",
+                "NEVER_LEAK_MATCHING_ALIAS",
+                "Isolated Cold Alias",
+            ],
+            "tenure": pa.array([0, 0, 0], type=pa.int64()),
+            "entity_kind": ["organization", "organization", "organization"],
+        }
+    )
+    redirects = pa.table(
+        {
+            "superseded_id": [
+                # 4-hop chain into Ring-1 root anchor
+                "ref_org:3000000000000004",
+                "ref_org:3000000000000003",
+                "ref_org:3000000000000002",
+                "ref_org:3000000000000001",
+                # True directed cycle (org:2 -> 3005 -> org:2) with unique superseded_id
+                "org:0000000000000002",
+                "ref_org:3000000000000005",
+                # Self-loop on Ring-1 anchor (org:3 -> org:3)
+                "org:0000000000000003",
+                # Disconnected Ring-2 true directed cycle (4001 -> 4002 -> 4001) & self-loop (4003 -> 4003)
+                "ref_org:4000000000000001",
+                "ref_org:4000000000000002",
+                "ref_org:4000000000000003",
+            ],
+            "entity_kind": ["organization"] * 10,
+            "current_id": [
+                "ref_org:3000000000000003",
+                "ref_org:3000000000000002",
+                "ref_org:3000000000000001",
+                "org:0000000000000001",
+                "ref_org:3000000000000005",
+                "org:0000000000000002",
+                "org:0000000000000003",
+                "ref_org:4000000000000002",
+                "ref_org:4000000000000001",
+                "ref_org:4000000000000003",
+            ],
+            "reason": ["merged"] * 10,
+            "since": pa.array([date(2026, 1, 1)] * 10, type=pa.date32()),
+        }
+    )
+
+    res_single = se.write_search_entities_duckdb(
+        orgs,
+        labels,
+        people,
+        tmp_path / "r1_3hop_single",
+        entity_redirects=redirects,
+        ring1_only=True,
+    )
+    res_sharded = se.write_search_entities_sharded(
+        orgs,
+        labels,
+        people,
+        tmp_path / "r1_3hop_sharded",
+        entity_redirects=redirects,
+        ring1_only=True,
+    )
+    assert res_single["rows"] == res_sharded["rows"] == 9  # 8 closed Ring-1 orgs + 1 person (3 cold excluded!)
+    tbl_single = pq.read_table(res_single["path"])
+    tbl_sharded = pa.concat_tables([pq.read_table(s["path"]) for s in res_sharded["shards"]])
+    assert tbl_single.equals(tbl_sharded)
+
+    by_id = {r["entity_id"]: r for r in tbl_single.to_pylist()}
+    assert set(by_id) == {
+        "org:0000000000000001",
+        "org:0000000000000002",
+        "org:0000000000000003",
+        "ref_org:3000000000000001",
+        "ref_org:3000000000000002",
+        "ref_org:3000000000000003",
+        "ref_org:3000000000000004",
+        "ref_org:3000000000000005",
+        "person:0000000000000001",
+    }
+    assert "Hop Three Original Name" in by_id["ref_org:3000000000000003"]["body"]
+    assert "NEVER_LEAK_MATCHING_ALIAS" not in by_id["ref_org:3000000000000003"]["body"]
+
+
+def test_duckdb_config_validation_rejects_bool_threads_and_empty_memory_limit(tmp_path: Path) -> None:
+    """WARNING 7: Reject bool/non-positive threads and empty memory_limit upfront before DuckDB connect."""
+    orgs = pa.table(
+        {
+            "org_id": ["org:0000000000000001"],
+            "canonical_name": ["Acme Corp"],
+            "org_kind": ["corporation"],
+            "state": ["DE"],
+            "country": ["US"],
+            "status": ["active"],
+            "audience": ["publishable"],
+        }
+    )
+    people = pa.table(
+        {
+            "person_id": ["person:0000000000000001"],
+            "canonical_name": ["Smith, Alex"],
+            "primary_role": ["witness"],
+            "status": ["active"],
+            "audience": ["publishable"],
+        }
+    )
+    labels = pa.table(
+        {
+            "entity_id": pa.array([], type=pa.string()),
+            "label_kind": pa.array([], type=pa.string()),
+            "label": pa.array([], type=pa.string()),
+            "tenure": pa.array([], type=pa.int64()),
+            "entity_kind": pa.array([], type=pa.string()),
+        }
+    )
+
+    for bad_threads in (True, False, 0, -2, 1.5):
+        with pytest.raises(ValueError, match="threads must be a positive integer"):
+            se.write_search_entities_duckdb(orgs, labels, people, tmp_path / "d1", threads=bad_threads)  # type: ignore[arg-type]
+        with pytest.raises(ValueError, match="threads must be a positive integer"):
+            se.write_search_entities_sharded(orgs, labels, people, tmp_path / "s1", threads=bad_threads)  # type: ignore[arg-type]
+
+    for bad_mem in ("", "   ", 512):
+        with pytest.raises(ValueError, match="memory_limit must be a non-empty string"):
+            se.write_search_entities_duckdb(orgs, labels, people, tmp_path / "d2", memory_limit=bad_mem)  # type: ignore[arg-type]
+        with pytest.raises(ValueError, match="memory_limit must be a non-empty string"):
+            se.write_search_entities_sharded(orgs, labels, people, tmp_path / "s2", memory_limit=bad_mem)  # type: ignore[arg-type]
+
+    # Verify _configure_duckdb_connection closes the DuckDB handle if SET fails on invalid size syntax
+    with pytest.raises(duckdb.Error):
+        se._configure_duckdb_connection(tmp_path, memory_limit="not-a-valid-size", threads=1)
+
+
 def test_live_release_parity_if_env_configured(tmp_path: Path) -> None:
     """Optional live-release parity smoke check enabled via SPICYENTITIES_LIVE_RELEASE_DIR."""
     live_env = os.environ.get("SPICYENTITIES_LIVE_RELEASE_DIR")

@@ -48,6 +48,7 @@ _DUCKDB_SIZE_RE = re.compile(
 )
 _ZSTD_CHUNK_BYTES = 1024 * 1024
 _DEFAULT_ZSTD_LEVEL = 3
+SUPPORTS_V2_ONLY_EXPORT = True
 
 
 def _sql_quote(value: str) -> str:
@@ -980,6 +981,10 @@ def _populate_v2(
                 ten_val = TENURE_NULL_SENTINEL
             else:
                 ten_val = int(tenure)
+                if ten_val == TENURE_NULL_SENTINEL:
+                    raise ValueError(
+                        f"Label tenure collides with reserved TENURE_NULL_SENTINEL ({TENURE_NULL_SENTINEL})"
+                    )
             stored_lbl = None if raw_lbl == cname else raw_lbl
             st_val = pack_date(vf)
             en_val = pack_date(vt)
@@ -1088,8 +1093,12 @@ def _finalize_indexes_v2(
     org_kind_id = kind_map.get("organization")
     if org_kind_id is not None:
         org_batch: list[tuple[int, str]] = []
+        # Exclude retired split/withdrawn orgs (current_id = X'') from org_name & term_df.
         for rowid, cname in db.execute(
-            "SELECT rowid, name FROM entity WHERE kind_id = ? ORDER BY rowid", (org_kind_id,)
+            """SELECT rowid, name FROM entity
+               WHERE kind_id = ? AND (current_id IS NULL OR current_id <> X'')
+               ORDER BY rowid""",
+            (org_kind_id,),
         ):
             k_val = label_key(cname)
             if k_val:
@@ -1106,7 +1115,7 @@ def _finalize_indexes_v2(
             db.executemany("INSERT INTO org_name(rowid, k) VALUES(?, ?)", org_batch)
 
         # Index distinct non-canonical, non-matching_alias Ring-1 org aliases ordered by owner
-        # (`entity.rowid`, which is already ordered by authority_count DESC, id ASC).
+        # (`entity.rowid`, which is already ordered by authority_count DESC, id ASC), excluding split/withdrawn.
         canon_lk_id = label_kind_map.get("canonical")
         if canon_lk_id is not None:
             alias_sql = """
@@ -1114,6 +1123,7 @@ def _finalize_indexes_v2(
                 FROM label l
                 JOIN entity e ON e.rowid = l.owner
                 WHERE e.kind_id = ?
+                  AND (e.current_id IS NULL OR e.current_id <> X'')
                   AND l.label_kind_id != ?
                 ORDER BY l.owner, l.k, raw_label
             """
@@ -1124,6 +1134,7 @@ def _finalize_indexes_v2(
                 FROM label l
                 JOIN entity e ON e.rowid = l.owner
                 WHERE e.kind_id = ?
+                  AND (e.current_id IS NULL OR e.current_id <> X'')
                 ORDER BY l.owner, l.k, raw_label
             """
             alias_params = (org_kind_id,)
@@ -1300,6 +1311,8 @@ def build(
         raise ValueError(f"Unsupported resolver format_version: {format_version!r}")
     if not isinstance(emit_zst, bool):
         raise ValueError("emit_zst must be a bool")
+    if not isinstance(zst_level, int) or isinstance(zst_level, bool) or not 1 <= zst_level <= 22:
+        raise ValueError(f"zst_level must be an integer in 1..22, got {zst_level!r}")
     target = target.absolute()
     if target.exists() or target.is_symlink():
         raise FileExistsError(target)
@@ -1322,122 +1335,145 @@ def build(
 
     mem_limit = _read_duckdb_size_env("SPICYENTITIES_RESOLVER_DUCKDB_MEMORY_LIMIT", "8GB")
     max_temp = _read_duckdb_size_env("SPICYENTITIES_RESOLVER_DUCKDB_MAX_TEMP", "64GB")
-    with tempfile.TemporaryDirectory(dir=target.parent) as tmp:
-        stage = Path(tmp) / "sealed"
-        stage.mkdir()
-        path = stage / DATABASE
-        duckdb_path = Path(tmp) / "resolver_pack_build.duckdb"
-        work_dir = Path(tmp)
-        kind_map: dict[str, int] = {}
-        system_map: dict[str, int] = {}
-        label_kind_map: dict[str, int] = {}
-        page_size = 8192 if format_version == FORMAT_V2 else 4096
-        with closing(sqlite3.connect(path)) as db:
-            with db:
-                with duckdb.connect(
-                    str(duckdb_path),
-                    config={
-                        "threads": 1,
-                        "memory_limit": mem_limit,
-                        "preserve_insertion_order": False,
-                        "temp_directory": tmp,
-                        "max_temp_directory_size": max_temp,
-                    },
-                ) as con:
-                    publication, day, has_projected = _inputs(con, export_resolved, publication_sha256)
-                    db.executescript(f"""
-                        PRAGMA page_size={page_size};
-                        PRAGMA cache_size=-65536;
-                        PRAGMA journal_mode=OFF;
-                        PRAGMA synchronous=OFF;
-                        PRAGMA temp_store=FILE;
-                        CREATE TABLE snapshot(format TEXT NOT NULL, release TEXT NOT NULL,
-                                              day TEXT NOT NULL, publication TEXT NOT NULL);
-                        BEGIN;
-                    """)
-                    db.execute(
-                        "INSERT INTO snapshot VALUES(?,?,?,?)",
-                        [format_version, publication["releaseId"], day, publication_sha256],
-                    )
-                    government = "government_units" in publication["tables"]
-                    if format_version == FORMAT_V1:
-                        _populate_v1(con, db, day, government=government, work_dir=work_dir)
-                    else:
-                        kind_map, system_map, label_kind_map = _populate_v2(
-                            con,
-                            db,
-                            day,
-                            government=government,
-                            has_projected=has_projected,
-                            work_dir=work_dir,
+    staged_zst: Path | None = None
+    try:
+        with tempfile.TemporaryDirectory(dir=target.parent) as tmp:
+            stage = Path(tmp) / "sealed"
+            stage.mkdir()
+            path = stage / DATABASE
+            duckdb_path = Path(tmp) / "resolver_pack_build.duckdb"
+            work_dir = Path(tmp)
+            kind_map: dict[str, int] = {}
+            system_map: dict[str, int] = {}
+            label_kind_map: dict[str, int] = {}
+            page_size = 8192 if format_version == FORMAT_V2 else 4096
+            with closing(sqlite3.connect(path)) as db:
+                with db:
+                    with duckdb.connect(
+                        str(duckdb_path),
+                        config={
+                            "threads": 1,
+                            "memory_limit": mem_limit,
+                            "preserve_insertion_order": False,
+                            "temp_directory": tmp,
+                            "max_temp_directory_size": max_temp,
+                        },
+                    ) as con:
+                        publication, day, has_projected = _inputs(con, export_resolved, publication_sha256)
+                        db.executescript(f"""
+                            PRAGMA page_size={page_size};
+                            PRAGMA cache_size=-65536;
+                            PRAGMA journal_mode=OFF;
+                            PRAGMA synchronous=OFF;
+                            PRAGMA temp_store=FILE;
+                            CREATE TABLE snapshot(format TEXT NOT NULL, release TEXT NOT NULL,
+                                                  day TEXT NOT NULL, publication TEXT NOT NULL);
+                            BEGIN;
+                        """)
+                        db.execute(
+                            "INSERT INTO snapshot VALUES(?,?,?,?)",
+                            [format_version, publication["releaseId"], day, publication_sha256],
                         )
-                # Release DuckDB buffers and scratch files before SQLite builds FTS5/indexes.
-                for scratch in (duckdb_path, work_dir / "owners.parquet", work_dir / "full_owners.parquet"):
-                    if scratch.exists():
-                        scratch.unlink()
-                if format_version == FORMAT_V1:
-                    _finalize_indexes_v1(db)
+                        government = "government_units" in publication["tables"]
+                        if format_version == FORMAT_V1:
+                            _populate_v1(con, db, day, government=government, work_dir=work_dir)
+                        else:
+                            kind_map, system_map, label_kind_map = _populate_v2(
+                                con,
+                                db,
+                                day,
+                                government=government,
+                                has_projected=has_projected,
+                                work_dir=work_dir,
+                            )
+                    # Release DuckDB buffers and scratch files before SQLite builds FTS5/indexes.
+                    for scratch in (duckdb_path, work_dir / "owners.parquet", work_dir / "full_owners.parquet"):
+                        if scratch.exists():
+                            scratch.unlink()
+                    if format_version == FORMAT_V1:
+                        _finalize_indexes_v1(db)
+                    else:
+                        _finalize_indexes_v2(
+                            db,
+                            kind_map=kind_map,
+                            system_map=system_map,
+                            label_kind_map=label_kind_map,
+                        )
+                if format_version == FORMAT_V2:
+                    # Reclaim FTS5 optimize freelist & B-tree split slack into dense 8K pages before SHA-256 seal.
+                    db.isolation_level = None
+                    db.execute("VACUUM")
+
+            meta: dict[str, Any] = {
+                "format": format_version,
+                "runtime": RUNTIME,
+                "releaseId": publication["releaseId"],
+                "asOf": day,
+                "publicationSha256": publication_sha256,
+                "privacy": "publishable",
+                "sha256": digest(path),
+                "bytes": path.stat().st_size,
+            }
+
+            zst_receipt_fields: dict[str, Any] = {}
+            if emit_zst and final_zst_path is not None:
+                # Stage .zst directly on final_zst_path.parent (same filesystem -> atomic os.replace, no EXDEV)
+                # BEFORE committing target.
+                final_zst_path.parent.mkdir(parents=True, exist_ok=True)
+                if final_zst_path.exists() or final_zst_path.is_symlink():
+                    raise FileExistsError(final_zst_path)
+                if final_zst_path.resolve().is_relative_to(target_resolved):
+                    raise ValueError("Keep the .zst sidecar outside the closed resolver directory")
+                fd, tmp_zst_name = tempfile.mkstemp(
+                    prefix=".resolver-zst-", suffix=".tmp", dir=final_zst_path.parent
+                )
+                os.close(fd)
+                staged_zst = Path(tmp_zst_name)
+                zst_sha, zst_bytes = _compress_zstd(path, staged_zst, level=zst_level)
+                # Always record canonical wire filename inside resolver.json so sealSha256 is
+                # invariant to local target.name / zst_path and matches consumer expectations.
+                meta["compressed"] = {
+                    "codec": "zstd",
+                    "path": f"{DATABASE}.zst",
+                    "bytes": zst_bytes,
+                    "sha256": zst_sha,
+                }
+                zst_receipt_fields = {
+                    "zstPath": str(final_zst_path),
+                    "zstSha256": zst_sha,
+                    "zstBytes": zst_bytes,
+                }
+
+            seal = stage / SEAL
+            seal.write_text(json.dumps(meta, sort_keys=True) + "\n", encoding="utf-8")
+            pin = digest(seal)
+            with Resolver(stage, seal_sha256=pin) as resolver:
+                sig_params = inspect.signature(challenge).parameters
+                accepts_ring2 = "ring2_lookup" in sig_params or any(
+                    p.kind == inspect.Parameter.VAR_KEYWORD for p in sig_params.values()
+                )
+                if format_version == FORMAT_V2 and accepts_ring2:
+                    with ParquetRing2ExactIdLookup(
+                        export_resolved, publication_sha256=publication_sha256
+                    ) as ring2:
+                        results = challenge(resolver, load_challenge(), ring2_lookup=ring2)
                 else:
-                    _finalize_indexes_v2(
-                        db,
-                        kind_map=kind_map,
-                        system_map=system_map,
-                        label_kind_map=label_kind_map,
-                    )
-            if format_version == FORMAT_V2:
-                # Reclaim FTS5 optimize freelist & B-tree split slack into dense 8K pages before SHA-256 seal.
-                db.isolation_level = None
-                db.execute("VACUUM")
-
-        meta: dict[str, Any] = {
-            "format": format_version,
-            "runtime": RUNTIME,
-            "releaseId": publication["releaseId"],
-            "asOf": day,
-            "publicationSha256": publication_sha256,
-            "privacy": "publishable",
-            "sha256": digest(path),
-            "bytes": path.stat().st_size,
-        }
-
-        staged_zst: Path | None = None
-        zst_receipt_fields: dict[str, Any] = {}
-        if emit_zst and final_zst_path is not None:
-            staged_zst = Path(tmp) / f"{DATABASE}.zst"
-            zst_sha, zst_bytes = _compress_zstd(path, staged_zst, level=zst_level)
-            # Always record canonical wire filename inside resolver.json so sealSha256 is
-            # invariant to local target.name / zst_path and matches consumer expectations.
-            meta["compressed"] = {
-                "codec": "zstd",
-                "path": f"{DATABASE}.zst",
-                "bytes": zst_bytes,
-                "sha256": zst_sha,
-            }
-            zst_receipt_fields = {
-                "zstPath": str(final_zst_path),
-                "zstSha256": zst_sha,
-                "zstBytes": zst_bytes,
-            }
-
-        seal = stage / SEAL
-        seal.write_text(json.dumps(meta, sort_keys=True) + "\n", encoding="utf-8")
-        pin = digest(seal)
-        with Resolver(stage, seal_sha256=pin) as resolver:
-            sig_params = inspect.signature(challenge).parameters
-            accepts_ring2 = "ring2_lookup" in sig_params or any(
-                p.kind == inspect.Parameter.VAR_KEYWORD for p in sig_params.values()
-            )
-            if format_version == FORMAT_V2 and accepts_ring2:
-                with ParquetRing2ExactIdLookup(
-                    export_resolved, publication_sha256=publication_sha256
-                ) as ring2:
-                    results = challenge(resolver, load_challenge(), ring2_lookup=ring2)
-            else:
-                results = challenge(resolver, load_challenge())
-        os.rename(stage, target)
-        if staged_zst is not None and final_zst_path is not None:
-            final_zst_path.parent.mkdir(parents=True, exist_ok=True)
-            os.replace(staged_zst, final_zst_path)
+                    results = challenge(resolver, load_challenge())
+            os.rename(stage, target)
+            if staged_zst is not None and final_zst_path is not None:
+                try:
+                    os.replace(staged_zst, final_zst_path)
+                    staged_zst = None
+                except BaseException:
+                    # Roll back target into stage so a failed .zst commit never leaves target without its .zst!
+                    try:
+                        os.rename(target, stage)
+                    except OSError:
+                        pass
+                    raise
+    finally:
+        if staged_zst is not None:
+            staged_zst.unlink(missing_ok=True)
     return {
         **meta,
         **zst_receipt_fields,

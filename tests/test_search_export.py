@@ -1366,33 +1366,42 @@ def test_ring1_entity_centric_search_export_single_and_sharded_parity(tmp_path: 
 
 
 def test_ring1_3hop_redirect_chain_cycle_and_disconnected_ring2_exclusion(tmp_path: Path) -> None:
-    """KILL-3 tiny-graph redirect closure captures 3-hop chains + cycles touching Ring-1,
-    excludes disconnected Ring-2 redirect components, and preserves 0 matching_alias leaks."""
+    """KILL-3 tiny-graph redirect closure captures a 4-hop chain, a TRUE directed cycle (A <-> B),
+    and self-loops (A -> A) touching Ring-1, excludes disconnected Ring-2 redirect cycles/self-loops,
+    and preserves 0 matching_alias leaks."""
     orgs = pa.table(
         {
             "org_id": [
-                "org:0000000000000001",      # Ring-1 seed (org:*)
+                "org:0000000000000001",      # Ring-1 seed (org:*) — anchor of 4-hop chain
+                "org:0000000000000002",      # Ring-1 seed (org:*) — member A of true directed cycle A <-> B
+                "org:0000000000000003",      # Ring-1 seed (org:*) — self-loop C -> C
                 "ref_org:3000000000000001",  # Hop 1 -> org:1
                 "ref_org:3000000000000002",  # Hop 2 -> ref_org:3001
-                "ref_org:3000000000000003",  # Hop 3 -> ref_org:3002 (3-hop chain!)
-                "ref_org:3000000000000004",  # Cycle member touching ref_org:3002
-                "ref_org:4000000000000001",  # Disconnected Ring-2 redirect pair -> MUST stay excluded!
-                "ref_org:4000000000000002",  # Disconnected Ring-2 redirect pair -> MUST stay excluded!
+                "ref_org:3000000000000003",  # Hop 3 -> ref_org:3002
+                "ref_org:3000000000000004",  # Hop 4 -> ref_org:3003 (4-hop chain!)
+                "ref_org:3000000000000005",  # Member B of true directed cycle (org:2 -> 3005 -> org:2)
+                "ref_org:4000000000000001",  # Disconnected Ring-2 cycle A <-> B -> MUST stay excluded!
+                "ref_org:4000000000000002",  # Disconnected Ring-2 cycle B <-> A -> MUST stay excluded!
+                "ref_org:4000000000000003",  # Disconnected Ring-2 self-loop -> MUST stay excluded!
             ],
             "canonical_name": [
                 "Root Anchor Corp",
+                "Cycle Anchor A Corp",
+                "Self Loop Anchor Corp",
                 "Hop One LLC",
                 "Hop Two LLC",
                 "Hop Three LLC",
-                "Cycle Peer LLC",
-                "Isolated Cold A LLC",
-                "Isolated Cold B LLC",
+                "Hop Four LLC",
+                "Cycle Peer B LLC",
+                "Isolated Cold Cycle A LLC",
+                "Isolated Cold Cycle B LLC",
+                "Isolated Self Loop LLC",
             ],
-            "org_kind": ["corporation"] + ["state_registered_entity"] * 6,
-            "state": ["DE"] * 7,
-            "country": ["US"] * 7,
-            "status": ["active"] * 7,
-            "audience": ["publishable"] * 7,
+            "org_kind": ["corporation"] * 3 + ["state_registered_entity"] * 8,
+            "state": ["DE"] * 11,
+            "country": ["US"] * 11,
+            "status": ["active"] * 11,
+            "audience": ["publishable"] * 11,
         }
     )
     people = pa.table(
@@ -1424,22 +1433,36 @@ def test_ring1_3hop_redirect_chain_cycle_and_disconnected_ring2_exclusion(tmp_pa
     redirects = pa.table(
         {
             "superseded_id": [
+                # 4-hop chain into Ring-1 root anchor
+                "ref_org:3000000000000004",
                 "ref_org:3000000000000003",
                 "ref_org:3000000000000002",
                 "ref_org:3000000000000001",
-                "ref_org:3000000000000004",
+                # True directed cycle (org:2 -> 3005 -> org:2) with unique superseded_id
+                "org:0000000000000002",
+                "ref_org:3000000000000005",
+                # Self-loop on Ring-1 anchor (org:3 -> org:3)
+                "org:0000000000000003",
+                # Disconnected Ring-2 true directed cycle (4001 -> 4002 -> 4001) & self-loop (4003 -> 4003)
                 "ref_org:4000000000000001",
+                "ref_org:4000000000000002",
+                "ref_org:4000000000000003",
             ],
-            "entity_kind": ["organization"] * 5,
+            "entity_kind": ["organization"] * 10,
             "current_id": [
+                "ref_org:3000000000000003",
                 "ref_org:3000000000000002",
                 "ref_org:3000000000000001",
                 "org:0000000000000001",
-                "ref_org:3000000000000003",
+                "ref_org:3000000000000005",
+                "org:0000000000000002",
+                "org:0000000000000003",
                 "ref_org:4000000000000002",
+                "ref_org:4000000000000001",
+                "ref_org:4000000000000003",
             ],
-            "reason": ["merged"] * 5,
-            "since": pa.array([date(2026, 1, 1)] * 5, type=pa.date32()),
+            "reason": ["merged"] * 10,
+            "since": pa.array([date(2026, 1, 1)] * 10, type=pa.date32()),
         }
     )
 
@@ -1459,7 +1482,7 @@ def test_ring1_3hop_redirect_chain_cycle_and_disconnected_ring2_exclusion(tmp_pa
         entity_redirects=redirects,
         ring1_only=True,
     )
-    assert res_single["rows"] == res_sharded["rows"] == 6  # 5 closed Ring-1 orgs + 1 person (2 cold excluded!)
+    assert res_single["rows"] == res_sharded["rows"] == 9  # 8 closed Ring-1 orgs + 1 person (3 cold excluded!)
     tbl_single = pq.read_table(res_single["path"])
     tbl_sharded = pa.concat_tables([pq.read_table(s["path"]) for s in res_sharded["shards"]])
     assert tbl_single.equals(tbl_sharded)
@@ -1467,14 +1490,66 @@ def test_ring1_3hop_redirect_chain_cycle_and_disconnected_ring2_exclusion(tmp_pa
     by_id = {r["entity_id"]: r for r in tbl_single.to_pylist()}
     assert set(by_id) == {
         "org:0000000000000001",
+        "org:0000000000000002",
+        "org:0000000000000003",
         "ref_org:3000000000000001",
         "ref_org:3000000000000002",
         "ref_org:3000000000000003",
         "ref_org:3000000000000004",
+        "ref_org:3000000000000005",
         "person:0000000000000001",
     }
     assert "Hop Three Original Name" in by_id["ref_org:3000000000000003"]["body"]
     assert "NEVER_LEAK_MATCHING_ALIAS" not in by_id["ref_org:3000000000000003"]["body"]
+
+
+def test_duckdb_config_validation_rejects_bool_threads_and_empty_memory_limit(tmp_path: Path) -> None:
+    """WARNING 7: Reject bool/non-positive threads and empty memory_limit upfront before DuckDB connect."""
+    orgs = pa.table(
+        {
+            "org_id": ["org:0000000000000001"],
+            "canonical_name": ["Acme Corp"],
+            "org_kind": ["corporation"],
+            "state": ["DE"],
+            "country": ["US"],
+            "status": ["active"],
+            "audience": ["publishable"],
+        }
+    )
+    people = pa.table(
+        {
+            "person_id": ["person:0000000000000001"],
+            "canonical_name": ["Smith, Alex"],
+            "primary_role": ["witness"],
+            "status": ["active"],
+            "audience": ["publishable"],
+        }
+    )
+    labels = pa.table(
+        {
+            "entity_id": pa.array([], type=pa.string()),
+            "label_kind": pa.array([], type=pa.string()),
+            "label": pa.array([], type=pa.string()),
+            "tenure": pa.array([], type=pa.int64()),
+            "entity_kind": pa.array([], type=pa.string()),
+        }
+    )
+
+    for bad_threads in (True, False, 0, -2, 1.5):
+        with pytest.raises(ValueError, match="threads must be a positive integer"):
+            se.write_search_entities_duckdb(orgs, labels, people, tmp_path / "d1", threads=bad_threads)  # type: ignore[arg-type]
+        with pytest.raises(ValueError, match="threads must be a positive integer"):
+            se.write_search_entities_sharded(orgs, labels, people, tmp_path / "s1", threads=bad_threads)  # type: ignore[arg-type]
+
+    for bad_mem in ("", "   ", 512):
+        with pytest.raises(ValueError, match="memory_limit must be a non-empty string"):
+            se.write_search_entities_duckdb(orgs, labels, people, tmp_path / "d2", memory_limit=bad_mem)  # type: ignore[arg-type]
+        with pytest.raises(ValueError, match="memory_limit must be a non-empty string"):
+            se.write_search_entities_sharded(orgs, labels, people, tmp_path / "s2", memory_limit=bad_mem)  # type: ignore[arg-type]
+
+    # Verify _configure_duckdb_connection closes the DuckDB handle if SET fails on invalid size syntax
+    with pytest.raises(duckdb.Error):
+        se._configure_duckdb_connection(tmp_path, memory_limit="not-a-valid-size", threads=1)
 
 
 def test_live_release_parity_if_env_configured(tmp_path: Path) -> None:

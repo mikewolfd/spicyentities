@@ -3,10 +3,14 @@
 from __future__ import annotations
 
 from datetime import date
+import hashlib
 import json
 import math
+import os
 from pathlib import Path
+import shutil
 import sqlite3
+from typing import Any
 
 import backports.zstd as bzstd
 import pyarrow as pa
@@ -17,6 +21,7 @@ from spicyentities.resolver import (
     DATABASE,
     FORMAT_V1,
     FORMAT_V2,
+    RUNTIME,
     SEAL,
     SUPPORTED_FORMATS,
     PackError,
@@ -1402,3 +1407,596 @@ def test_org_alias_fts5_dba_former_stage0_short_circuit_prefix_and_pack_error(tm
         st_bm25 = r.search("Election Assistance", entity_kind="organization", state="WY", limit=5)
         assert st_bm25["verdict"] == "MATCH"
         assert [h["entity_id"] for h in st_bm25["results"]] == ["org:0000000000000006"]
+
+
+def test_blocker1_filtered_bm25_no_small_state_starvation_or_deferral_blindness(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """BLOCKER 1: Filtered BM25 applies LIMIT after state/role predicates and disables high-DF
+    token deferral so small states are never starved by >cap higher-authority peers, and
+    all-ultra-high-DF queries execute cleanly."""
+    import spicyentities.resolver as resolver_mod
+
+    tables = _rich_v2_tables()
+    # Add 10 high-authority CA orgs (2 corroborating source families each -> authority_count=2, ordered first!)
+    # and 1 lower-authority WY org (authority_count=0 -> ordered last!) sharing BM25 tokens via canonical AND DBA.
+    for i in range(1, 11):
+        eid = f"org:00000000000001{i:02d}"
+        cname = f"Pacific Pinnacle Group CA {i} Corp"
+        dba = f"Golden Harbor Alliance CA {i}"
+        tables["organizations"].append(
+            dict(org_id=eid, canonical_name=cname, org_kind="corporation", state="CA", audience="publishable")
+        )
+        tables["entity_resolution"].append(
+            dict(
+                entity_id=eid,
+                entity_kind="organization",
+                status="active",
+                audience="publishable",
+                as_of=DAY,
+                current_entity_id=eid,
+                current_successor_entity_ids=None,
+            )
+        )
+        tables["entity_labels"].extend(
+            [
+                dict(
+                    entity_id=eid,
+                    entity_kind="organization",
+                    label=cname,
+                    label_kind="canonical",
+                    tenure=0,
+                    valid_from=DAY,
+                    valid_through=None,
+                ),
+                dict(
+                    entity_id=eid,
+                    entity_kind="organization",
+                    label=dba,
+                    label_kind="dba",
+                    tenure=0,
+                    valid_from=DAY,
+                    valid_through=None,
+                ),
+            ]
+        )
+        tables["entity_identifiers"].extend(
+            [
+                dict(
+                    entity_kind="organization",
+                    person_id=None,
+                    org_id=eid,
+                    source_system="lei",
+                    source_identifier=f"LEI-CA-{i:04d}",
+                    valid_from=DAY,
+                    valid_through=None,
+                ),
+                dict(
+                    entity_kind="organization",
+                    person_id=None,
+                    org_id=eid,
+                    source_system="cik",
+                    source_identifier=f"000090{i:04d}",
+                    valid_from=DAY,
+                    valid_through=None,
+                ),
+            ]
+        )
+
+    wy_id = "org:0000000000000199"
+    tables["organizations"].append(
+        dict(
+            org_id=wy_id,
+            canonical_name="Pacific Pinnacle Group Frontier Corp",
+            org_kind="corporation",
+            state="WY",
+            audience="publishable",
+        )
+    )
+    tables["entity_resolution"].append(
+        dict(
+            entity_id=wy_id,
+            entity_kind="organization",
+            status="active",
+            audience="publishable",
+            as_of=DAY,
+            current_entity_id=wy_id,
+            current_successor_entity_ids=None,
+        )
+    )
+    tables["entity_labels"].extend(
+        [
+            dict(
+                entity_id=wy_id,
+                entity_kind="organization",
+                label="Pacific Pinnacle Group Frontier Corp",
+                label_kind="canonical",
+                tenure=0,
+                valid_from=DAY,
+                valid_through=None,
+            ),
+            dict(
+                entity_id=wy_id,
+                entity_kind="organization",
+                label="Golden Harbor Alliance Frontier",
+                label_kind="dba",
+                tenure=0,
+                valid_from=DAY,
+                valid_through=None,
+            ),
+        ]
+    )
+
+    pub_dir = tmp_path / "pub_b1"
+    pin = _write_publication(pub_dir, tables, version=2)
+    pack_dir = tmp_path / "pack_b1"
+    rec = build(pub_dir, pack_dir, publication_sha256=pin)
+
+    # Force small filtered caps (4 < 10 CA orgs) AND low deferral threshold (df >= 2)
+    monkeypatch.setattr(resolver_mod, "_BM25_FILTERED_CAP", 4)
+    monkeypatch.setattr(resolver_mod, "_BM25_ALIAS_FILTERED_CAP", 4)
+    monkeypatch.setattr(resolver_mod, "_BM25_UNFILTERED_CAP", 4)
+    monkeypatch.setattr(resolver_mod, "_BM25_DEFER_MIN_DF", 2)
+    monkeypatch.setattr(resolver_mod, "_BM25_DEFER_FRACTION", 0.0)
+
+    with Resolver(pack_dir, seal_sha256=rec["sealSha256"]) as r:
+        # 1. Small-state canonical filtered query MUST find WY org despite 10 higher-authority CA orgs (> cap=4)!
+        wy_canon = r.search("Pacific Pinnacle Group", entity_kind="organization", state="WY", limit=5)
+        assert wy_canon["verdict"] == "MATCH"
+        assert [h["entity_id"] for h in wy_canon["results"]] == [wy_id]
+
+        # 2. Small-state DBA alias filtered query MUST also find WY org despite 10 higher-authority CA orgs (> cap=4)!
+        wy_alias = r.search("Golden Harbor Alliance", entity_kind="organization", state="WY", limit=5)
+        assert wy_alias["verdict"] == "MATCH"
+        assert [h["entity_id"] for h in wy_alias["results"]] == [wy_id]
+        assert wy_alias["results"][0]["matched_label"] == "Golden Harbor Alliance Frontier"
+
+        # 3. Filtered query with a token that WOULD defer unfiltered ("group", df=11 >= 2) + selective token ("frontier")
+        wy_def = r.search("Group Frontier", entity_kind="organization", state="WY", limit=5)
+        assert wy_def["verdict"] == "MATCH"
+        assert [h["entity_id"] for h in wy_def["results"]] == [wy_id]
+
+        # 4. All-ultra-high-DF query (every token df >= defer_df_threshold=2) still returns matches cleanly!
+        all_high = r.search("Pacific Pinnacle Group", entity_kind="organization", limit=5)
+        assert all_high["verdict"] == "MATCH"
+        assert len(all_high["results"]) >= 1
+
+
+def test_blocker2_unicode_fts5_separator_never_crashes_detail_none(tmp_path: Path) -> None:
+    """BLOCKER 2: Valid Unicode characters (e.g. U+19B0) kept by Python \\w but split by SQLite
+    FTS5 unicode61 must gracefully abstain rather than crashing with OperationalError."""
+    pub_dir = tmp_path / "pub_b2"
+    pin = _write_publication(pub_dir, _rich_v2_tables(), version=2)
+    pack_dir = tmp_path / "pack_b2"
+    rec = build(pub_dir, pack_dir, publication_sha256=pin)
+
+    with Resolver(pack_dir, seal_sha256=rec["sealSha256"]) as r:
+        # Organization single-token (hits Stage-1a AND + Stage-1c >=4-char prefix on org_name & org_alias_name)
+        assert r.search("Acme\u19b0Corp", entity_kind="organization")["verdict"] == "ABSTAIN"
+        assert r.search("Acme\u19b0Corp Holdings", entity_kind="organization")["verdict"] == "ABSTAIN"
+        assert r.search("Acme\u19b0Corp", entity_kind="organization", state="DE")["verdict"] == "ABSTAIN"
+        assert r.resolve("Acme\u19b0Corp")["verdict"] == "ABSTAIN"
+        # Person FTS5 (detail=none)
+        assert r.search("John\u19b0Doe", entity_kind="person")["verdict"] == "ABSTAIN"
+        assert r.resolve("John\u19b0Doe", entity_kind="person")["verdict"] == "ABSTAIN"
+
+
+def test_warning3_4_5_split_prewithholding_stage1b_single_field_and_alias_homonym(tmp_path: Path) -> None:
+    """Covers WARNING 3 (split/withdrawn excluded from pre-withholding & org FTS5),
+    WARNING 4 (Stage-1b single-field require_min_tokens blocks cross-field union & oversample starvation),
+    and WARNING 5 (Stage-1 alias-homonym AMBIGUOUS)."""
+    tables = _rich_v2_tables()
+    # WARNING 3: Split org in DE ("Horizon Split Venture") + active org in TX ("Horizon Split Venture Group")
+    tables["organizations"].extend(
+        [
+            dict(
+                org_id="org:0000000000000201",
+                canonical_name="Horizon Split Venture",
+                org_kind="corporation",
+                state="DE",
+                audience="publishable",
+            ),
+            dict(
+                org_id="org:0000000000000202",
+                canonical_name="Horizon Split Venture Group",
+                org_kind="corporation",
+                state="TX",
+                audience="publishable",
+            ),
+            # WARNING 4a: Cross-field union trap (4 tokens in canonical + 4 different tokens in DBA)
+            dict(
+                org_id="org:0000000000000210",
+                canonical_name="Quartz Cobalt Nickel Tungsten",
+                org_kind="corporation",
+                state="NV",
+                audience="publishable",
+            ),
+            # WARNING 4b: True 7-of-8 single-field target (lower authority than 25 noise orgs)
+            dict(
+                org_id="org:0000000000000211",
+                canonical_name="Xylophone Maple Cedar Birch Willow Alder Spruce",
+                org_kind="corporation",
+                state="OR",
+                audience="publishable",
+            ),
+            # WARNING 5: Two distinct active orgs with different canonical names sharing an identical DBA
+            dict(
+                org_id="org:0000000000000220",
+                canonical_name="Northside Holdings Alpha LLC",
+                org_kind="corporation",
+                state="CA",
+                audience="publishable",
+            ),
+            dict(
+                org_id="org:0000000000000221",
+                canonical_name="Southside Ventures Beta LLC",
+                org_kind="corporation",
+                state="CA",
+                audience="publishable",
+            ),
+        ]
+    )
+    tables["entity_resolution"].extend(
+        [
+            dict(
+                entity_id="org:0000000000000201",
+                entity_kind="organization",
+                status="split",
+                audience="publishable",
+                as_of=DAY,
+                current_entity_id=None,
+                current_successor_entity_ids="org:0000000000000202",
+            ),
+            *[
+                dict(
+                    entity_id=eid,
+                    entity_kind="organization",
+                    status="active",
+                    audience="publishable",
+                    as_of=DAY,
+                    current_entity_id=eid,
+                    current_successor_entity_ids=None,
+                )
+                for eid in (
+                    "org:0000000000000202",
+                    "org:0000000000000210",
+                    "org:0000000000000211",
+                    "org:0000000000000220",
+                    "org:0000000000000221",
+                )
+            ],
+        ]
+    )
+    tables["entity_labels"].extend(
+        [
+            dict(
+                entity_id="org:0000000000000201",
+                entity_kind="organization",
+                label="Horizon Split Venture",
+                label_kind="canonical",
+                tenure=0,
+                valid_from=DAY,
+                valid_through=None,
+            ),
+            dict(
+                entity_id="org:0000000000000201",
+                entity_kind="organization",
+                label="Horizon Retired DBA Name",
+                label_kind="dba",
+                tenure=0,
+                valid_from=DAY,
+                valid_through=None,
+            ),
+            dict(
+                entity_id="org:0000000000000202",
+                entity_kind="organization",
+                label="Horizon Split Venture Group",
+                label_kind="canonical",
+                tenure=0,
+                valid_from=DAY,
+                valid_through=None,
+            ),
+            dict(
+                entity_id="org:0000000000000210",
+                entity_kind="organization",
+                label="Quartz Cobalt Nickel Tungsten",
+                label_kind="canonical",
+                tenure=0,
+                valid_from=DAY,
+                valid_through=None,
+            ),
+            dict(
+                entity_id="org:0000000000000210",
+                entity_kind="organization",
+                label="Barium Cesium Lithium Radium",
+                label_kind="dba",
+                tenure=0,
+                valid_from=DAY,
+                valid_through=None,
+            ),
+            dict(
+                entity_id="org:0000000000000211",
+                entity_kind="organization",
+                label="Xylophone Maple Cedar Birch Willow Alder Spruce",
+                label_kind="canonical",
+                tenure=0,
+                valid_from=DAY,
+                valid_through=None,
+            ),
+            dict(
+                entity_id="org:0000000000000220",
+                entity_kind="organization",
+                label="Northside Holdings Alpha LLC",
+                label_kind="canonical",
+                tenure=0,
+                valid_from=DAY,
+                valid_through=None,
+            ),
+            dict(
+                entity_id="org:0000000000000220",
+                entity_kind="organization",
+                label="Redwood Valley Medical Clinic",
+                label_kind="dba",
+                tenure=0,
+                valid_from=DAY,
+                valid_through=None,
+            ),
+            dict(
+                entity_id="org:0000000000000221",
+                entity_kind="organization",
+                label="Southside Ventures Beta LLC",
+                label_kind="canonical",
+                tenure=0,
+                valid_from=DAY,
+                valid_through=None,
+            ),
+            dict(
+                entity_id="org:0000000000000221",
+                entity_kind="organization",
+                label="Redwood Valley Medical Clinic",
+                label_kind="dba",
+                tenure=0,
+                valid_from=DAY,
+                valid_through=None,
+            ),
+        ]
+    )
+    # Add 25 higher-authority 1-token noise orgs matching only "Xylophone" (> oversample=20 for limit=5!)
+    for i in range(1, 26):
+        nid = f"org:00000000000003{i:02d}"
+        nname = f"Xylophone Noise Entity {i}"
+        tables["organizations"].append(
+            dict(org_id=nid, canonical_name=nname, org_kind="corporation", state="CA", audience="publishable")
+        )
+        tables["entity_resolution"].append(
+            dict(
+                entity_id=nid,
+                entity_kind="organization",
+                status="active",
+                audience="publishable",
+                as_of=DAY,
+                current_entity_id=nid,
+                current_successor_entity_ids=None,
+            )
+        )
+        tables["entity_labels"].append(
+            dict(
+                entity_id=nid,
+                entity_kind="organization",
+                label=nname,
+                label_kind="canonical",
+                tenure=0,
+                valid_from=DAY,
+                valid_through=None,
+            )
+        )
+        tables["entity_identifiers"].extend(
+            [
+                dict(
+                    entity_kind="organization",
+                    person_id=None,
+                    org_id=nid,
+                    source_system="lei",
+                    source_identifier=f"LEI-NOISE-{i:04d}",
+                    valid_from=DAY,
+                    valid_through=None,
+                ),
+                dict(
+                    entity_kind="organization",
+                    person_id=None,
+                    org_id=nid,
+                    source_system="cik",
+                    source_identifier=f"000080{i:04d}",
+                    valid_from=DAY,
+                    valid_through=None,
+                ),
+            ]
+        )
+
+    pub_dir = tmp_path / "pub_w345"
+    pin = _write_publication(pub_dir, tables, version=2)
+    pack_dir = tmp_path / "pack_w345"
+    rec = build(pub_dir, pack_dir, publication_sha256=pin)
+
+    # NIT 9: Verify split org is excluded from org_name & org_alias_map in SQLite!
+    con = sqlite3.connect((pack_dir / DATABASE).as_uri() + "?mode=ro", uri=True)
+    try:
+        split_rowid = con.execute(
+            "SELECT rowid FROM entity WHERE id = ?", [pack_entity_id("org:0000000000000201")]
+        ).fetchone()[0]
+        assert con.execute("SELECT rowid FROM org_name WHERE org_name MATCH '\"horizon\"'").fetchall() != []
+        assert (
+            con.execute(
+                "SELECT COUNT(*) FROM org_name WHERE org_name MATCH '\"horizon\"' AND rowid = ?",
+                [split_rowid],
+            ).fetchone()[0]
+            == 0
+        )
+        assert con.execute("SELECT COUNT(*) FROM org_alias_map WHERE owner = ?", [split_rowid]).fetchone()[0] == 0
+    finally:
+        con.close()
+
+    with Resolver(pack_dir, seal_sha256=rec["sealSha256"]) as r:
+        # WARNING 3: Split DE org MUST NOT trigger Dead-End #26 pre-withholding against active TX BM25 match!
+        tx_hit = r.search("Horizon Split Venture", entity_kind="organization", state="TX", limit=5)
+        assert tx_hit["verdict"] == "MATCH"
+        assert [h["entity_id"] for h in tx_hit["results"]] == ["org:0000000000000202"]
+
+        # WARNING 4a: Cross-field canonical (4) + DBA (4) union MUST NOT satisfy Stage-1b 7-of-8 match!
+        assert (
+            r.search(
+                "Quartz Cobalt Nickel Tungsten Barium Cesium Lithium Radium",
+                entity_kind="organization",
+                limit=5,
+            )["verdict"]
+            == "ABSTAIN"
+        )
+
+        # WARNING 4b: 25 higher-authority 1-token noise orgs MUST NOT starve the true 7-of-8 single-field match!
+        p8_hit = r.search(
+            "Xylophone Maple Cedar Birch Willow Alder Spruce ExtraToken",
+            entity_kind="organization",
+            limit=5,
+        )
+        assert p8_hit["verdict"] == "MATCH"
+        assert p8_hit["results"][0]["entity_id"] == "org:0000000000000211"
+        assert p8_hit["results"][0]["match_stage"] == "bm25_partial"
+
+        # WARNING 5: Two distinct active orgs sharing an identical DBA surface name MUST be AMBIGUOUS in Stage-1!
+        hom = r.search("redwood valley", entity_kind="organization", limit=5)
+        assert hom["verdict"] == "AMBIGUOUS"
+        assert hom["ambiguous"] is True
+        assert {h["entity_id"] for h in hom["results"][:2]} == {
+            "org:0000000000000220",
+            "org:0000000000000221",
+        }
+        assert all(h["matched_label"] == "Redwood Valley Medical Clinic" for h in hom["results"][:2])
+
+        # NIT 9: _get_term_dfs chunks at 900 so >999 tokens never hit SQLite's variable limit!
+        many_toks = [f"chunktok{i}" for i in range(1050)]
+        dfs = r._get_term_dfs(many_toks)
+        assert len(dfs) == 1050
+        assert all(v == 1 for v in dfs.values())
+
+
+def test_warning6_8_and_nit9_pack_guards_zst_rollback_tenure_and_pack_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Covers WARNING 6 (SUPPORTS_V2_ONLY_EXPORT, strict zst_level validation, atomic zst rollback),
+    WARNING 8 (PackError on corrupt UTF-8, bad date, corrupt JSON, corrupt SQLite/dict), and
+    NIT 9 (TENURE_NULL_SENTINEL collision guard)."""
+    import spicyentities.resolver_pack as rp
+
+    # WARNING 6: Track 3 integration constant
+    assert rp.SUPPORTS_V2_ONLY_EXPORT is True
+
+    # WARNING 8: Low-level unpackers raise PackError (NOT ValueError/UnicodeDecodeError)
+    with pytest.raises(PackError, match="Corrupt escaped UTF-8"):
+        unpack_entity_id(b"\xff\x80\x81")
+    with pytest.raises(PackError, match="Unsupported packed date"):
+        unpack_date(True)  # type: ignore[arg-type]
+    with pytest.raises(PackError, match="Unsupported packed date"):
+        unpack_date(1.5)  # type: ignore[arg-type]
+
+    pub_dir = tmp_path / "pub_w68"
+    pin = _write_publication(pub_dir, _rich_v2_tables(), version=2)
+
+    # WARNING 6: zst_level rejects bools and out-of-range values
+    for bad_lvl in (True, False, 0, -1, 23, "3"):
+        with pytest.raises(ValueError, match="zst_level must be an integer"):
+            build(pub_dir, tmp_path / f"pack_bad_lvl_{bad_lvl}", publication_sha256=pin, emit_zst=True, zst_level=bad_lvl)  # type: ignore[arg-type]
+
+    # WARNING 6: Atomic rollback when os.replace fails during .zst commit leaves neither target nor stray tmp files
+    zst_dir = tmp_path / "zst_out"
+    target_rb = tmp_path / "pack_rb"
+    final_zst = zst_dir / "custom.sqlite3.zst"
+    real_replace = os.replace
+
+    def _boom_replace(src: Any, dst: Any) -> None:
+        if Path(dst) == final_zst:
+            raise OSError("simulated zst replace failure")
+        real_replace(src, dst)
+
+    monkeypatch.setattr(rp.os, "replace", _boom_replace)
+    with pytest.raises(OSError, match="simulated zst replace failure"):
+        build(pub_dir, target_rb, publication_sha256=pin, emit_zst=True, zst_path=final_zst)
+    assert not target_rb.exists()
+    assert not final_zst.exists()
+    assert list(zst_dir.glob(".resolver-zst-*.tmp")) == []
+    monkeypatch.undo()
+
+    # NIT 9: Explicit tenure == TENURE_NULL_SENTINEL (-1) fails closed during build()
+    bad_ten_tables = _rich_v2_tables()
+    bad_ten_tables["entity_labels"].append(
+        dict(
+            entity_id="org:0000000000000001",
+            entity_kind="organization",
+            label="Bad Negative Tenure Label",
+            label_kind="alias",
+            tenure=-1,
+            valid_from=DAY,
+            valid_through=None,
+        )
+    )
+    bad_ten_pub = tmp_path / "pub_bad_ten"
+    bad_ten_pin = _write_publication(bad_ten_pub, bad_ten_tables, version=2)
+    with pytest.raises(ValueError, match="TENURE_NULL_SENTINEL"):
+        build(bad_ten_pub, tmp_path / "pack_bad_ten", publication_sha256=bad_ten_pin)
+
+    # WARNING 8: Corrupt JSON in resolver.json (with matching seal_sha256) raises PackError
+    corrupt_json_dir = tmp_path / "corrupt_json_pack"
+    corrupt_json_dir.mkdir()
+    (corrupt_json_dir / DATABASE).write_bytes(b"not sqlite")
+    bad_seal_bytes = b"{not-valid-json"
+    (corrupt_json_dir / SEAL).write_bytes(bad_seal_bytes)
+    bad_seal_sha = hashlib.sha256(bad_seal_bytes).hexdigest()
+    with pytest.raises(PackError, match="Corrupt resolver seal JSON"):
+        Resolver(corrupt_json_dir, seal_sha256=bad_seal_sha)
+
+    # WARNING 8: Non-SQLite bytes in resolver.sqlite3 with matching seal raises PackError
+    corrupt_db_dir = tmp_path / "corrupt_db_pack"
+    corrupt_db_dir.mkdir()
+    junk = b"this is definitely not a sqlite database file"
+    (corrupt_db_dir / DATABASE).write_bytes(junk)
+    valid_meta = {
+        "format": FORMAT_V2,
+        "runtime": RUNTIME,
+        "releaseId": "test-v73",
+        "asOf": DAY.isoformat(),
+        "publicationSha256": pin,
+        "privacy": "publishable",
+        "bytes": len(junk),
+        "sha256": hashlib.sha256(junk).hexdigest(),
+    }
+    seal_bytes = (json.dumps(valid_meta, sort_keys=True) + "\n").encode("utf-8")
+    (corrupt_db_dir / SEAL).write_bytes(seal_bytes)
+    with pytest.raises(PackError, match="Corrupt resolver SQLite"):
+        Resolver(corrupt_db_dir, seal_sha256=hashlib.sha256(seal_bytes).hexdigest())
+
+    # WARNING 8: Corrupt JSON in publication.v2.json raises PackError in ParquetRing2ExactIdLookup
+    corrupt_pub = tmp_path / "corrupt_pub"
+    corrupt_pub.mkdir()
+    (corrupt_pub / "publication.v2.json").write_bytes(b"{broken-json")
+    with pytest.raises(PackError, match="Corrupt publication manifest JSON"):
+        ParquetRing2ExactIdLookup(corrupt_pub)
+
+    # WARNING 8: Corrupt dictionary foreign key in v2 entity raises PackError during hydration
+    pack_ok = tmp_path / "pack_ok_for_mut"
+    build(pub_dir, pack_ok, publication_sha256=pin)
+    mut_dir = tmp_path / "pack_bad_dict"
+    mut_dir.mkdir()
+    shutil.copy2(pack_ok / DATABASE, mut_dir / DATABASE)
+    con = sqlite3.connect(mut_dir / DATABASE)
+    try:
+        con.execute("UPDATE entity SET kind_id = 99999 WHERE id = ?", [pack_entity_id("org:0000000000000001")])
+        con.commit()
+    finally:
+        con.close()
+    mut_meta = json.loads((pack_ok / SEAL).read_text(encoding="utf-8"))
+    mut_meta["bytes"] = (mut_dir / DATABASE).stat().st_size
+    mut_meta["sha256"] = digest(mut_dir / DATABASE)
+    mut_seal = (json.dumps(mut_meta, sort_keys=True) + "\n").encode("utf-8")
+    (mut_dir / SEAL).write_bytes(mut_seal)
+    with Resolver(mut_dir, seal_sha256=hashlib.sha256(mut_seal).hexdigest()) as r_mut:
+        with pytest.raises(PackError, match="Corrupt resolver v2 entity"):
+            r_mut.resolve(source_system="entity_id", source_identifier="org:0000000000000001")

@@ -96,7 +96,10 @@ def unpack_entity_id(blob: bytes | memoryview) -> str:
         raise PackError("Empty entity_id BLOB")
     tag = raw[0]
     if tag == _ESCAPE_TAG:
-        return raw[1:].decode("utf-8")
+        try:
+            return raw[1:].decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise PackError("Corrupt escaped UTF-8 entity_id BLOB") from exc
     prefix = _TAG_TO_PREFIX.get(tag)
     if prefix is None or len(raw) != 9:
         raise PackError(f"Corrupt packed entity_id BLOB: tag={tag}, len={len(raw)}")
@@ -135,7 +138,7 @@ def unpack_date(value: int | str | None) -> str | None:
         month = (value // 100) % 100
         day = value % 100
         return f"{year:04d}-{month:02d}-{day:02d}"
-    raise ValueError(f"Unsupported packed date value: {value!r}")
+    raise PackError(f"Unsupported packed date value: {value!r}")
 
 
 def label_key(label: str) -> str:
@@ -151,6 +154,10 @@ def _extract_legal_ending(key: str) -> str | None:
 
 def _fts_quote_token(token: str) -> str:
     return '"' + token.replace('"', "") + '"'
+
+
+def _is_fts5_phrase_error(exc: sqlite3.OperationalError) -> bool:
+    return "phrase queries are not supported" in str(exc).lower()
 
 
 def digest(path: Path) -> str:
@@ -201,7 +208,12 @@ class Resolver:
         raw = self._seal.read_bytes()
         if hashlib.sha256(raw).hexdigest() != seal_sha256:
             raise PackError("Unexpected resolver seal")
-        meta = json.loads(raw)
+        try:
+            meta = json.loads(raw)
+        except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+            raise PackError("Corrupt resolver seal JSON") from exc
+        if not isinstance(meta, Mapping):
+            raise PackError("Corrupt resolver seal JSON")
         fmt = meta.get("format")
         if (
             fmt not in SUPPORTED_FORMATS
@@ -214,9 +226,14 @@ class Resolver:
         self.format: str = fmt
         self._is_v2: bool = fmt == FORMAT_V2
         self.compressed: dict[str, Any] | None = _validate_compressed_meta(meta.get("compressed"))
-        self.release_id = meta["releaseId"]
-        self.as_of = date.fromisoformat(meta["asOf"])
-        self.publication_sha256 = meta["publicationSha256"]
+        try:
+            self.release_id = meta["releaseId"]
+            self.as_of = date.fromisoformat(meta["asOf"])
+            self.publication_sha256 = meta["publicationSha256"]
+        except (KeyError, TypeError, ValueError) as exc:
+            raise PackError("Resolver seal missing or invalid required metadata") from exc
+        if not isinstance(self.release_id, str) or not isinstance(self.publication_sha256, str):
+            raise PackError("Resolver seal missing or invalid required metadata")
 
         self._kind_to_id: dict[str, int] = {}
         self._id_to_kind: dict[int, str] = {}
@@ -237,10 +254,14 @@ class Resolver:
             self._db_path.as_uri() + "?mode=ro&immutable=1", uri=True, check_same_thread=False
         )
         try:
-            self._con.execute("PRAGMA query_only=ON")
-            self._con.execute("PRAGMA trusted_schema=OFF")
-            self._con.execute("PRAGMA mmap_size=2147483648")
-            if self._con.execute("SELECT * FROM snapshot").fetchall() != [
+            try:
+                self._con.execute("PRAGMA query_only=ON")
+                self._con.execute("PRAGMA trusted_schema=OFF")
+                self._con.execute("PRAGMA mmap_size=2147483648")
+                snap_rows = self._con.execute("SELECT * FROM snapshot").fetchall()
+            except sqlite3.Error as exc:
+                raise PackError("Corrupt resolver SQLite database or snapshot table") from exc
+            if snap_rows != [
                 (self.format, self.release_id, self.as_of.isoformat(), self.publication_sha256)
             ]:
                 raise PackError("Resolver publication mismatch")
@@ -260,7 +281,11 @@ class Resolver:
             ("role_dict", self._role_to_id, self._id_to_role),
             ("label_kind_dict", self._label_kind_to_id, self._id_to_label_kind),
         ):
-            for dict_id, name in self._con.execute(f"SELECT id, name FROM {table}").fetchall():
+            try:
+                rows = self._con.execute(f"SELECT id, name FROM {table}").fetchall()
+            except sqlite3.Error as exc:
+                raise PackError(f"Resolver v2 pack missing or corrupt dictionary table: {table}") from exc
+            for dict_id, name in rows:
                 fwd[name] = dict_id
                 rev[dict_id] = name
         self._chamber_system_ids = tuple(
@@ -274,7 +299,7 @@ class Resolver:
             meta_rows = dict(self._con.execute("SELECT key, value FROM meta").fetchall())
             self._org_doc_count = int(meta_rows["org_doc_count"])
             self._org_avgdl = float(meta_rows["org_avgdl"])
-        except (sqlite3.OperationalError, KeyError, ValueError) as exc:
+        except (sqlite3.Error, KeyError, ValueError, TypeError) as exc:
             raise PackError("Resolver v2 pack missing or invalid BM25 meta statistics") from exc
         if self._org_doc_count < 0 or not math.isfinite(self._org_avgdl) or self._org_avgdl <= 0.0:
             raise PackError("Resolver v2 pack has invalid BM25 meta statistics")
@@ -308,16 +333,22 @@ class Resolver:
         else:
             current_entity_id = unpack_entity_id(cur_blob)
         role_id = row["role_id"]
-        auth_count = int(row["authority_count"])
+        try:
+            auth_count = int(row["authority_count"])
+            entity_kind = self._id_to_kind[row["kind_id"]]
+            role = None if role_id is None else self._id_to_role[role_id]
+            entity_status = self._id_to_status[row["status_id"]]
+        except (KeyError, ValueError, TypeError) as exc:
+            raise PackError("Corrupt resolver v2 entity row or dictionary reference") from exc
         return {
             "entity_id": entity_id,
             "current_entity_id": current_entity_id,
             "successors": row["successors"],
             "canonical_name": row["canonical_name"],
-            "entity_kind": self._id_to_kind[row["kind_id"]],
-            "role": None if role_id is None else self._id_to_role[role_id],
+            "entity_kind": entity_kind,
+            "role": role,
             "state": row["state"],
-            "entity_status": self._id_to_status[row["status_id"]],
+            "entity_status": entity_status,
             "authority_rank": float(math.log1p(max(0, auth_count))),
         }
 
@@ -325,10 +356,14 @@ class Resolver:
         data = self._hydrate_v2_entity(row)
         raw_label = row["label"]
         tenure = row["tenure"]
+        try:
+            label_kind = self._id_to_label_kind[row["label_kind_id"]]
+        except KeyError as exc:
+            raise PackError("Corrupt resolver v2 label_kind dictionary reference") from exc
         data.update(
             {
                 "label": data["canonical_name"] if raw_label is None else raw_label,
-                "label_kind": self._id_to_label_kind[row["label_kind_id"]],
+                "label_kind": label_kind,
                 "tenure": None if tenure == TENURE_NULL_SENTINEL else tenure,
                 "valid_from": unpack_date(row["start"]),
                 "valid_through": unpack_date(row["end"]),
@@ -337,11 +372,14 @@ class Resolver:
         if include_chambers:
             raw_chambers = row["chambers"]
             if raw_chambers:
-                names = [
-                    self._id_to_system[int(tok)]
-                    for tok in str(raw_chambers).split(",")
-                    if tok
-                ]
+                try:
+                    names = [
+                        self._id_to_system[int(tok)]
+                        for tok in str(raw_chambers).split(",")
+                        if tok
+                    ]
+                except (KeyError, ValueError) as exc:
+                    raise PackError("Corrupt resolver v2 chamber system dictionary reference") from exc
                 data["chambers"] = ",".join(names)
             else:
                 data["chambers"] = None
@@ -404,21 +442,25 @@ class Resolver:
         return self._hydrate_v2_entity(owner)
 
     def _has_unfiltered_exact_label(self, key: str, *, entity_kind: str | None) -> bool:
-        """Lightweight O(log N) existence check for exact org/gov_unit labels ignoring caller filters."""
+        """Lightweight O(log N) existence check for live/redirected exact org/gov_unit labels ignoring filters.
+
+        Excludes split/withdrawn entities (current_id = X'' in v2, current IS NULL in v1) so retired
+        non-resolvable entities never trigger false Dead-End #26 pre-withholding on filtered searches.
+        """
         if not self._is_v2:
             if entity_kind in (None, "organization"):
                 keys = [key] if key.endswith(_ENDINGS) else [key] + [key + suffix for suffix in _ENDINGS]
                 marks = ",".join("?" for _ in keys)
                 if self._con.execute(
                     f"""SELECT 1 FROM label l JOIN entity e ON e.rowid = l.owner
-                        WHERE l.k IN ({marks}) AND e.kind = 'organization' LIMIT 1""",
+                        WHERE l.k IN ({marks}) AND e.kind = 'organization' AND e.current IS NOT NULL LIMIT 1""",
                     keys,
                 ).fetchone():
                     return True
             if entity_kind in (None, "gov_unit"):
                 if self._con.execute(
                     """SELECT 1 FROM label l JOIN entity e ON e.rowid = l.owner
-                       WHERE l.k = ? AND e.kind = 'gov_unit' LIMIT 1""",
+                       WHERE l.k = ? AND e.kind = 'gov_unit' AND e.current IS NOT NULL LIMIT 1""",
                     [key],
                 ).fetchone():
                     return True
@@ -431,7 +473,8 @@ class Resolver:
                 marks = ",".join("?" for _ in keys)
                 if self._con.execute(
                     f"""SELECT 1 FROM label l JOIN entity e ON e.rowid = l.owner
-                        WHERE l.k IN ({marks}) AND e.kind_id = ? LIMIT 1""",
+                        WHERE l.k IN ({marks}) AND e.kind_id = ?
+                          AND (e.current_id IS NULL OR e.current_id <> X'') LIMIT 1""",
                     [*keys, org_kind_id],
                 ).fetchone():
                     return True
@@ -440,7 +483,8 @@ class Resolver:
             if gov_kind_id is not None:
                 if self._con.execute(
                     """SELECT 1 FROM label l JOIN entity e ON e.rowid = l.owner
-                       WHERE l.k = ? AND e.kind_id = ? LIMIT 1""",
+                       WHERE l.k = ? AND e.kind_id = ?
+                         AND (e.current_id IS NULL OR e.current_id <> X'') LIMIT 1""",
                     [key, gov_kind_id],
                 ).fetchone():
                     return True
@@ -565,14 +609,19 @@ class Resolver:
         expr = _person_fts_expr(text)
         if not expr:
             return [], False
-        rows = self._con.execute(
-            f"""SELECT {columns},
-                    (SELECT group_concat(system) FROM identifier i WHERE i.owner=l.owner
-                     AND i.system IN ('lis','house_history')) AS chambers
-                FROM person_name f JOIN label l ON f.rowid=l.rowid
-                JOIN entity e ON e.rowid=l.owner WHERE person_name MATCH ? AND e.kind='person'""" + ties,
-            [expr] + bindings,
-        ).fetchall()
+        try:
+            rows = self._con.execute(
+                f"""SELECT {columns},
+                        (SELECT group_concat(system) FROM identifier i WHERE i.owner=l.owner
+                         AND i.system IN ('lis','house_history')) AS chambers
+                    FROM person_name f JOIN label l ON f.rowid=l.rowid
+                    JOIN entity e ON e.rowid=l.owner WHERE person_name MATCH ? AND e.kind='person'""" + ties,
+                [expr] + bindings,
+            ).fetchall()
+        except sqlite3.OperationalError as exc:
+            if _is_fts5_phrase_error(exc):
+                return [], False
+            raise
         overflowed = len(rows) > max_hits
         if overflowed:
             if not truncate_on_overflow:
@@ -598,14 +647,19 @@ class Resolver:
             return [], False
         person_criteria = criteria if kind == "person" else f" AND e.kind_id = ?{criteria}"
         person_bindings = bindings if kind == "person" else [person_kind_id, *bindings]
-        matched_rows = self._con.execute(
-            f"""SELECT f.rowid AS owner
-                FROM person_name f
-                JOIN entity e ON e.rowid = f.rowid
-                WHERE person_name MATCH ?{person_criteria}
-                LIMIT {max_hits + 1}""",
-            [expr, *person_bindings],
-        ).fetchall()
+        try:
+            matched_rows = self._con.execute(
+                f"""SELECT f.rowid AS owner
+                    FROM person_name f
+                    JOIN entity e ON e.rowid = f.rowid
+                    WHERE person_name MATCH ?{person_criteria}
+                    LIMIT {max_hits + 1}""",
+                [expr, *person_bindings],
+            ).fetchall()
+        except sqlite3.OperationalError as exc:
+            if _is_fts5_phrase_error(exc):
+                return [], False
+            raise
         if not matched_rows:
             return [], False
         overflowed = len(matched_rows) > max_hits
@@ -1003,14 +1057,14 @@ class Resolver:
         )
 
         # MHER homonym ambiguity flag: True when Stage 0 overflowed, >= 2 active Stage-0 exact hits collide,
-        # or top candidates share the exact same normalized canonical name.
+        # or top candidates share the exact same normalized matched surface name (canonical or DBA alias).
         ambiguous = stage0_overflow or len(stage0_exact_ids) >= 2
         if not ambiguous and len(ordered) >= 2:
-            if (
-                ordered[0]["match_stage"] == ordered[1]["match_stage"]
-                and label_key(ordered[0]["canonical_name"]) == label_key(ordered[1]["canonical_name"])
-            ):
-                ambiguous = True
+            if ordered[0]["match_stage"] == ordered[1]["match_stage"]:
+                surf0 = label_key(ordered[0].get("matched_label") or ordered[0]["canonical_name"])
+                surf1 = label_key(ordered[1].get("matched_label") or ordered[1]["canonical_name"])
+                if surf0 == surf1:
+                    ambiguous = True
 
         return {
             "verdict": "AMBIGUOUS" if ambiguous else "MATCH",
@@ -1021,19 +1075,21 @@ class Resolver:
 
     def _get_term_dfs(self, tokens: Sequence[str]) -> dict[str, int]:
         """Return document frequencies from build-time `term_df` (`df=1` default for absent rare terms)."""
-        missing = [t for t in tokens if t not in self._term_df_cache]
+        missing = list(dict.fromkeys(t for t in tokens if t not in self._term_df_cache))
         if missing:
-            marks = ",".join("?" for _ in missing)
-            found = dict(
-                self._con.execute(
+            found: dict[str, int] = {}
+            for i in range(0, len(missing), 900):
+                chunk = missing[i : i + 900]
+                marks = ",".join("?" for _ in chunk)
+                for term, df_val in self._con.execute(
                     f"SELECT term, df FROM term_df WHERE term IN ({marks})",
-                    missing,
-                ).fetchall()
-            )
+                    chunk,
+                ).fetchall():
+                    found[term] = int(df_val)
             if len(self._term_df_cache) + len(missing) > _TERM_DF_CACHE_MAX:
                 self._term_df_cache.clear()
             for t in missing:
-                self._term_df_cache[t] = int(found.get(t, 1))
+                self._term_df_cache[t] = found.get(t, 1)
         return {t: self._term_df_cache[t] for t in tokens}
 
     def _compute_okapi_bm25(
@@ -1103,9 +1159,9 @@ class Resolver:
                 return
             filter_parts.append("e.role_id = ?")
             filter_bindings.append(role_id)
-        filter_where = (" WHERE " + " AND ".join(filter_parts)) if filter_parts else ""
-        cap = _BM25_FILTERED_CAP if filter_parts else _BM25_UNFILTERED_CAP
-        alias_cap = _BM25_ALIAS_FILTERED_CAP if filter_parts else _BM25_ALIAS_UNFILTERED_CAP
+        has_filters = bool(filter_parts)
+        cap = _BM25_FILTERED_CAP if has_filters else _BM25_UNFILTERED_CAP
+        alias_cap = _BM25_ALIAS_FILTERED_CAP if has_filters else _BM25_ALIAS_UNFILTERED_CAP
 
         n_tokens = len(tokens)
         token_set = set(tokens)
@@ -1129,19 +1185,51 @@ class Resolver:
         defer_df_threshold = max(_BM25_DEFER_MIN_DF, int(_BM25_DEFER_FRACTION * n_docs))
 
         # Lightweight tuple cursor avoids allocating sqlite3.Row + 10 columns for discarded candidates.
+        # Unfiltered path pushes LIMIT inside the FTS5 subquery (sub-4ms p99); filtered path applies
+        # LIMIT after state/role filtering so small states/roles are never starved by high-authority peers.
         cur = self._con.cursor()
         cur.row_factory = None
-        canon_sql = (
-            "SELECT e.rowid, e.name, e.authority_count "
-            "FROM (SELECT rowid AS f_rowid FROM org_name WHERE org_name MATCH ? LIMIT ?) t "
-            f"JOIN entity e ON e.rowid = t.f_rowid{filter_where}"
-        )
-        alias_sql = (
-            "SELECT m.owner, m.label, e.authority_count "
-            "FROM (SELECT rowid AS a_rowid FROM org_alias_name WHERE org_alias_name MATCH ? LIMIT ?) t "
-            "JOIN org_alias_map m ON m.rowid = t.a_rowid "
-            f"JOIN entity e ON e.rowid = m.owner{filter_where}"
-        )
+        if has_filters:
+            filter_and = " AND ".join(filter_parts)
+            canon_sql = (
+                "SELECT e.rowid, e.name, e.authority_count "
+                "FROM org_name "
+                "JOIN entity e ON e.rowid = org_name.rowid "
+                f"WHERE org_name MATCH ? AND {filter_and} "
+                "LIMIT ?"
+            )
+            alias_sql = (
+                "SELECT m.owner, m.label, e.authority_count "
+                "FROM org_alias_name "
+                "JOIN org_alias_map m ON m.rowid = org_alias_name.rowid "
+                "JOIN entity e ON e.rowid = m.owner "
+                f"WHERE org_alias_name MATCH ? AND {filter_and} "
+                "LIMIT ?"
+            )
+        else:
+            canon_sql = (
+                "SELECT e.rowid, e.name, e.authority_count "
+                "FROM (SELECT rowid AS f_rowid FROM org_name WHERE org_name MATCH ? LIMIT ?) t "
+                "JOIN entity e ON e.rowid = t.f_rowid"
+            )
+            alias_sql = (
+                "SELECT m.owner, m.label, e.authority_count "
+                "FROM (SELECT rowid AS a_rowid FROM org_alias_name WHERE org_alias_name MATCH ? LIMIT ?) t "
+                "JOIN org_alias_map m ON m.rowid = t.a_rowid "
+                "JOIN entity e ON e.rowid = m.owner"
+            )
+
+        def _fetch_fts_candidates(expr: str) -> tuple[list[tuple[int, str, int]], list[tuple[int, str, int]]]:
+            canon_params = [expr, *filter_bindings, cap] if has_filters else [expr, cap]
+            alias_params = [expr, *filter_bindings, alias_cap] if has_filters else [expr, alias_cap]
+            try:
+                c_rows = cur.execute(canon_sql, canon_params).fetchall()
+                a_rows = cur.execute(alias_sql, alias_params).fetchall()
+            except sqlite3.OperationalError as exc:
+                if _is_fts5_phrase_error(exc):
+                    return [], []
+                raise
+            return c_rows, a_rows
 
         def _hydrate_winners(
             winners: list[tuple[int, float, str | None, str]],
@@ -1168,6 +1256,7 @@ class Resolver:
             alias_rows: list[tuple[int, str, int]],
             *,
             required_deferred: tuple[str, ...] = (),
+            require_min_tokens: int | None = None,
             use_prefix: bool = False,
         ) -> dict[int, tuple[int, float, str | None, str, float]]:
             score_dfs = term_dfs
@@ -1198,6 +1287,9 @@ class Resolver:
                     for dt in required_deferred:
                         if dt not in doc_toks:
                             return
+                if require_min_tokens is not None:
+                    if len(token_set.intersection(doc_toks)) < require_min_tokens:
+                        return
                 if not use_prefix:
                     norm = base_norm + len_scale * dl
                     raw_bm25 = 0.0
@@ -1243,7 +1335,7 @@ class Resolver:
         ) -> list[tuple[sqlite3.Row, float, str | None, str]]:
             """Run bounded unordered FTS5 AND on org_name + org_alias_name, deferring ultra-high-DF
             tokens (e.g. 'llc', 'inc', 'of', 'and') from SQLite's linear posting scan to exact Python checks."""
-            if not use_prefix and len(m_toks) >= 2:
+            if not has_filters and not use_prefix and len(m_toks) >= 2:
                 low_df = [t for t in m_toks if term_dfs.get(t, 1) < defer_df_threshold]
                 deferred = tuple(t for t in m_toks if term_dfs.get(t, 1) >= defer_df_threshold)
                 can_defer = bool(deferred) and (
@@ -1257,15 +1349,13 @@ class Resolver:
 
             if can_defer:
                 slim_expr = " AND ".join(_fts_quote_token(t) for t in low_df)
-                canon_rows = cur.execute(canon_sql, [slim_expr, cap, *filter_bindings]).fetchall()
-                alias_rows = cur.execute(alias_sql, [slim_expr, alias_cap, *filter_bindings]).fetchall()
+                canon_rows, alias_rows = _fetch_fts_candidates(slim_expr)
                 best_by_owner = _score_candidates(canon_rows, alias_rows, required_deferred=deferred)
                 # Safety fallback: only if the selective query saturated `cap` and filtered down below `limit`,
                 # run the full AND expression so high-DF suffix queries never starve.
                 if (len(canon_rows) >= cap or len(alias_rows) >= alias_cap) and len(best_by_owner) < limit:
                     full_expr = " AND ".join(_fts_quote_token(t) for t in m_toks)
-                    canon_full = cur.execute(canon_sql, [full_expr, cap, *filter_bindings]).fetchall()
-                    alias_full = cur.execute(alias_sql, [full_expr, alias_cap, *filter_bindings]).fetchall()
+                    canon_full, alias_full = _fetch_fts_candidates(full_expr)
                     extra = _score_candidates(canon_full, alias_full)
                     for oid, item in extra.items():
                         prev = best_by_owner.get(oid)
@@ -1274,8 +1364,7 @@ class Resolver:
             else:
                 q_terms = [f"{_fts_quote_token(t)}*" if use_prefix else _fts_quote_token(t) for t in m_toks]
                 expr = " AND ".join(q_terms)
-                canon_rows = cur.execute(canon_sql, [expr, cap, *filter_bindings]).fetchall()
-                alias_rows = cur.execute(alias_sql, [expr, alias_cap, *filter_bindings]).fetchall()
+                canon_rows, alias_rows = _fetch_fts_candidates(expr)
                 if not canon_rows and not alias_rows:
                     return []
                 best_by_owner = _score_candidates(canon_rows, alias_rows, use_prefix=use_prefix)
@@ -1285,12 +1374,15 @@ class Resolver:
             ranked = sorted(best_by_owner.values(), key=lambda item: (-item[4], item[1], item[0]))
             return _hydrate_winners([(oid, s, lbl, dk) for oid, s, lbl, dk, _ in ranked[:oversample]])
 
-        def _exec_or_match(expr: str) -> list[tuple[sqlite3.Row, float, str | None, str]]:
-            canon_rows = cur.execute(canon_sql, [expr, cap, *filter_bindings]).fetchall()
-            alias_rows = cur.execute(alias_sql, [expr, alias_cap, *filter_bindings]).fetchall()
+        def _exec_or_match(
+            expr: str, *, require_min_tokens: int | None = None
+        ) -> list[tuple[sqlite3.Row, float, str | None, str]]:
+            canon_rows, alias_rows = _fetch_fts_candidates(expr)
             if not canon_rows and not alias_rows:
                 return []
-            best_by_owner = _score_candidates(canon_rows, alias_rows)
+            best_by_owner = _score_candidates(
+                canon_rows, alias_rows, require_min_tokens=require_min_tokens
+            )
             if not best_by_owner:
                 return []
             ranked = sorted(best_by_owner.values(), key=lambda item: (-item[4], item[1], item[0]))
@@ -1332,8 +1424,8 @@ class Resolver:
                             continue
 
                 if require_min_name_tokens is not None:
-                    cand_toks = set(cand_key.split()) | set(matched_name_key.split())
-                    if len(token_set & cand_toks) < require_min_name_tokens:
+                    # Enforce min-should-match strictly on the SINGLE matched surface field (never cross-field union).
+                    if len(token_set.intersection(matched_name_key.split())) < require_min_name_tokens:
                         continue
 
                 auth = float(data["authority_rank"])
@@ -1389,7 +1481,11 @@ class Resolver:
                     rarest = sorted(tokens, key=lambda t: (term_dfs.get(t, 1), t))[: k_miss + 1]
                     if rarest and not all(t in _HIGH_DF_STOP_TOKENS for t in rarest):
                         or_expr = " OR ".join(_fts_quote_token(t) for t in rarest)
-                        _admit_scored(_exec_or_match(or_expr), "bm25_partial", require_min_name_tokens=min_req)
+                        _admit_scored(
+                            _exec_or_match(or_expr, require_min_tokens=min_req),
+                            "bm25_partial",
+                            require_min_name_tokens=min_req,
+                        )
 
             # Stage 1c: Prefix AND fallback (`"t1"* AND "t2"*`) ONLY if Stage 0 + 1a + 1b yielded 0 hits
             # and every token is >= 4 chars (prevents 3-char "law*"/"med*" prefix storms and keeps OOD at 0 FPs).
@@ -1527,7 +1623,12 @@ class ParquetRing2ExactIdLookup:
         manifest_path, manifest_bytes, manifest_sha = self._locate_manifest(publication_sha256)
         self._manifest_path = manifest_path
         self.publication_sha256 = manifest_sha
-        manifest = json.loads(manifest_bytes)
+        try:
+            manifest = json.loads(manifest_bytes)
+        except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+            raise PackError(f"Corrupt publication manifest JSON: {manifest_path.name}") from exc
+        if not isinstance(manifest, Mapping):
+            raise PackError(f"Corrupt publication manifest JSON: {manifest_path.name}")
         expected_schema = (
             "spicyentities.publication.v2"
             if manifest_path.name == "publication.v2.json"
@@ -1540,8 +1641,11 @@ class ParquetRing2ExactIdLookup:
             )
         if not isinstance(manifest.get("privacyAudit"), Mapping) or manifest["privacyAudit"].get("passed") is not True:
             raise PackError("Expected an audited public release")
+        release_id = manifest.get("releaseId")
+        if not isinstance(release_id, str) or not release_id.strip():
+            raise PackError("Publication manifest missing releaseId")
         self.schema_version: str = schema_version
-        self.release_id: str = manifest["releaseId"]
+        self.release_id: str = release_id
 
         raw_tables = manifest.get("tables")
         if not isinstance(raw_tables, Mapping):

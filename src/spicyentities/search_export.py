@@ -2074,21 +2074,44 @@ def _iter_source_batches(
             pa.default_memory_pool().release_unused()
 
 
+def _validate_duckdb_config(
+    *,
+    memory_limit: str | None,
+    threads: int | None,
+) -> tuple[str, int]:
+    if memory_limit is not None:
+        if not isinstance(memory_limit, str) or not memory_limit.strip():
+            raise ValueError(f"memory_limit must be a non-empty string or None, got {memory_limit!r}")
+        eff_mem = memory_limit.strip()
+    else:
+        eff_mem = DEFAULT_DUCKDB_MEMORY_LIMIT
+    if threads is not None:
+        if not isinstance(threads, int) or isinstance(threads, bool) or threads < 1:
+            raise ValueError(f"threads must be a positive integer or None, got {threads!r}")
+        eff_threads = threads
+    else:
+        eff_threads = min(2, max(1, os.cpu_count() or 1))
+    return eff_mem, eff_threads
+
+
 def _configure_duckdb_connection(
     temp_dir: Path,
     *,
     memory_limit: str | None,
     threads: int | None,
 ) -> duckdb.DuckDBPyConnection:
+    eff_mem, eff_threads = _validate_duckdb_config(memory_limit=memory_limit, threads=threads)
     db_path = temp_dir / "work.duckdb"
     con = duckdb.connect(str(db_path))
-    con.execute(f"SET temp_directory = {_sql_quote(temp_dir.as_posix())}")
-    con.execute("SET preserve_insertion_order = false")
-    con.execute("SET enable_progress_bar = false")
-    eff_mem = memory_limit or DEFAULT_DUCKDB_MEMORY_LIMIT
-    con.execute(f"SET memory_limit = {_sql_quote(eff_mem)}")
-    eff_threads = threads if threads is not None else min(2, max(1, os.cpu_count() or 1))
-    con.execute(f"SET threads = {int(eff_threads)}")
+    try:
+        con.execute(f"SET temp_directory = {_sql_quote(temp_dir.as_posix())}")
+        con.execute("SET preserve_insertion_order = false")
+        con.execute("SET enable_progress_bar = false")
+        con.execute(f"SET memory_limit = {_sql_quote(eff_mem)}")
+        con.execute(f"SET threads = {eff_threads}")
+    except BaseException:
+        con.close()
+        raise
     return con
 
 
@@ -2137,6 +2160,7 @@ def write_search_entities_duckdb(
     active_sources, effective_ring1 = _resolve_active_sources(
         sources, ring1_only=ring1_only, ring1_entity_centric=ring1_entity_centric
     )
+    _validate_duckdb_config(memory_limit=memory_limit, threads=threads)
     out_dir = Path(search_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     staged = out_dir / ".part.parquet.tmp"
@@ -2403,6 +2427,7 @@ def write_search_entities_sharded(
     active_sources, effective_ring1 = _resolve_active_sources(
         sources, ring1_only=ring1_only, ring1_entity_centric=ring1_entity_centric
     )
+    _validate_duckdb_config(memory_limit=memory_limit, threads=threads)
     if max_shard_bytes < 1:
         raise ValueError("max_shard_bytes must be >= 1")
     if max_row_group_rows < 1:

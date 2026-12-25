@@ -1940,6 +1940,14 @@ def _org(anchor: Anchor, name: str, kind: str, *, identifiers: Sequence[Anchor],
 # Identifier systems the view bridges onto an agency record besides its slug and regulations.gov code.
 AGENCY_EXTRA_SYSTEMS = ("federal_hierarchy_org", "ecfr_agency", "opm_subelement", "fpds_agency", "lcnaf")
 
+# Constitutional legislative chambers carried inside RefSpec's Federal Register agency view
+# (fr_id 502 = U.S. House of Representatives). Classified as `legislative_body` symmetrically
+# with United States Senate and United States Congress (connectors/congress_anchors.py);
+# legislative-branch support agencies (Library of Congress, GAO, GPO, AOC, CBO, MedPAC)
+# remain `federal_agency` (and GAO / Library of Congress are required by
+# guard:sam-federal-registrations to stay `federal_agency` as parents of their SAM registrations).
+LEGISLATIVE_BODY_AGENCY_SLUGS: frozenset[str] = frozenset({"u-s-house-of-representatives"})
+
 
 def _agency_root(fr_id: int, by_fr: Mapping[int, Mapping[str, Any]]) -> Mapping[str, Any]:
     """The agency whose entity carries `fr_id`: the end of its rename chain."""
@@ -1962,7 +1970,8 @@ def _agency_spec(row: Mapping[str, Any], by_fr: Mapping[int, Mapping[str, Any]],
     anchor = ("federal_agencies", row["slug"])
     parent = _agency_root(row["parent_id"], by_fr) if row["parent_id"] is not None else None
     # Federal agencies come from RefSpec's sealed registry view: real public bodies, published.
-    spec = _org(anchor, row["name"], "federal_agency", identifiers=[],
+    org_kind = "legislative_body" if row["slug"] in LEGISLATIVE_BODY_AGENCY_SLUGS else "federal_agency"
+    spec = _org(anchor, row["name"], org_kind, identifiers=[],
                 parent=("federal_agencies", parent["slug"]) if parent else None, audience="publishable")
     spec["events"] = []
     for member in chain:
@@ -2879,7 +2888,7 @@ def _apply_wave3_overlay(
         wbe_quarantined_ids: set[tuple[str, str]] = {
             ("ct_witness_appearance", w) for w in open_quarantine_wks
         } | {
-            ("lda_lobbyist", l) for l in open_quarantine_lda_ids
+            ("lda_lobbyist", lid) for lid in open_quarantine_lda_ids
         }
         wbe_target_index: dict[tuple[str, str], dict[str, Any]] = {}
         wbe_spine_owner: dict[tuple[str, str], tuple[str, str]] = {}
@@ -3144,7 +3153,7 @@ def _apply_wave3_overlay(
         wapm_quarantined_ids: set[tuple[str, str]] = {
             ("ct_witness_appearance", w) for w in open_quarantine_wks
         } | {
-            ("lda_lobbyist", l) for l in open_quarantine_lda_ids
+            ("lda_lobbyist", lid) for lid in open_quarantine_lda_ids
         }
         wapm_target_index: dict[tuple[str, str], dict[str, Any]] = {}
         wapm_spine_owner: dict[tuple[str, str], tuple[str, str]] = {}
@@ -3426,7 +3435,7 @@ def _apply_wave3_overlay(
         wcr_quarantined_ids: set[tuple[str, str]] = {
             ("ct_witness_appearance", w) for w in open_quarantine_wks
         } | {
-            ("lda_lobbyist", l) for l in open_quarantine_lda_ids
+            ("lda_lobbyist", lid) for lid in open_quarantine_lda_ids
         }
         wcr_target_index: dict[tuple[str, str], dict[str, Any]] = {}
         wcr_spine_owner: dict[tuple[str, str], tuple[str, str]] = {}
@@ -3745,7 +3754,7 @@ def _apply_wave3_overlay(
         wfc_quarantined_ids: set[tuple[str, str]] = {
             ("ct_witness_appearance", w) for w in open_quarantine_wks
         } | {
-            ("lda_lobbyist", l) for l in open_quarantine_lda_ids
+            ("lda_lobbyist", lid) for lid in open_quarantine_lda_ids
         }
         wfc_target_index: dict[tuple[str, str], dict[str, Any]] = {}
         wfc_spine_owner: dict[tuple[str, str], tuple[str, str]] = {}
@@ -4060,7 +4069,7 @@ def _apply_wave3_overlay(
         woc_quarantined_ids: set[tuple[str, str]] = {
             ("ct_witness_appearance", w) for w in open_quarantine_wks
         } | {
-            ("lda_lobbyist", l) for l in open_quarantine_lda_ids
+            ("lda_lobbyist", lid) for lid in open_quarantine_lda_ids
         }
         woc_target_index: dict[tuple[str, str], dict[str, Any]] = {}
         woc_spine_owner: dict[tuple[str, str], tuple[str, str]] = {}

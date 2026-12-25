@@ -4,8 +4,11 @@ Strictly isolated from ``spicyentities.entity_graph._cycle_edges``:
 - Reads read-only from ``projected_relationships.parquet`` filtering strictly to
   ``is_current = TRUE AND NOT conflict AND NOT cycle_quarantined`` (and ``audience = 'publishable'``,
   never re-ingesting ``assertion_basis = 'derived'`` rows).
-- Separates **direct** ownership predicates (``cms_direct_owner_of``, ``sec_adv_direct_owner_of``,
-  ``pudl_ex21_subsidiary_of``, ``gleif_direct_parent``, ``controlled_by_exempt_org``) from
+- Separates **direct** equity-control predicates (derived from ``schema_contract.v1.json``'s
+  ``scc_ownership_predicates()`` minus multi-hop indirect, top-level regulatory parent, academic,
+  and umbrella-subfund predicates — covering ``cms_direct_owner_of``, ``sec_adv_direct_owner_of``,
+  ``pudl_ex21_subsidiary_of``, ``gleif_direct_parent``, ``controlled_by_exempt_org``,
+  ``bank_holding_subsidiary_of``, and ``telecom_holding_subsidiary_of``) from
   **transitive ultimate-parent** assertions (``gleif_ultimate_parent``, ``ultimate_parent``) so
   direct and transitive edges are never summed into ``row_sum = 2.0`` ties.
 - Decomposes the directed direct-ownership graph into Tarjan SCCs in linear ``O(V + E)`` time,
@@ -34,10 +37,16 @@ from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, date, datetime
 from pathlib import Path
+from types import MappingProxyType
 from typing import Any
 
 import pyarrow as pa
 import pyarrow.parquet as pq
+
+from spicyentities.schema_contract import (
+    ownership_predicate_orientation as _contract_ownership_orientation,
+    scc_ownership_predicates as _contract_scc_predicates,
+)
 
 ALPHA_ICON_METHOD_VERSION = "alpha-icon@v1"
 CONSTANT_ASSERTION_BASIS = "derived"
@@ -60,16 +69,16 @@ FORBIDDEN_OUTPUT_NAMES: frozenset[str] = frozenset(
     }
 )
 
-# Strictly separate DIRECT ownership predicates from TRANSITIVE ultimate-parent predicates (P0-2).
-DIRECT_PREDICATES: frozenset[str] = frozenset(
+# Weighted direct equity predicates whose stakes are parsed from role_detail.
+WEIGHTED_DIRECT_PREDICATES: frozenset[str] = frozenset(
     {
         "cms_direct_owner_of",
         "sec_adv_direct_owner_of",
         "pudl_ex21_subsidiary_of",
-        "gleif_direct_parent",
-        "controlled_by_exempt_org",
     }
 )
+
+# Strictly separate DIRECT ownership predicates from TRANSITIVE ultimate-parent predicates (P0-2).
 TRANSITIVE_ULTIMATE_PREDICATES: frozenset[str] = frozenset(
     {
         "gleif_ultimate_parent",
@@ -77,27 +86,85 @@ TRANSITIVE_ULTIMATE_PREDICATES: frozenset[str] = frozenset(
     }
 )
 
-# Edge orientation in projected_relationships:
-# - 'child_to_parent': subject_entity_id is owned/child, object_entity_id is owner/parent
-# - 'owner_to_child':  subject_entity_id is owner/parent, object_entity_id is owned/child
-PREDICATE_ORIENTATION: Mapping[str, str] = {
-    "cms_direct_owner_of": "owner_to_child",
-    "sec_adv_direct_owner_of": "owner_to_child",
-    "pudl_ex21_subsidiary_of": "child_to_parent",
-    "gleif_direct_parent": "child_to_parent",
-    "gleif_ultimate_parent": "child_to_parent",
-    "ultimate_parent": "child_to_parent",
-    "controlled_by_exempt_org": "child_to_parent",
-}
-
-CONTROLLING_UNWEIGHTED_PREDICATES: frozenset[str] = frozenset(
+# SCC-quarantined predicates from schema_contract.v1.json that intentionally stay outside
+# alpha-ICON's direct corporate equity matrix W_dir (preserving exact (I - W_dir)^-1 W_ext):
+# - cms_indirect_owner_of / sec_adv_indirect_owner_of: multi-hop indirect disclosures (overlap
+#   direct edges on 11,373 CMS + 7,264 SEC ADV children in seed-v72; mixing into W_dir would
+#   double-count stakes across hops into row_sum > 1.0)
+# - cms_ma_parent_of / epa_tri_parent_of: top-level regulatory parent-org / facility-parent
+#   assertions rather than 1-hop direct equity transition stakes
+# - ror_parent_of: academic/research institutional affiliation hierarchy (multi-parent consortia)
+# - gleif_subfund_of: umbrella-fund compartment membership isolated from corporate consolidation
+ALPHA_ICON_EXCLUDED_SCC_PREDICATES: frozenset[str] = frozenset(
     {
-        "gleif_direct_parent",
-        "gleif_ultimate_parent",
-        "ultimate_parent",
-        "controlled_by_exempt_org",
+        "cms_indirect_owner_of",
+        "sec_adv_indirect_owner_of",
+        "cms_ma_parent_of",
+        "epa_tri_parent_of",
+        "ror_parent_of",
+        "gleif_subfund_of",
     }
 )
+
+
+def _normalize_alpha_icon_orientation(contract_orientation: str) -> str:
+    """Translate canonical schema_contract orientation to alpha-ICON's edge orientation vocabulary."""
+    if contract_orientation == "child_to_parent":
+        return "child_to_parent"
+    if contract_orientation == "parent_to_child":
+        return "owner_to_child"
+    raise ValueError(
+        f"Unsupported alpha-ICON ownership orientation from schema_contract: {contract_orientation!r}"
+    )
+
+
+def _build_alpha_icon_predicate_tables() -> tuple[
+    frozenset[str],
+    frozenset[str],
+    Mapping[str, str],
+]:
+    """Derive DIRECT_PREDICATES, CONTROLLING_UNWEIGHTED_PREDICATES, and PREDICATE_ORIENTATION
+    directly from canonical ``schema_contract.v1.json`` fail-closed."""
+    scc_preds = _contract_scc_predicates()
+    orientations = _contract_ownership_orientation()
+
+    unknown_excluded = sorted(ALPHA_ICON_EXCLUDED_SCC_PREDICATES - scc_preds)
+    if unknown_excluded:
+        raise RuntimeError(
+            f"alpha_icon excluded SCC predicate(s) missing from schema_contract: {unknown_excluded}"
+        )
+
+    admitted = scc_preds - ALPHA_ICON_EXCLUDED_SCC_PREDICATES
+    missing_transitive = sorted(TRANSITIVE_ULTIMATE_PREDICATES - admitted)
+    if missing_transitive:
+        raise RuntimeError(
+            f"alpha_icon transitive ultimate predicate(s) missing from schema_contract SCC set: {missing_transitive}"
+        )
+    missing_weighted = sorted(WEIGHTED_DIRECT_PREDICATES - admitted)
+    if missing_weighted:
+        raise RuntimeError(
+            f"alpha_icon weighted direct predicate(s) missing from schema_contract SCC set: {missing_weighted}"
+        )
+
+    direct = admitted - TRANSITIVE_ULTIMATE_PREDICATES
+    controlling_unweighted = admitted - WEIGHTED_DIRECT_PREDICATES
+    orientation_map = MappingProxyType(
+        {
+            pred: _normalize_alpha_icon_orientation(orientations[pred])
+            for pred in sorted(admitted)
+        }
+    )
+    return direct, controlling_unweighted, orientation_map
+
+
+# Derived from canonical schema_contract.v1.json (never hardcoded):
+# - 'child_to_parent': subject_entity_id is owned/child, object_entity_id is owner/parent
+# - 'owner_to_child':  subject_entity_id is owner/parent, object_entity_id is owned/child
+(
+    DIRECT_PREDICATES,
+    CONTROLLING_UNWEIGHTED_PREDICATES,
+    PREDICATE_ORIENTATION,
+) = _build_alpha_icon_predicate_tables()
 
 SEC_ADV_OWNERSHIP_CODE_WEIGHTS: Mapping[str, float] = {
     "E": 0.75,
@@ -1267,6 +1334,7 @@ def compute_alpha_icon(
 
 
 __all__ = [
+    "ALPHA_ICON_EXCLUDED_SCC_PREDICATES",
     "ALPHA_ICON_METHOD_VERSION",
     "CONSTANT_ASSERTION_BASIS",
     "CONTROLLING_UNWEIGHTED_PREDICATES",
@@ -1277,6 +1345,7 @@ __all__ = [
     "PREDICATE_ORIENTATION",
     "SEC_ADV_OWNERSHIP_CODE_WEIGHTS",
     "TRANSITIVE_ULTIMATE_PREDICATES",
+    "WEIGHTED_DIRECT_PREDICATES",
     "AlphaIconConfig",
     "_build_csr_from_edges",
     "_solve_from_csr",

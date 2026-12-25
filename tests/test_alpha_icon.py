@@ -147,6 +147,16 @@ def test_extract_ownership_weight_orientation_and_codes() -> None:
         "child_to_parent",
         1.0,
     )
+    assert extract_ownership_weight("bank_holding_subsidiary_of", None) == (
+        "child_to_parent",
+        1.0,
+    )
+    assert extract_ownership_weight("telecom_holding_subsidiary_of", None) == (
+        "child_to_parent",
+        1.0,
+    )
+    assert extract_ownership_weight("bank_holding_parent_of", None) is None
+    assert extract_ownership_weight("telecom_holding_parent_of", None) is None
     assert extract_ownership_weight("lobbies_for", None) is None
 
 

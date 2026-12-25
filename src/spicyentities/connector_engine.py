@@ -46,6 +46,7 @@ import pyarrow.dataset as ds
 import pyarrow.parquet as pq
 
 from spicyentities import irs_roster
+from spicyentities._seed_data import LEGISLATIVE_BODY_AGENCY_SLUGS
 from spicyentities.base_snapshot import (
     L1_HOLDER_INDEX_SCHEMA,
     VerifiedBaseSnapshot,
@@ -3281,11 +3282,32 @@ def _run_connectors_single_phase(
                   AND entity_id NOT IN (SELECT person_id FROM base_people)
                 """
             )
+            legislative_slugs_in = _sql_in(tuple(sorted(LEGISLATIVE_BODY_AGENCY_SLUGS)))
             con.execute(
-                """
+                f"""
                 CREATE TABLE merged_orgs AS
-                SELECT org_id, canonical_name, org_kind, parent_org_id, state, country, status, audience
-                FROM base_orgs
+                WITH legislative_body_base_ids AS (
+                    SELECT DISTINCT entity_id
+                    FROM base_anchor_res
+                    WHERE entity_kind = 'organization'
+                      AND source_system = 'federal_agencies'
+                      AND source_identifier IN ({legislative_slugs_in})
+                )
+                SELECT
+                    b.org_id,
+                    b.canonical_name,
+                    CASE
+                        WHEN b.org_kind = 'federal_agency' AND lb.entity_id IS NOT NULL
+                            THEN 'legislative_body'
+                        ELSE b.org_kind
+                    END AS org_kind,
+                    b.parent_org_id,
+                    b.state,
+                    b.country,
+                    b.status,
+                    b.audience
+                FROM base_orgs AS b
+                LEFT JOIN legislative_body_base_ids AS lb ON lb.entity_id = b.org_id
                 UNION ALL
                 SELECT
                     entity_id AS org_id,

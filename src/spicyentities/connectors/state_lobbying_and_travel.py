@@ -43,6 +43,8 @@ from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any
 
+import spicy_docs_persons as sdp
+
 from spicyentities.connector_engine import StatutoryWallViolationError
 from spicyentities.connector_spec import (
     ConnectorContext,
@@ -96,7 +98,118 @@ _OCD_PERSON_RE = re.compile(
 )
 _BIOGUIDE_RE = re.compile(r"^[A-Z][0-9]{6}$")
 _STATE_RE = re.compile(r"^[A-Z]{2}$")
+_YEAR_RE = re.compile(r"((?:19|20)[0-9]{2})")
 _EMAIL_RE = re.compile(r"[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,}", re.I)
+_CIVIC_CLIENT_TOKENS: frozenset[str] = frozenset({
+    "project", "projects", "local", "county", "city", "state", "town", "village",
+    "campus", "fund", "funds", "campaign", "action", "committee", "center", "centre",
+    "group", "network", "club", "party", "caucus", "chapter", "branch", "voice",
+    "voices", "watch", "initiative", "forum", "conservancy", "rights", "justice",
+    "defense", "health", "energy", "water", "power", "bank", "credit", "church",
+    "temple", "synagogue", "mosque", "media", "press", "news", "radio", "sports",
+    "arts", "park", "parks", "trust", "chamber", "coalition", "council", "board",
+    "union", "guild", "league", "society", "institute", "foundation", "association",
+    "federation", "alliance", "organization", "commission", "authority", "district",
+    "agency", "department", "office", "bureau", "pac", "afl", "cio", "seiu", "afscme",
+    "ibew", "atu", "ufcw", "uaw", "nea", "aft", "naacp", "aclu", "aarp", "nra",
+})
+
+
+_NUM_ONLY_ORG_RE = re.compile(r"^[0-9$,.\s%+-]+$")
+_TRAILING_PAREN_TAG_RE = re.compile(r"\s*\([^)]{1,120}\)\s*$")
+_PRE_COMMA_PAREN_TAG_RE = re.compile(r"\s*\([^)]{1,80}\)(?=\s*,)")
+_TRAILING_ACRONYM_PAREN_RE = re.compile(r"\s*\([^)]{1,24}\)\s*$")
+_CA_ENTITY_ID_PREFIX_RE = re.compile(r"^[CEFP][0-9]", re.I)
+# Tokens that identify organizations, municipalities, firms, committees, or agencies rather than human lobbyists.
+_NON_PERSON_LOBBYIST_TOKENS: frozenset[str] = frozenset({
+    "city", "county", "town", "village", "borough", "municipality", "district",
+    "authority", "commission", "committee", "council", "board", "department",
+    "agency", "office", "bureau", "ministry", "government", "governmental",
+    "public", "affairs", "group", "associates", "partners", "partnership",
+    "advisors", "advisers", "management", "capital", "holdings", "holding",
+    "ventures", "investments", "investors", "services", "solutions", "strategies",
+    "consulting", "consultants", "advocacy", "advocates", "relations",
+    "communications", "legislative", "policy", "politics", "political",
+    "law", "firm", "firms", "attorneys", "attorney", "counsel", "judges",
+    "network", "center", "centre", "house", "project", "projects", "plaza",
+    "alliance", "coalition", "majority", "association", "assn", "foundation",
+    "institute", "society", "federation", "league", "union", "guild", "chamber",
+    "club", "party", "caucus", "campaign", "pac", "superpac", "action",
+    "fund", "funds", "trust", "ranchcorp", "corp", "corporation", "inc",
+    "incorporated", "llc", "llp", "pllc", "ltd", "limited", "plc", "company",
+    "enterprises", "industries", "international", "national", "global",
+    "citizens", "voters", "taxpayers", "friends", "consumers", "workers",
+    "employees", "teachers", "nurses", "hospital", "hospitals", "health",
+    "healthcare", "medical", "energy", "power", "water", "bank", "bancorp",
+    "financial", "insurance", "realty", "properties", "media", "press",
+    "technologies", "technology", "systems", "labs", "pharma", "pharmaceuticals",
+    "therapeutics", "son", "sons", "bros", "brothers", "wyeth", "ingelheim",
+    "boehringer", "tejon", "honeywell", "dewey", "brandberry", "brandeberry",
+    "california", "colorado", "washington", "texas", "minnesota", "alameda",
+    "modesto", "sacramento", "oakland", "seattle", "denver", "austin",
+})
+_NON_PERSON_LOBBYIST_PHRASES_RE = re.compile(
+    r"(?i)(?:"
+    r"\b(?:city|county|town|state|village|port)\s+of\b"
+    r"|\b(?:yes|no)\s+on\b"
+    r"|\bpublic\s+affairs\b"
+    r"|\bgovernmental?\s+(?:affairs|relations)\b"
+    r"|\b(?:law|legal)\s+(?:office|offices|firm|group|center|corp)\b"
+    r"|\bl\.?\s*l\.?\s*[cp]\.?\b"
+    r"|\bp\.?\s*[ac]\.?\b"
+    r"|\b&\s*son\b"
+    r")"
+)
+
+
+def _self_loop_org_key(raw_name: object) -> str:
+    """Punctuation- and acronym-folded org key for self-lobbying suppression across firm/client namespaces."""
+    s = clean_text(raw_name)
+    if not s:
+        return ""
+    s = _TRAILING_ACRONYM_PAREN_RE.sub("", s)
+    s = s.replace(".", "")
+    return normalize_name(s)
+
+
+def _clean_lobbyist_person_name(raw_name: object) -> str:
+    """Clean a registered lobbyist person name, stripping CO/TX/CA parenthetical employer/title tags."""
+    cleaned = clean_text(raw_name)
+    if not cleaned:
+        return ""
+    # Strip pre-comma title/firm parentheticals ("Willens (Vice President), Todd" -> "Willens, Todd")
+    # and trailing employer/title parentheticals ("Gerber, Lynn (Americans For Prosperity)" -> "Gerber, Lynn").
+    cleaned = _PRE_COMMA_PAREN_TAG_RE.sub("", cleaned).strip()
+    while True:
+        stripped = _TRAILING_PAREN_TAG_RE.sub("", cleaned).strip()
+        if stripped != cleaned and len(stripped) >= 3 and ("," in stripped or len(stripped.split()) >= 2):
+            cleaned = stripped
+        else:
+            break
+    return cleaned
+
+
+def _is_valid_state_lobbying_org(
+    raw_name: object, *, lob_name: str = "", is_client: bool = False
+) -> bool:
+    """Reject placeholders, numeric/dollar values, personal names, and self-named solo lobbyists from org minting."""
+    cleaned = clean_text(raw_name)
+    if not cleaned or _NUM_ONLY_ORG_RE.fullmatch(cleaned) or is_natural_person_or_placeholder_org(cleaned):
+        return False
+    norm = normalize_name(cleaned)
+    if not norm or len(norm) < 2 or norm.isdigit():
+        return False
+    if lob_name and norm == normalize_name(lob_name):
+        return False
+    if has_corporate_or_institutional_marker(cleaned) or sdp.is_non_person_or_error_name(cleaned):
+        return True
+    if is_client:
+        toks = set(norm.split())
+        if toks & _CIVIC_CLIENT_TOKENS:
+            return True
+        if len(toks) >= 3 and any(ch.isdigit() for ch in cleaned):
+            return True
+    return False
 _XML_FORBIDDEN_DECL_RE = re.compile(rb"<!(?:DOCTYPE|ENTITY)\b", re.I)
 _FORBIDDEN_PERSONAL_PII_COLS: frozenset[str] = frozenset({
     "home_address",
@@ -129,28 +242,41 @@ def _to_decimal(val: object) -> Decimal:
 
 
 def _is_valid_lobbyist_person_name(raw_name: object) -> bool:
-    """Validate & scrub registered state lobbyist person names (P1-6)."""
-    cleaned = clean_text(raw_name)
+    """Validate & scrub registered state lobbyist person names (P0-2 & P1-6)."""
+    cleaned = _clean_lobbyist_person_name(raw_name)
     if not cleaned or len(cleaned) < 2:
         return False
     if _EMAIL_RE.search(cleaned):
         return False
+    # Reject digits ("Abdul0786", "89881 FORD", "YES ON 1A") and ampersands ("S.C. JOHNSON & SON").
+    if any(ch.isdigit() for ch in cleaned) or "&" in cleaned or "/" in cleaned:
+        return False
+    if _NON_PERSON_LOBBYIST_PHRASES_RE.search(cleaned):
+        return False
     norm = normalize_name(cleaned)
     if not norm or norm.isdigit() or norm in NATURAL_PERSON_ORG_PLACEHOLDERS:
         return False
-    # Never mint corporate/organization strings as a person!
-    if has_corporate_or_institutional_marker(cleaned):
+    # Never mint corporate/organization/governmental strings as a person!
+    if has_corporate_or_institutional_marker(cleaned) or sdp.is_non_person_or_error_name(cleaned):
+        return False
+    toks = norm.split()
+    if len(toks) < 2 or len(toks) > 6:
+        return False
+    if set(toks) & _NON_PERSON_LOBBYIST_TOKENS:
         return False
     return True
 
 
 def _probe_base_openstates_people(
     base_tables: dict[str, Path],
+    scratch_dir: Path | None = None,
 ) -> tuple[dict[str, tuple[str, str]], dict[tuple[str, str], list[str]]]:
     """Return ``(by_ocd_id -> (person_id, norm_name), by_name_state -> [ocd_person_id, ...])`` excluding judicial people."""
     people_path = base_tables.get("linked/people")
     ids_path = base_tables.get("linked/entity-identifiers")
     redir_path = base_tables.get("linked/entity-redirects")
+    orgs_path = base_tables.get("linked/organizations")
+    rels_path = base_tables.get("linked/entity-relationships")
     if (
         not people_path
         or not ids_path
@@ -158,42 +284,102 @@ def _probe_base_openstates_people(
         or not Path(ids_path).is_file()
     ):
         return {}, {}
-    con = open_duckdb()
+    con = open_duckdb(scratch_dir)
     try:
-        register_parquet_literal(con, "b_people", Path(people_path))
+        pcols = register_parquet_literal(con, "b_people", Path(people_path))
         register_parquet_literal(con, "b_ids", Path(ids_path))
         if redir_path and Path(redir_path).is_file():
             register_parquet_literal(con, "b_redir", Path(redir_path))
             redir_join = "LEFT JOIN b_redir AS r ON r.superseded_id = i.person_id"
             res_pid = "COALESCE(r.current_id, i.person_id)"
+            org_redir_join = "LEFT JOIN b_redir AS r ON r.superseded_id = i.org_id"
+            res_oid = "COALESCE(r.current_id, i.org_id)"
         else:
             redir_join = ""
             res_pid = "i.person_id"
+            org_redir_join = ""
+            res_oid = "i.org_id"
 
-        rows = con.execute(
-            f"""
-            WITH res AS (
-                SELECT i.source_system, i.source_identifier, {res_pid} AS pid
-                FROM b_ids AS i
-                {redir_join}
-                WHERE i.entity_kind = 'person' AND i.person_id IS NOT NULL
-            ),
-            judicial AS (
-                SELECT person_id AS pid FROM b_people
-                WHERE primary_role IN ('judge', 'non_article_iii_judge')
-                UNION
-                SELECT pid FROM res
-                WHERE source_system IN ('fjc', 'courtlistener_person', 'scdb_justice')
-            )
-            SELECT r.source_identifier, p.person_id, p.canonical_name, UPPER(COALESCE(p.state, ''))
-            FROM res AS r
-            JOIN b_people AS p ON p.person_id = r.pid
-            WHERE r.source_system = 'ocd_person'
-              AND p.status IN ('active', 'inactive')
-              AND p.audience = 'publishable'
-              AND p.person_id NOT IN (SELECT pid FROM judicial)
-            """
-        ).fetchall()
+        if "state" in pcols:
+            rows = con.execute(
+                f"""
+                WITH res AS (
+                    SELECT i.source_system, i.source_identifier, {res_pid} AS pid
+                    FROM b_ids AS i
+                    {redir_join}
+                    WHERE i.entity_kind = 'person' AND i.person_id IS NOT NULL
+                ),
+                judicial AS (
+                    SELECT person_id AS pid FROM b_people
+                    WHERE primary_role IN ('judge', 'non_article_iii_judge')
+                    UNION
+                    SELECT pid FROM res
+                    WHERE source_system IN ('fjc', 'courtlistener_person', 'scdb_justice')
+                )
+                SELECT r.source_identifier, p.person_id, p.canonical_name, UPPER(COALESCE(p.state, ''))
+                FROM res AS r
+                JOIN b_people AS p ON p.person_id = r.pid
+                WHERE r.source_system = 'ocd_person'
+                  AND p.status IN ('active', 'inactive')
+                  AND p.audience = 'publishable'
+                  AND p.person_id NOT IN (SELECT pid FROM judicial)
+                """
+            ).fetchall()
+        else:
+            state_cte = "person_states AS (SELECT CAST(NULL AS VARCHAR) AS ocd_id, CAST('' AS VARCHAR) AS st WHERE FALSE)"
+            if (
+                orgs_path
+                and rels_path
+                and Path(orgs_path).is_file()
+                and Path(rels_path).is_file()
+            ):
+                register_parquet_literal(con, "b_orgs", Path(orgs_path))
+                register_parquet_literal(con, "b_rels", Path(rels_path))
+                state_cte = f"""
+                ocd_org_states AS (
+                    SELECT i.source_identifier AS ocd_org_id, UPPER(TRIM(COALESCE(o.state, ''))) AS st
+                    FROM b_ids AS i
+                    {org_redir_join}
+                    JOIN b_orgs AS o ON o.org_id = {res_oid}
+                    WHERE i.entity_kind = 'organization'
+                      AND i.source_system = 'ocd_organization'
+                      AND LENGTH(TRIM(COALESCE(o.state, ''))) = 2
+                ),
+                person_states AS (
+                    SELECT DISTINCT rel.subject_identifier AS ocd_id, oo.st
+                    FROM b_rels AS rel
+                    JOIN ocd_org_states AS oo ON oo.ocd_org_id = rel.object_identifier
+                    WHERE rel.subject_system = 'ocd_person'
+                      AND rel.object_system = 'ocd_organization'
+                )
+                """
+            rows = con.execute(
+                f"""
+                WITH res AS (
+                    SELECT i.source_system, i.source_identifier, {res_pid} AS pid
+                    FROM b_ids AS i
+                    {redir_join}
+                    WHERE i.entity_kind = 'person' AND i.person_id IS NOT NULL
+                ),
+                judicial AS (
+                    SELECT person_id AS pid FROM b_people
+                    WHERE primary_role IN ('judge', 'non_article_iii_judge')
+                    UNION
+                    SELECT pid FROM res
+                    WHERE source_system IN ('fjc', 'courtlistener_person', 'scdb_justice')
+                ),
+                {state_cte}
+                SELECT DISTINCT r.source_identifier, p.person_id, p.canonical_name, COALESCE(ps.st, '')
+                FROM res AS r
+                JOIN b_people AS p ON p.person_id = r.pid
+                LEFT JOIN person_states AS ps ON ps.ocd_id = r.source_identifier
+                WHERE r.source_system = 'ocd_person'
+                  AND p.status IN ('active', 'inactive')
+                  AND p.audience = 'publishable'
+                  AND p.person_id NOT IN (SELECT pid FROM judicial)
+                """
+            ).fetchall()
+
         by_ocd: dict[str, tuple[str, str]] = {}
         by_name_state: dict[tuple[str, str], list[str]] = {}
         for ocd_id_raw, pid_raw, cname_raw, st_raw in rows:
@@ -202,7 +388,9 @@ def _probe_base_openstates_people(
             st = clean_text(st_raw).upper()
             by_ocd[ocd_id] = (str(pid_raw), norm)
             if norm and st:
-                by_name_state.setdefault((norm, st), []).append(ocd_id)
+                bucket = by_name_state.setdefault((norm, st), [])
+                if ocd_id not in bucket:
+                    bucket.append(ocd_id)
         return by_ocd, by_name_state
     finally:
         con.close()
@@ -521,10 +709,14 @@ class StateLobbyingAndTravelConnector:
                 used_pins.append(pin)
 
         base_tables_dict = dict(ctx.base_tables)
-        by_ein, by_name_state, _ = probe_base_orgs(ctx.base_tables)
-        base_charters = probe_base_system_ids(
-            ctx.base_tables, entity_kind="organization", source_systems=("state_charter",)
+        by_ein, by_name_state, _ = probe_base_orgs(
+            ctx.base_tables,
+            allowed_systems=(ALLOWED_STATE_ORG_SPINE_SYSTEMS - {"state_charter"})
+            | ALLOWED_TRAVEL_SPONSOR_SPINE_SYSTEMS,
+            include_ein=False,
+            scratch_dir=ctx.scratch_dir,
         )
+        base_charters: dict[tuple[str, str], tuple[str, str, str, str]] = {}
         base_ocd_by_id, base_ocd_by_name_state = _probe_base_openstates_people(base_tables_dict)
         base_state_leg = _probe_base_state_legislatures(base_tables_dict)
         base_senators_by_name, verified_senator_bioguides = _probe_base_senators(base_tables_dict)
@@ -595,7 +787,9 @@ class StateLobbyingAndTravelConnector:
 
         con = open_duckdb(ctx.scratch_dir)
         try:
-            # 1. Frontier 1 State Lobbying Parquets (CA, TX, NY, FL, WA, IL, ...)
+            # First pass: collect only concrete charter IDs referenced by state_pins (avoids loading 16M charters!)
+            cand_charter_ids: set[str] = set()
+            pin_cols_cache: list[tuple[str, ConnectorInputPin, set[str]]] = []
             for p_idx, spin in enumerate(state_pins):
                 vname = f"state_lob_{p_idx}"
                 cols = register_parquet_literal(con, vname, Path(spin.path))
@@ -605,279 +799,499 @@ class StateLobbyingAndTravelConnector:
                     view_name=vname,
                     extra_forbidden_cols=_FORBIDDEN_PERSONAL_PII_COLS,
                 )
+                pin_cols_cache.append((vname, spin, cols))
+                for c_col in ("firm_state_charter_id", "client_state_charter_id", "state_charter_id"):
+                    if c_col in cols:
+                        for (cid_val,) in con.execute(
+                            f"SELECT DISTINCT TRIM(CAST({c_col} AS VARCHAR)) FROM {vname} "
+                            f"WHERE NULLIF(TRIM(CAST({c_col} AS VARCHAR)), '') IS NOT NULL"
+                        ).fetchall():
+                            if cid_val:
+                                cand_charter_ids.add(str(cid_val))
 
-                def _col_or_null(*candidates: str) -> str:
+            if cand_charter_ids:
+                base_charters = probe_base_system_ids(
+                    ctx.base_tables,
+                    entity_kind="organization",
+                    source_systems=("state_charter",),
+                    candidate_ids=cand_charter_ids,
+                    scratch_dir=ctx.scratch_dir,
+                )
+
+            as_of_year = ctx.as_of.year
+
+            # 1. Frontier 1 State Lobbying Parquets (DuckDB SQL pre-aggregated per edge family for 5.66M+ scale!)
+            for vname, spin, cols in pin_cols_cache:
+                def _col_str(*candidates: str) -> str:
                     for c in candidates:
                         if c in cols:
-                            return c
-                    return "NULL"
+                            return f"TRIM(COALESCE(CAST({c} AS VARCHAR), ''))"
+                    return "''"
 
-                rows = con.execute(
+                def _col_date(*candidates: str) -> str:
+                    for c in candidates:
+                        if c in cols:
+                            return f"TRY_CAST(SUBSTRING(TRIM(CAST({c} AS VARCHAR)), 1, 10) AS DATE)"
+                    return "CAST(NULL AS DATE)"
+
+                def _col_dec(*candidates: str) -> str:
+                    for c in candidates:
+                        if c in cols:
+                            return (
+                                f"GREATEST(COALESCE(TRY_CAST(REPLACE(REPLACE(TRIM(CAST({c} AS VARCHAR)), ',', ''), '$', '') "
+                                f"AS DECIMAL(18,2)), 0), 0)"
+                            )
+                    return "CAST(0 AS DECIMAL(18,2))"
+
+                st_raw_sql = _col_str("state_code", "state", "jurisdiction")
+                st_norm_sql = (
+                    f"CASE WHEN UPPER({st_raw_sql}) LIKE 'US-%' THEN SUBSTRING(UPPER({st_raw_sql}), 4, 2) "
+                    f"ELSE UPPER({st_raw_sql}) END"
+                )
+                yr_raw_sql = _col_str("filing_year", "session_year", "year", "reporting_year")
+                pstart_sql = _col_date("period_start", "effective_date", "filing_date", "report_date")
+                pend_sql = _col_date("period_end", "termination_date", "report_date", "filing_date")
+
+                if "filer_type" in cols and "filer_name" in cols:
+                    firm_nm_sql = (
+                        "CASE WHEN LOWER(TRIM(COALESCE(CAST(filer_type AS VARCHAR), ''))) = 'client' THEN '' "
+                        f"ELSE {_col_str('firm_name', 'registrant_name', 'lobbyist_or_firm_name', 'filer_name')} END"
+                    )
+                    cli_nm_sql = (
+                        "CASE WHEN LOWER(TRIM(COALESCE(CAST(filer_type AS VARCHAR), ''))) = 'client' "
+                        f"THEN TRIM(COALESCE(CAST(filer_name AS VARCHAR), '')) "
+                        f"ELSE {_col_str('client_name', 'client_or_employer_name', 'beneficial_client_name')} END"
+                    )
+                else:
+                    firm_nm_sql = _col_str("firm_name", "registrant_name", "lobbyist_or_firm_name", "filer_name")
+                    cli_nm_sql = _col_str("client_name", "client_or_employer_name", "beneficial_client_name")
+
+                rec_id_sql = _col_str("record_id", "filing_id", "registration_id", "report_id")
+                lvl_type_sql = _col_str("level_or_type")
+                lob_id_sql = _col_str("lobbyist_id")
+                lob_nm_sql = _col_str("lobbyist_name", "official_or_employee_name")
+                firm_id_sql = _col_str("firm_id", "employer_or_firm_id", "registrant_id")
+                cli_id_sql = _col_str("client_id", "client_or_employer_id")
+                bill_sql = _col_str("bill_id", "bill_number", "bill_or_subject_id")
+                pos_sql = _col_str("position", "bill_position", "position_norm")
+                comp_sql = _col_dec("compensation_usd", "amount_usd", "total_amount", "compensation_amount")
+                ocd_sql = _col_str("openstates_person_id", "ocd_person_id")
+                dual_sql = _col_str("official_dual_role", "public_office_held", "public_office_or_description")
+                fch_sql = _col_str("firm_state_charter_id")
+                cch_sql = _col_str("client_state_charter_id", "state_charter_id")
+                max_plausible_year = as_of_year + 5
+
+                con.execute(
                     f"""
-                    SELECT {_col_or_null('record_id', 'filing_id')},
-                           {_col_or_null('state_code', 'state')},
-                           {_col_or_null('filing_year', 'session_year', 'year')},
-                           {_col_or_null('period_start', 'effective_date')},
-                           {_col_or_null('period_end', 'termination_date')},
-                           {_col_or_null('lobbyist_id')},
-                           {_col_or_null('lobbyist_name')},
-                           {_col_or_null('firm_id', 'employer_or_firm_id', 'registrant_id')},
-                           {_col_or_null('firm_name', 'registrant_name')},
-                           {_col_or_null('client_id')},
-                           {_col_or_null('client_name')},
-                           {_col_or_null('bill_id', 'bill_number')},
-                           {_col_or_null('position', 'bill_position')},
-                           {_col_or_null('compensation_usd', 'amount_usd')},
-                           {_col_or_null('openstates_person_id', 'ocd_person_id')},
-                           {_col_or_null('official_dual_role', 'public_office_held')},
-                           {_col_or_null('firm_state_charter_id')},
-                           {_col_or_null('client_state_charter_id', 'state_charter_id')}
-                    FROM {vname}
+                    CREATE OR REPLACE TEMP VIEW _norm_lob AS
+                    WITH base_r AS (
+                        SELECT
+                            {rec_id_sql} AS rec_id,
+                            UPPER({lvl_type_sql}) AS lvl_type,
+                            {st_norm_sql} AS st,
+                            TRY_CAST(NULLIF(regexp_extract({yr_raw_sql}, '((?:19|20)[0-9]{{2}})', 1), '') AS INTEGER) AS yr_start,
+                            TRY_CAST(NULLIF(regexp_extract({yr_raw_sql}, '(?:19|20)[0-9]{{2}}[^0-9]+((?:19|20)[0-9]{{2}})', 1), '') AS INTEGER) AS yr_end,
+                            CASE
+                                WHEN {pstart_sql} BETWEEN DATE '1970-01-01' AND make_date({max_plausible_year}, 12, 31)
+                                THEN {pstart_sql}
+                                ELSE CAST(NULL AS DATE)
+                            END AS pstart,
+                            CASE
+                                WHEN {pend_sql} BETWEEN DATE '1970-01-01' AND make_date({max_plausible_year}, 12, 31)
+                                THEN {pend_sql}
+                                ELSE CAST(NULL AS DATE)
+                            END AS pend,
+                            {lob_id_sql} AS lob_id,
+                            {lob_nm_sql} AS lob_nm,
+                            {firm_id_sql} AS firm_id,
+                            {firm_nm_sql} AS firm_nm,
+                            {cli_id_sql} AS cli_id,
+                            {cli_nm_sql} AS cli_nm,
+                            {bill_sql} AS bill_id,
+                            LOWER({pos_sql}) AS pos,
+                            {comp_sql} AS comp_usd,
+                            {ocd_sql} AS ocd_pid,
+                            {dual_sql} AS dual_role,
+                            {fch_sql} AS firm_charter,
+                            {cch_sql} AS cli_charter
+                        FROM {vname}
+                    ),
+                    dated AS (
+                        SELECT
+                            *,
+                            LEAST(GREATEST(COALESCE(yr_start, EXTRACT(YEAR FROM pstart)::INTEGER, {as_of_year}), 1970), {max_plausible_year}) AS fy,
+                            LEAST(GREATEST(COALESCE(yr_end, yr_start, EXTRACT(YEAR FROM pend)::INTEGER, EXTRACT(YEAR FROM pstart)::INTEGER, {as_of_year}), 1970), {max_plausible_year}) AS fy_end
+                        FROM base_r
+                        WHERE regexp_full_match(st, '^[A-Z]{{2}}$')
+                    ),
+                    bounded AS (
+                        SELECT
+                            *,
+                            COALESCE(pstart, make_date(fy, 1, 1)) AS raw_from,
+                            COALESCE(pend, make_date(fy_end, 12, 31)) AS raw_through
+                        FROM dated
+                    )
+                    SELECT
+                        COALESCE(NULLIF(rec_id, ''), st || ':' || CAST(fy AS VARCHAR)) AS rec_id,
+                        lvl_type,
+                        st,
+                        fy,
+                        LEAST(raw_from, raw_through) AS v_from,
+                        GREATEST(raw_from, raw_through) AS v_through,
+                        lob_id,
+                        lob_nm,
+                        firm_id,
+                        firm_nm,
+                        cli_id,
+                        cli_nm,
+                        bill_id,
+                        pos,
+                        comp_usd,
+                        ocd_pid,
+                        dual_role,
+                        firm_charter,
+                        cli_charter
+                    FROM bounded
                     """
-                ).fetchall()
+                )
 
+                # (a) state_lobbies_for (DuckDB grouped!)
+                # P0-2: NEVER emit state_lobbies_for from CA individual/employer/quarterly non-authorization forms
+                # (F601/F603/F604/F606/F607/F615/F625/F635/F645) or any row where client_or_employer_id == lobbyist_id
+                # (which collapses unrelated employers onto a single human lobbyist ID!), and suppress ALL self-loops
+                # by normalized name equality in addition to anchor equality!
                 for (
-                    rec_id_raw,
-                    st_raw,
-                    fy_raw,
-                    pstart_raw,
-                    pend_raw,
-                    lob_id_raw,
-                    lob_nm_raw,
-                    firm_id_raw,
-                    firm_nm_raw,
-                    cli_id_raw,
-                    cli_nm_raw,
-                    bill_raw,
-                    pos_raw,
-                    comp_raw,
-                    ocd_pid_raw,
-                    dual_role_raw,
-                    firm_charter_raw,
-                    cli_charter_raw,
-                ) in rows:
-                    st = clean_text(st_raw).upper()
-                    if not _STATE_RE.fullmatch(st):
+                    st, fy, v_from, v_through, firm_id, firm_nm, firm_ch, cli_id, cli_nm, cli_ch,
+                    comp_sum, cnt, prim_rec,
+                ) in con.execute(
+                    """
+                    SELECT
+                        st, fy, v_from, MAX(v_through) AS v_through,
+                        firm_id, firm_nm, firm_charter,
+                        cli_id, cli_nm, cli_charter,
+                        SUM(comp_usd) AS comp_sum,
+                        COUNT(*) AS cnt,
+                        MIN(rec_id) AS prim_rec
+                    FROM _norm_lob
+                    WHERE firm_nm <> '' AND cli_nm <> ''
+                      AND NOT (st = 'CA' AND lvl_type IN ('F601', 'F603', 'F604', 'F606', 'F607', 'F615', 'F625', 'F635', 'F645'))
+                      AND NOT (lob_id <> '' AND cli_id <> '' AND lob_id = cli_id)
+                      AND NOT (firm_id <> '' AND cli_id <> '' AND firm_id = cli_id)
+                    GROUP BY st, fy, v_from, firm_id, firm_nm, firm_charter, cli_id, cli_nm, cli_charter
+                    """
+                ).fetchall():
+                    if not _is_valid_state_lobbying_org(firm_nm, is_client=False):
                         continue
-                    pstart = parse_date(pstart_raw)
-                    pend = parse_date(pend_raw)
-                    fy = int(fy_raw) if fy_raw is not None else (pstart.year if pstart else ctx.as_of.year)
-                    v_from = pstart or date(fy, 1, 1)
-                    v_through = pend or date(fy, 12, 31)
-                    v_from, v_through = clamp_date_range(v_from, v_through)
-
-                    rec_id = clean_text(rec_id_raw) or f"{st}:{fy}"
+                    if not _is_valid_state_lobbying_org(cli_nm, is_client=True):
+                        continue
+                    # Suppress self-lobbying across distinct slob-firm:/slob-client: namespaces!
+                    if _self_loop_org_key(firm_nm) == _self_loop_org_key(cli_nm):
+                        continue
                     ev_base = (
                         f"spicy-regs:state_lobbying@sha256:{spin.sha256}"
-                        f"#{compact_json({'record_id': rec_id, 'state_code': st, 'year': fy})}"
+                        f"#{compact_json({'record_id': str(prim_rec), 'state_code': str(st), 'year': int(fy)})}"
                     )
+                    firm_anchor = _anchor_state_org(
+                        "slob-firm", "state_lobbying_firm", "state_lobbying_firm",
+                        str(st), str(firm_id), str(firm_nm), str(firm_ch) or None,
+                        spin.sha256, ev_base,
+                    )
+                    cli_anchor = _anchor_state_org(
+                        "slob-client", "state_lobbying_client", "state_lobbying_client",
+                        str(st), str(cli_id), str(cli_nm), str(cli_ch) or None,
+                        spin.sha256, ev_base,
+                    )
+                    if firm_anchor == cli_anchor:
+                        continue
+                    firm_canon = (entity_obs_by_key.get(firm_anchor[1]) or {}).get("canonical_name") or str(firm_nm)
+                    cli_canon = (entity_obs_by_key.get(cli_anchor[1]) or {}).get("canonical_name") or str(cli_nm)
+                    if _self_loop_org_key(firm_canon) == _self_loop_org_key(cli_canon):
+                        continue
+                    lkey = (firm_anchor[0], firm_anchor[1], cli_anchor[0], cli_anchor[1], v_from)
+                    cur = lobbies_for_pk.get(lkey)
+                    comp_d = _to_decimal(comp_sum)
+                    if cur is None:
+                        lobbies_for_pk[lkey] = {
+                            "state": str(st),
+                            "fy": int(fy),
+                            "v_through": v_through,
+                            "comp_usd": comp_d,
+                            "count": int(cnt),
+                            "primary_rec": str(prim_rec),
+                            "sha256": spin.sha256,
+                        }
+                    else:
+                        cur["comp_usd"] += comp_d
+                        cur["count"] += int(cnt)
+                        if v_through > cur["v_through"]:
+                            cur["v_through"] = v_through
+                        if str(prim_rec) < cur["primary_rec"]:
+                            cur["primary_rec"] = str(prim_rec)
+                            cur["sha256"] = spin.sha256
 
-                    firm_nm = clean_text(firm_nm_raw)
-                    cli_nm = clean_text(cli_nm_raw)
-                    firm_anchor: tuple[str, str] | None = None
-                    cli_anchor: tuple[str, str] | None = None
-
-                    if firm_nm and not is_natural_person_or_placeholder_org(firm_nm):
-                        firm_anchor = _anchor_state_org(
-                            "slob-firm",
-                            "state_lobbying_firm",
-                            "state_lobbying_firm",
-                            st,
-                            clean_text(firm_id_raw),
-                            firm_nm,
-                            clean_text(firm_charter_raw) or None,
-                            spin.sha256,
-                            ev_base,
+                # (b) state_lobbyist_at (DuckDB grouped!)
+                # P0-2: Restrict CA state_lobbyist minting strictly to individual lobbyist forms (F604/F615)
+                # and reject entity ID prefixes (C/E/F/P); strip CO/TX parenthetical employer/title tags!
+                for (
+                    st, fy, v_from, v_through, lob_id, lob_nm,
+                    firm_id, firm_nm, firm_ch, cli_id, cli_nm, cli_ch, cnt, prim_rec,
+                ) in con.execute(
+                    """
+                    SELECT
+                        st, fy, v_from, MAX(v_through) AS v_through,
+                        lob_id, lob_nm,
+                        firm_id, firm_nm, firm_charter,
+                        CASE WHEN lob_id <> '' AND cli_id = lob_id THEN '' ELSE cli_id END AS cli_id,
+                        cli_nm, cli_charter,
+                        COUNT(*) AS cnt,
+                        MIN(rec_id) AS prim_rec
+                    FROM _norm_lob
+                    WHERE lob_id <> '' AND lob_nm <> '' AND (firm_nm <> '' OR cli_nm <> '')
+                      AND NOT (st = 'CA' AND lvl_type <> '' AND lvl_type NOT IN ('F604', 'F615'))
+                      AND NOT (st = 'CA' AND regexp_matches(UPPER(lob_id), '^[CEFP][0-9]'))
+                    GROUP BY st, fy, v_from, lob_id, lob_nm, firm_id, firm_nm, firm_charter,
+                             CASE WHEN lob_id <> '' AND cli_id = lob_id THEN '' ELSE cli_id END,
+                             cli_nm, cli_charter
+                    """
+                ).fetchall():
+                    if str(st) == "CA" and _CA_ENTITY_ID_PREFIX_RE.match(str(lob_id)):
+                        continue
+                    clean_lob_nm = _clean_lobbyist_person_name(lob_nm)
+                    if not _is_valid_lobbyist_person_name(clean_lob_nm):
+                        continue
+                    ev_base = (
+                        f"spicy-regs:state_lobbying@sha256:{spin.sha256}"
+                        f"#{compact_json({'record_id': str(prim_rec), 'state_code': str(st), 'year': int(fy)})}"
+                    )
+                    target_org: tuple[str, str] | None = None
+                    if firm_nm and _is_valid_state_lobbying_org(firm_nm, lob_name=clean_lob_nm, is_client=False):
+                        target_org = _anchor_state_org(
+                            "slob-firm", "state_lobbying_firm", "state_lobbying_firm",
+                            str(st), str(firm_id), str(firm_nm), str(firm_ch) or None,
+                            spin.sha256, ev_base,
                         )
-                    if cli_nm and not is_natural_person_or_placeholder_org(cli_nm):
-                        cli_anchor = _anchor_state_org(
-                            "slob-client",
-                            "state_lobbying_client",
-                            "state_lobbying_client",
-                            st,
-                            clean_text(cli_id_raw),
-                            cli_nm,
-                            clean_text(cli_charter_raw) or None,
-                            spin.sha256,
-                            ev_base,
+                    elif cli_nm and _is_valid_state_lobbying_org(cli_nm, lob_name=clean_lob_nm, is_client=True):
+                        target_org = _anchor_state_org(
+                            "slob-client", "state_lobbying_client", "state_lobbying_client",
+                            str(st), str(cli_id), str(cli_nm), str(cli_ch) or None,
+                            spin.sha256, ev_base,
                         )
+                    if target_org is None:
+                        continue
+                    slob_id = f"slob-person:{str(st).lower()}:{_slug_id(str(lob_id))}"
+                    if slob_id not in entity_obs_by_key:
+                        entity_obs_by_key[slob_id] = {
+                            "obs_key": slob_id,
+                            "entity_kind": "person",
+                            "anchor_system": "state_lobbyist",
+                            "anchor_identifier": slob_id,
+                            "canonical_name": clean_lob_nm,
+                            "normalized_name": normalize_name(clean_lob_nm) or _slug_id(str(lob_id)),
+                            "role_or_kind": "lobbyist",
+                            "parent_anchor_system": None,
+                            "parent_anchor_identifier": None,
+                            "state": str(st),
+                            "country": "US",
+                            "birth_year": None,
+                            "status": "active",
+                            "audience": "publishable",
+                            "mint_tier": "tier2_ref",
+                            "source_sha256": spin.sha256,
+                            "evidence_locator": ev_base,
+                        }
+                    lakey = (slob_id, target_org[0], target_org[1], v_from)
+                    lacur = lobbyist_at_pk.get(lakey)
+                    if lacur is None:
+                        lobbyist_at_pk[lakey] = {
+                            "state": str(st),
+                            "fy": int(fy),
+                            "v_through": v_through,
+                            "count": int(cnt),
+                            "primary_rec": str(prim_rec),
+                            "sha256": spin.sha256,
+                        }
+                    else:
+                        lacur["count"] += int(cnt)
+                        if v_through > lacur["v_through"]:
+                            lacur["v_through"] = v_through
+                        if str(prim_rec) < lacur["primary_rec"]:
+                            lacur["primary_rec"] = str(prim_rec)
+                            lacur["sha256"] = spin.sha256
 
-                    comp_usd = _to_decimal(comp_raw)
+                # (c) state_lobbied_bill (DuckDB grouped — collapses 2.31M bill rows in <1s!)
+                for (
+                    st, fy, v_from, v_through,
+                    firm_id, firm_nm, firm_ch, cli_id, cli_nm, cli_ch,
+                    bills_list, pos_list, cnt, prim_rec,
+                ) in con.execute(
+                    """
+                    SELECT
+                        st, fy, v_from, MAX(v_through) AS v_through,
+                        firm_id, firm_nm, firm_charter,
+                        cli_id, cli_nm, cli_charter,
+                        list_slice(LIST(DISTINCT bill_id ORDER BY bill_id), 1, 25) AS bills_list,
+                        LIST(DISTINCT NULLIF(pos, '') ORDER BY NULLIF(pos, '')) AS pos_list,
+                        COUNT(*) AS cnt,
+                        MIN(rec_id) AS prim_rec
+                    FROM _norm_lob
+                    WHERE bill_id <> '' AND (cli_nm <> '' OR firm_nm <> '')
+                    GROUP BY st, fy, v_from, firm_id, firm_nm, firm_charter, cli_id, cli_nm, cli_charter
+                    """
+                ).fetchall():
+                    ev_base = (
+                        f"spicy-regs:state_lobbying@sha256:{spin.sha256}"
+                        f"#{compact_json({'record_id': str(prim_rec), 'state_code': str(st), 'year': int(fy)})}"
+                    )
+                    bill_actor: tuple[str, str] | None = None
+                    if cli_nm and _is_valid_state_lobbying_org(cli_nm, is_client=True):
+                        bill_actor = _anchor_state_org(
+                            "slob-client", "state_lobbying_client", "state_lobbying_client",
+                            str(st), str(cli_id), str(cli_nm), str(cli_ch) or None,
+                            spin.sha256, ev_base,
+                        )
+                    elif firm_nm and _is_valid_state_lobbying_org(firm_nm, is_client=False):
+                        bill_actor = _anchor_state_org(
+                            "slob-firm", "state_lobbying_firm", "state_lobbying_firm",
+                            str(st), str(firm_id), str(firm_nm), str(firm_ch) or None,
+                            spin.sha256, ev_base,
+                        )
+                    if bill_actor is None:
+                        continue
+                    st_str = str(st)
+                    if st_str in base_state_leg:
+                        leg_sys = "ocd_organization"
+                        leg_id = base_state_leg[st_str]
+                        leg_mention: str | None = None
+                        leg_basis = "publisher_stated"
+                    else:
+                        leg_sys = "org_mention"
+                        leg_label = f"{st_str} State Legislature"
+                        leg_id = mention_identifier("state-legislature", normalize_name(leg_label))
+                        leg_mention = leg_label
+                        leg_basis = "publisher_stated_name_endpoint"
+                    if bill_actor == (leg_sys, leg_id):
+                        continue
+                    b_set = {str(b) for b in (bills_list or ()) if b}
+                    p_set = {str(p) for p in (pos_list or ()) if p}
+                    bkey = (bill_actor[0], bill_actor[1], leg_sys, leg_id, v_from)
+                    bcur = bill_pk.get(bkey)
+                    if bcur is None:
+                        bill_pk[bkey] = {
+                            "state": st_str,
+                            "fy": int(fy),
+                            "leg_mention": leg_mention,
+                            "leg_basis": leg_basis,
+                            "bills": b_set,
+                            "positions": p_set,
+                            "v_through": v_through,
+                            "count": int(cnt),
+                            "primary_rec": str(prim_rec),
+                            "sha256": spin.sha256,
+                        }
+                    else:
+                        bcur["count"] += int(cnt)
+                        if len(bcur["bills"]) < 25:
+                            bcur["bills"].update(b_set)
+                        bcur["positions"].update(p_set)
+                        if v_through > bcur["v_through"]:
+                            bcur["v_through"] = v_through
+                        if str(prim_rec) < bcur["primary_rec"]:
+                            bcur["primary_rec"] = str(prim_rec)
+                            bcur["sha256"] = spin.sha256
 
-                    # (a) state_lobbies_for: firm -> client (P1-7 self-loop guard + P1-3 exact PK)
-                    if firm_anchor is not None and cli_anchor is not None and firm_anchor != cli_anchor:
-                        lkey = (firm_anchor[0], firm_anchor[1], cli_anchor[0], cli_anchor[1], v_from)
-                        cur = lobbies_for_pk.get(lkey)
-                        if cur is None:
-                            lobbies_for_pk[lkey] = {
-                                "state": st,
-                                "fy": fy,
+                # (d) state_official_dual_employment (compact filtered subset!)
+                for (
+                    rec_id, st, fy, v_from, v_through, lob_nm,
+                    firm_id, firm_nm, firm_ch, cli_id, cli_nm, cli_ch,
+                    ocd_pid, dual_role,
+                ) in con.execute(
+                    """
+                    SELECT
+                        rec_id, st, fy, v_from, v_through, lob_nm,
+                        firm_id, firm_nm, firm_charter,
+                        cli_id, cli_nm, cli_charter,
+                        ocd_pid, dual_role
+                    FROM _norm_lob
+                    WHERE (dual_role <> '' OR ocd_pid <> '')
+                      AND (firm_nm <> '' OR cli_nm <> '')
+                    """
+                ).fetchall():
+                    ev_base = (
+                        f"spicy-regs:state_lobbying@sha256:{spin.sha256}"
+                        f"#{compact_json({'record_id': str(rec_id), 'state_code': str(st), 'year': int(fy)})}"
+                    )
+                    target_org = None
+                    if firm_nm and _is_valid_state_lobbying_org(firm_nm, lob_name=str(lob_nm), is_client=False):
+                        target_org = _anchor_state_org(
+                            "slob-firm", "state_lobbying_firm", "state_lobbying_firm",
+                            str(st), str(firm_id), str(firm_nm), str(firm_ch) or None,
+                            spin.sha256, ev_base,
+                        )
+                    elif cli_nm and _is_valid_state_lobbying_org(cli_nm, lob_name=str(lob_nm), is_client=True):
+                        target_org = _anchor_state_org(
+                            "slob-client", "state_lobbying_client", "state_lobbying_client",
+                            str(st), str(cli_id), str(cli_nm), str(cli_ch) or None,
+                            spin.sha256, ev_base,
+                        )
+                    if target_org is None:
+                        continue
+                    resolved_ocd: str | None = None
+                    explicit_ocd = str(ocd_pid or "")
+                    if explicit_ocd and _OCD_PERSON_RE.fullmatch(explicit_ocd):
+                        if explicit_ocd in base_ocd_by_id:
+                            resolved_ocd = explicit_ocd
+                    elif lob_nm:
+                        norm_l = normalize_name(str(lob_nm))
+                        hits = base_ocd_by_name_state.get((norm_l, str(st)), [])
+                        if len(hits) == 1:
+                            resolved_ocd = hits[0]
+                        elif len(hits) > 1:
+                            hkey = f"{st}:{norm_l}"
+                            if hkey not in seen_dual_holds:
+                                seen_dual_holds.add(hkey)
+                                handle = mention_identifier("state-dual-emp", hkey)
+                                jq_rows.append({
+                                    "record_kind": "review_queue",
+                                    "entity_kind": "person",
+                                    "left_source_system": "person_mention",
+                                    "left_source_identifier": handle,
+                                    "right_source_system": None,
+                                    "right_source_identifier": None,
+                                    "verdict_or_proposed": "positive",
+                                    "evidence_grade": None,
+                                    "method_version": STATE_LOBBYING_TRAVEL_METHOD_VERSION,
+                                    "actor": STATE_LOBBYING_TRAVEL_ACTOR,
+                                    "created_at": now_utc,
+                                    "retracted_at": None,
+                                    "rationale_or_detail": f"Ambiguous state official dual-employment match in {st} ({len(hits)} OpenStates candidates)",
+                                    "audience": "internal_evidence_only",
+                                    "category": "state-dual-employment-ambiguous",
+                                    "reason": "Ambiguous multi-candidate OpenStates namesake held out of state_official_dual_employment",
+                                    "locator": ev_base,
+                                    "disposition": "held",
+                                    "ruling": RULING_DUAL_EMP_AMBIGUOUS,
+                                    "source_sha256": spin.sha256,
+                                })
+                    if resolved_ocd is not None:
+                        dkey = (resolved_ocd, target_org[0], target_org[1], v_from)
+                        dcur = dual_pk.get(dkey)
+                        if dcur is None:
+                            dual_pk[dkey] = {
+                                "state": str(st),
+                                "fy": int(fy),
+                                "role": str(dual_role) or "state_official",
                                 "v_through": v_through,
-                                "comp_usd": comp_usd,
                                 "count": 1,
-                                "primary_rec": rec_id,
+                                "primary_rec": str(rec_id),
                                 "sha256": spin.sha256,
                             }
                         else:
-                            cur["comp_usd"] += comp_usd
-                            cur["count"] += 1
-                            if v_through > cur["v_through"]:
-                                cur["v_through"] = v_through
-                            if rec_id < cur["primary_rec"]:
-                                cur["primary_rec"] = rec_id
-                                cur["sha256"] = spin.sha256
-
-                    # (b) state_lobbyist_at: P1-6 scrub & validate lob_nm before minting state_lobbyist!
-                    lob_id_clean = clean_text(lob_id_raw)
-                    lob_nm = clean_text(lob_nm_raw)
-                    target_org = firm_anchor or cli_anchor
-                    if lob_id_clean and _is_valid_lobbyist_person_name(lob_nm) and target_org is not None:
-                        slob_id = f"slob-person:{st.lower()}:{_slug_id(lob_id_clean)}"
-                        if slob_id not in entity_obs_by_key:
-                            entity_obs_by_key[slob_id] = {
-                                "obs_key": slob_id,
-                                "entity_kind": "person",
-                                "anchor_system": "state_lobbyist",
-                                "anchor_identifier": slob_id,
-                                "canonical_name": lob_nm,
-                                "normalized_name": normalize_name(lob_nm) or _slug_id(lob_id_clean),
-                                "role_or_kind": "lobbyist",
-                                "parent_anchor_system": None,
-                                "parent_anchor_identifier": None,
-                                "state": st,
-                                "country": "US",
-                                "birth_year": None,
-                                "status": "active",
-                                "audience": "publishable",
-                                "mint_tier": "tier2_ref",
-                                "source_sha256": spin.sha256,
-                                "evidence_locator": ev_base,
-                            }
-                        lakey = (slob_id, target_org[0], target_org[1], v_from)
-                        lacur = lobbyist_at_pk.get(lakey)
-                        if lacur is None:
-                            lobbyist_at_pk[lakey] = {
-                                "state": st,
-                                "fy": fy,
-                                "v_through": v_through,
-                                "count": 1,
-                                "primary_rec": rec_id,
-                                "sha256": spin.sha256,
-                            }
-                        else:
-                            lacur["count"] += 1
-                            if v_through > lacur["v_through"]:
-                                lacur["v_through"] = v_through
-                            if rec_id < lacur["primary_rec"]:
-                                lacur["primary_rec"] = rec_id
-                                lacur["sha256"] = spin.sha256
-
-                    # (c) state_lobbied_bill: P2-1 do NOT mint bills as organizations!
-                    # Target corroborated OpenStates state legislature (`ocd_organization`) or `org_mention`
-                    # and carry exact bill_id(s) + positions in role_detail and evidence_locator!
-                    bill_num = clean_text(bill_raw)
-                    bill_actor = cli_anchor or firm_anchor
-                    if bill_num and bill_actor is not None:
-                        if st in base_state_leg:
-                            leg_sys = "ocd_organization"
-                            leg_id = base_state_leg[st]
-                            leg_mention: str | None = None
-                            leg_basis = "publisher_stated"
-                        else:
-                            leg_sys = "org_mention"
-                            leg_label = f"{st} State Legislature"
-                            leg_id = mention_identifier("state-legislature", normalize_name(leg_label))
-                            leg_mention = leg_label
-                            leg_basis = "publisher_stated_name_endpoint"
-                        if bill_actor != (leg_sys, leg_id):
-                            pos = clean_text(pos_raw).lower()
-                            bkey = (bill_actor[0], bill_actor[1], leg_sys, leg_id, v_from)
-                            bcur = bill_pk.get(bkey)
-                            if bcur is None:
-                                bill_pk[bkey] = {
-                                    "state": st,
-                                    "fy": fy,
-                                    "leg_mention": leg_mention,
-                                    "leg_basis": leg_basis,
-                                    "bills": {bill_num},
-                                    "positions": {pos} if pos else set(),
-                                    "v_through": v_through,
-                                    "count": 1,
-                                    "primary_rec": rec_id,
-                                    "sha256": spin.sha256,
-                                }
-                            else:
-                                bcur["count"] += 1
-                                bcur["bills"].add(bill_num)
-                                if pos:
-                                    bcur["positions"].add(pos)
-                                if v_through > bcur["v_through"]:
-                                    bcur["v_through"] = v_through
-                                if rec_id < bcur["primary_rec"]:
-                                    bcur["primary_rec"] = rec_id
-                                    bcur["sha256"] = spin.sha256
-
-                    # (d) state_official_dual_employment: P1-6 fail-closed explicit_ocd in base_ocd_by_id!
-                    dual_role = clean_text(dual_role_raw)
-                    explicit_ocd = clean_text(ocd_pid_raw)
-                    if (dual_role or explicit_ocd) and target_org is not None:
-                        resolved_ocd: str | None = None
-                        if explicit_ocd and _OCD_PERSON_RE.fullmatch(explicit_ocd):
-                            # P1-6: STRICT fail-closed check against non-judicial OpenStates base people!
-                            if explicit_ocd in base_ocd_by_id:
-                                resolved_ocd = explicit_ocd
-                        elif lob_nm:
-                            norm_l = normalize_name(lob_nm)
-                            hits = base_ocd_by_name_state.get((norm_l, st), [])
-                            if len(hits) == 1:
-                                resolved_ocd = hits[0]
-                            elif len(hits) > 1:
-                                hkey = f"{st}:{norm_l}"
-                                if hkey not in seen_dual_holds:
-                                    seen_dual_holds.add(hkey)
-                                    handle = mention_identifier("state-dual-emp", hkey)
-                                    jq_rows.append({
-                                        "record_kind": "review_queue",
-                                        "entity_kind": "person",
-                                        "left_source_system": "person_mention",
-                                        "left_source_identifier": handle,
-                                        "right_source_system": None,
-                                        "right_source_identifier": None,
-                                        "verdict_or_proposed": "positive",
-                                        "evidence_grade": None,
-                                        "method_version": STATE_LOBBYING_TRAVEL_METHOD_VERSION,
-                                        "actor": STATE_LOBBYING_TRAVEL_ACTOR,
-                                        "created_at": now_utc,
-                                        "retracted_at": None,
-                                        "rationale_or_detail": f"Ambiguous state official dual-employment match in {st} ({len(hits)} OpenStates candidates)",
-                                        "audience": "internal_evidence_only",
-                                        "category": "state-dual-employment-ambiguous",
-                                        "reason": "Ambiguous multi-candidate OpenStates namesake held out of state_official_dual_employment",
-                                        "locator": ev_base,
-                                        "disposition": "held",
-                                        "ruling": RULING_DUAL_EMP_AMBIGUOUS,
-                                        "source_sha256": spin.sha256,
-                                    })
-                        if resolved_ocd is not None:
-                            dkey = (resolved_ocd, target_org[0], target_org[1], v_from)
-                            dcur = dual_pk.get(dkey)
-                            if dcur is None:
-                                dual_pk[dkey] = {
-                                    "state": st,
-                                    "fy": fy,
-                                    "role": dual_role or "state_official",
-                                    "v_through": v_through,
-                                    "count": 1,
-                                    "primary_rec": rec_id,
-                                    "sha256": spin.sha256,
-                                }
-                            else:
-                                dcur["count"] += 1
-                                if v_through > dcur["v_through"]:
-                                    dcur["v_through"] = v_through
-                                if rec_id < dcur["primary_rec"]:
-                                    dcur["primary_rec"] = rec_id
-                                    dcur["sha256"] = spin.sha256
+                            dcur["count"] += 1
+                            if v_through > dcur["v_through"]:
+                                dcur["v_through"] = v_through
+                            if str(rec_id) < dcur["primary_rec"]:
+                                dcur["primary_rec"] = str(rec_id)
+                                dcur["sha256"] = spin.sha256
 
             # 2. Senate Privately Sponsored Travel -> sponsored_official_travel
             travel_records_by_pin: list[tuple[ConnectorInputPin, list[dict[str, Any]]]] = []
@@ -1018,6 +1432,10 @@ class StateLobbyingAndTravelConnector:
 
         # Emit deduplicated cross-pin edges
         for (fsys, fid, csys, cid, v_from), rec in sorted(lobbies_for_pk.items()):
+            f_canon = (entity_obs_by_key.get(fid) or {}).get("canonical_name")
+            c_canon = (entity_obs_by_key.get(cid) or {}).get("canonical_name")
+            if f_canon and c_canon and _self_loop_org_key(f_canon) == _self_loop_org_key(c_canon):
+                continue
             ev_loc = (
                 f"spicy-regs:state_lobbying@sha256:{rec['sha256']}"
                 f"#{compact_json({'record_id': rec['primary_rec'], 'state_code': rec['state'], 'year': rec['fy']})}"

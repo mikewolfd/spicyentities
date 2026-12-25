@@ -19,8 +19,9 @@ WITH per_asserter AS (
     MIN(valid_from) AS span_from,
     MAX(COALESCE(valid_through, DATE '9999-12-31')) AS span_through,
     -- An undated listing has a placeholder day. Keep its evidence
-    -- but require an exact day for an appearance to count at the snapshot.
-    MAX(CASE WHEN (relationship_type <> 'testified_representing' OR date_precision = 'exact_day')
+    -- but never project unknown-date episodes as current at the snapshot.
+    MAX(CASE WHEN COALESCE(date_precision, '') <> 'unknown'
+              AND (relationship_type <> 'testified_representing' OR date_precision = 'exact_day')
               AND valid_from <= CAST($as_of AS DATE)
               AND (valid_through IS NULL OR valid_through >= CAST($as_of AS DATE)) THEN 1 ELSE 0 END) AS current_flag,
     -- Owner rule E5 (R12) is computed per episode in answers/relationship-episodes (end_kind = 'assumed_open_rule').

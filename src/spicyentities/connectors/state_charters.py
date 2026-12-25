@@ -1554,9 +1554,25 @@ class StateChartersConnector:
                         )
                         # LEFT JOIN admitted_cids so hit_cnt > 1 ambiguity quarantine STILL fires
                         # when allow_tier2_mint=False (blind-review fix #1).
+                        # SEMI JOIN to only (jurisdiction, manager_norm) keys actually needed by
+                        # filt_managers so 16M+ charters never build a 12M-group LIST() aggregate!
                         con.execute(
                             """
                             CREATE TEMP TABLE active_by_jur_name AS
+                            WITH needed_keys AS (
+                                SELECT DISTINCT mc.jurisdiction, m.manager_norm AS norm_name
+                                FROM filt_managers AS m
+                                JOIN dedup_charters AS mc ON mc.state_charter_id = m.managed_cid
+                                WHERE m.explicit_mcid IS NULL AND m.manager_norm <> ''
+                            ),
+                            scoped_dc AS (
+                                SELECT dc.jurisdiction, dc.norm_name, dc.state_charter_id
+                                FROM dedup_charters AS dc
+                                SEMI JOIN needed_keys AS nk
+                                  ON nk.jurisdiction = dc.jurisdiction
+                                 AND nk.norm_name = dc.norm_name
+                                WHERE dc.is_effectively_active AND dc.norm_name <> ''
+                            )
                             SELECT
                                 dc.jurisdiction,
                                 dc.norm_name,
@@ -1564,9 +1580,8 @@ class StateChartersConnector:
                                 MIN(dc.state_charter_id) AS single_cid,
                                 BOOL_AND(ac.cid IS NOT NULL) AS single_admitted,
                                 LIST(dc.state_charter_id ORDER BY dc.state_charter_id)[:5] AS sample_cids
-                            FROM dedup_charters AS dc
+                            FROM scoped_dc AS dc
                             LEFT JOIN admitted_cids AS ac ON ac.cid = dc.state_charter_id
-                            WHERE dc.is_effectively_active AND dc.norm_name <> ''
                             GROUP BY dc.jurisdiction, dc.norm_name
                             """
                         )

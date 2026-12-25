@@ -242,7 +242,12 @@ class CivicOversightAndVendorsConnector:
             verify_input_pin(pin)
             used_pins.append(pin)
 
-        by_ein, by_name_state, _ = probe_base_orgs(ctx.base_tables)
+        by_ein, by_name_state, _ = probe_base_orgs(
+            ctx.base_tables,
+            allowed_systems=ALLOWED_VENDOR_SPINE_SYSTEMS | ALLOWED_IRS527_PAYER_SPINE_SYSTEMS,
+            include_ein=True,
+            scratch_dir=ctx.scratch_dir,
+        )
         by_code, by_agency_name = probe_agency_crosswalk(ctx.base_tables)
 
         entity_obs_by_key: dict[str, dict[str, Any]] = {}

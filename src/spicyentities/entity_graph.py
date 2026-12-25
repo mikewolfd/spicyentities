@@ -54,7 +54,7 @@ RELATIONSHIP_FAMILIES: tuple[str, ...] = (
     "revolving_door_hearings",
 )
 GRAPH_FAMILY_SHARDS_DIR = "graph"
-FAMILY_SHARD_MAX_BYTES = 10 * 1024 * 1024  # 10 MiB ZSTD browser shard ceiling
+FAMILY_SHARD_MAX_BYTES = 64 * 1024 * 1024  # Aligned with 64 MiB v2 shard cap (Wave C ownership_control ~18 MiB)
 
 _FAMILY_PREDICATES: Mapping[str, frozenset[str]] = {
     "lobbying_fara": frozenset(

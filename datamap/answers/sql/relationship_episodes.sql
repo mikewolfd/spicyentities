@@ -165,6 +165,10 @@ resolved AS (
        AND (e.valid_from = CAST($event_cutoff_date AS DATE)
             OR (EXTRACT(MONTH FROM e.valid_from) = 1 AND EXTRACT(DAY FROM e.valid_from) = 1))
        THEN 'unknown'
+      -- Undated historical judicial education and panel co-sitting fallbacks carry unknown dates
+      -- and must never project as current (P1-2).
+      WHEN e.relationship_type IN ('educated_at', 'panel_colleague_of') AND e.validity_basis = 'snapshot'
+       THEN 'unknown'
       -- The covered-position parser can use a year when the disclosure omits the day.
       WHEN e.relationship_type = 'former_official_of' THEN 'year'
       ELSE 'exact_day'

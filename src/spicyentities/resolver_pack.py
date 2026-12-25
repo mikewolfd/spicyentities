@@ -147,9 +147,11 @@ def _populate(con, db, day, *, government=False, work_dir: Path):
     con.execute("SET VARIABLE day = CAST(? AS DATE)", [day])
     current = """(valid_from IS NULL OR valid_from<=getvariable('day'))
                  AND (valid_through IS NULL OR valid_through>=getvariable('day'))"""
-    # Spill each sorted 10M+ row join to a temporary Parquet file before streaming into SQLite
-    # so DuckDB releases its hash/sort buffers cleanly between stages.
+    # Spill each 20M+ row join and its global ORDER BY in two separate Parquet passes so
+    # DuckDB never holds a 21M+ row hash-join build table and a 23M+ row sort buffer simultaneously.
+    ids_unsorted_pq = work_dir / "identifiers_unsorted.parquet"
     ids_pq = work_dir / "identifiers_sorted.parquet"
+    ids_unsorted_sql = ids_unsorted_pq.as_posix().replace("'", "''")
     ids_sql = ids_pq.as_posix().replace("'", "''")
     con.execute(f"""
         COPY (
@@ -162,25 +164,43 @@ def _populate(con, db, day, *, government=False, work_dir: Path):
             SELECT source_system, source_identifier, num, valid_from::VARCHAR AS vf, valid_through::VARCHAR AS vt
             FROM government_unit_codes c LEFT JOIN (SELECT id, kind, num FROM owners WHERE kind='gov_unit') o
               ON o.id=c.gov_unit_id
-            WHERE {current} ORDER BY 1,2,3,4,5
+            WHERE {current}
+        ) TO '{ids_unsorted_sql}' (FORMAT PARQUET, COMPRESSION ZSTD, ROW_GROUP_SIZE 65536)
+    """)
+    con.execute(f"""
+        COPY (
+            SELECT source_system, source_identifier, num, vf, vt
+            FROM read_parquet('{ids_unsorted_sql}')
+            ORDER BY 1,2,3,4,5
         ) TO '{ids_sql}' (FORMAT PARQUET, COMPRESSION ZSTD, ROW_GROUP_SIZE 65536)
     """)
+    ids_unsorted_pq.unlink()
     con.execute("SET preserve_insertion_order = true")
     db.executemany("INSERT INTO identifier VALUES(?,?,?,?,?)",
                    _rows(con, f"SELECT source_system, source_identifier, num, vf, vt FROM read_parquet('{ids_sql}')"))
     con.execute("SET preserve_insertion_order = false")
     ids_pq.unlink()
 
+    labels_unsorted_pq = work_dir / "labels_unsorted.parquet"
     labels_pq = work_dir / "labels_sorted.parquet"
+    labels_unsorted_sql = labels_unsorted_pq.as_posix().replace("'", "''")
     labels_sql = labels_pq.as_posix().replace("'", "''")
     con.execute(f"""
         COPY (
             SELECT label, label_kind, tenure, valid_from::VARCHAR AS vf, valid_through::VARCHAR AS vt, num, canonical_name
             FROM entity_labels l LEFT JOIN (SELECT id, kind, num, canonical_name FROM owners) o
               ON o.id=l.entity_id AND o.kind=l.entity_kind
-            WHERE {current} ORDER BY num, label_kind, label, tenure, valid_from, valid_through
+            WHERE {current}
+        ) TO '{labels_unsorted_sql}' (FORMAT PARQUET, COMPRESSION ZSTD, ROW_GROUP_SIZE 65536)
+    """)
+    con.execute(f"""
+        COPY (
+            SELECT label, label_kind, tenure, vf, vt, num, canonical_name
+            FROM read_parquet('{labels_unsorted_sql}')
+            ORDER BY num, label_kind, label, tenure, vf, vt
         ) TO '{labels_sql}' (FORMAT PARQUET, COMPRESSION ZSTD, ROW_GROUP_SIZE 65536)
     """)
+    labels_unsorted_pq.unlink()
     con.execute("SET preserve_insertion_order = true")
     labels = _rows(con, f"SELECT label, label_kind, tenure, vf, vt, num, canonical_name FROM read_parquet('{labels_sql}')")
     db.executemany("INSERT INTO label VALUES(?,?,?,?,?,?,?)", (
@@ -244,14 +264,16 @@ def build(export: Path, target: Path, *, publication_sha256: str) -> dict:
         work_dir = Path(tmp)
         with closing(sqlite3.connect(path)) as db:
             with db:
+                mem_limit = os.environ.get("SPICYENTITIES_RESOLVER_DUCKDB_MEMORY_LIMIT", "8GB")
+                max_temp = os.environ.get("SPICYENTITIES_RESOLVER_DUCKDB_MAX_TEMP", "64GB")
                 with duckdb.connect(
                     str(duckdb_path),
                     config={
                         "threads": 1,
-                        "memory_limit": "2GB",
+                        "memory_limit": mem_limit,
                         "preserve_insertion_order": False,
                         "temp_directory": tmp,
-                        "max_temp_directory_size": "20GB",
+                        "max_temp_directory_size": max_temp,
                     },
                 ) as con:
                     publication, day = _inputs(con, export.resolve(), publication_sha256)

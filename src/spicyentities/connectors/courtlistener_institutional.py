@@ -42,6 +42,7 @@ from spicyentities.connector_spec import (
     verify_input_pin,
 )
 from spicyentities.connectors._wavec_common import (
+    JUDICIAL_PII_OUTPUT_RE,
     assert_local_file_pin,
     assert_no_forbidden_columns,
     assert_no_judicial_pii_in_rows,
@@ -74,8 +75,10 @@ ALLOWED_COURTLISTENER_INST_PINS: frozenset[str] = frozenset({
     "court_people_educations",
     "court_people_schools",
     "court_opinion_cluster_panels",
+    "court_opinion_clusters",
     "court_dockets",
 })
+_UNKNOWN_HISTORICAL_DATE = date(1900, 1, 1)
 
 _CL_PERSON_ID_RE = re.compile(r"^[1-9][0-9]{0,11}$")
 _CL_SCHOOL_ID_RE = re.compile(r"^[1-9][0-9]{0,11}$")
@@ -232,6 +235,7 @@ class CourtListenerInstitutionalConnector:
         edu_pin = ctx.input_pins.get("court_people_educations")
         sch_pin = ctx.input_pins.get("court_people_schools")
         pan_pin = ctx.input_pins.get("court_opinion_cluster_panels")
+        clu_pin = ctx.input_pins.get("court_opinion_clusters")
         dkt_pin = ctx.input_pins.get("court_dockets")
 
         if edu_pin is not None and sch_pin is None:
@@ -240,13 +244,18 @@ class CourtListenerInstitutionalConnector:
             )
 
         used_pins: list[ConnectorInputPin] = []
-        for pin in (edu_pin, sch_pin, pan_pin, dkt_pin):
+        for pin in (edu_pin, sch_pin, pan_pin, clu_pin, dkt_pin):
             if pin is not None:
                 assert_local_file_pin(pin, connector_name=self.name)
                 verify_input_pin(pin)
                 used_pins.append(pin)
 
-        by_ein, by_name_state, _ = probe_base_orgs(ctx.base_tables)
+        by_ein, by_name_state, _ = probe_base_orgs(
+            ctx.base_tables,
+            allowed_systems=ALLOWED_SCHOOL_SPINE_SYSTEMS,
+            include_ein=True,
+            scratch_dir=ctx.scratch_dir,
+        )
         entity_obs_by_school: dict[str, dict[str, Any]] = {}
         school_anchors_by_ein: dict[str, set[str]] = {}
         pending_school_eins: dict[str, tuple[str, str, str]] = {}  # obj_id -> (ein, sha, loc)
@@ -365,7 +374,7 @@ class CourtListenerInstitutionalConnector:
                     if dyr_raw is not None:
                         try:
                             y = int(dyr_raw)
-                            if 1750 <= y <= 2035:
+                            if 1750 <= y <= ctx.as_of.year + 1:
                                 dyr = y
                         except (TypeError, ValueError):
                             pass
@@ -374,8 +383,10 @@ class CourtListenerInstitutionalConnector:
                         v_through: date | None = date(dyr, 12, 31)
                         v_basis = "stated"
                     else:
-                        v_from = parse_date(ddate_raw) or ctx.as_of
-                        v_through = None
+                        # P1-2: NEVER stamp dump_date / ctx.as_of or leave valid_through=NULL on undated
+                        # historical judge education (which falsely projected is_current=True!).
+                        v_from = _UNKNOWN_HISTORICAL_DATE
+                        v_through = _UNKNOWN_HISTORICAL_DATE
                         v_basis = "snapshot"
 
                     dlvl = clean_text(dlvl_raw).lower()
@@ -405,6 +416,25 @@ class CourtListenerInstitutionalConnector:
                         if v_through is not None and (cur["v_through"] is None or v_through > cur["v_through"]):
                             cur["v_through"] = v_through
 
+                # Merge undated educated_at rows into an existing dated row for the same (judge, school)
+                # so multi-degree merges never emit a spurious undated episode alongside a dated one!
+                dated_by_pair: dict[tuple[str, str, str], tuple[str, str, str, date]] = {}
+                for ekey, rec in sorted(edu_agg.items()):
+                    if rec["dyr"] is not None:
+                        dated_by_pair.setdefault((ekey[0], ekey[1], ekey[2]), ekey)
+                for ekey in list(edu_agg.keys()):
+                    rec = edu_agg[ekey]
+                    if rec["dyr"] is None:
+                        dated_key = dated_by_pair.get((ekey[0], ekey[1], ekey[2]))
+                        if dated_key is not None and dated_key != ekey:
+                            tgt = edu_agg[dated_key]
+                            tgt["count"] += rec["count"]
+                            tgt["levels"].update(rec["levels"])
+                            tgt["details"].update(rec["details"])
+                            if rec["primary_eid"] < tgt["primary_eid"]:
+                                tgt["primary_eid"] = rec["primary_eid"]
+                            del edu_agg[ekey]
+
                 for (pid, obj_sys, obj_id, v_from), rec in sorted(edu_agg.items()):
                     detail_parts: list[str] = []
                     if rec["levels"]:
@@ -413,6 +443,8 @@ class CourtListenerInstitutionalConnector:
                         detail_parts.append(f"degree_details={','.join(sorted(rec['details'])[:3])}")
                     if rec["dyr"] is not None:
                         detail_parts.append(f"degree_year={rec['dyr']}")
+                    else:
+                        detail_parts.append("date_unknown=true")
                     ev_loc = (
                         f"spicy-regs:court_people_educations@sha256:{edu_pin.sha256}"
                         f"#{compact_json({'education_id': rec['primary_eid'], 'person_id': pid, 'school_id': rec['school_id']})}"
@@ -430,8 +462,8 @@ class CourtListenerInstitutionalConnector:
                         "valid_from": v_from,
                         "valid_through": rec["v_through"],
                         "validity_basis": rec["v_basis"],
-                        "first_observed_on": v_from,
-                        "last_observed_on": rec["v_through"] or v_from,
+                        "first_observed_on": v_from if rec["dyr"] is not None else None,
+                        "last_observed_on": (rec["v_through"] or v_from) if rec["dyr"] is not None else None,
                         "observation_count": rec["count"],
                         "role_detail": ";".join(detail_parts) if detail_parts else None,
                         "asserted_by": COURTLISTENER_ASSERTER_EDUCATIONS,
@@ -451,13 +483,39 @@ class CourtListenerInstitutionalConnector:
                     view_name="cl_panels",
                     extra_forbidden_cols=_FORBIDDEN_BANKRUPTCY_AND_PII_COLS,
                 )
-                dump_e = "MAX(dump_date)" if "dump_date" in pcols else "NULL"
+                has_cluster_dates = False
+                if clu_pin is not None:
+                    ccols = register_parquet_literal(con, "cl_clusters", Path(clu_pin.path))
+                    # Project ONLY (cluster_id, date_filed) — NEVER read `attorneys` or PII!
+                    if "cluster_id" in ccols and "date_filed" in ccols:
+                        has_cluster_dates = True
+                        con.execute(
+                            f"""
+                            CREATE OR REPLACE TEMP VIEW cl_cluster_dates AS
+                            SELECT
+                                TRIM(CAST(cluster_id AS VARCHAR)) AS cluster_id,
+                                CASE
+                                    WHEN TRY_CAST(SUBSTRING(TRIM(CAST(date_filed AS VARCHAR)), 1, 10) AS DATE)
+                                         BETWEEN DATE '1789-01-01' AND DATE '{ctx.as_of.isoformat()}'
+                                    THEN TRY_CAST(SUBSTRING(TRIM(CAST(date_filed AS VARCHAR)), 1, 10) AS DATE)
+                                    ELSE CAST(NULL AS DATE)
+                                END AS date_filed
+                            FROM cl_clusters
+                            WHERE NULLIF(TRIM(CAST(cluster_id AS VARCHAR)), '') IS NOT NULL
+                            """
+                        )
+
+                date_join_sql = (
+                    "LEFT JOIN cl_cluster_dates AS cd ON cd.cluster_id = c.cluster_id"
+                    if has_cluster_dates
+                    else ""
+                )
+                date_col_sql = "cd.date_filed" if has_cluster_dates else "CAST(NULL AS DATE)"
                 pair_rows = con.execute(
                     f"""
                     WITH clean AS (
                         SELECT DISTINCT TRIM(CAST(cluster_id AS VARCHAR)) AS cluster_id,
-                               TRIM(CAST(person_id AS VARCHAR)) AS person_id,
-                               {dump_e} OVER () AS max_dump
+                               TRIM(CAST(person_id AS VARCHAR)) AS person_id
                         FROM cl_panels
                         WHERE regexp_full_match(TRIM(CAST(COALESCE(person_id, '') AS VARCHAR)), '^[1-9][0-9]{{0,11}}$')
                           AND NULLIF(TRIM(CAST(cluster_id AS VARCHAR)), '') IS NOT NULL
@@ -469,15 +527,17 @@ class CourtListenerInstitutionalConnector:
                         HAVING COUNT(*) BETWEEN 2 AND {_MAX_PANEL_SIZE}
                     ),
                     scoped AS (
-                        SELECT c.cluster_id, c.person_id, c.max_dump
+                        SELECT c.cluster_id, c.person_id, {date_col_sql} AS date_filed
                         FROM clean AS c
                         JOIN cluster_sizes AS s ON s.cluster_id = c.cluster_id
+                        {date_join_sql}
                     )
                     SELECT a.person_id AS judge_a,
                            b.person_id AS judge_b,
                            COUNT(*) AS shared_clusters,
                            MIN(a.cluster_id) AS sample_cluster_id,
-                           MAX(a.max_dump) AS dump_date
+                           MIN(a.date_filed) AS min_date_filed,
+                           MAX(a.date_filed) AS max_date_filed
                     FROM scoped AS a
                     JOIN scoped AS b
                       ON a.cluster_id = b.cluster_id
@@ -487,10 +547,26 @@ class CourtListenerInstitutionalConnector:
                     ORDER BY a.person_id ASC, b.person_id ASC
                     """
                 ).fetchall()
-                for judge_a, judge_b, shared_cnt, sample_cid, ddate_raw in pair_rows:
+                for judge_a, judge_b, shared_cnt, sample_cid, min_df_raw, max_df_raw in pair_rows:
                     if str(judge_a) == str(judge_b):
                         continue
-                    obs_date = parse_date(ddate_raw) or ctx.as_of
+                    min_df = parse_date(min_df_raw)
+                    max_df = parse_date(max_df_raw)
+                    if min_df is not None:
+                        v_from = min_df
+                        v_through = max(min_df, max_df or min_df)
+                        v_basis = "observed_span"
+                        first_obs: date | None = v_from
+                        last_obs: date | None = v_through
+                        role_det = f"shared_opinion_clusters={int(shared_cnt)}"
+                    else:
+                        # P1-2: NEVER fabricate dump_date (e.g. 2026-09-30) as a panel sitting date!
+                        v_from = _UNKNOWN_HISTORICAL_DATE
+                        v_through = _UNKNOWN_HISTORICAL_DATE
+                        v_basis = "snapshot"
+                        first_obs = None
+                        last_obs = None
+                        role_det = f"shared_opinion_clusters={int(shared_cnt)};date_unknown=true"
                     ev_loc = (
                         f"spicy-regs:court_opinion_cluster_panels@sha256:{pan_pin.sha256}"
                         f"#{compact_json({'judge_a': str(judge_a), 'judge_b': str(judge_b), 'sample_cluster_id': str(sample_cid), 'shared_clusters': int(shared_cnt)})}"
@@ -505,13 +581,13 @@ class CourtListenerInstitutionalConnector:
                         "object_system": "courtlistener_person",
                         "object_identifier": str(judge_b),
                         "object_mention_text": None,
-                        "valid_from": obs_date,
-                        "valid_through": obs_date,
-                        "validity_basis": "observed_span",
-                        "first_observed_on": obs_date,
-                        "last_observed_on": obs_date,
+                        "valid_from": v_from,
+                        "valid_through": v_through,
+                        "validity_basis": v_basis,
+                        "first_observed_on": first_obs,
+                        "last_observed_on": last_obs,
                         "observation_count": int(shared_cnt),
-                        "role_detail": f"shared_opinion_clusters={int(shared_cnt)}",
+                        "role_detail": role_det,
                         "asserted_by": COURTLISTENER_ASSERTER_PANELS,
                         "method_version": COURTLISTENER_INST_METHOD_VERSION,
                         "evidence_locator": ev_loc,
@@ -594,7 +670,11 @@ class CourtListenerInstitutionalConnector:
                         # P2-2: safe sequence iteration (never split a bare string into characters!)
                         for raw_entity in iter_sequence(items):
                             ent_clean = clean_text(raw_entity)
-                            if not ent_clean or is_natural_person_or_placeholder_org(ent_clean):
+                            if (
+                                not ent_clean
+                                or is_natural_person_or_placeholder_org(ent_clean)
+                                or JUDICIAL_PII_OUTPUT_RE.search(ent_clean)
+                            ):
                                 continue
                             if require_firm:
                                 if not is_likely_law_firm(ent_clean):

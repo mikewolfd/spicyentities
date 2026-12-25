@@ -70,6 +70,7 @@ def _apply_stream_3c_fragment(monkeypatch: pytest.MonkeyPatch) -> dict:
     g = frag["guards_py"]
 
     merged_sys = {**guards.SYSTEM_DEFINITIONS, "sec_crd": None, "sec_adv_file": None}
+    merged_sys.pop("sec_adv_owner", None)
     merged_local = {
         **guards.LOCAL_GRAMMARS,
         "sec_crd": r"^[1-9][0-9]{0,7}$",

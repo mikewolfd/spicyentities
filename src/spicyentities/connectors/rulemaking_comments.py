@@ -165,7 +165,12 @@ class RulemakingCommentsConnector:
                 verify_input_pin(pin)
                 used_pins.append(pin)
 
-        by_ein, by_name_state, _ = probe_base_orgs(ctx.base_tables)
+        by_ein, by_name_state, _ = probe_base_orgs(
+            ctx.base_tables,
+            allowed_systems=ALLOWED_COMMENT_SPINE_SYSTEMS,
+            include_ein=False,
+            scratch_dir=ctx.scratch_dir,
+        )
         by_code, by_agency_name = probe_agency_crosswalk(ctx.base_tables)
         now_utc = datetime(ctx.as_of.year, ctx.as_of.month, ctx.as_of.day, tzinfo=UTC)
 

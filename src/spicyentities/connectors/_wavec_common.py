@@ -27,6 +27,7 @@ from typing import Any
 
 import duckdb
 import pyarrow as pa
+import pyarrow.compute as pc
 import pyarrow.dataset as ds
 
 from spicyentities.connector_engine import StatutoryWallViolationError
@@ -126,8 +127,10 @@ FORBIDDEN_5_USC_DISCLOSURE_COLUMNS: frozenset[str] = frozenset({
 
 JUDICIAL_PII_OUTPUT_RE = re.compile(
     r"(?i)(\b(home\s+address|residential\s+address|residence\s+address|street\s+address|"
-    r"personal\s+pii|ssn|social\s+security|date\s+of\s+birth|dob\s*[:=]|home_address|"
-    r"personal_phone|spouse_name|dependent_name)\b|[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,})"
+    r"personal\s+pii|ssn|social\s+security\s+(?:no\.?|num(?:ber)?|card)|date\s+of\s+birth|"
+    r"dob\s*[:=]|home_address|personal_phone|spouse_name|dependent_name)\b|"
+    r"\bsocial\s+security\s*#|"
+    r"[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,})"
 )
 
 # ---------------------------------------------------------------------------
@@ -645,10 +648,15 @@ def register_parquet_literal(
 
 
 def table_from_rows(rows: Sequence[Mapping[str, Any]], schema: pa.Schema) -> pa.Table:
-    """Build a strictly typed Arrow table matching ``schema``."""
-    if not rows:
+    """Build a strictly typed Arrow table matching ``schema`` in bounded chunks."""
+    n = len(rows)
+    if n == 0:
         return schema.empty_table()
-    return pa.Table.from_pylist(list(rows), schema=schema)
+    chunk = 100_000
+    if n <= chunk:
+        return pa.Table.from_pylist(list(rows), schema=schema)
+    parts = [pa.Table.from_pylist(list(rows[i : i + chunk]), schema=schema) for i in range(0, n, chunk)]
+    return pa.concat_tables(parts)
 
 
 def build_validated_output(
@@ -792,24 +800,27 @@ def assert_no_judicial_pii_in_rows(
 
 
 def assert_org_only_output(out: ConnectorOutput, *, connector_name: str) -> None:
-    """Layer 2 privacy assertion guaranteeing ZERO person entities or person_mention endpoints."""
-    for row in out.entity_obs.to_pylist():
-        if row.get("entity_kind") != "organization":
+    """Layer 2 vectorized privacy assertion guaranteeing ZERO person entities or person_mention endpoints."""
+    if out.entity_obs.num_rows > 0:
+        bad = pc.any(pc.not_equal(out.entity_obs["entity_kind"], "organization")).as_py()
+        if bad:
             raise StatutoryWallViolationError(
                 f"Natural-person privacy wall violation: {connector_name} attempted person entity_obs"
             )
-    for row in out.id_claim.to_pylist():
-        if row.get("entity_kind") != "organization":
+    if out.id_claim.num_rows > 0:
+        bad = pc.any(pc.not_equal(out.id_claim["entity_kind"], "organization")).as_py()
+        if bad:
             raise StatutoryWallViolationError(
                 f"Natural-person privacy wall violation: {connector_name} attempted person id_claim"
             )
-    for row in out.rel_claim.to_pylist():
-        if (
-            row.get("subject_kind") != "organization"
-            or row.get("object_kind") != "organization"
-            or row.get("subject_system") == "person_mention"
-            or row.get("object_system") == "person_mention"
-        ):
+    if out.rel_claim.num_rows > 0:
+        bad_rel = (
+            pc.any(pc.not_equal(out.rel_claim["subject_kind"], "organization")).as_py()
+            or pc.any(pc.not_equal(out.rel_claim["object_kind"], "organization")).as_py()
+            or pc.any(pc.equal(out.rel_claim["subject_system"], "person_mention")).as_py()
+            or pc.any(pc.equal(out.rel_claim["object_system"], "person_mention")).as_py()
+        )
+        if bad_rel:
             raise StatutoryWallViolationError(
                 f"Natural-person privacy wall violation: {connector_name} attempted person rel_claim"
             )
@@ -882,12 +893,19 @@ def is_likely_law_firm(raw_name: object) -> bool:
 
 def probe_base_orgs(
     base_tables: Mapping[str, Path],
+    *,
+    allowed_systems: Sequence[str] | frozenset[str] | None = None,
+    include_ein: bool = True,
+    scratch_dir: Path | None = None,
 ) -> tuple[
     dict[str, list[tuple[str, str, str, str, str]]],
     dict[tuple[str, str], list[tuple[str, str, str]]],
     dict[str, list[tuple[str, str, str, str]]],
 ]:
     """Probe redirect-resolved active publishable base organizations.
+
+    Pass ``allowed_systems`` to filter ``i.source_system`` inside DuckDB SQL so 18M+
+    Tier-2 ``state_charter`` rows are never materialized into Python dicts.
 
     Returns:
       - ``by_ein``: ``ein -> [(org_id, primary_sys, primary_id, norm_name, state), ...]``
@@ -906,7 +924,15 @@ def probe_base_orgs(
     ):
         return {}, {}, {}
 
-    con = open_duckdb()
+    sys_filter = ""
+    if allowed_systems is not None:
+        clean_sys = sorted({str(s).strip() for s in allowed_systems if str(s).strip()})
+        if not clean_sys:
+            return {}, {}, {}
+        sys_sql = ", ".join("'" + s.replace("'", "''") + "'" for s in clean_sys)
+        sys_filter = f"AND i.source_system IN ({sys_sql})"
+
+    con = open_duckdb(scratch_dir)
     try:
         register_parquet_literal(con, "b_orgs", Path(orgs_path))
         register_parquet_literal(con, "b_ids", Path(ids_path))
@@ -929,6 +955,7 @@ def probe_base_orgs(
               AND i.is_primary = TRUE
               AND o.status IN ('active', 'inactive')
               AND o.audience = 'publishable'
+              {sys_filter}
             """
         ).fetchall()
 
@@ -945,27 +972,30 @@ def probe_base_orgs(
                 if st:
                     by_name_state.setdefault((norm, st), []).append((oid, str(ssys), str(sid)))
 
-        ein_rows = con.execute(
-            f"""
-            SELECT {resolved_org} AS resolved_oid, i.source_identifier
-            FROM b_ids AS i
-            {redir_join}
-            WHERE i.entity_kind = 'organization'
-              AND i.source_system = 'ein'
-              AND i.audience = 'publishable'
-            """
-        ).fetchall()
         by_ein: dict[str, list[tuple[str, str, str, str, str]]] = {}
-        for oid_raw, ein_raw in ein_rows:
-            oid = str(oid_raw)
-            ein = normalize_ein(ein_raw)
-            prim = primary_by_org.get(oid)
-            if ein and prim is not None:
-                psys, pid, norm, st = prim
-                entry = (oid, psys, pid, norm, st)
-                bucket = by_ein.setdefault(ein, [])
-                if entry not in bucket:
-                    bucket.append(entry)
+        if include_ein and primary_by_org:
+            ein_rows = con.execute(
+                f"""
+                SELECT {resolved_org} AS resolved_oid, i.source_identifier
+                FROM b_ids AS i
+                {redir_join}
+                WHERE i.entity_kind = 'organization'
+                  AND i.source_system = 'ein'
+                  AND i.audience = 'publishable'
+                """
+            ).fetchall()
+            for oid_raw, ein_raw in ein_rows:
+                oid = str(oid_raw)
+                prim = primary_by_org.get(oid)
+                if prim is None:
+                    continue
+                ein = normalize_ein(ein_raw)
+                if ein:
+                    psys, pid, norm, st = prim
+                    entry = (oid, psys, pid, norm, st)
+                    bucket = by_ein.setdefault(ein, [])
+                    if entry not in bucket:
+                        bucket.append(entry)
 
         return by_ein, by_name_state, by_name
     finally:
@@ -978,6 +1008,8 @@ def probe_base_system_ids(
     entity_kind: str,
     source_systems: Sequence[str],
     exclude_judicial: bool = False,
+    candidate_ids: Sequence[str] | frozenset[str] | None = None,
+    scratch_dir: Path | None = None,
 ) -> dict[tuple[str, str], tuple[str, str, str, str]]:
     """Map ``(source_system, source_identifier) -> (resolved_entity_id, primary_sys, primary_id, norm_name)``."""
     entity_table_key = "linked/people" if entity_kind == "person" else "linked/organizations"
@@ -993,7 +1025,10 @@ def probe_base_system_ids(
     ):
         return {}
 
-    con = open_duckdb()
+    if candidate_ids is not None and len(candidate_ids) == 0:
+        return {}
+
+    con = open_duckdb(scratch_dir)
     try:
         register_parquet_literal(con, "b_ent", Path(ent_path))
         register_parquet_literal(con, "b_ids", Path(ids_path))
@@ -1004,6 +1039,12 @@ def probe_base_system_ids(
         else:
             redir_join = ""
             resolved_id = f"i.{id_col}"
+
+        cand_join = ""
+        if candidate_ids is not None:
+            cand_tbl = pa.table({"cid": pa.array(sorted({str(x) for x in candidate_ids}), type=pa.string())})
+            con.register("_probe_cands", cand_tbl)
+            cand_join = "SEMI JOIN _probe_cands AS _pc ON _pc.cid = r.source_identifier"
 
         sys_list = ", ".join(f"'{s}'" for s in source_systems)
         judicial_filter = ""
@@ -1024,15 +1065,20 @@ def probe_base_system_ids(
                 {redir_join}
                 WHERE i.entity_kind = '{entity_kind}'
                   AND i.{id_col} IS NOT NULL
+            ),
+            filtered AS (
+                SELECT r.source_system, r.source_identifier, r.eid
+                FROM res AS r
+                {cand_join}
+                WHERE r.source_system IN ({sys_list})
             )
             SELECT r.source_system, r.source_identifier, e.{id_col},
                    prim.source_system, prim.source_identifier, e.canonical_name
-            FROM res AS r
+            FROM filtered AS r
             JOIN b_ent AS e ON e.{id_col} = r.eid
             JOIN res AS prim ON prim.eid = e.{id_col} AND prim.is_primary = TRUE
             WHERE e.status IN ('active', 'inactive')
               AND e.audience = 'publishable'
-              AND r.source_system IN ({sys_list})
               {judicial_filter}
             """
         ).fetchall()

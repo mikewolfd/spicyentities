@@ -216,11 +216,17 @@ class CmsOpenPaymentsConnector:
                 verify_input_pin(pin)
                 used_pins.append(pin)
 
-        by_ein, by_name_state, _ = probe_base_orgs(ctx.base_tables)
+        by_ein, by_name_state, _ = probe_base_orgs(
+            ctx.base_tables,
+            allowed_systems=ALLOWED_MANUFACTURER_SPINE_SYSTEMS,
+            include_ein=False,
+            scratch_dir=ctx.scratch_dir,
+        )
         base_hosp_ids = probe_base_system_ids(
             ctx.base_tables,
             entity_kind="organization",
             source_systems=("cms_ccn", "npi", "cms_pac_id"),
+            scratch_dir=ctx.scratch_dir,
         )
 
         entity_obs_by_key: dict[str, dict[str, Any]] = {}

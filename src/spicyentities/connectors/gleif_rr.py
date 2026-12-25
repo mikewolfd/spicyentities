@@ -247,20 +247,28 @@ def format_gleif_ra_entity(
     return val if GLEIF_RA_ENTITY_RE.fullmatch(val) else None
 
 
-def _parse_iso_date(raw: object) -> date | None:
+def _parse_iso_date(
+    raw: object, *, min_year: int = 1800, max_date: date | None = None
+) -> date | None:
     if raw is None:
         return None
     if isinstance(raw, datetime):
-        return raw.date()
-    if isinstance(raw, date):
-        return raw
-    text = _clean_text(raw)
-    if not text:
+        parsed = raw.date()
+    elif isinstance(raw, date):
+        parsed = raw
+    else:
+        text = _clean_text(raw)
+        if not text:
+            return None
+        try:
+            parsed = date.fromisoformat(text[:10])
+        except ValueError:
+            return None
+    if parsed.year < min_year or parsed.year > 2100:
         return None
-    try:
-        return date.fromisoformat(text[:10])
-    except ValueError:
+    if max_date is not None and parsed > max_date:
         return None
+    return parsed
 
 
 def _extract_state_2(region_or_jur: object) -> str | None:
@@ -876,7 +884,7 @@ class GleifRrConnector:
         fdic_ref_pin = ctx.input_pins.get("fdic_reference")
 
         now_utc = datetime(ctx.as_of.year, ctx.as_of.month, ctx.as_of.day, tzinfo=UTC)
-        snap_date = _parse_iso_date(rr_pin.observed_at) or ctx.as_of
+        snap_date = min(_parse_iso_date(rr_pin.observed_at) or ctx.as_of, ctx.as_of)
 
         base_active_leis, base_fdic_by_cert, base_parent_edges = _load_base_state(
             ctx.base_tables, as_of=ctx.as_of
@@ -1060,9 +1068,9 @@ class GleifRrConnector:
                 continue
 
             predicate = PREDICATE_BY_RR_TYPE[row["relationship_type"]]
-            rel_start_dt = _parse_iso_date(row["relationship_period_start"])
+            rel_start_dt = _parse_iso_date(row["relationship_period_start"], max_date=ctx.as_of)
             rel_end_dt = _parse_iso_date(row["relationship_period_end"])
-            last_upd_dt = _parse_iso_date(row["last_update_date"])
+            last_upd_dt = _parse_iso_date(row["last_update_date"], max_date=ctx.as_of)
 
             if rel_start_dt is not None:
                 valid_from = rel_start_dt
@@ -1218,15 +1226,16 @@ class GleifRrConnector:
             if child == parent or child in held_status_leis or parent in held_status_leis:
                 continue
             predicate = PREDICATE_BY_FUND_RR_TYPE[row["relationship_type"]]
-            rel_start_dt = _parse_iso_date(row["relationship_period_start"])
-            rel_end_dt = _parse_iso_date(row["relationship_period_end"])
-            last_upd_dt = _parse_iso_date(row["last_update_date"])
+            # P2-1: Reject bogus GLEIF fund dates < 1900 (e.g. year 0010 / 1010 / 1500 typos) and future start dates.
+            rel_start_dt = _parse_iso_date(row["relationship_period_start"], min_year=1900, max_date=ctx.as_of)
+            rel_end_dt = _parse_iso_date(row["relationship_period_end"], min_year=1900)
+            last_upd_dt = _parse_iso_date(row["last_update_date"], min_year=1900, max_date=ctx.as_of)
             if rel_start_dt is not None:
                 valid_from = rel_start_dt
                 valid_through = rel_end_dt
                 validity_basis = "stated"
             else:
-                valid_from = last_upd_dt or snap_date
+                valid_from = min(last_upd_dt, snap_date) if last_upd_dt is not None else snap_date
                 valid_through = rel_end_dt
                 validity_basis = "snapshot"
             if valid_through is not None and valid_through < valid_from:

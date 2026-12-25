@@ -197,7 +197,12 @@ class FecInstitutionalConnector:
             verify_input_pin(pin)
             used_pins.append(pin)
 
-        by_ein, by_name_state, _ = probe_base_orgs(ctx.base_tables)
+        by_ein, by_name_state, _ = probe_base_orgs(
+            ctx.base_tables,
+            allowed_systems=ALLOWED_FEC_SPINE_SYSTEMS | ALLOWED_FEC_VENDOR_SPINE_SYSTEMS,
+            include_ein=False,
+            scratch_dir=ctx.scratch_dir,
+        )
         rel_rows: list[dict[str, Any]] = []
 
         con = open_duckdb(ctx.scratch_dir)

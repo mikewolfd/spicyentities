@@ -723,6 +723,7 @@ def _prepare_search_context(
               AND length(_se_trim(eid)) > 0
               AND length(eid) <= {SEARCH_MAX_KEY_CHARS}
               AND lkind IS NOT NULL
+              AND lower(lkind) <> 'matching_alias'
               AND lbl IS NOT NULL
             """
         )

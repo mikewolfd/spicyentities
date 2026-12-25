@@ -191,7 +191,12 @@ class Irs990GrantsConnector:
             verify_input_pin(pin)
             used_pins.append(pin)
 
-        by_ein, by_name_state, _ = probe_base_orgs(ctx.base_tables)
+        by_ein, by_name_state, _ = probe_base_orgs(
+            ctx.base_tables,
+            allowed_systems=ALLOWED_GRANT_SPINE_SYSTEMS,
+            include_ein=True,
+            scratch_dir=ctx.scratch_dir,
+        )
         now_utc = datetime(ctx.as_of.year, ctx.as_of.month, ctx.as_of.day, tzinfo=UTC)
 
         entity_obs_by_anchor: dict[str, dict[str, Any]] = {}

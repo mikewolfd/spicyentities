@@ -395,7 +395,7 @@ def test_identifier_valid_from_next_month_is_not_current(tmp_path, monkeypatch) 
 @pytest.mark.ddk_integration
 def test_crosswalk_ignoring_valid_from_is_refused(tmp_path, monkeypatch) -> None:
     project = _copied_sql(tmp_path, "person_crosswalk.sql",
-                          "    AND (valid_from IS NULL OR valid_from <= CAST($as_of AS DATE))\n", "")
+                          "    AND (i.valid_from IS NULL OR i.valid_from <= CAST($as_of AS DATE))\n", "")
     _mutate(monkeypatch, _future_fec)
     message = _refusal(tmp_path, monkeypatch, project_path=project)
     _log("identifier-valid-next-month-projected-as-current", ("guard:crosswalk-agrees:fec_candidate_id",), message)

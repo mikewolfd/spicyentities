@@ -1228,16 +1228,72 @@ class PudlEx21Connector:
                 )
 
                 if ctx.allow_tier2_mint:
+                    # Collect any existing pudl_ex21_sub anchors already in base_tables and any
+                    # pudl_ex21_sub keys attached to an existing SEC CIK via case_a1 id_claims so we
+                    # NEVER emit a competing label_kind='canonical' onto an existing org!
+                    a1_claimed_sub_keys: set[str] = set()
+                    if id_claim_tbl.num_rows > 0:
+                        for row_ic in id_claim_tbl.to_pylist():
+                            if row_ic["source_system"] == PUDL_EX21_SUB_SYSTEM:
+                                a1_claimed_sub_keys.add(str(row_ic["source_identifier"]))
+                    base_pudl_canonical: dict[str, str] = {}
+                    b_ids_p = ctx.base_tables.get("linked/entity-identifiers")
+                    b_orgs_p = ctx.base_tables.get("linked/organizations")
+                    b_red_p = ctx.base_tables.get("linked/entity-redirects")
+                    if b_ids_p and b_orgs_p and Path(b_ids_p).is_file() and Path(b_orgs_p).is_file():
+                        _register_parquet_literal(con, "_b_ids_p21", Path(b_ids_p))
+                        _register_parquet_literal(con, "_b_orgs_p21", Path(b_orgs_p))
+                        _b_org_cols = {
+                            str(r[0]).lower()
+                            for r in con.execute("DESCRIBE _b_orgs_p21").fetchall()
+                        }
+                        _cname_expr = (
+                            "o.canonical_name"
+                            if "canonical_name" in _b_org_cols
+                            else "''::VARCHAR"
+                        )
+                        if b_red_p and Path(b_red_p).is_file():
+                            _register_parquet_literal(con, "_b_red_p21", Path(b_red_p))
+                            _red_j = "LEFT JOIN _b_red_p21 AS r ON r.superseded_id = i.org_id"
+                            _res_o = "COALESCE(r.current_id, i.org_id)"
+                        else:
+                            _red_j = ""
+                            _res_o = "i.org_id"
+                        for sid_b, cname_b in con.execute(
+                            f"""
+                            SELECT i.source_identifier, {_cname_expr}
+                            FROM _b_ids_p21 AS i
+                            {_red_j}
+                            JOIN _b_orgs_p21 AS o ON o.org_id = {_res_o}
+                            WHERE i.entity_kind = 'organization'
+                              AND i.source_system = '{PUDL_EX21_SUB_SYSTEM}'
+                            """
+                        ).fetchall():
+                            if sid_b is not None:
+                                base_pudl_canonical[str(sid_b)] = str(cname_b or "")
+
+                    con.register(
+                        "_a1_claimed_subs",
+                        pa.table({"child_id": pa.array(sorted(a1_claimed_sub_keys), type=pa.string())}),
+                    )
+                    con.register(
+                        "_base_pudl_subs",
+                        pa.table({
+                            "child_id": pa.array(list(base_pudl_canonical.keys()), type=pa.string()),
+                            "base_name": pa.array(list(base_pudl_canonical.values()), type=pa.string()),
+                        }),
+                    )
+
                     entity_obs_tbl = (
                         con.execute(
                             f"""
                             SELECT
-                                concat('pudl_ex21:sub:', child_id) AS obs_key,
+                                concat('pudl_ex21:sub:', sm.child_id) AS obs_key,
                                 'organization'::VARCHAR AS entity_kind,
                                 '{PUDL_EX21_SUB_SYSTEM}'::VARCHAR AS anchor_system,
-                                child_id AS anchor_identifier,
-                                canonical_name,
-                                normalized_name,
+                                sm.child_id AS anchor_identifier,
+                                sm.canonical_name,
+                                sm.normalized_name,
                                 'sec_exhibit21_subsidiary'::VARCHAR AS role_or_kind,
                                 NULL::VARCHAR AS parent_anchor_system,
                                 NULL::VARCHAR AS parent_anchor_identifier,
@@ -1250,9 +1306,10 @@ class PudlEx21Connector:
                                 '{sha_lit}'::VARCHAR AS source_sha256,
                                 concat(
                                     'spicy-regs:pudl_ex21_subsidiaries@sha256:{sha_lit}#',
-                                    CAST(json_object('filing', sample_filing, 'parent_cik', parent_cik, 'sub_key', child_id) AS VARCHAR)
+                                    CAST(json_object('filing', sm.sample_filing, 'parent_cik', sm.parent_cik, 'sub_key', sm.child_id) AS VARCHAR)
                                 ) AS evidence_locator
-                            FROM sub_meta
+                            FROM sub_meta AS sm
+                            ANTI JOIN _a1_claimed_subs AS a1 ON a1.child_id = sm.child_id
                             ORDER BY obs_key ASC
                             """
                         )
@@ -1265,14 +1322,20 @@ class PudlEx21Connector:
                             SELECT
                                 'organization'::VARCHAR AS entity_kind,
                                 '{PUDL_EX21_SUB_SYSTEM}'::VARCHAR AS anchor_system,
-                                child_id AS anchor_identifier,
-                                'canonical'::VARCHAR AS label_kind,
-                                canonical_name AS label,
+                                sm.child_id AS anchor_identifier,
+                                CASE
+                                    WHEN a1.child_id IS NOT NULL OR bp.child_id IS NOT NULL THEN 'alias'
+                                    ELSE 'canonical'
+                                END::VARCHAR AS label_kind,
+                                sm.canonical_name AS label,
                                 CAST(0 AS BIGINT) AS tenure,
                                 NULL::DATE AS valid_from,
                                 NULL::DATE AS valid_through,
                                 '{sha_lit}'::VARCHAR AS source_sha256
-                            FROM sub_meta
+                            FROM sub_meta AS sm
+                            LEFT JOIN _a1_claimed_subs AS a1 ON a1.child_id = sm.child_id
+                            LEFT JOIN _base_pudl_subs AS bp ON bp.child_id = sm.child_id
+                            WHERE NOT (bp.child_id IS NOT NULL AND bp.base_name = sm.canonical_name)
                             ORDER BY anchor_identifier ASC, label_kind ASC, label ASC, tenure ASC
                             """
                         )

@@ -57,6 +57,7 @@ from typing import Any
 import duckdb
 import pyarrow as pa
 import pyarrow.dataset as ds
+import spicy_docs_persons as sdp
 
 from spicyentities import guards
 from spicyentities.connector_engine import StatutoryWallViolationError
@@ -92,6 +93,7 @@ from spicyentities.sec_owner_kind import (
     KIND_CORP,
     KIND_TRUST,
     PUBLISHABLE,
+    has_corporate_marker,
     has_trust_or_family_marker,
 )
 
@@ -139,6 +141,148 @@ _OTHER_FORMER_RE = re.compile(r"(?i)\b(?:former|retired|resigned|ceased)\b")
 _OTHER_POINTER_RE = re.compile(
     r"(?i)see\s+(?:remark|footnote|explanation|attached|exhibit|note)"
 )
+
+# P0-1 (seed-v72 blind audit): Fail-closed privacy & institutional confirmation guards for
+# SEC Form ADV Schedule A/B DE/FE owners (preventing mis-coded humans, estates, and disclaimers
+# from ever minting as publishable `sec_adv_owner` organizations).
+_ADV_ESTATE_OR_TRUST_RE = re.compile(
+    r"(?i)(?:"
+    r"\bsuccession\s+of\b"
+    r"|\bestate\s+of\b"
+    r"|\bestate\b"
+    r"|\bexecutrix\b"
+    r"|\bexecutor\b"
+    r"|\badministratrix\b"
+    r"|\badministrator\s+of\s+(?:the\s+)?estate\b"
+    r"|\bprobate\b"
+    r"|\btte\b"
+    r"|\bttee\b"
+    r"|\brev(?:ocable)?\s+tr(?:ust)?\b"
+    r"|\birrev(?:ocable)?\s+tr(?:ust)?\b"
+    r"|\bu/?a(?:/?d)?\b"
+    r"|\bf/?b/?o\b"
+    r"|\btrustee\b"
+    r"|\btenants?\s+by\s+the\s+entirety\b"
+    r"|\bjoint\s+tenants?\b"
+    r"|\btenants?\s+in\s+common\b"
+    r"|\bcommunity\s+property\b"
+    r"|\bhusband\s+and\s+wife\b"
+    r"|\bjtwros\b"
+    r")"
+)
+_ADV_DISCLAIMER_RE = re.compile(
+    r"(?i)(?:"
+    r"\bconfidentiality\b"
+    r"|\bdata\s+protection\b"
+    r"|\bcan\s*not\s+be\s+disclosed\b"
+    r"|\bundisclosed\b"
+    r"|\bno\s+(?:direct|indirect)\s+owners?\b"
+    r"|\bminority\s+share\s*holders?\b"
+    r"|\bvarious\s+(?:shareholders|owners|employees|individuals|partners)\b"
+    r"|\bentity[\"']?\s+is\s+an\s+individual\b"
+    r"|\bas\s+(?:managing\s+members?|co-?trustees?)\b"
+    r"|\bnot\s+applicable\b"
+    r"|\bnone\s+applicable\b"
+    r")"
+)
+# Honorifics anywhere in name, including glued forms (`MS.SAIKEO`, `MR.SMITH`) and military ranks (`LT GEN`).
+_ADV_HONORIFIC_RE = re.compile(
+    r"(?i)(?:"
+    r"(?:^|[\s,(])(?:mr|mrs|ms|miss|dr|prof|hon|rev)\.(?=\s|[a-z])"
+    r"|\b(?:mr|mrs|ms|miss|dr|prof)\s+[a-z]"
+    r"|\b(?:lt\.?\s+gen\.?|maj\.?\s+gen\.?|brig\.?\s+gen\.?|gen\.|col\.|lt\.?\s+col\.?|maj\.|capt\.|adm\.|sgt\.)\s+[a-z]"
+    r")"
+)
+# Comprehensive domestic & international legal entity / institutional designators for SEC ADV DE/FE owners.
+_ADV_INSTITUTIONAL_DESIGNATOR_RE = re.compile(
+    r"(?i)(?:"
+    r"\b(?:llc|l\.?l\.?c\.?|pllc|p\.?l\.?l\.?c\.?|inc\.?|incorporated|corp\.?|corporation|"
+    r"lp|l\.?p\.?|llp|l\.?l\.?p\.?|lllp|l\.?l\.?l\.?p\.?|l\.?c\.?|p\.?c\.?|p\.?a\.?|"
+    r"ltd\.?|limited|plc|p\.?l\.?c\.?|n\.?a\.?|f\.?s\.?b\.?|f\.?s\.?c\.?|"
+    r"bancorp|bancshares|banque|banca|banco|bank|credit\s+union|savings|reit|etf|sicav|"
+    r"fund|funds|pension|endowment|retirement\s+system|superannuation|"
+    r"holdings?|capital|management|advisors?|advisers?|partners?|partnership|group|"
+    r"investments?|investors?|ventures?|equity|securities|financial|asset|wealth|"
+    r"insurance|assurance|reinsurance|mutual|indemnity|underwriters?|brokerage|"
+    r"company|co\.|associates|consultants?|consulting|services|solutions|systems|"
+    r"technologies|enterprises|industries|properties|realty|development|global|international|"
+    r"authority|university|college|hospital|institute|association|society|federation|"
+    r"foundation|council|commission|board|agency|ministry|government|municipality|"
+    r"gmbh|ag|kgaa|ohg|kg|ug|sarl|s\.?a\.?r\.?l\.?|s\.?[àa]\s*r\.?l\.?|"
+    r"sas|s\.?a\.?s\.?|s\.?a\.?|s\.?l\.?|s\.?l\.?u\.?|s\.?p\.?a\.?|s\.?r\.?l\.?|"
+    r"b\.?v\.?|n\.?v\.?|c\.?v\.?|a/?s|a\.?s\.?|a\.?b\.?|aps|oyj|oy|kk|k\.?k\.?|"
+    r"pty|pte|bhd|sdn|ulc|pjsc|jsc|scsp|sca|scs|se|sp\.?\s*z\s*o\.?o\.?|"
+    r"participaciones|gestion|gesti[oó]n|asesores|financieros|inversi[oó]n|fiduciary|custody)\b"
+    r"|&\s*co\.?(?=\s|$|,|\))"
+    r")"
+)
+_ADV_INDIVIDUAL_TITLE_RE = re.compile(
+    r"(?i)\b(?:director|ceo|cfo|coo|cco|cio|cto|president|vice\s+president|chairman|"
+    r"chairwoman|chairperson|trustee|managing\s+director|managing\s+member|managing\s+partner|"
+    r"sole\s+proprietor|owner|principal|officer|secretary|treasurer|founder|co-founder|"
+    r"member|elected\s+manager|individual|executrix|executor)\b"
+)
+_ADV_COMMA_PERSON_RE = re.compile(
+    r"^[A-Za-z][A-Za-z' .-]{0,40},\s*[A-Za-z][A-Za-z' .-]{0,40}(?:,\s*[A-Za-z][A-Za-z' .-]{0,30})?$"
+)
+
+
+def _is_adv_trust_or_estate(owner_org_name: str) -> bool:
+    """Return True iff ADV owner name denotes a trust, estate, succession, or family vehicle."""
+    return has_trust_or_family_marker(owner_org_name) or bool(
+        _ADV_ESTATE_OR_TRUST_RE.search(owner_org_name)
+    )
+
+
+def _is_confirmed_adv_institution_name(owner_org_name: str) -> bool:
+    """Return True iff ADV DE/FE name carries positive corporate/institutional evidence
+    and passes hard anti-person, anti-estate, and anti-disclaimer screens."""
+    cleaned = owner_org_name.strip()
+    if not cleaned:
+        return False
+    if _ADV_DISCLAIMER_RE.search(cleaned):
+        return False
+    if _is_adv_trust_or_estate(cleaned):
+        return False
+    if _ADV_HONORIFIC_RE.search(cleaned):
+        return False
+    has_inst = bool(_ADV_INSTITUTIONAL_DESIGNATOR_RE.search(cleaned)) or has_corporate_marker(cleaned)
+    if "," in cleaned and not has_inst:
+        return False
+    if has_inst:
+        return True
+    # Only admit spicy_docs_persons non-person confirmation if no comma/honorific/disclaimer/person-title ambiguity.
+    return bool(sdp.is_non_person_or_error_name(cleaned))
+
+
+def _is_adv_disguised_individual_or_disclaimer(
+    owner_org_name: str, *, title_or_status: str = ""
+) -> bool:
+    """Return True iff an ADV DE/FE row is a mis-coded natural person or confidentiality disclaimer."""
+    cleaned = owner_org_name.strip()
+    title = title_or_status.strip()
+    if not cleaned:
+        return True
+    if _ADV_DISCLAIMER_RE.search(cleaned) or (title and _ADV_DISCLAIMER_RE.search(title)):
+        return True
+    if _ADV_HONORIFIC_RE.search(cleaned):
+        return True
+    has_inst = bool(_ADV_INSTITUTIONAL_DESIGNATOR_RE.search(cleaned)) or has_corporate_marker(cleaned)
+    if has_inst:
+        return False
+    if _ADV_COMMA_PERSON_RE.fullmatch(cleaned):
+        return True
+    # 2..4 alphabetic word plain human name (e.g. "DANNY CALVIN HILLIARD", "SCOT L. HUNTER")
+    # lacking any corporate/institutional designator -> treat as disguised individual!
+    if not sdp.is_non_person_or_error_name(cleaned):
+        toks = [t for t in re.split(r"[\s,]+", cleaned) if t]
+        if 2 <= len(toks) <= 4 and all(re.fullmatch(r"[A-Za-z][A-Za-z'.-]*", t) for t in toks):
+            if title and _ADV_INDIVIDUAL_TITLE_RE.search(title):
+                return True
+            # Also catch standard middle-initial human names ("SCOT L. HUNTER", "AIDAN M. SMITH") even without title.
+            if len(toks) == 3 and re.fullmatch(r"[A-Za-z]\.?", toks[1]):
+                return True
+    return False
 
 _FORBIDDEN_F345_COLS = frozenset(
     {
@@ -1343,6 +1487,7 @@ class SecCapitalConnector:
                     owner_org_name = str(row.get("owner_org_name") or "").strip()
                     if not owner_org_name:
                         continue
+                    title_or_status = str(row.get("title_or_status") or "").strip()
                     target = crd_rel_endpoint_map.get(crd)
                     if target is None:
                         continue
@@ -1350,6 +1495,37 @@ class SecCapitalConnector:
 
                     owner_crd = str(row.get("owner_crd_number") or "").strip()
                     owner_lei = str(row.get("owner_lei") or "").strip().upper()
+                    has_verified_inst_id = bool(
+                        (owner_crd and owner_crd in crd_rel_endpoint_map)
+                        or (owner_lei and owner_lei in run_lei_pub)
+                    )
+                    # Fail-closed P0-1 privacy screen: reject mis-coded DE/FE natural persons &
+                    # confidentiality disclaimers before minting ANY org entity or relationship!
+                    if (
+                        not has_verified_inst_id
+                        and not _is_adv_trust_or_estate(owner_org_name)
+                        and _is_adv_disguised_individual_or_disclaimer(
+                            owner_org_name, title_or_status=title_or_status
+                        )
+                    ):
+                        _add_queue_hold(
+                            entity_kind="person",
+                            mention_system="person_mention",
+                            mention_id=_mention(
+                                "sec-adv-indiv", f"{crd}|{sched_letter}|{rec_hash}"
+                            ),
+                            rationale=(
+                                f"SEC ADV Schedule {sched_letter} DE/FE owner of CRD {crd} "
+                                "matched natural-person/disclaimer privacy screen; withheld under guard:sec-adv-individuals-internal"
+                            ),
+                            category="sec-adv-individual-owner-held",
+                            reason="Disguised natural-person or disclaimer ADV Schedule A/B DE/FE row withheld internal",
+                            locator=loc,
+                            ruling=RULING_ADV_INDIVIDUAL_HELD,
+                            source_sha256=sha,
+                        )
+                        continue
+
                     if owner_crd and owner_crd in crd_rel_endpoint_map:
                         subj_sys, subj_id, subj_aud = crd_rel_endpoint_map[owner_crd]
                         subj_mention = None
@@ -1370,14 +1546,14 @@ class SecCapitalConnector:
                         assertion_basis = "publisher_stated"
                         edge_aud = PUBLISHABLE if obj_aud == PUBLISHABLE else INTERNAL
                     elif adv_owner_t2_enabled:
-                        # J0-3 / P0-2: Guard against generic LLC super-nodes!
-                        # - Safe distinctive corporate DE/FE names -> global Tier-2 sec_adv_owner
-                        #   keyed with owner_type (`f"{owner_type}|{owner_key_src}"`, publishable).
-                        # - Trust/family vehicles -> per-adviser Tier-2 sec_adv_owner
+                        # J0-3 / P0-1 / P0-2: Guard against BOTH disguised individuals/estates AND
+                        # generic LLC super-nodes!
+                        # - Trust/estate/succession/family vehicles -> per-adviser Tier-2 sec_adv_owner
                         #   (`f"{crd}|{owner_type}|{owner_key_src}"`, sec_reporting_trust, internal).
-                        # - Generic corporate names ("GP LLC", "Holdings LLC", "Management LLC") ->
-                        #   per-adviser org_mention (internal_evidence_only; NEVER cross-RIA super-nodes!).
-                        owner_is_trust = has_trust_or_family_marker(owner_org_name)
+                        # - Confirmed distinctive institutional DE/FE names -> global Tier-2 sec_adv_owner
+                        #   keyed with owner_type (`f"{owner_type}|{owner_key_src}"`, publishable).
+                        # - Unconfirmed or generic names -> per-adviser org_mention (internal_evidence_only).
+                        owner_is_trust = _is_adv_trust_or_estate(owner_org_name)
                         owner_key_src = (
                             corp_match_key(owner_org_name)
                             or normalize_name(owner_org_name)
@@ -1403,7 +1579,10 @@ class SecCapitalConnector:
                             )
                             assertion_basis = "publisher_stated"
                             edge_aud = INTERNAL
-                        elif is_safe_corporate_match_name(owner_org_name):
+                        elif (
+                            _is_confirmed_adv_institution_name(owner_org_name)
+                            and is_safe_corporate_match_name(owner_org_name)
+                        ):
                             subj_sys = _ADV_OWNER_SYSTEM
                             subj_id = _mention(
                                 "sec-adv-owner", f"{owner_type}|{owner_key_src}"
@@ -1450,6 +1629,8 @@ class SecCapitalConnector:
                         obs_date = _parse_date(raw_obs)
                         if obs_date is None:
                             continue
+                        # Defense-in-depth (P1-1): snapshot-observed ADV valid_from never exceeds ctx.as_of.
+                        obs_date = min(obs_date, ctx.as_of)
                     code_raw = str(row.get("ownership_code_raw") or "").strip()
                     code_range = str(row.get("ownership_range") or "").strip()
                     ctrl = "true" if row.get("control_person") is True else "false"

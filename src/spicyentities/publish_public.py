@@ -72,7 +72,7 @@ ALWAYS_PARTITIONED_V2_TABLES: frozenset[str] = frozenset(
 )
 GRAPH_ARTIFACT_FILENAMES: frozenset[str] = frozenset({"graph_topology.parquet", "graph_nodes.parquet"})
 GRAPH_FAMILY_SHARDS_DIR = "graph"
-GRAPH_FAMILY_SHARD_MAX_BYTES = 10 * 1024 * 1024
+GRAPH_FAMILY_SHARD_MAX_BYTES = 64 * 1024 * 1024
 GRAPH_FAMILY_SHARD_FILENAMES: Mapping[str, str] = {
     "lobbying_fara": "graph_topology_lobbying_fara.parquet",
     "boards_leadership": "graph_topology_boards_leadership.parquet",
@@ -1586,7 +1586,17 @@ def build_search_entities_table(
             False,
         )
         base_valid = pc.fill_null(
-            pc.and_kleene(eid_ok, pc.and_kleene(pc.is_valid(raw_lkind), pc.is_valid(raw_lbl))),
+            pc.and_kleene(
+                eid_ok,
+                pc.and_kleene(
+                    pc.and_kleene(
+                        pc.is_valid(raw_lkind),
+                        # P1-3 (P5 D6): `matching_alias` is kept for matching only, never displayed in public search_entities.
+                        pc.not_equal(pc.utf8_lower(raw_lkind), "matching_alias"),
+                    ),
+                    pc.is_valid(raw_lbl),
+                ),
+            ),
             False,
         )
         valid_count = int(pc.sum(base_valid).as_py() or 0)
@@ -3237,6 +3247,11 @@ def _audit_search_entities_parquet(
                         pc.not_equal(pc.list_element(lbl_eks, 0), "label")
                     ).as_py():
                         _add_violation(f"{label}: entity_labels rows must have entity_kinds=['label']")
+                    lbl_kinds = pc.filter(_as_string_col(tbl["label_kind"]).combine_chunks(), lbl_mask)
+                    if pc.any(pc.equal(pc.utf8_lower(lbl_kinds), "matching_alias")).as_py():
+                        _add_violation(
+                            f"{label}: matching_alias labels must never be displayed in public search_entities (P5 D6)"
+                        )
 
                 id_mask = pc.equal(sid, "entity_identifiers")
                 c = int(pc.sum(id_mask).as_py() or 0)
@@ -4632,7 +4647,12 @@ def _emit_publication_v2(
         from spicyentities.entity_graph import export_csr_parquet
 
         try:
-            csr_res = export_csr_parquet(out_root, release_dir, emit_family_shards=True)
+            csr_res = export_csr_parquet(
+                out_root,
+                release_dir,
+                emit_family_shards=True,
+                max_family_shard_bytes=GRAPH_FAMILY_SHARD_MAX_BYTES,
+            )
         except BaseException:
             v2_path.unlink(missing_ok=True)
             raise

@@ -77,6 +77,7 @@ from spicyentities.guards import (
     JUDGEMENTS,
     LABEL_KINDS,
     LOCATOR_NAMESPACES,
+    MATCH_IDENTIFIER_SYSTEMS,
     MENTION_IDENTIFIER_PATTERN,
     MENTION_SYSTEMS,
     METHOD_VERSION_PATTERN,
@@ -1056,12 +1057,25 @@ def _resolve_connector_input_pins(
 # Two-phase cross-connector orchestration ordering (J0-1):
 # Phase 0 (1A): authoritative spine/ID-minters (sec_edgar_spine, gleif_rr, cms-owners,
 #               sec-capital-markets, irs990-schedule-r, openstates, usac_erate, epa_tri, Wave 2...)
-# Phase 1 (1B): downstream cross-linkers consuming Phase-1A CIKs & GLEIF RA IDs
-#               (pudl_ex21, state_charters, odf_state_charters_enclave)
-# Phase 2:      post-Wave-3/4A full-catalog reconciliation & ER cascade
+# Phase 1 (1B): downstream cross-linkers consuming Phase-1A CIKs, GLEIF RA IDs & spine orgs
+#               (pudl_ex21, state_charters, odf_state_charters_enclave, and all 8 Wave C connectors)
+# Phase 2:      post-Wave-3/4A/Wave-C full-catalog reconciliation & ER cascade
 #               (cross-connector-reconcile, er-cascade)
 _PHASE1B_CONNECTOR_NAMES: frozenset[str] = frozenset(
-    {"pudl_ex21", "state_charters", "odf_state_charters_enclave"}
+    {
+        "sec-capital-markets",
+        "pudl_ex21",
+        "state_charters",
+        "odf_state_charters_enclave",
+        "irs990_grants",
+        "lobbying_targets",
+        "rulemaking_comments",
+        "cms_open_payments",
+        "fec_institutional",
+        "courtlistener_institutional",
+        "civic_oversight_and_vendors",
+        "state_lobbying_and_travel",
+    }
 )
 _PHASE2_CONNECTOR_NAMES: frozenset[str] = frozenset(
     {"cross-connector-reconcile", "er-cascade"}
@@ -1481,10 +1495,10 @@ def _run_connectors_single_phase(
         con = duckdb.connect(str(Path(duck_tmp_dir_path) / "engine.duckdb"), config={"threads": 3})
         try:
             con.execute("SET TimeZone = 'UTC'")
-            con.execute("SET memory_limit = '2GB'")
+            con.execute("SET memory_limit = '6GB'")
             con.execute("SET preserve_insertion_order = false")
             con.execute(f"SET temp_directory = {_sql_quote(duck_tmp_dir_path)}")
-            con.execute("SET max_temp_directory_size = '20GB'")
+            con.execute("SET max_temp_directory_size = '30GB'")
             flushed_aliases: set[str] = set()
 
             # Register base L0/L1/L2/L3 tables + l1_holder_index.
@@ -1954,9 +1968,28 @@ def _run_connectors_single_phase(
             )
 
             # Resolve unblocked new entity_obs rows (only anchors NOT already in base_anchor_res become new spine entities).
+            # Semi-join parent lookup strictly to referenced parent anchors so 20M+ org builds
+            # never materialize an unfiltered 22M-row hash table for parent_org_id resolution.
             con.execute(
                 """
                 CREATE TABLE new_entities AS
+                WITH needed_parents AS (
+                    SELECT DISTINCT
+                        parent_anchor_system AS source_system,
+                        parent_anchor_identifier AS source_identifier
+                    FROM obs_blocked_new
+                    WHERE block_reason IS NULL
+                      AND parent_anchor_system IS NOT NULL
+                      AND parent_anchor_identifier IS NOT NULL
+                ),
+                scoped_parents AS (
+                    SELECT a.source_system, a.source_identifier, a.entity_id
+                    FROM all_anchor_res AS a
+                    SEMI JOIN needed_parents AS np
+                      ON np.source_system = a.source_system
+                     AND np.source_identifier = a.source_identifier
+                    WHERE a.entity_kind = 'organization'
+                )
                 SELECT
                     m.entity_id,
                     o.entity_kind,
@@ -1983,9 +2016,8 @@ def _run_connectors_single_phase(
                   ON m.entity_kind = o.entity_kind
                  AND m.source_system = o.anchor_system
                  AND m.source_identifier = o.anchor_identifier
-                LEFT JOIN all_anchor_res AS p
-                  ON p.entity_kind = 'organization'
-                 AND p.source_system = o.parent_anchor_system
+                LEFT JOIN scoped_parents AS p
+                  ON p.source_system = o.parent_anchor_system
                  AND p.source_identifier = o.parent_anchor_identifier
                 WHERE o.block_reason IS NULL
                 """
@@ -2075,9 +2107,25 @@ def _run_connectors_single_phase(
             # ------------------------------------------------------------------
             # P1-3(b): join all_anchor_res (not base_anchor_res) so both existing base owners AND
             # newly minted entity_obs anchors participate in multi-target conflict detection.
+            # Semi-join all_anchor_res strictly to keys referenced in conn_id to bound RAM at 22M+ anchors.
             con.execute(
                 f"""
                 CREATE TEMP TABLE id_claim_candidates AS
+                WITH needed_id_keys AS (
+                    SELECT DISTINCT entity_kind, anchor_system AS source_system, anchor_identifier AS source_identifier
+                    FROM conn_id
+                    UNION
+                    SELECT DISTINCT entity_kind, source_system, source_identifier
+                    FROM conn_id
+                ),
+                scoped_anchors AS (
+                    SELECT ar.entity_kind, ar.source_system, ar.source_identifier, ar.entity_id
+                    FROM all_anchor_res AS ar
+                    SEMI JOIN needed_id_keys AS nk
+                      ON nk.entity_kind = ar.entity_kind
+                     AND nk.source_system = ar.source_system
+                     AND nk.source_identifier = ar.source_identifier
+                )
                 SELECT
                     c.entity_kind,
                     c.anchor_system,
@@ -2097,11 +2145,11 @@ def _run_connectors_single_phase(
                     a.entity_id AS target_id,
                     b.entity_id AS existing_owner_id
                 FROM conn_id AS c
-                LEFT JOIN all_anchor_res AS a
+                LEFT JOIN scoped_anchors AS a
                   ON a.entity_kind = c.entity_kind
                  AND a.source_system = c.anchor_system
                  AND a.source_identifier = c.anchor_identifier
-                LEFT JOIN all_anchor_res AS b
+                LEFT JOIN scoped_anchors AS b
                   ON b.entity_kind = c.entity_kind
                  AND b.source_system = c.source_system
                  AND b.source_identifier = c.source_identifier
@@ -2918,18 +2966,42 @@ def _run_connectors_single_phase(
             )
 
             # Stream merged entity-matches directly to Parquet via out-of-core spillable ANTI JOIN (zero 11M window buffer!).
+            # Filter base_matches to identifiers current at options.as_of so advancing as_of cleanly retires
+            # matches whose underlying base identifier expired prior to as_of (guard:match-agrees-with-index).
+            _match_sys_sql = (
+                "CASE bm.source_system "
+                + " ".join(
+                    f"WHEN {_sql_quote(reg)} THEN {_sql_quote(sys_k)}"
+                    for reg, sys_k in MATCH_IDENTIFIER_SYSTEMS.items()
+                )
+                + " ELSE bm.source_system END"
+            )
             _write_query_aligned_parquet(
                 con,
-                """
+                f"""
+                WITH active_base_matches AS (
+                    SELECT bm.match_id, bm.entity_id, bm.entity_kind, bm.source_system, bm.source_key,
+                           bm.match_method, bm.confidence, bm.override_id, bm.judgement_id,
+                           bm.evidence_grade, bm.method_version
+                    FROM base_matches AS bm
+                    WHERE EXISTS (
+                        SELECT 1 FROM base_identifiers AS bi
+                        WHERE bi.entity_kind = bm.entity_kind
+                          AND bi.source_system = {_match_sys_sql}
+                          AND bi.source_identifier = bm.source_key
+                          AND (bi.valid_from IS NULL OR bi.valid_from <= {as_of_sql})
+                          AND (bi.valid_through IS NULL OR bi.valid_through >= {as_of_sql})
+                    )
+                )
                 SELECT match_id, entity_id, entity_kind, source_system, source_key,
                        match_method, confidence, override_id, judgement_id, evidence_grade, method_version
-                FROM base_matches
+                FROM active_base_matches
                 UNION ALL
                 SELECT m.match_id, m.entity_id, m.entity_kind, m.source_system, m.source_key,
                        m.match_method, m.confidence, m.override_id, m.judgement_id, m.evidence_grade, m.method_version
                 FROM new_matches AS m
                 JOIN _nm_winners AS w ON w.win_rn = m._rn
-                ANTI JOIN base_matches AS b ON b.match_id = m.match_id
+                ANTI JOIN active_base_matches AS b ON b.match_id = m.match_id
                 """,
                 pq.read_schema(base.tables["linked/entity-matches"]),
                 stage_dir / "tables/linked/entity-matches.parquet",

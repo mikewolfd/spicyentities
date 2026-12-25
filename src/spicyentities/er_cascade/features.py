@@ -532,6 +532,22 @@ class SeedStoplistProvider:
 
     addresses: frozenset[str] = SEED_STATUTORY_AGENT_ADDRESSES
     agent_names: frozenset[str] = SEED_STATUTORY_AGENT_NAMES
+    _long_agent_names: frozenset[str] = field(init=False, repr=False, compare=False)
+    _first_token_max_len: dict[str, int] = field(init=False, repr=False, compare=False)
+
+    def __post_init__(self) -> None:
+        long_names: set[str] = set()
+        first_max: dict[str, int] = {}
+        for seed in self.agent_names:
+            if len(seed) >= 6 and seed == seed.strip() and "  " not in seed:
+                long_names.add(seed)
+                toks = seed.split(" ")
+                first_tok = toks[0]
+                tok_len = len(toks)
+                if tok_len > first_max.get(first_tok, 0):
+                    first_max[first_tok] = tok_len
+        object.__setattr__(self, "_long_agent_names", frozenset(long_names))
+        object.__setattr__(self, "_first_token_max_len", first_max)
 
     def is_statutory_agent_address(self, building_address_key: str | None) -> bool:
         if not building_address_key or not building_address_key.strip():
@@ -563,9 +579,24 @@ class SeedStoplistProvider:
             return True
         if _SHORT_RA_ACRONYM_RE.search(norm):
             return True
-        for seed in self.agent_names:
-            if len(seed) >= 6 and (seed == norm or f" {seed} " in f" {norm} "):
+        if not self._long_agent_names:
+            return False
+        tokens = norm.split(" ")
+        n_tok = len(tokens)
+        first_max = self._first_token_max_len
+        long_names = self._long_agent_names
+        for i in range(n_tok):
+            max_k = first_max.get(tokens[i])
+            if max_k is None:
+                continue
+            end = min(n_tok, i + max_k)
+            phrase = tokens[i]
+            if len(phrase) >= 6 and phrase in long_names:
                 return True
+            for j in range(i + 1, end):
+                phrase = f"{phrase} {tokens[j]}"
+                if len(phrase) >= 6 and phrase in long_names:
+                    return True
         return False
 
     def is_stoplisted_blocking_key(self, block_key: str) -> bool:

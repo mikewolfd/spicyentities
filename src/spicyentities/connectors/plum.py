@@ -534,18 +534,63 @@ class OpmPlumConnector:
             if agency_org_id:
                 agency_key_tokens.add(agency_org_id)
 
+            # Also check parent department anchor so appointees whose sub-agency now resolves more
+            # specifically (e.g. DHS -> ICE/USCIS) reuse their existing opm_plum_appointee anchor
+            # rather than minting a duplicate Tier-1 person!
+            parent_agency_anchor = (
+                resolve_federal_agency_anchor(
+                    [agency_name],
+                    index=fa_index,
+                    base_anchors=base_org_anchors,
+                    has_base=has_base,
+                    allow_oig_parent=True,
+                    allow_eop_suboffice_strip=True,
+                    allow_legislative_judicial=False,
+                )
+                if agency_name
+                else None
+            )
+            if parent_agency_anchor is not None and parent_agency_anchor != agency_anchor:
+                agency_key_tokens.add(f"{parent_agency_anchor[0]}:{parent_agency_anchor[1]}")
+                parent_org_id = anchor_to_org.get(parent_agency_anchor)
+                if parent_org_id:
+                    agency_key_tokens.add(parent_org_id)
+
             # NEVER bare-name merge! Require explicit agency corroboration tying the base person to this agency!
+            # Schedule C (SC) rows may NEVER attach to an `opm_plum_appointee` anchor (guard:opm-plum-no-uncorroborated-sc-publish).
             corroborated_hits = [
                 hit
                 for hit in base_hits
                 if hit[2] in _ALLOWED_BASE_PERSON_SYSTEMS
+                and (appt != "SC" or hit[2] != "opm_plum_appointee")
                 and bool(
                     person_corroborated_orgs.get(hit[0], set()) & agency_key_tokens
                 )
             ]
+            # Exact existing opm_plum_appointee identity reuse (exact agency or parent department anchor)
+            # strictly restricted to senior PAS/PA/NA appointees!
+            existing_plum_ids = {
+                hit[3] for hit in base_hits if hit[2] == "opm_plum_appointee"
+            }
+            exact_plum_candidate = _plum_person_anchor(
+                pub_date.year, norm_incumbent, agency_anchor
+            )
+            parent_plum_candidate = (
+                _plum_person_anchor(pub_date.year, norm_incumbent, parent_agency_anchor)
+                if parent_agency_anchor is not None
+                else None
+            )
 
             resolved_subject: tuple[str, str] | None = None
-            if len(corroborated_hits) == 1 and len(base_hits) == 1:
+            if appt in SENIOR_PUBLISHABLE_TYPES and exact_plum_candidate in existing_plum_ids:
+                resolved_subject = ("opm_plum_appointee", exact_plum_candidate)
+            elif (
+                appt in SENIOR_PUBLISHABLE_TYPES
+                and parent_plum_candidate is not None
+                and parent_plum_candidate in existing_plum_ids
+            ):
+                resolved_subject = ("opm_plum_appointee", parent_plum_candidate)
+            elif len(corroborated_hits) == 1 and len(base_hits) == 1:
                 _bpid, _brole, bsys, bid = corroborated_hits[0]
                 resolved_subject = (bsys, bid)
             elif appt == "SC":

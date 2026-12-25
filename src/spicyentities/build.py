@@ -329,7 +329,10 @@ MATERIALIZED_RECIPE_IDS: frozenset[str] = frozenset({
 # plus ratified SEC_SECTION16_OFFICERS_DIRECTORS promotion, publication.v2 sharding, and CSR graph.
 # seed-v71 lands the Moonshot GA release (all visually verified Wave 3 + Wave 4 connectors over
 # frozen seed-v69, publication.v2 familyShards, alpha-ICON ultimate_controllers, and powerDiff).
-SEED_VERSION = "seed-v71"
+# seed-v72 lands the unified Juice Batch 1+2 + Frontier 1 (SEC EDGAR 998K spine, 7-state 16.38M
+# charters + name history + mergers, 6-state 5.66M lobbying, rebuilt OPM Plum/OR/TX fixes) +
+# all 8 visually reviewed Wave C Dark-R2 DDK connectors with two-phase cross-connector orchestration.
+SEED_VERSION = "seed-v72"
 # Pinned inputs that decide rows of a linked dataset without being any identifier's L1 record (R8).
 DECIDING_INPUTS: dict[str, tuple[str, ...]] = {
     "linked/organization-history": ("zz-organization-history",),
@@ -585,17 +588,20 @@ class SeedCatalogBackend(Protocol):
 # (2 GiB DataFusion fair pool) + 4 GiB ephemeral scratch keeps peak RSS < 2.5 GiB
 # while spilling cleanly.
 # Wave 4A (seed-v71) expands organizations 8.4x (1.26M -> 10.61M via state
-# business charters) and entity_identifiers 6x (1.9M -> 11.38M), requiring
-# 8 GiB memory (4 GiB DataFusion fair pool) + 12 GiB ephemeral scratch + 8 MiB
-# metadata cap (4 MiB Parquet footer limit for 10.6M-row organization_crosswalk).
+# business charters) and entity_identifiers 6x (1.9M -> 11.38M). seed-v72 expands
+# organizations further to 21.2M+ (7 states + 998K SEC EDGAR + Wave C),
+# entity_identifiers to 23.4M+, entity_labels to 22.2M+, and entity_relationships
+# to 12.0M+, requiring 24 GiB memory (12 GiB DataFusion fair pool for 22M-row
+# HashJoin guards) + 32 GiB ephemeral scratch + 64 MiB metadata cap
+# (21.2M rows x 41-col organization_crosswalk reserves ~27.4 MiB across 325 row groups).
 SEED_JOB_LIMITS: dict[str, int] = {
     **DEFAULT_DOCSPEC_LIMITS,
     "compute_threads": 1,
-    "memory_bytes": 8 << 30,
-    "scratch_bytes": 12 << 30,
-    "max_metadata_bytes": 8 << 20,
+    "memory_bytes": 24 << 30,
+    "scratch_bytes": 32 << 30,
+    "max_metadata_bytes": 64 << 20,
 }
-SEED_JOB_TIMEOUT = 600
+SEED_JOB_TIMEOUT = 1200
 
 
 # The runtime the sibling catalogs (spicygov, spicycongress) also fall back to.
@@ -1335,6 +1341,7 @@ def build_seed_release(
     promote_sec_section16: bool = False,
     include_enclave_sources: bool = False,
     ledger_path: Path | str | None = None,
+    as_of: date | str | None = None,
     two_phase: bool = True,
     run_phase2_reconciliation: bool = False,
 ) -> SeedReleaseResult:
@@ -1459,6 +1466,7 @@ def build_seed_release(
                     promote_sec_section16=promote_sec_section16,
                     include_enclave_sources=include_enclave_sources,
                     ledger_path=ledger_path,
+                    as_of=as_of,
                     first_release=first_release,
                     two_phase=two_phase,
                     run_phase2_reconciliation=run_phase2_reconciliation,
@@ -1777,7 +1785,7 @@ def _execute_docspec_batches(
                         "delta_columns": [],
                         "key_column": None,
                         "created_by": "spicyentities",
-                        "footer_limit": (1 << 20) if fixture_only else (4 << 20),
+                        "footer_limit": (1 << 20) if fixture_only else (16 << 20),
                     },
                 }
             )
@@ -1865,6 +1873,7 @@ def _materialize_from_base_snapshot(
     promote_sec_section16: bool = False,
     include_enclave_sources: bool = False,
     ledger_path: Path | str | None = None,
+    as_of: date | str | None = None,
     first_release: bool = False,
     two_phase: bool = True,
     run_phase2_reconciliation: bool = False,
@@ -1880,10 +1889,16 @@ def _materialize_from_base_snapshot(
     base = load_base_snapshot(base_snapshot_dir)
     base_seed_manifest = json.loads(base.seed_manifest.read_bytes())
     is_fixture_snapshot = bool(base_seed_manifest.get("fixtureOnly"))
-    as_of_str = base.manifest.as_of[:10]
+    base_as_of_str = base.manifest.as_of[:10]
+    if as_of is not None:
+        as_of_str = as_of.isoformat() if isinstance(as_of, date) else str(as_of)[:10]
+    else:
+        as_of_str = base_as_of_str
     as_of_date = date.fromisoformat(as_of_str)
     selection_observed_at = (
-        f"{as_of_str}T00:00:00Z" if len(base.manifest.as_of) == 10 else base.manifest.as_of
+        f"{as_of_str}T00:00:00Z"
+        if (as_of is not None or len(base.manifest.as_of) == 10)
+        else base.manifest.as_of
     )
     base_prior_first = bool((base_seed_manifest.get("priorJudgements") or {}).get("firstRelease", False))
     prior_first_release = bool(first_release) or (
@@ -1891,7 +1906,7 @@ def _materialize_from_base_snapshot(
     )
     parameters = {
         "as_of": as_of_str,
-        "event_cutoff_date": as_of_str,
+        "event_cutoff_date": base_as_of_str,
         "capture_date": as_of_str,
     }
 

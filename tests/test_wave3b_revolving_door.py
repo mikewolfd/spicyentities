@@ -314,10 +314,13 @@ def test_gsa_faca_cross_year_formats_pii_strip_and_judicial_exclusion(tmp_path: 
     assert not any(r["subject_system"] == "fjc" for r in rels)
 
     # Witness ER candidate hint emitted for Alice Witness (non-judicial), ZERO hint for Elena Judge!
+    # BLOCKER 1: dedicated person_mention handle with right_source_system=None (never poisons base open_held_keys!).
     jq = out.judgement_or_queue.to_pylist()
     assert len(jq) == 1
-    assert jq[0]["right_source_system"] == "ct_witness_appearance"
-    assert jq[0]["right_source_identifier"] == "abcdef0123456789"
+    assert jq[0]["left_source_system"] == "person_mention"
+    assert jq[0]["right_source_system"] is None
+    assert jq[0]["right_source_identifier"] is None
+    assert "ct_witness_appearance:abcdef0123456789" in (jq[0]["rationale_or_detail"] or "")
 
     # Zero residential/contact PII leaks across all 5 tables!
     for forbidden in (
@@ -359,9 +362,12 @@ def test_dol_olms_lm20_lm21_lm10_series_prefix_and_pii_strip(tmp_path: Path) -> 
     assert "union_persuader_for" in guards.RELATIONSHIP_TYPES
     assert "union_persuader_for" in schema_contract.load_schema_contract()["predicates"]
 
-    # Cross-series collision guard: same bare integer 42 becomes disjoint C-00042 vs E-00042!
+    # Cross-series collision guard: same bare integer 42 becomes disjoint C-00042 vs E-00042,
+    # and cross-series prefix mismatches are rejected fail-closed!
     assert normalize_olms_file_num(42, prefix="C") == "C-00042"
     assert normalize_olms_file_num(42, prefix="E") == "E-00042"
+    assert normalize_olms_file_num("C-00042", prefix="E") is None
+    assert normalize_olms_file_num("E-00042", prefix="C") is None
     assert normalize_olms_file_num(0, prefix="C") is None
     assert normalize_olms_file_num("E-00000", prefix="E") is None
 
@@ -557,7 +563,8 @@ def test_ferc561_fed_boards_and_gao_fvra_full_contract(tmp_path: Path) -> None:
             "Clinton Acting.csv",
             "Vacancy Indentification Number,Name,Start Date,End Date\n"
             "10001,Cheryl Tate-Macias,11/20/1998 0:00,8/31/1999 0:00\n"
-            "10002,Elena Judge,1/15/1999 0:00,6/30/1999 0:00\n",
+            "10002,Elena Judge,1/15/1999 0:00,6/30/1999 0:00\n"
+            "10002,Alice Witness,2/01/1999 0:00,5/30/1999 0:00\n",
         )
         zf.writestr(
             "Clinton Nominee.csv",
@@ -601,9 +608,10 @@ def test_ferc561_fed_boards_and_gao_fvra_full_contract(tmp_path: Path) -> None:
     assert {r["subject_mention_text"] for r in fed_rels} == {"Bruce Van Saun", "John R. Ciulla"}
     assert not _output_contains_text(out, "Ledyard Financial")
 
-    # 3 GAO FVRA appointed_to (Cheryl -> CISA FH 500044551 NEVER DHS!, Elena Judge minted separate NEVER fjc, Jane Corroborated -> bioguide C000123; Rejected Nominee dropped!)
+    # 4 GAO FVRA appointed_to (Cheryl -> CISA FH 500044551 NEVER DHS!, Elena Judge minted separate NEVER fjc,
+    # Alice Witness minted separate with person_mention ER hint, Jane Corroborated -> bioguide C000123; Rejected Nominee dropped!)
     fvra_rels = [r for r in rels if r["relationship_type"] == "appointed_to"]
-    assert len(fvra_rels) == 3
+    assert len(fvra_rels) == 4
     assert any(
         r["object_system"] == "federal_hierarchy_org" and r["object_identifier"] == "500044551"
         for r in fvra_rels
@@ -616,6 +624,18 @@ def test_ferc561_fed_boards_and_gao_fvra_full_contract(tmp_path: Path) -> None:
     )
     assert not any(r["subject_system"] == "fjc" for r in fvra_rels)
     assert not _output_contains_text(out, "Rejected Nominee")
+
+    # BLOCKER 1: GAO FVRA review_queue hint for Alice Witness MUST use left=person_mention & right=None
+    # so newly minted opm_plum_appointee is NEVER self-quarantined and base people are NEVER poisoned!
+    jq_rows = out.judgement_or_queue.to_pylist()
+    assert len(jq_rows) == 1
+    assert jq_rows[0]["left_source_system"] == "person_mention"
+    assert jq_rows[0]["right_source_system"] is None
+    assert jq_rows[0]["right_source_identifier"] is None
+    assert "newly_minted=opm_plum_appointee:" in (jq_rows[0]["rationale_or_detail"] or "")
+    assert "candidate_base_anchor=ct_witness_appearance:abcdef0123456789" in (
+        jq_rows[0]["rationale_or_detail"] or ""
+    )
 
     # Remote URI refusal
     with pytest.raises(ValueError, match="remote URI"):
@@ -634,5 +654,172 @@ def test_ferc561_fed_boards_and_gao_fvra_full_contract(tmp_path: Path) -> None:
                         scope="test",
                     )
                 },
+            )
+        )
+
+
+# ---------------------------------------------------------------------------
+# 4. Round-2 Regressions: FACA Subcommittee/agency_abbr/SHA, OLMS LM-10/subLabOrg2, Year/ZIP Guards
+# ---------------------------------------------------------------------------
+
+
+def test_gsa_faca_subcommittee_history_agency_abbr_and_later_fy_sha(tmp_path: Path) -> None:
+    # FY2024 ZIP defines parent committee 1294 (COM-042706) using underscore header `agency_abbr`.
+    z24 = tmp_path / "FACAData2024.zip"
+    with zipfile.ZipFile(z24, "w") as zf:
+        zf.writestr(
+            "FACAData2024/Committee History_2024.csv",
+            "Committee: Committee System ID,agency_abbr,agency_name,Committee Name,Committee Number,Fiscal Year\n"
+            "COM-042706,USDA,Department of Agriculture,Old Committee Name 2024,1294,2024\n",
+        )
+        zf.writestr(
+            "FACAData2024/Sub-Committee History-2024.csv",
+            "Committee: Committee System ID,Parent Committee,Fiscal Year,Subcommittee Name\n"
+            "COM-099001,COM-042706,2024,Climate Science Subcommittee\n",
+        )
+
+    # FY2025 ZIP overwrites committee 1294 name AND has a Sub-Committee Member Report referencing ONLY COM-099001!
+    z25 = tmp_path / "FACAData2025.zip"
+    with zipfile.ZipFile(z25, "w") as zf:
+        zf.writestr(
+            "FACAData2025/Committee History_2025.csv",
+            "Committee: Committee System ID,agency_abbr,agency_name,Committee Name,Committee Number,Fiscal Year\n"
+            "COM-042706,USDA,Department of Agriculture,Updated Committee Name 2025,1294,2025\n",
+        )
+        zf.writestr(
+            "FACAData2025/Sub-Committee Member Report-2025.csv",
+            "Committee Details: Committee Detail No,Committee: Committee System ID,Fiscal Year,First Name,Middle Name,Last Name,Chairperson,Occupation Or Affiliation\n"
+            "CD-9901,COM-099001,2025,George,,Lin,No,Caterpillar Engineering\n",
+        )
+
+    pin24 = _pin_file(z24, "gsa_faca_data_2024")
+    pin25 = _pin_file(z25, "gsa_faca_data_2025")
+    out = GsaFacaConnector().extract(
+        ConnectorContext(
+            as_of=date(2026, 12, 25),
+            base_tables={},
+            scratch_dir=tmp_path / "scratch",
+            input_pins={"gsa_faca_data_2024": pin24, "gsa_faca_data_2025": pin25},
+        )
+    )
+    obs = {r["anchor_identifier"]: r for r in out.entity_obs.to_pylist()}
+    assert obs["1294"]["canonical_name"] == "Updated Committee Name 2025"
+    # NIT 5: committee_pin_sha MUST reflect FY2025 pin SHA when FY2025 overwrote FY2024!
+    assert obs["1294"]["source_sha256"] == pin25.sha256
+
+    rels = out.rel_claim.to_pylist()
+    assert len(rels) == 1
+    assert rels[0]["object_system"] == "faca_committee_id"
+    assert rels[0]["object_identifier"] == "1294"
+    assert "subcommittee=Climate Science Subcommittee" in (rels[0]["role_detail"] or "")
+
+    # WARNING 1: backslash traversal in FACAData ZIP refused!
+    bad_zip = tmp_path / "FACAData_bad.zip"
+    with zipfile.ZipFile(bad_zip, "w") as zf:
+        zf.writestr("FACAData\\..\\evil.csv", "a,b\n1,2\n")
+    with pytest.raises(ValueError, match="backslash"):
+        GsaFacaConnector().extract(
+            ConnectorContext(
+                as_of=date(2026, 12, 25),
+                base_tables={},
+                scratch_dir=tmp_path / "scratch_bad",
+                input_pins={"gsa_faca_bad": _pin_file(bad_zip, "gsa_faca_bad")},
+            )
+        )
+
+
+def test_dol_olms_lm10_filename_routing_formfiled_guard_and_sublaborg2_fallback(
+    tmp_path: Path,
+) -> None:
+    # WARNING 4: generic pin key ("olms_records") with "lm10" in filename, AND subLabOrg1="Not Available"
+    # falling back to subLabOrg2 cleanly!
+    lm10_file = tmp_path / "custom_lm10_export.jsonl"
+    lm10_file.write_text(
+        json.dumps(
+            {
+                "formFiled": "LM-10",
+                "rptId": 777001,
+                "srNum": 321,
+                "yrCovered": 2024,
+                "empLabOrg": "ACME MANUFACTURING CORP",
+                "subLabOrg1": "Not Available",
+                "subLabOrg2": "FALLBACK PERSUADER GROUP LLC + 2 RECORDS",
+                "state": "OH",
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    pin = _pin_file(lm10_file, "olms_records")
+    out = DolOlmsPersuadersConnector().extract(
+        ConnectorContext(
+            as_of=date(2026, 12, 25),
+            base_tables={},
+            scratch_dir=tmp_path / "scratch",
+            input_pins={"olms_records": pin},
+        )
+    )
+    rels = out.rel_claim.to_pylist()
+    assert len(rels) == 1
+    assert rels[0]["subject_mention_text"] == "FALLBACK PERSUADER GROUP LLC"
+    assert rels[0]["object_system"] == "olms_file_num"
+    assert rels[0]["object_identifier"] == "E-00321"
+
+    # Fail-closed rejection on unknown formFiled value!
+    bad_form = tmp_path / "olms_lm20_bad.jsonl"
+    bad_form.write_text(
+        json.dumps({"formFiled": "LM-99", "rptId": 1, "srNum": 1, "empLabOrg": "A", "subLabOrg": "B"}) + "\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="unknown OLMS formFiled"):
+        DolOlmsPersuadersConnector().extract(
+            ConnectorContext(
+                as_of=date(2026, 12, 25),
+                base_tables={},
+                scratch_dir=tmp_path / "scratch_bad",
+                input_pins={"olms_lm20_bad": _pin_file(bad_form, "olms_lm20_bad")},
+            )
+        )
+
+
+def test_ferc_fed_4digit_year_guard_and_fvra_zip_backslash_refusal(tmp_path: Path) -> None:
+    as_of = date(2026, 12, 25)
+    ferc_csv = tmp_path / "ferc_bad_yr.csv"
+    ferc_csv.write_text(
+        "accession_number,dockets,filed_date,director_name_parsed,calendar_year_parsed,description,ferc_cid\n"
+        "20240101-0001,ID-8888,,Interlocking Positions for Jane Doe,202299,\"Form 561 filing\",C000191\n",
+        encoding="utf-8",
+    )
+    fed_csv = tmp_path / "fed_bad_yr.csv"
+    fed_csv.write_text(
+        "report_year,district,board_name,director_class,director_name,title_and_affiliation\n"
+        "999,District 1-Boston,District 1-Boston,Class A,Sam Banker,CEO Bank\n",
+        encoding="utf-8",
+    )
+    out = Ferc561FedBoardsConnector().extract(
+        ConnectorContext(
+            as_of=as_of,
+            base_tables={},
+            scratch_dir=tmp_path / "scratch",
+            input_pins={
+                "ferc_561": _pin_file(ferc_csv, "ferc_561"),
+                "fed_reserve_directors": _pin_file(fed_csv, "fed_reserve_directors"),
+            },
+        )
+    )
+    assert out.rel_claim.num_rows == 2
+    assert all(r["valid_from"] == as_of for r in out.rel_claim.to_pylist())
+
+    # Backslash traversal in GAO FVRA ZIP refused fail-closed!
+    bad_fvra = tmp_path / "Bad_Vacancies.zip"
+    with zipfile.ZipFile(bad_fvra, "w") as zf:
+        zf.writestr("fvra\\..\\evil.csv", "Control Number,Name\n1,Jane Doe\n")
+    with pytest.raises(ValueError, match="backslash"):
+        Ferc561FedBoardsConnector().extract(
+            ConnectorContext(
+                as_of=as_of,
+                base_tables={},
+                scratch_dir=tmp_path / "scratch_bad",
+                input_pins={"gao_fvra_bad": _pin_file(bad_fvra, "gao_fvra_bad")},
             )
         )

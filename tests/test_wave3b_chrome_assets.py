@@ -6,6 +6,8 @@ from __future__ import annotations
 
 import hashlib
 import io
+import stat
+import struct
 import zipfile
 from datetime import date
 from pathlib import Path
@@ -23,6 +25,13 @@ from spicyentities.connector_spec import (
     ConnectorInputPin,
     ConnectorOutput,
     validate_connector_registration,
+)
+from spicyentities.connectors._wave3b_zip import (
+    _BoundedBinaryReader,
+    open_zip_member_bounded_text,
+    read_zip_member_bounded,
+    validate_xlsx_zip_bytes,
+    validate_zip_archive,
 )
 from spicyentities.connectors.faa_aircraft import (
     FaaAircraftConnector,
@@ -632,3 +641,223 @@ def test_nrc_apostrophe_normalization_colicensee_split_and_history_refusal(tmp_p
     assert idc["source_system"] == "nrc_docket"
     assert idc["source_identifier"] == "05000529"
     assert idc["is_primary"] is False
+
+
+# ---------------------------------------------------------------------------
+# 4. Round-2 Hardening Regressions (ZIP/XLSX bombs, traversal, headers, b_redir, years)
+# ---------------------------------------------------------------------------
+
+
+def test_wave3b_zip_defeats_backslash_non_first_traversal_symlink_and_spoofed_bomb(
+    tmp_path: Path,
+) -> None:
+    # 1. Backslash traversal
+    z_bs = tmp_path / "backslash.zip"
+    with zipfile.ZipFile(z_bs, "w") as zf:
+        zf.writestr("MASTER.txt", "N-NUMBER,TYPE REGISTRANT,NAME\n10009,3,ACME CORP\n")
+        zf.writestr("..\\evil.txt", "pwned")
+    with pytest.raises(ValueError, match="backslash"):
+        list(iter_faa_master_records(z_bs))
+
+    # 2. Non-first-entry parent traversal (MASTER.txt is first; MUST NOT break early!)
+    z_trav = tmp_path / "non_first_trav.zip"
+    with zipfile.ZipFile(z_trav, "w") as zf:
+        zf.writestr("MASTER.txt", "N-NUMBER,TYPE REGISTRANT,NAME\n10009,3,ACME CORP\n")
+        zf.writestr("../escape.txt", "pwned")
+    with pytest.raises(ValueError, match="parent-traversal"):
+        list(iter_faa_master_records(z_trav))
+
+    # 3. Symbolic-link entry inside ZIP
+    z_sym = tmp_path / "zip_symlink.zip"
+    with zipfile.ZipFile(z_sym, "w") as zf:
+        zi = zipfile.ZipInfo("MASTER.txt")
+        zi.external_attr = (stat.S_IFLNK | 0o777) << 16
+        zf.writestr(zi, "/etc/passwd")
+    with pytest.raises(ValueError, match="symbolic-link"):
+        with zipfile.ZipFile(z_sym, "r") as zf:
+            validate_zip_archive(zf, label="test_sym")
+
+    # 4. Declared & spoofed-header ZIP decompression bomb checks:
+    #    (a) Declared member size exceeding cap is rejected before decompressing a byte;
+    #    (b) On-disk spoofed header fails closed (BadZipFile/ValueError);
+    #    (c) Live streaming byte counter rejects actual output > max_bytes even when info.file_size lies!
+    z_bomb = tmp_path / "spoofed_bomb.zip"
+    payload = b"A" * 200_000
+    with zipfile.ZipFile(z_bomb, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("payload.txt", payload)
+    with zipfile.ZipFile(z_bomb, "r") as zf:
+        with pytest.raises(ValueError, match="exceeds"):
+            validate_zip_archive(zf, label="test_declared_cap", max_member_bytes=1024)
+        with pytest.raises(ValueError, match="exceeds"):
+            read_zip_member_bounded(zf, "payload.txt", label="test_declared_cap", max_bytes=1024)
+
+    raw_zip = bytearray(z_bomb.read_bytes())
+    real_sz_le = struct.pack("<I", len(payload))
+    spoof_sz_le = struct.pack("<I", 500)
+    assert raw_zip.count(real_sz_le) >= 2
+    z_bomb.write_bytes(bytes(raw_zip).replace(real_sz_le, spoof_sz_le))
+    with zipfile.ZipFile(z_bomb, "r") as zf:
+        info = zf.getinfo("payload.txt")
+        assert info.file_size == 500
+        with pytest.raises((ValueError, zipfile.BadZipFile)):
+            read_zip_member_bounded(zf, info, label="test_bomb", max_bytes=1024)
+
+    # Live streaming byte counter directly defeats a spoofed stream outputting > max_bytes:
+    with pytest.raises(ValueError, match="exceeded byte cap"):
+        _BoundedBinaryReader(io.BytesIO(b"A" * 5_000), max_bytes=1024, label="stream_bomb").read()
+
+    class _SpoofedZipFile:
+        def __init__(self, fake_info: zipfile.ZipInfo, stream_bytes: bytes) -> None:
+            self._info = fake_info
+            self._stream_bytes = stream_bytes
+
+        def getinfo(self, _name: str) -> zipfile.ZipInfo:
+            return self._info
+
+        def open(self, _info: Any, _mode: str = "r") -> io.BytesIO:
+            return io.BytesIO(self._stream_bytes)
+
+    spoof_info = zipfile.ZipInfo("bomb.csv")
+    spoof_info.file_size = 100
+    fake_zf: Any = _SpoofedZipFile(spoof_info, b"B" * 5_000)
+    with pytest.raises(ValueError, match="actual decompressed bytes exceed cap"):
+        read_zip_member_bounded(fake_zf, spoof_info, label="spoof_live", max_bytes=1024)
+    with pytest.raises(ValueError, match="exceeded byte cap"):
+        with open_zip_member_bounded_text(fake_zf, spoof_info, label="spoof_live_txt", max_bytes=1024) as txt:
+            txt.read()
+
+    # 5. XLSX ZIP container with traversal entry is refused BEFORE openpyxl loads it!
+    bad_xlsx = tmp_path / "bad_reactors.xlsx"
+    with zipfile.ZipFile(bad_xlsx, "w") as zf:
+        zf.writestr("xl/workbook.xml", "<workbook/>")
+        zf.writestr("xl/..\\../evil.xml", "<evil/>")
+    with pytest.raises(ValueError, match="backslash"):
+        validate_xlsx_zip_bytes(bad_xlsx.read_bytes(), label="bad_xlsx")
+    with pytest.raises(ValueError, match="backslash"):
+        NrcReactorsConnector().extract(
+            ConnectorContext(
+                as_of=date(2026, 12, 25),
+                base_tables={},
+                scratch_dir=tmp_path / "scratch",
+                input_pins={"nrc_operating_reactors": _pin_file(bad_xlsx, "nrc_operating_reactors")},
+            )
+        )
+
+
+def test_faa_parent_dir_named_dealer_is_allowed_and_b_redir_labels_corroborate(
+    tmp_path: Path,
+) -> None:
+    # NIT 2: parent directory containing 'dealer' or 'dereg' MUST NOT falsely reject ReleasableAircraft.zip!
+    nested_dir = tmp_path / "dealer_workspace" / "dereg_staging"
+    nested_dir.mkdir(parents=True)
+    row = [""] * 34
+    row[0] = "10009"
+    row[5] = "3"
+    row[6] = "LEGACY ALIAS AERO CORP"
+    row[10] = "IL"
+    row[14] = "US"
+    row[16] = "20200115"
+    row[29] = "20290131"
+    row[30] = "U9"
+    zip_path = _make_faa_zip(nested_dir / "ReleasableAircraft.zip", [row], include_refused=False)
+
+    # NIT 3: b_labels row attaches to superseded org_id that redirects via b_redir to active org_id!
+    base_tables = _write_minimal_base_orgs(
+        tmp_path / "base",
+        [("org:active0001", "CANONICAL AEROSPACE INC", "IL", "sam", "ACTIVEUEI001")],
+    )
+    redir_path = tmp_path / "base" / "entity-redirects.parquet"
+    labels_path = tmp_path / "base" / "entity-labels.parquet"
+    pq.write_table(
+        pa.table({"superseded_id": ["org:old0001"], "current_id": ["org:active0001"]}),
+        redir_path,
+    )
+    pq.write_table(
+        pa.table(
+            {
+                "entity_kind": ["organization"],
+                "entity_id": ["org:old0001"],
+                "label_kind": ["alias"],
+                "label": ["LEGACY ALIAS AERO CORP"],
+            }
+        ),
+        labels_path,
+    )
+    base_tables["linked/entity-redirects"] = redir_path
+    base_tables["linked/entity-labels"] = labels_path
+
+    pin = _pin_file(zip_path, "faa_releasable_aircraft")
+    out = FaaAircraftConnector().extract(
+        ConnectorContext(
+            as_of=date(2026, 12, 25),
+            base_tables=base_tables,
+            scratch_dir=tmp_path / "scratch",
+            input_pins={"faa_releasable_aircraft": pin},
+        )
+    )
+    assert out.id_claim.num_rows == 1
+    idc = out.id_claim.to_pylist()[0]
+    assert idc["anchor_system"] == "sam"
+    assert idc["anchor_identifier"] == "ACTIVEUEI001"
+    assert idc["source_identifier"] == "N10009"
+
+
+def test_fcc_unprefixed_call_sign_if_different_not_shadowed_and_nrc_4digit_year_guard(
+    tmp_path: Path,
+) -> None:
+    # WARNING 5: unprefixed "Call Sign (If Different)" MUST map to call_sign_prior, not shadow call_sign_current!
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.title = "Tables 1 and 2"
+    ws.append([None] * 8)
+    ws.append([
+        "Call Sign (If Different)",
+        "Call Sign",
+        "FCC ID",
+        "City",
+        "State",
+        "Licensee",
+        "Prior Licensee",
+        "Female",
+    ])
+    ws.append(["KOLD", "KNEW", 42, "AUSTIN", "TX", "TEXAS RADIO CORP", "TEXAS RADIO CORP", "LEAK_DEMO"])
+    bio = io.BytesIO()
+    wb.save(bio)
+
+    zpath = tmp_path / "323-spreadsheets.zip"
+    with zipfile.ZipFile(zpath, "w") as zf:
+        zf.writestr("AM.xlsx", bio.getvalue())
+
+    pin = _pin_file(zpath, "fcc_323_commercial")
+    out = FccBroadcast323Connector().extract(
+        ConnectorContext(
+            as_of=date(2026, 12, 25),
+            base_tables={},
+            scratch_dir=tmp_path / "scratch",
+            input_pins={"fcc_323_commercial": pin},
+        )
+    )
+    rels = out.rel_claim.to_pylist()
+    assert len(rels) == 1
+    assert "call_sign=KNEW" in (rels[0]["role_detail"] or "")
+    assert not _output_contains_text(out, "LEAK_DEMO")
+
+    # NIT 1: NRC strict 4-digit year guard rejects "202299" / "999" and falls back cleanly to as_of!
+    nrc_xlsx = tmp_path / "reactors-operating.xlsx"
+    wb_n = openpyxl.Workbook()
+    ws_n = wb_n.active
+    ws_n.append(["Year of Update", "Plant Name, Unit Number", "Docket Number", "License Number", "Location", "Licensee", "Operating License Issued", "Operating License Expires"])
+    ws_n.append(["202299", "Unit Bad Year 1", "05000444", "NPF-99", "Austin, TX", "BAD YEAR NUCLEAR LLC", None, None])
+    ws_n.append(["999", "Unit Bad Year 2", "05000445", "NPF-98", "Austin, TX", "SHORT YEAR NUCLEAR LLC", None, None])
+    wb_n.save(nrc_xlsx)
+    as_of = date(2026, 12, 25)
+    out_n = NrcReactorsConnector().extract(
+        ConnectorContext(
+            as_of=as_of,
+            base_tables={},
+            scratch_dir=tmp_path / "scratch_nrc",
+            input_pins={"nrc_operating_reactors": _pin_file(nrc_xlsx, "nrc_operating_reactors")},
+        )
+    )
+    assert out_n.rel_claim.num_rows == 2
+    assert all(r["valid_from"] == as_of for r in out_n.rel_claim.to_pylist())

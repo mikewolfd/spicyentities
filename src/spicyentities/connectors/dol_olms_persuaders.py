@@ -63,6 +63,7 @@ from spicyentities.connectors._io import (
     register_parquet_view,
     table_from_rows,
 )
+from spicyentities.connectors._wave3b_zip import validate_local_path
 from spicyentities.names import normalize_name
 from spicyentities.relationships import NO_VALUE_NAMES, mention_identifier
 
@@ -74,27 +75,16 @@ DOL_OLMS_RULING_UNCORROBORATED = "e3-s13-held"
 OLMS_FILE_NUM_RE = re.compile(r"^(?:[CELS]-[0-9]{1,6}|[0-9]{3}-[0-9]{3}|[1-9][0-9]{0,6})$")
 _PREFIXED_OLMS_RE = re.compile(r"^([CELS])-([0-9]{1,6})$")
 _STATE_2_RE = re.compile(r"^[A-Z]{2}$")
-_REMOTE_URI_RE = re.compile(r"(?i)^\s*(?:[a-z][a-z0-9+.-]+:/+|(?:md|motherduck):)")
 _PLUS_RECORDS_RE = re.compile(r"\s*\+\s*\d+\s+RECORDS?\s*$", re.I)
 _NO_VALUE_SET = frozenset(NO_VALUE_NAMES) | frozenset(
     {"not available", "none", "n/a", "na", "unknown", "other"}
 )
 
 
-def _validate_local_path(path: Path | str, *, label: str) -> Path:
-    raw = str(path)
-    if _REMOTE_URI_RE.match(raw):
-        raise ValueError(f"{label}: refusing remote URI path: {raw!r}")
-    p = Path(raw)
-    if p.is_symlink():
-        raise ValueError(f"{label}: refusing symlink path: {p}")
-    return p
-
-
 def normalize_olms_file_num(raw: object, *, prefix: str) -> str | None:
     """Format an OLMS ``srNum`` into a series-prefixed ``olms_file_num`` (``C-xxxxx`` or ``E-xxxxx``).
 
-    Rejects zero/negative/all-zero bodies fail-closed to prevent cross-series collisions.
+    Rejects zero/negative/all-zero bodies AND cross-series prefix mismatches fail-closed.
     """
     pfx = prefix.strip().upper()
     if pfx not in ("C", "E", "L", "S"):
@@ -112,11 +102,13 @@ def normalize_olms_file_num(raw: object, *, prefix: str) -> str | None:
         return None
     m_pref = _PREFIXED_OLMS_RE.fullmatch(text)
     if m_pref:
+        if m_pref.group(1) != pfx:
+            return None  # Reject cross-series prefix mismatch (e.g. C-00042 when prefix='E')!
         digits = m_pref.group(2)
         if int(digits) <= 0:
             return None
         num = int(digits)
-        return f"{m_pref.group(1)}-{num:05d}" if num <= 99_999 else f"{m_pref.group(1)}-{num}"
+        return f"{pfx}-{num:05d}" if num <= 99_999 else f"{pfx}-{num}"
 
     if text.isdigit():
         num = int(text)
@@ -292,15 +284,23 @@ def _probe_base_orgs_for_olms(
         if labels_path and Path(labels_path).is_file():
             register_parquet_view(con, "b_labels", Path(labels_path), reject_symlinks=True)
             l_ckey_sql = corp_match_key_sql("l.label")
+            lbl_redir_join = (
+                "LEFT JOIN b_redir AS rl ON rl.superseded_id = l.entity_id"
+                if redir_join
+                else ""
+            )
+            lbl_resolved_org = "COALESCE(rl.current_id, l.entity_id)" if redir_join else "l.entity_id"
             for oid_raw, lbl, st_raw, ssys_raw, sid_raw in con.execute(
                 f"""
                 SELECT o.org_id, l.label, UPPER(COALESCE(o.state, '')) AS st,
                        i.source_system, i.source_identifier
                 FROM b_labels AS l
-                JOIN b_orgs AS o ON o.org_id = l.entity_id
-                JOIN b_ids AS i ON i.org_id = o.org_id
-                  AND i.entity_kind = 'organization' AND i.is_primary = TRUE
-                WHERE l.entity_kind = 'organization'
+                {lbl_redir_join}
+                JOIN b_orgs AS o ON o.org_id = {lbl_resolved_org}
+                JOIN b_ids AS i ON i.entity_kind = 'organization' AND i.is_primary = TRUE
+                {redir_join}
+                WHERE {resolved_org} = o.org_id
+                  AND l.entity_kind = 'organization'
                   AND l.label_kind IN ('canonical', 'dba', 'alias')
                   AND o.status IN ('active', 'inactive')
                   AND o.audience = 'publishable'
@@ -417,15 +417,13 @@ class DolOlmsPersuadersConnector:
             fn = pin.path.name.lower()
             if not ("olms" in kl or "lm20" in kl or "lm21" in kl or "lm10" in kl):
                 continue
-            _validate_local_path(pin.path, label=f"dol_olms:{key}")
+            validate_local_path(pin.path, label=f"dol_olms:{key}")
             verify_input_pin(pin)
             if "additional_employer" in kl or "additional_employer" in fn:
                 addl_emp_pins.append(pin)
-            elif "lm10" in kl and ("detail" in kl or "efiled" in kl or fn.endswith((".jsonl", ".jsonl.gz"))):
-                lm10_detail_pins.append(pin)
             elif "filer" in kl or fn.endswith("_filers.json"):
                 filer_pins.append(pin)
-            elif "lm10" in kl:
+            elif "lm10" in kl or "lm10" in fn:
                 lm10_detail_pins.append(pin)
             else:
                 lm2021_pins.append(pin)
@@ -440,122 +438,136 @@ class DolOlmsPersuadersConnector:
         now_utc = datetime(ctx.as_of.year, ctx.as_of.month, ctx.as_of.day, tzinfo=UTC)
         addl_by_rpt = _load_additional_employers([p.path for p in addl_emp_pins])
 
-        # Stage 1: Parse all LM-20/21 and LM-10 engagements into normalized (persuader, employer) tuples.
+        # Stage 1: Parse all LM-20/21 and LM-10 engagements with per-record formFiled orientation dispatch.
         engagements: list[dict[str, Any]] = []
         cand_ckeys: set[str] = set()
 
-        for pin in lm2021_pins:
-            for rec in _iter_jsonl_objects(pin.path):
-                form_type = clean_text(rec.get("formFiled")).upper() or "LM-20"
-                rpt_id = clean_text(rec.get("rptId"))
-                c_file_num = normalize_olms_file_num(
-                    rec.get("srNum") or rec.get("_filer_srNum"), prefix="C"
-                )
-                consultant_name = _clean_org_name(
-                    rec.get("empLabOrg") or rec.get("_filer_companyName")
-                )
-                if not consultant_name:
-                    continue
-                c_state_raw = clean_text(rec.get("state")).upper()
-                c_state = c_state_raw if _STATE_2_RE.fullmatch(c_state_raw) else None
+        def _ingest_lm2021_record(rec: Mapping[str, Any], pin_sha: str, form_type: str) -> None:
+            rpt_id = clean_text(rec.get("rptId"))
+            c_file_num = normalize_olms_file_num(
+                rec.get("srNum") or rec.get("_filer_srNum"), prefix="C"
+            )
+            consultant_name = _clean_org_name(
+                rec.get("empLabOrg") or rec.get("_filer_companyName")
+            )
+            if not consultant_name:
+                return
+            c_state_raw = clean_text(rec.get("state")).upper()
+            c_state = c_state_raw if _STATE_2_RE.fullmatch(c_state_raw) else None
 
-                yr_raw = rec.get("yrCovered")
-                yr = int(yr_raw) if isinstance(yr_raw, int) and 1959 <= yr_raw <= 2100 else None
-                begin_dt = _parse_epoch_ms_date(rec.get("beginDate"))
-                end_dt = _parse_epoch_ms_date(rec.get("endDate"))
-                reg_dt = _parse_epoch_ms_date(rec.get("registerDate"))
-                fallback_dt = date(yr, 1, 1) if yr is not None else ctx.as_of
-                valid_from = begin_dt or reg_dt or fallback_dt
-                valid_through = (
-                    end_dt
-                    if (end_dt is not None and end_dt >= valid_from)
-                    else (date(yr, 12, 31) if yr is not None and date(yr, 12, 31) >= valid_from else None)
-                )
+            yr_raw = rec.get("yrCovered")
+            yr = int(yr_raw) if isinstance(yr_raw, int) and 1959 <= yr_raw <= 2100 else None
+            begin_dt = _parse_epoch_ms_date(rec.get("beginDate"))
+            end_dt = _parse_epoch_ms_date(rec.get("endDate"))
+            reg_dt = _parse_epoch_ms_date(rec.get("registerDate"))
+            fallback_dt = date(yr, 1, 1) if yr is not None else ctx.as_of
+            valid_from = begin_dt or reg_dt or fallback_dt
+            valid_through = (
+                end_dt
+                if (end_dt is not None and end_dt >= valid_from)
+                else (date(yr, 12, 31) if yr is not None and date(yr, 12, 31) >= valid_from else None)
+            )
 
-                employers: list[tuple[str, str | None]] = []
-                primary_emp = _clean_org_name(rec.get("subLabOrg"))
-                if primary_emp:
-                    employers.append((primary_emp, None))
-                for extra in addl_by_rpt.get(rpt_id, []):
-                    employers.append((extra["name"], extra["state"] or None))
+            employers: list[tuple[str, str | None]] = []
+            primary_emp = _clean_org_name(rec.get("subLabOrg"))
+            if primary_emp:
+                employers.append((primary_emp, None))
+            for extra in addl_by_rpt.get(rpt_id, []):
+                employers.append((extra["name"], extra["state"] or None))
 
-                for emp_name, emp_state in employers:
-                    if normalize_name(emp_name) == normalize_name(consultant_name):
-                        continue  # Suppress self-loops!
-                    engagements.append(
-                        {
-                            "form": form_type,
-                            "rpt_id": rpt_id,
-                            "pin_sha": pin.sha256,
-                            "consultant_name": consultant_name,
-                            "consultant_state": c_state,
-                            "consultant_olms": c_file_num,
-                            "employer_name": emp_name,
-                            "employer_state": emp_state,
-                            "employer_olms": None,
-                            "valid_from": valid_from,
-                            "valid_through": valid_through,
-                            "yr_covered": yr,
-                        }
-                    )
-                    for nm in (consultant_name, emp_name):
-                        ck = corp_match_key(nm)
-                        if ck:
-                            cand_ckeys.add(ck)
-
-        for pin in lm10_detail_pins:
-            for rec in _iter_jsonl_objects(pin.path):
-                form_type = clean_text(rec.get("formFiled")).upper() or "LM-10"
-                rpt_id = clean_text(rec.get("rptId"))
-                e_file_num = normalize_olms_file_num(
-                    rec.get("srNum") or rec.get("_filer_srNum"), prefix="E"
-                )
-                employer_name = _clean_org_name(
-                    rec.get("empLabOrg") or rec.get("_filer_companyName")
-                )
-                persuader_name = _clean_org_name(
-                    rec.get("subLabOrg1") or rec.get("subLabOrg2")
-                )
-                if not employer_name or not persuader_name:
-                    continue
-                if normalize_name(employer_name) == normalize_name(persuader_name):
-                    continue
-                e_state_raw = clean_text(rec.get("state")).upper()
-                e_state = e_state_raw if _STATE_2_RE.fullmatch(e_state_raw) else None
-
-                yr_raw = rec.get("yrCovered")
-                yr = int(yr_raw) if isinstance(yr_raw, int) and 1959 <= yr_raw <= 2100 else None
-                begin_dt = _parse_epoch_ms_date(rec.get("beginDate"))
-                end_dt = _parse_epoch_ms_date(rec.get("endDate"))
-                reg_dt = _parse_epoch_ms_date(rec.get("registerDate"))
-                fallback_dt = date(yr, 1, 1) if yr is not None else ctx.as_of
-                valid_from = begin_dt or reg_dt or fallback_dt
-                valid_through = (
-                    end_dt
-                    if (end_dt is not None and end_dt >= valid_from)
-                    else (date(yr, 12, 31) if yr is not None and date(yr, 12, 31) >= valid_from else None)
-                )
-
+            for emp_name, emp_state in employers:
+                if normalize_name(emp_name) == normalize_name(consultant_name):
+                    continue  # Suppress self-loops!
                 engagements.append(
                     {
                         "form": form_type,
                         "rpt_id": rpt_id,
-                        "pin_sha": pin.sha256,
-                        "consultant_name": persuader_name,
-                        "consultant_state": None,
-                        "consultant_olms": None,
-                        "employer_name": employer_name,
-                        "employer_state": e_state,
-                        "employer_olms": e_file_num,
+                        "pin_sha": pin_sha,
+                        "consultant_name": consultant_name,
+                        "consultant_state": c_state,
+                        "consultant_olms": c_file_num,
+                        "employer_name": emp_name,
+                        "employer_state": emp_state,
+                        "employer_olms": None,
                         "valid_from": valid_from,
                         "valid_through": valid_through,
                         "yr_covered": yr,
                     }
                 )
-                for nm in (persuader_name, employer_name):
+                for nm in (consultant_name, emp_name):
                     ck = corp_match_key(nm)
                     if ck:
                         cand_ckeys.add(ck)
+
+        def _ingest_lm10_record(rec: Mapping[str, Any], pin_sha: str, form_type: str) -> None:
+            rpt_id = clean_text(rec.get("rptId"))
+            e_file_num = normalize_olms_file_num(
+                rec.get("srNum") or rec.get("_filer_srNum"), prefix="E"
+            )
+            employer_name = _clean_org_name(
+                rec.get("empLabOrg") or rec.get("_filer_companyName")
+            )
+            persuader_name = (
+                _clean_org_name(rec.get("subLabOrg1"))
+                or _clean_org_name(rec.get("subLabOrg2"))
+            )
+            if not employer_name or not persuader_name:
+                return
+            if normalize_name(employer_name) == normalize_name(persuader_name):
+                return
+            e_state_raw = clean_text(rec.get("state")).upper()
+            e_state = e_state_raw if _STATE_2_RE.fullmatch(e_state_raw) else None
+
+            yr_raw = rec.get("yrCovered")
+            yr = int(yr_raw) if isinstance(yr_raw, int) and 1959 <= yr_raw <= 2100 else None
+            begin_dt = _parse_epoch_ms_date(rec.get("beginDate"))
+            end_dt = _parse_epoch_ms_date(rec.get("endDate"))
+            reg_dt = _parse_epoch_ms_date(rec.get("registerDate"))
+            fallback_dt = date(yr, 1, 1) if yr is not None else ctx.as_of
+            valid_from = begin_dt or reg_dt or fallback_dt
+            valid_through = (
+                end_dt
+                if (end_dt is not None and end_dt >= valid_from)
+                else (date(yr, 12, 31) if yr is not None and date(yr, 12, 31) >= valid_from else None)
+            )
+
+            engagements.append(
+                {
+                    "form": form_type,
+                    "rpt_id": rpt_id,
+                    "pin_sha": pin_sha,
+                    "consultant_name": persuader_name,
+                    "consultant_state": None,
+                    "consultant_olms": None,
+                    "employer_name": employer_name,
+                    "employer_state": e_state,
+                    "employer_olms": e_file_num,
+                    "valid_from": valid_from,
+                    "valid_through": valid_through,
+                    "yr_covered": yr,
+                }
+            )
+            for nm in (persuader_name, employer_name):
+                ck = corp_match_key(nm)
+                if ck:
+                    cand_ckeys.add(ck)
+
+        for pin, default_form in (
+            *((p, "LM-20") for p in lm2021_pins),
+            *((p, "LM-10") for p in lm10_detail_pins),
+        ):
+            for rec in _iter_jsonl_objects(pin.path):
+                raw_form = clean_text(rec.get("formFiled")).upper()
+                form_type = raw_form or default_form
+                if form_type == "LM-10":
+                    _ingest_lm10_record(rec, pin.sha256, form_type)
+                elif form_type in ("LM-20", "LM-21"):
+                    _ingest_lm2021_record(rec, pin.sha256, form_type)
+                else:
+                    raise ValueError(
+                        f"DolOlmsPersuadersConnector refuses unknown OLMS formFiled={raw_form!r} "
+                        f"in {pin.path.name!r} (expected LM-10, LM-20, or LM-21)"
+                    )
 
         # Also support standalone consultant/employer filer lists for corroborated olms_file_num id_claims.
         filer_records: list[tuple[str, str, str | None, str, str]] = []

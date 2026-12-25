@@ -29,7 +29,6 @@ from datetime import UTC, date, datetime
 from pathlib import Path
 from typing import Any
 
-import openpyxl
 import pyarrow as pa
 
 from spicyentities.connector_spec import (
@@ -61,6 +60,10 @@ from spicyentities.connectors._io import (
     register_parquet_view,
     table_from_rows,
 )
+from spicyentities.connectors._wave3b_zip import (
+    open_bounded_xlsx,
+    validate_local_path,
+)
 from spicyentities.names import normalize_name
 from spicyentities.relationships import mention_identifier
 
@@ -71,7 +74,6 @@ NRC_RULING_UNCORROBORATED = "e3-s13-held"
 
 NRC_DOCKET_RE = re.compile(r"^05[02]00[0-9]{3}$")
 NRC_FORBIDDEN_SENTINELS: frozenset[str] = frozenset({"05000000", "05200000"})
-_REMOTE_URI_RE = re.compile(r"(?i)^\s*(?:[a-z][a-z0-9+.-]+:/+|(?:md|motherduck):)")
 _REFUSED_NRC_RE = re.compile(r"(?i)licensing[-_\s]?history")
 _FORBIDDEN_STAFF_PII_COLS: frozenset[str] = frozenset({"modified by", "created by", "author"})
 
@@ -84,14 +86,23 @@ _CORP_LEFT_AND_SPLIT_RE = re.compile(
 _LOCATION_STATE_RE = re.compile(r",\s*([A-Z]{2})\b")
 
 
-def _validate_local_path(path: Path | str, *, label: str) -> Path:
-    raw = str(path)
-    if _REMOTE_URI_RE.match(raw):
-        raise ValueError(f"{label}: refusing remote URI path: {raw!r}")
-    p = Path(raw)
-    if p.is_symlink():
-        raise ValueError(f"{label}: refusing symlink path: {p}")
-    return p
+def _parse_4digit_year(raw: object) -> int | None:
+    if raw is None or isinstance(raw, bool):
+        return None
+    if isinstance(raw, int):
+        return raw if 1900 <= raw <= 2100 else None
+    if isinstance(raw, float):
+        if not raw.is_integer():
+            return None
+        yr = int(raw)
+        return yr if 1900 <= yr <= 2100 else None
+    s = clean_text(raw)
+    if s.endswith(".0"):
+        s = s[:-2]
+    if len(s) == 4 and s.isdigit():
+        yr = int(s)
+        return yr if 1900 <= yr <= 2100 else None
+    return None
 
 
 def _assert_not_licensing_history(name_or_path: str, *, label: str) -> None:
@@ -195,12 +206,12 @@ def _extract_state_from_location(raw: object) -> str | None:
 
 def iter_nrc_operating_reactors(source_path: Path | str) -> Iterator[dict[str, Any]]:
     """Yield validated reactor rows from ``reactors-operating.xlsx``; refuses licensing-history files fail-closed."""
-    path = _validate_local_path(source_path, label="nrc_reactors")
-    _assert_not_licensing_history(str(path), label="source_path")
+    path = validate_local_path(source_path, label="nrc_reactors")
+    _assert_not_licensing_history(path.name, label="source_path")
     if not path.is_file():
         raise FileNotFoundError(f"NRC operating reactors workbook missing: {path}")
 
-    wb = openpyxl.load_workbook(path, read_only=True, data_only=True)
+    wb = open_bounded_xlsx(path, label=f"nrc_reactors:{path.name}")
     try:
         ws = wb[wb.sheetnames[0]]
         rows_iter = ws.iter_rows(values_only=True)
@@ -242,8 +253,7 @@ def iter_nrc_operating_reactors(source_path: Path | str) -> Iterator[dict[str, A
             license_num = clean_text(_col(row, "license number"))
             parent_utility = clean_text(_col(row, "parent company utility name"))
             state = _extract_state_from_location(_col(row, "location"))
-            year_update_raw = clean_text(_col(row, "year of update"))
-            year_update = int(year_update_raw[:4]) if year_update_raw[:4].isdigit() else None
+            year_update = _parse_4digit_year(_col(row, "year of update"))
             issued_date = parse_date(_col(row, "operating license issued"))
             expires_date = parse_date(_col(row, "operating license expires"))
 
@@ -355,15 +365,23 @@ def _probe_base_orgs_for_nrc(
         if labels_path and Path(labels_path).is_file():
             register_parquet_view(con, "b_labels", Path(labels_path), reject_symlinks=True)
             l_ckey_sql = corp_match_key_sql("l.label")
+            lbl_redir_join = (
+                "LEFT JOIN b_redir AS rl ON rl.superseded_id = l.entity_id"
+                if redir_join
+                else ""
+            )
+            lbl_resolved_org = "COALESCE(rl.current_id, l.entity_id)" if redir_join else "l.entity_id"
             for oid_raw, lbl, st_raw, ssys_raw, sid_raw in con.execute(
                 f"""
                 SELECT o.org_id, l.label, UPPER(COALESCE(o.state, '')) AS st,
                        i.source_system, i.source_identifier
                 FROM b_labels AS l
-                JOIN b_orgs AS o ON o.org_id = l.entity_id
-                JOIN b_ids AS i ON i.org_id = o.org_id
-                  AND i.entity_kind = 'organization' AND i.is_primary = TRUE
-                WHERE l.entity_kind = 'organization'
+                {lbl_redir_join}
+                JOIN b_orgs AS o ON o.org_id = {lbl_resolved_org}
+                JOIN b_ids AS i ON i.entity_kind = 'organization' AND i.is_primary = TRUE
+                {redir_join}
+                WHERE {resolved_org} = o.org_id
+                  AND l.entity_kind = 'organization'
                   AND l.label_kind IN ('canonical', 'dba', 'alias')
                   AND o.status IN ('active', 'inactive')
                   AND o.audience = 'publishable'
@@ -478,7 +496,7 @@ class NrcReactorsConnector:
         """Extract ``nuclear_licensee_of`` edges and corroborated ``nrc_docket`` non-primary claims."""
         for key, p in ctx.input_pins.items():
             _assert_not_licensing_history(key, label="input_pins key")
-            _assert_not_licensing_history(str(p.path), label=f"input_pins[{key!r}].path")
+            _assert_not_licensing_history(Path(str(p.path)).name, label=f"input_pins[{key!r}].path")
 
         pin: ConnectorInputPin | None = (
             ctx.input_pins.get("nrc_operating_reactors")
@@ -490,7 +508,7 @@ class NrcReactorsConnector:
                 "(or 'nrc_reactors') in ctx.input_pins"
             )
 
-        local_path = _validate_local_path(pin.path, label="nrc_reactors")
+        local_path = validate_local_path(pin.path, label="nrc_reactors")
         pin_sha, _ = verify_input_pin(pin)
         now_utc = datetime(ctx.as_of.year, ctx.as_of.month, ctx.as_of.day, tzinfo=UTC)
 

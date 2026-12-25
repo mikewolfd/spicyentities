@@ -37,7 +37,6 @@ from __future__ import annotations
 import csv
 import gzip
 import hashlib
-import io
 import re
 import zipfile
 from collections.abc import Iterator, Mapping
@@ -80,6 +79,11 @@ from spicyentities.connectors._io import (
     register_parquet_view,
     table_from_rows,
 )
+from spicyentities.connectors._wave3b_zip import (
+    open_zip_member_bounded_text,
+    validate_local_path,
+    validate_zip_archive,
+)
 from spicyentities.names import normalize_name
 from spicyentities.relationships import NO_VALUE_NAMES, mention_identifier
 
@@ -93,7 +97,6 @@ RULING_HELD = "e3-s13-held"
 
 FERC_CID_RE = re.compile(r"^C[0-9]{6}$")
 FED_RSSD_RE = re.compile(r"^[1-9][0-9]{0,9}$")
-_REMOTE_URI_RE = re.compile(r"(?i)^\s*(?:[a-z][a-z0-9+.-]+:/+|(?:md|motherduck):)")
 _EMAIL_RE = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
 _NO_VALUE_SET = frozenset(NO_VALUE_NAMES) | frozenset(
     {"vacant", "none", "n/a", "tbd", "tba", "unknown", "open"}
@@ -150,14 +153,19 @@ _ALLOWED_BASE_PERSON_SYSTEMS: tuple[str, ...] = (
 )
 
 
-def _validate_local_path(path: Path | str, *, label: str) -> Path:
-    raw = str(path)
-    if _REMOTE_URI_RE.match(raw):
-        raise ValueError(f"{label}: refusing remote URI path: {raw!r}")
-    p = Path(raw)
-    if p.is_symlink():
-        raise ValueError(f"{label}: refusing symlink path: {p}")
-    return p
+def _parse_4digit_year(raw: object, *, allow_current_suffix: bool = False) -> int | None:
+    """Parse a strict 4-digit calendar year in [1900, 2100] (stripping ``.0`` or optional ``_current``)."""
+    val = clean_text(raw)
+    if not val:
+        return None
+    if val.endswith(".0"):
+        val = val[:-2]
+    if allow_current_suffix and val.endswith("_current"):
+        val = val[: -len("_current")]
+    if len(val) == 4 and val.isdigit():
+        yr = int(val)
+        return yr if 1900 <= yr <= 2100 else None
+    return None
 
 
 def normalize_ferc_cid(raw: object) -> str | None:
@@ -309,7 +317,7 @@ def _iter_ferc_561_rows(path: Path, pin_sha: str) -> Iterator[dict[str, Any]]:
         dockets_match = _FERC_DOCKET_RE.search(dockets_raw or desc)
         docket_id = dockets_match.group(0).upper() if dockets_match else ""
         cal_yr_raw = rec.get("calendar_year") or rec.get("calendar_year_parsed") or ""
-        cal_yr = int(cal_yr_raw[:4]) if cal_yr_raw[:4].isdigit() else None
+        cal_yr = _parse_4digit_year(cal_yr_raw)
         filed_dt = parse_date(rec.get("filed_date"))
 
         yield {
@@ -351,7 +359,7 @@ def _iter_fed_directors_rows(path: Path, pin_sha: str) -> Iterator[dict[str, Any
             name = clean_text(rec.get("member_name"))
             if not _is_plausible_person_name(name):
                 continue
-            yr = int(year_raw[:4]) if year_raw[:4].isdigit() else None
+            yr = _parse_4digit_year(year_raw)
             yield {
                 "row_num": row_num,
                 "pin_sha": pin_sha,
@@ -369,7 +377,7 @@ def _iter_fed_directors_rows(path: Path, pin_sha: str) -> Iterator[dict[str, Any
         raw_name = clean_text(rec.get("director_name"))
         if not _is_plausible_person_name(raw_name):
             continue
-        yr = int(year_raw[:4]) if year_raw[:4].isdigit() else None
+        yr = _parse_4digit_year(year_raw, allow_current_suffix=True)
         dir_class = clean_text(rec.get("director_class")).rstrip(":")
         affil = clean_text(rec.get("title_and_affiliation")).lstrip(",| ")
         yield {
@@ -416,33 +424,30 @@ def _iter_gao_fvra_zip(path: Path, pin_sha: str) -> Iterator[dict[str, Any]]:
     acting_rows: list[tuple[str, int, dict[str, str]]] = []
     nominee_rows: list[tuple[str, int, dict[str, str]]] = []
 
+    label = f"gao_fvra:{path.name}"
     with zipfile.ZipFile(path, "r") as zf:
-        for info in sorted(zf.infolist(), key=lambda i: i.filename):
+        infos = validate_zip_archive(zf, label=label)
+        for info in sorted(infos, key=lambda i: i.filename):
             mp = Path(info.filename)
-            if mp.is_absolute() or ".." in mp.parts:
-                raise ValueError(f"Refusing unsafe ZIP member path: {info.filename!r}")
             if info.is_dir() or not mp.name.lower().endswith(".csv"):
                 continue
             lname = mp.name.lower()
-            with zf.open(info.filename, "r") as raw_bin:
-                with io.TextIOWrapper(
-                    raw_bin, encoding="utf-8-sig", errors="replace", newline=""
-                ) as txt:
-                    reader = csv.DictReader(txt)
-                    for row_num, raw_row in enumerate(reader, start=2):
-                        rec = {
-                            clean_text(k): clean_text(v)
-                            for k, v in raw_row.items()
-                            if k is not None
-                        }
-                        if "vacancy" in lname:
-                            cid = _fvra_control_key(rec)
-                            if cid:
-                                vacancies[cid] = rec
-                        elif "acting" in lname:
-                            acting_rows.append((mp.name, row_num, rec))
-                        elif "nominee" in lname:
-                            nominee_rows.append((mp.name, row_num, rec))
+            with open_zip_member_bounded_text(zf, info, label=label) as txt:
+                reader = csv.DictReader(txt)
+                for row_num, raw_row in enumerate(reader, start=2):
+                    rec = {
+                        clean_text(k): clean_text(v)
+                        for k, v in raw_row.items()
+                        if k is not None
+                    }
+                    if "vacancy" in lname:
+                        cid = _fvra_control_key(rec)
+                        if cid:
+                            vacancies[cid] = rec
+                    elif "acting" in lname:
+                        acting_rows.append((mp.name, row_num, rec))
+                    elif "nominee" in lname:
+                        nominee_rows.append((mp.name, row_num, rec))
 
     for member_name, row_num, rec in acting_rows:
         cid = _fvra_control_key(rec)
@@ -758,15 +763,15 @@ class Ferc561FedBoardsConnector:
             kl = key.lower()
             fn = pin.path.name.lower()
             if "ferc" in kl or "561" in kl:
-                _validate_local_path(pin.path, label=f"ferc_561:{key}")
+                validate_local_path(pin.path, label=f"ferc_561:{key}")
                 verify_input_pin(pin)
                 ferc_pins.append(pin)
             elif "fed_reserve" in kl or "fed_director" in kl or "fed_advisory" in kl or "fed_board" in kl:
-                _validate_local_path(pin.path, label=f"fed_directors:{key}")
+                validate_local_path(pin.path, label=f"fed_directors:{key}")
                 verify_input_pin(pin)
                 fed_pins.append(pin)
             elif "fvra" in kl or "vacanc" in kl or "vacancies" in fn:
-                _validate_local_path(pin.path, label=f"gao_fvra:{key}")
+                validate_local_path(pin.path, label=f"gao_fvra:{key}")
                 verify_input_pin(pin)
                 fvra_pins.append(pin)
 
@@ -865,14 +870,19 @@ class Ferc561FedBoardsConnector:
                 hkey = (handle, bsys, bid)
                 if hkey not in queued_hints:
                     queued_hints.add(hkey)
+                    # Follow exact plum.py pattern: dedicated person_mention hint handle,
+                    # right_source_system=None so base-person open_held_keys is never poisoned.
+                    hint_handle = mention_identifier(
+                        f"{mention_family}-hint", f"{handle}|{bsys}:{bid}"
+                    )
                     jq_rows.append(
                         {
                             "record_kind": "review_queue",
                             "entity_kind": "person",
                             "left_source_system": "person_mention",
-                            "left_source_identifier": handle,
-                            "right_source_system": bsys,
-                            "right_source_identifier": bid,
+                            "left_source_identifier": hint_handle,
+                            "right_source_system": None,
+                            "right_source_identifier": None,
                             "verdict_or_proposed": "unsure",
                             "evidence_grade": None,
                             "method_version": FERC_FED_FVRA_METHOD_VERSION,
@@ -880,7 +890,9 @@ class Ferc561FedBoardsConnector:
                             "created_at": now_utc,
                             "retracted_at": None,
                             "rationale_or_detail": (
-                                f"{category} person={person_name!r} matched {bsys}:{bid} by name; "
+                                f"{category} person={person_name!r} "
+                                f"(mention=person_mention:{handle}; "
+                                f"candidate_base_anchor={bsys}:{bid}) matched by name; "
                                 "held for corroborated revolving-door ER"
                             ),
                             "audience": "internal_evidence_only",
@@ -1244,14 +1256,21 @@ class Ferc561FedBoardsConnector:
                     hkey = (plum_id, bsys, bid)
                     if hkey not in queued_hints:
                         queued_hints.add(hkey)
+                        # Follow exact plum.py pattern: dedicated person_mention hint handle,
+                        # right_source_system=None so newly minted opm_plum_appointee is never
+                        # self-quarantined by open_held_obs_keys and base people are never poisoned!
+                        hint_handle = mention_identifier(
+                            "gao-fvra-crosslink",
+                            f"{rec['control_number'] or valid_from.isoformat()}|{norm_person}|{plum_id}",
+                        )
                         jq_rows.append(
                             {
                                 "record_kind": "review_queue",
                                 "entity_kind": "person",
-                                "left_source_system": "opm_plum_appointee",
-                                "left_source_identifier": plum_id,
-                                "right_source_system": bsys,
-                                "right_source_identifier": bid,
+                                "left_source_system": "person_mention",
+                                "left_source_identifier": hint_handle,
+                                "right_source_system": None,
+                                "right_source_identifier": None,
                                 "verdict_or_proposed": "unsure",
                                 "evidence_grade": None,
                                 "method_version": FERC_FED_FVRA_METHOD_VERSION,
@@ -1260,7 +1279,10 @@ class Ferc561FedBoardsConnector:
                                 "retracted_at": None,
                                 "rationale_or_detail": (
                                     f"GAO FVRA {rec['record_type']} official={person_name!r} "
-                                    f"({rec['position_title']}) matches {bsys}:{bid} by name; held for ER"
+                                    f"(title={rec['position_title']}; "
+                                    f"newly_minted=opm_plum_appointee:{plum_id}; "
+                                    f"candidate_base_anchor={bsys}:{bid}) "
+                                    "matches publishable base person by name; held for corroborated ER"
                                 ),
                                 "audience": "internal_evidence_only",
                                 "category": "gao-fvra-revolving-door-candidate",

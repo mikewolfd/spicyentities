@@ -67,6 +67,11 @@ from spicyentities.connectors._io import (
     register_parquet_view,
     table_from_rows,
 )
+from spicyentities.connectors._wave3b_zip import (
+    open_zip_member_bounded_text,
+    validate_local_path,
+    validate_zip_archive,
+)
 from spicyentities.names import normalize_name
 from spicyentities.relationships import mention_identifier
 
@@ -116,31 +121,20 @@ ALLOWED_FAA_MASTER_COLUMNS: tuple[str, ...] = (
 FAA_N_NUMBER_RE = re.compile(
     r"^N?[1-9](?:[0-9]{0,4}|[0-9]{0,3}[A-HJ-NP-Z]|[0-9]{0,2}[A-HJ-NP-Z]{2})$"
 )
-_REMOTE_URI_RE = re.compile(r"(?i)^\s*(?:[a-z][a-z0-9+.-]+:/+|(?:md|motherduck):)")
 _STATE_2_RE = re.compile(r"^[A-Z]{2}$")
 _MIN_FAA_DATE = date(1903, 1, 1)
 
 
-def _validate_local_path(path: Path | str, *, label: str) -> Path:
-    raw = str(path)
-    if _REMOTE_URI_RE.match(raw):
-        raise ValueError(f"{label}: refusing remote URI path: {raw!r}")
-    p = Path(raw)
-    if p.is_symlink():
-        raise ValueError(f"{label}: refusing symlink path: {p}")
-    return p
-
-
-def _assert_not_refused_faa_source(name_or_path: str, *, label: str) -> None:
-    lowered = name_or_path.strip().lower()
-    basename = Path(lowered).name
-    if basename in REFUSED_FAA_FILES:
+def _assert_not_refused_faa_source(name_or_path: str, *, label: str, basename_only: bool = True) -> None:
+    """Refuse DEREG/RESERVED/DEALER strictly on pin keys, filenames, or archive member names."""
+    target = Path(name_or_path.strip()).name.lower() if basename_only else name_or_path.strip().lower()
+    if target in REFUSED_FAA_FILES:
         raise ValueError(
-            f"FaaAircraftConnector refuses {basename!r} ({label}): "
+            f"FaaAircraftConnector refuses {target!r} ({label}): "
             "DEREG.txt, RESERVED.txt, and DEALER.txt are permanently excluded from public entity ingestion"
         )
     for stem in ("dereg", "reserved", "dealer"):
-        if re.search(rf"(?:^|[/_.-]){stem}(?:\.txt)?(?:$|[/_.-])", lowered):
+        if re.search(rf"(?:^|[/_.-]){stem}(?:\.txt)?(?:$|[/_.-])", target):
             raise ValueError(
                 f"FaaAircraftConnector refuses forbidden FAA dataset {name_or_path!r} ({label}): "
                 "only MASTER.txt from ReleasableAircraft.zip is permitted"
@@ -230,10 +224,10 @@ def iter_faa_master_records(
 ) -> Iterator[dict[str, str]]:
     """Read allowlisted corporate/government records from ``ReleasableAircraft.zip``, a directory, or ``MASTER.txt``.
 
-    Refuses ``DEREG.txt``, ``RESERVED.txt``, ``DEALER.txt``, symlinks, and remote URIs fail-closed.
+    Refuses ``DEREG.txt``, ``RESERVED.txt``, ``DEALER.txt``, symlinks, remote URIs, and ZIP bombs fail-closed.
     """
-    path = _validate_local_path(source_path, label="faa_aircraft")
-    _assert_not_refused_faa_source(str(path), label="source_path")
+    path = validate_local_path(source_path, label="faa_aircraft")
+    _assert_not_refused_faa_source(path.name, label="source_path", basename_only=True)
     sink = stats if stats is not None else {}
 
     if path.is_dir():
@@ -258,23 +252,23 @@ def iter_faa_master_records(
 
     if zipfile.is_zipfile(path):
         with zipfile.ZipFile(path, "r") as zf:
-            master_member: str | None = None
-            for info in zf.infolist():
-                member_path = Path(info.filename)
-                if member_path.is_absolute() or ".." in member_path.parts:
-                    raise ValueError(f"Refusing unsafe ZIP member path: {info.filename!r}")
-                if member_path.name.lower() == "master.txt":
-                    master_member = info.filename
-                    break
-            if master_member is None:
+            infos = validate_zip_archive(zf, label=f"faa_aircraft:{path.name}")
+            master_info = next(
+                (
+                    info
+                    for info in infos
+                    if not info.is_dir() and Path(info.filename).name.lower() == "master.txt"
+                ),
+                None,
+            )
+            if master_info is None:
                 raise ValueError(
                     f"ReleasableAircraft ZIP archive {path.name!r} does not contain MASTER.txt"
                 )
-            with zf.open(master_member, "r") as raw_bin:
-                with io.TextIOWrapper(
-                    raw_bin, encoding="utf-8-sig", errors="replace", newline=""
-                ) as text_stream:
-                    yield from _iter_master_csv_rows(text_stream, sink)
+            with open_zip_member_bounded_text(
+                zf, master_info, label=f"faa_aircraft:{path.name}"
+            ) as text_stream:
+                yield from _iter_master_csv_rows(text_stream, sink)
         return
 
     with path.open("r", encoding="utf-8-sig", errors="replace", newline="") as handle:
@@ -395,15 +389,23 @@ def _probe_base_orgs_for_faa(
         if labels_path and Path(labels_path).is_file():
             register_parquet_view(con, "b_labels", Path(labels_path), reject_symlinks=True)
             l_ckey_sql = corp_match_key_sql("l.label")
+            lbl_redir_join = (
+                "LEFT JOIN b_redir AS rl ON rl.superseded_id = l.entity_id"
+                if redir_join
+                else ""
+            )
+            lbl_resolved_org = "COALESCE(rl.current_id, l.entity_id)" if redir_join else "l.entity_id"
             for oid_raw, lbl, st_raw, ssys_raw, sid_raw in con.execute(
                 f"""
                 SELECT o.org_id, l.label, UPPER(COALESCE(o.state, '')) AS st,
                        i.source_system, i.source_identifier
                 FROM b_labels AS l
-                JOIN b_orgs AS o ON o.org_id = l.entity_id
-                JOIN b_ids AS i ON i.org_id = o.org_id
-                  AND i.entity_kind = 'organization' AND i.is_primary = TRUE
-                WHERE l.entity_kind = 'organization'
+                {lbl_redir_join}
+                JOIN b_orgs AS o ON o.org_id = {lbl_resolved_org}
+                JOIN b_ids AS i ON i.entity_kind = 'organization' AND i.is_primary = TRUE
+                {redir_join}
+                WHERE {resolved_org} = o.org_id
+                  AND l.entity_kind = 'organization'
                   AND l.label_kind IN ('canonical', 'dba', 'alias')
                   AND o.status IN ('active', 'inactive')
                   AND o.audience = 'publishable'
@@ -535,8 +537,12 @@ class FaaAircraftConnector:
     def extract(self, ctx: ConnectorContext) -> ConnectorOutput:
         """Extract corroborated ``faa_n_number`` secondary ``id_claim`` rows with zero PII leaks."""
         for pin_key, pin_obj in ctx.input_pins.items():
-            _assert_not_refused_faa_source(pin_key, label="input_pins key")
-            _assert_not_refused_faa_source(str(pin_obj.path), label=f"input_pins[{pin_key!r}].path")
+            _assert_not_refused_faa_source(pin_key, label="input_pins key", basename_only=False)
+            _assert_not_refused_faa_source(
+                Path(str(pin_obj.path)).name,
+                label=f"input_pins[{pin_key!r}].path",
+                basename_only=True,
+            )
 
         pin: ConnectorInputPin | None = (
             ctx.input_pins.get("faa_releasable_aircraft")
@@ -548,7 +554,7 @@ class FaaAircraftConnector:
                 "(or 'faa_aircraft_master') in ctx.input_pins"
             )
 
-        local_path = _validate_local_path(pin.path, label="faa_aircraft")
+        local_path = validate_local_path(pin.path, label="faa_aircraft")
         pin_sha, _ = verify_input_pin(pin)
         now_utc = datetime(ctx.as_of.year, ctx.as_of.month, ctx.as_of.day, tzinfo=UTC)
 

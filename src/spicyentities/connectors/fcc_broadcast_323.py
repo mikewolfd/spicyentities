@@ -21,7 +21,6 @@ Class A/LP/TV) workbooks under strict demographic-stripping invariants:
 
 from __future__ import annotations
 
-import io
 import re
 import zipfile
 from collections.abc import Iterator, Mapping
@@ -30,7 +29,6 @@ from datetime import UTC, date, datetime
 from pathlib import Path
 from typing import Any
 
-import openpyxl
 import pyarrow as pa
 
 from spicyentities.connector_spec import (
@@ -61,6 +59,13 @@ from spicyentities.connectors._io import (
     register_parquet_view,
     table_from_rows,
 )
+from spicyentities.connectors._wave3b_zip import (
+    DEFAULT_MAX_XLSX_BYTES,
+    open_bounded_xlsx,
+    read_zip_member_bounded,
+    validate_local_path,
+    validate_zip_archive,
+)
 from spicyentities.names import normalize_name
 from spicyentities.relationships import NO_VALUE_NAMES, mention_identifier
 
@@ -71,7 +76,6 @@ FCC_323_RULING_UNCORROBORATED = "e3-s13-held"
 
 FCC_FACILITY_ID_RE = re.compile(r"^[1-9][0-9]{0,8}$")
 _STATE_2_RE = re.compile(r"^[A-Z]{2}$")
-_REMOTE_URI_RE = re.compile(r"(?i)^\s*(?:[a-z][a-z0-9+.-]+:/+|(?:md|motherduck):)")
 _CANCELLED_RE = re.compile(r"(?i)\blicense\s+cancell?ed\b")
 _NO_VALUE_SET = frozenset(NO_VALUE_NAMES)
 
@@ -80,9 +84,11 @@ PRIOR_SNAPSHOT_DATE = date(2023, 10, 1)
 PRIOR_TRANSFER_END_DATE = date(2024, 11, 30)
 
 # Strict 10-column header allowlist (normalized lowercase single-spaced patterns).
+# Put call_sign_prior BEFORE call_sign_current and exclude "if different" from call_sign_current
+# so unprefixed "Call Sign (If Different)" never shadows the current Call Sign!
 ALLOWED_FCC_323_COLUMN_ROLES: tuple[tuple[str, re.Pattern[str]], ...] = (
-    ("call_sign_current", re.compile(r"^call sign(?:\s*\(.*\))?$")),
     ("call_sign_prior", re.compile(r"^(?:10/1/2023\s+)?call sign\s*\(if different\)$")),
+    ("call_sign_current", re.compile(r"^call sign(?:\s*\((?!.*if different).*\))?$")),
     ("fcc_id", re.compile(r"^fcc\s*id$")),
     ("city", re.compile(r"^city$")),
     ("state", re.compile(r"^state$")),
@@ -98,16 +104,6 @@ FORBIDDEN_DEMOGRAPHIC_HEADER_RE = re.compile(
     r"white|american\s+indian|alaska\s+native|native\s+hawaiian|pacific\s+islander|"
     r"two\s+or\s+more|race|ethnicity|gender|minority|no\s+majority)\b"
 )
-
-
-def _validate_local_path(path: Path | str, *, label: str) -> Path:
-    raw = str(path)
-    if _REMOTE_URI_RE.match(raw):
-        raise ValueError(f"{label}: refusing remote URI path: {raw!r}")
-    p = Path(raw)
-    if p.is_symlink():
-        raise ValueError(f"{label}: refusing symlink path: {p}")
-    return p
 
 
 def normalize_fcc_facility_id(raw: object) -> str | None:
@@ -159,7 +155,7 @@ def _iter_workbook_station_rows(
     uses row index 1 as header (skipping row index 0 banner), strips ALL demographic
     columns, and excludes ``LICENSE CANCELLED`` rows.
     """
-    wb = openpyxl.load_workbook(io.BytesIO(wb_bytes), read_only=True, data_only=True)
+    wb = open_bounded_xlsx(wb_bytes, label=f"fcc_broadcast_323:{member_name}")
     try:
         seen_station_keys: set[tuple[str, str, str]] = set()
         for sheet_name in wb.sheetnames:
@@ -253,7 +249,7 @@ def iter_fcc_323_records(
     form_kind: str = "323",
 ) -> Iterator[dict[str, Any]]:
     """Yield strict 10-column station/licensee records from an FCC 323/323-E ZIP or XLSX file."""
-    path = _validate_local_path(source_path, label="fcc_broadcast_323")
+    path = validate_local_path(source_path, label="fcc_broadcast_323")
     if not path.is_file():
         raise FileNotFoundError(f"FCC Form 323 input missing: {path}")
 
@@ -265,16 +261,21 @@ def iter_fcc_323_records(
 
     if zipfile.is_zipfile(path):
         with zipfile.ZipFile(path, "r") as zf:
-            for info in sorted(zf.infolist(), key=lambda i: i.filename):
+            infos = validate_zip_archive(zf, label=f"fcc_broadcast_323:{path.name}")
+            for info in sorted(infos, key=lambda i: i.filename):
                 member_path = Path(info.filename)
-                if member_path.is_absolute() or ".." in member_path.parts:
-                    raise ValueError(f"Refusing unsafe ZIP member path: {info.filename!r}")
                 if info.is_dir() or not member_path.name.lower().endswith(".xlsx"):
                     continue
                 if member_path.name.startswith("~$") or "__MACOSX" in member_path.parts:
                     continue
+                wb_bytes = read_zip_member_bounded(
+                    zf,
+                    info,
+                    label=f"fcc_broadcast_323:{path.name}",
+                    max_bytes=DEFAULT_MAX_XLSX_BYTES,
+                )
                 yield from _iter_workbook_station_rows(
-                    zf.read(info.filename),
+                    wb_bytes,
                     member_name=info.filename,
                     form_kind=form_kind,
                 )
@@ -376,15 +377,23 @@ def _probe_base_orgs_for_fcc(
         if labels_path and Path(labels_path).is_file():
             register_parquet_view(con, "b_labels", Path(labels_path), reject_symlinks=True)
             l_ckey_sql = corp_match_key_sql("l.label")
+            lbl_redir_join = (
+                "LEFT JOIN b_redir AS rl ON rl.superseded_id = l.entity_id"
+                if redir_join
+                else ""
+            )
+            lbl_resolved_org = "COALESCE(rl.current_id, l.entity_id)" if redir_join else "l.entity_id"
             for oid_raw, lbl, st_raw, ssys_raw, sid_raw in con.execute(
                 f"""
                 SELECT o.org_id, l.label, UPPER(COALESCE(o.state, '')) AS st,
                        i.source_system, i.source_identifier
                 FROM b_labels AS l
-                JOIN b_orgs AS o ON o.org_id = l.entity_id
-                JOIN b_ids AS i ON i.org_id = o.org_id
-                  AND i.entity_kind = 'organization' AND i.is_primary = TRUE
-                WHERE l.entity_kind = 'organization'
+                {lbl_redir_join}
+                JOIN b_orgs AS o ON o.org_id = {lbl_resolved_org}
+                JOIN b_ids AS i ON i.entity_kind = 'organization' AND i.is_primary = TRUE
+                {redir_join}
+                WHERE {resolved_org} = o.org_id
+                  AND l.entity_kind = 'organization'
                   AND l.label_kind IN ('canonical', 'dba', 'alias')
                   AND o.status IN ('active', 'inactive')
                   AND o.audience = 'publishable'
@@ -507,7 +516,7 @@ class FccBroadcast323Connector:
         ):
             pin = ctx.input_pins.get(key)
             if pin is not None:
-                _validate_local_path(pin.path, label=f"fcc_broadcast_323:{key}")
+                validate_local_path(pin.path, label=f"fcc_broadcast_323:{key}")
                 verify_input_pin(pin)
                 pin_specs.append((pin, form_kind))
 

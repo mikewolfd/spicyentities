@@ -2781,7 +2781,7 @@ def test_publishable_ratified_emit_mode_and_ratify_helper_fail_closed() -> None:
     org_id = "org:0000000000000101"
     org_sec = "0009090901"
 
-    # Config validation: publishable_ratified refuses bad actor, bad grade, or disabled hold exclusions.
+    # Config validation: publishable_ratified refuses bad actor, bad grade, disabled hold exclusions, or non-bool flags.
     with pytest.raises(ValueError, match="actor"):
         pc.CorroborationConfig(emit_mode="publishable_ratified", actor="rogue@v1")
     with pytest.raises(ValueError, match="evidence_grade"):
@@ -2790,6 +2790,10 @@ def test_publishable_ratified_emit_mode_and_ratify_helper_fail_closed() -> None:
         pc.CorroborationConfig(emit_mode="publishable_ratified", exclude_people_touching_holds=False)
     with pytest.raises(ValueError, match="internal_evidence_only"):
         pc.CorroborationConfig(emit_mode="internal_judgements", audience="publishable")
+    with pytest.raises(ValueError, match="exclude_people_touching_holds must be bool"):
+        pc.CorroborationConfig(exclude_people_touching_holds="false")  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="include_entity_relationships must be bool"):
+        pc.CorroborationConfig(include_entity_relationships="false")  # type: ignore[arg-type]
 
     # Build a catalog with:
     # 1. Clean ratified Wave 2C pair (opm_plum @ tight, both publishable) -> PROMOTED to publishable!
@@ -3226,3 +3230,318 @@ def test_match_witness_org_affiliations_strict_comma_ties_noise_and_holds(tmp_pa
     assert Path(written["emitted_links"]).is_file()
     assert Path(written["review_queue"]).is_file()
     assert Path(written["summary"]).is_file()
+
+
+def test_round2_blocker4_and_nit8_fail_closed_private_guard_bools_audiences_and_frame_caps() -> None:
+    """BLOCKER 4 & NIT 8: fail-closed private_witness_guard (None/0/''/missing/'false'), strict bool
+    config & helper validation, unexpected non-publishable audience strings, and RATIFIED_WAVE2C_FRAME_CAPS."""
+    ts = datetime(2026, 12, 25, 0, 0, tzinfo=UTC)
+
+    # 1. Strict bool checks on ratify_publishable_strata and WitnessOrgMatchConfig
+    empty_tbl = pc._empty_judgements_table()
+    with pytest.raises(ValueError, match="allow_non_ratified_hold must be bool"):
+        pc.ratify_publishable_strata(empty_tbl, allow_non_ratified_hold="false")  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="enforce_frame_caps must be bool"):
+        pc.ratify_publishable_strata(empty_tbl, enforce_frame_caps="false")  # type: ignore[arg-type]
+    for flag in (
+        "include_comma_segments",
+        "include_wcc_prelinked",
+        "unreached_only",
+        "exclude_people_touching_holds",
+    ):
+        with pytest.raises(ValueError, match=f"{flag} must be bool"):
+            pc.WitnessOrgMatchConfig(**{flag: "false"})  # type: ignore[arg-type]
+
+    # 2. private_witness_guard in {None, 0, "", "false"} or missing key MUST fail closed!
+    bad_guard_rationales = [
+        json.dumps({"private_witness_guard": None, "witness_audience": "publishable", "target_audience": "publishable"}),
+        json.dumps({"private_witness_guard": 0, "witness_audience": "publishable", "target_audience": "publishable"}),
+        json.dumps({"private_witness_guard": "", "witness_audience": "publishable", "target_audience": "publishable"}),
+        json.dumps({"private_witness_guard": "false", "witness_audience": "publishable", "target_audience": "publishable"}),
+        json.dumps({"witness_audience": "publishable", "target_audience": "publishable"}),
+    ]
+    rows = [
+        {
+            "judgement_id": f"jdg-bad-guard-{idx}",
+            "entity_kind": "person",
+            "left_source_system": "ct_witness_appearance",
+            "left_source_identifier": f"e00000000000000{idx}",
+            "right_source_system": "opm_plum_appointee",
+            "right_source_identifier": f"plum:2024:bad-guard-{idx}",
+            "judgement": "positive",
+            "evidence_grade": "E4",
+            "method_version": "person-corrob-opm_plum-overlap_or_gap_le_5y@v1",
+            "actor": pc.ACTOR,
+            "created_at": ts,
+            "retracted_at": None,
+            "rationale": rat_s,
+            "audience": pc.DEFAULT_AUDIENCE,
+        }
+        for idx, rat_s in enumerate(bad_guard_rationales)
+    ]
+    tbl_bad_guard = pa.Table.from_pylist(rows, schema=pc.ENTITY_JUDGEMENTS_SCHEMA)
+    prom, held = pc.ratify_publishable_strata(tbl_bad_guard, allow_non_ratified_hold=True)
+    assert prom.num_rows == 0
+    assert held.num_rows == len(bad_guard_rationales)
+    for row in rows:
+        one_tbl = pa.Table.from_pylist([row], schema=pc.ENTITY_JUDGEMENTS_SCHEMA)
+        with pytest.raises(ValueError, match="private_witness_guard must be explicit False"):
+            pc.ratify_publishable_strata(one_tbl, allow_non_ratified_hold=False)
+
+    # 3. Unexpected non-publishable audience strings ("restricted", "") on witness or identifier fail closed!
+    org_id = "org:0000000000000110"
+    cat = _catalog(
+        people=[
+            _person("person:w_rest", "Victor Hugo", audience="restricted"),
+            _person("person:t_rest", "VICTOR HUGO", primary_role="executive_official", audience="publishable"),
+            _person("person:w_empty_id", "Jules Verne", audience="publishable"),
+            _person("person:t_empty_id", "JULES VERNE", primary_role="executive_official", audience="publishable"),
+        ],
+        identifiers=[
+            _ident("federal_agencies", "dot", org_id=org_id, entity_kind="organization"),
+            _ident("ct_witness_appearance", "e100000000000001", person_id="person:w_rest", audience="publishable"),
+            _ident("opm_plum_appointee", "plum:2024:e100000000000001", person_id="person:t_rest", audience="publishable"),
+            _ident("ct_witness_appearance", "e100000000000002", person_id="person:w_empty_id", audience=""),
+            _ident("opm_plum_appointee", "plum:2024:e100000000000002", person_id="person:t_empty_id", audience="publishable"),
+        ],
+        organizations=[_org(org_id, "Transportation Department")],
+        projected_relationships=[
+            _rel("ct_witness_appearance", "e100000000000001", "person:w_rest", "testified_representing", "federal_agencies", "dot", org_id),
+            _rel("opm_plum_appointee", "plum:2024:e100000000000001", "person:t_rest", "appointed_to", "federal_agencies", "dot", org_id),
+            _rel("ct_witness_appearance", "e100000000000002", "person:w_empty_id", "testified_representing", "federal_agencies", "dot", org_id),
+            _rel("opm_plum_appointee", "plum:2024:e100000000000002", "person:t_empty_id", "appointed_to", "federal_agencies", "dot", org_id),
+        ],
+    )
+    res_aud = pc.run_person_corroboration(cat, pc.CorroborationConfig(emit_mode="publishable_ratified"))
+    assert res_aud.proposed_judgements.num_rows == 2
+    assert res_aud.judgements.num_rows == 0
+    for p in res_aud.proposals:
+        rat = json.loads(p.rationale_json)
+        assert rat["private_witness_guard"] is True
+        assert rat["witness_audience"] == "internal_evidence_only"
+
+    # 4. NIT 8: RATIFIED_WAVE2C_FRAME_CAPS enforced in ratify_publishable_strata (cap=1 for senate_nom @ gap_6_to_20y)
+    ok_rat = json.dumps({"private_witness_guard": False, "witness_audience": "publishable", "target_audience": "publishable"})
+    over_cap_tbl = pa.Table.from_pylist(
+        [
+            {
+                "judgement_id": f"jdg-overcap-{i}",
+                "entity_kind": "person",
+                "left_source_system": "ct_witness_appearance",
+                "left_source_identifier": f"e20000000000000{i}",
+                "right_source_system": "senate_nomination",
+                "right_source_identifier": f"nom:cap-{i}",
+                "judgement": "positive",
+                "evidence_grade": "E4",
+                "method_version": "person-corrob-senate_nom-gap_6_to_20y@v1",
+                "actor": pc.ACTOR,
+                "created_at": ts,
+                "retracted_at": None,
+                "rationale": ok_rat,
+                "audience": pc.DEFAULT_AUDIENCE,
+            }
+            for i in range(2)
+        ],
+        schema=pc.ENTITY_JUDGEMENTS_SCHEMA,
+    )
+    with pytest.raises(ValueError, match="exceeded audited census frame caps"):
+        pc.ratify_publishable_strata(over_cap_tbl)
+
+
+def test_round2_blockers1_2_3_warning6_and_nit8_witness_org_match_regressions() -> None:
+    """Regression suite for Round-2 blind review findings on match_witness_org_affiliations:
+    - BLOCKER 1: status='merged' orgs excluded from _ring1_orgs; merged orgs with DISPUTED_HEARING_UEIS
+      redirect to survivor and hit CATEGORY_WITNESS_ORG_DISPUTED_UEI; merged org sharing canonical name
+      with its active survivor resolves cleanly to single survivor (NOT false tie or superseded org_id).
+    - BLOCKER 2: bare 2-part international & 3-part geo strings ("Toronto, Ontario, Canada",
+      "Vancouver, British Columbia, Canada", "Salt Lake City, Utah, USA", "Vancouver, Canada",
+      "London, England, United Kingdom") rejected cleanly while "AARP, Washington, DC" and
+      "Citibank, N.A., New York, New York" still match.
+    - BLOCKER 3: 4+ partner, Oxford-comma, LLP-trailing, & AMBIGUOUS_LABELS law-firm surnames
+      ("Skadden, Arps, Slate, Meagher & Flom", "Williams, Novins, and Lamont", "Emerson, Smith, & Jones",
+      "Skadden, Arps, Slate, Meagher LLP") NEVER false-match single-surname decoy orgs.
+    - WARNING 6: witness person holding a non-witness quarantined key (e.g. lda_lobbyist) is excluded.
+    - NIT 8: NULL/internal org identifiers are NOT selected as object anchors; "U.S. House" / "US House"
+      are excluded as mega-chambers."""
+    disputed_uei = guards.DISPUTED_HEARING_UEIS[0]
+
+    orgs = [
+        # BLOCKER 1a: active survivor + status='merged' org holding DISPUTED_HEARING_UEIS
+        _org("org:surv_disp", "Apex Disputed Survivor Corp", org_kind="sam_registrant", status="active"),
+        _org("org:merged_disp", "Legacy Disputed Org Corp", org_kind="sam_registrant", status="merged"),
+        # BLOCKER 1b: active survivor + status='merged' org with SAME canonical name (and another with former name)
+        _org("org:surv_same", "Heritage Policy Institute", org_kind="nonprofit", status="active"),
+        _org("org:merged_same", "Heritage Policy Institute", org_kind="nonprofit", status="merged"),
+        _org("org:merged_former", "Old Heritage Policy Foundation", org_kind="nonprofit", status="merged"),
+        # BLOCKER 1c: status='merged' org with NO redirect -> must NEVER be admitted to _ring1_orgs!
+        _org("org:orphan_merged", "Orphan Merged Entity Corp", org_kind="sam_registrant", status="merged"),
+        # BLOCKER 2 decoys + valid positives
+        _org("org:decoy_tor", "Toronto", org_kind="sam_registrant"),
+        _org("org:decoy_van", "Vancouver", org_kind="sam_registrant"),
+        _org("org:decoy_slc", "Salt Lake City", org_kind="sam_registrant"),
+        _org("org:decoy_lon", "London", org_kind="sam_registrant"),
+        _org("org:aarp", "AARP", org_kind="nonprofit"),
+        _org("org:citibank", "CITIBANK, N.A.", org_kind="bank"),
+        # BLOCKER 3 single-surname law-firm decoys
+        _org("org:decoy_skadden", "Skadden", org_kind="sam_registrant"),
+        _org("org:decoy_williams", "Williams", org_kind="sam_registrant"),
+        _org("org:decoy_emerson", "Emerson", org_kind="sam_registrant"),
+        # NIT 8: org with ONLY NULL/internal identifier -> object_system/object_identifier must be None;
+        # plus "U.S. House" / "US House" mega-chambers -> must be excluded from _ring1_orgs!
+        _org("org:no_pub_id", "Quiet Research Institute", org_kind="nonprofit"),
+        _org("org:us_house_1", "U.S. House", org_kind="nonprofit"),
+        _org("org:us_house_2", "US House", org_kind="nonprofit"),
+    ]
+    redirects = pa.Table.from_pylist(
+        [
+            {"superseded_id": "org:merged_disp", "entity_kind": "organization", "current_id": "org:surv_disp"},
+            {"superseded_id": "org:merged_same", "entity_kind": "organization", "current_id": "org:surv_same"},
+            {"superseded_id": "org:merged_former", "entity_kind": "organization", "current_id": "org:surv_same"},
+        ],
+        schema=pa.schema(
+            [
+                ("superseded_id", pa.string()),
+                ("entity_kind", pa.string()),
+                ("current_id", pa.string()),
+            ]
+        ),
+    )
+    identifiers = [
+        _ident("sam", "SURVDISP0001", org_id="org:surv_disp", entity_kind="organization"),
+        _ident("sam", disputed_uei, org_id="org:merged_disp", entity_kind="organization"),
+        _ident("sam", "HERITAGE0001", org_id="org:surv_same", entity_kind="organization"),
+        _ident("sam", "ORPHANM00001", org_id="org:orphan_merged", entity_kind="organization"),
+        _ident("sam", "TORDECOY0001", org_id="org:decoy_tor", entity_kind="organization"),
+        _ident("sam", "VANDECOY0001", org_id="org:decoy_van", entity_kind="organization"),
+        _ident("sam", "SLCDECOY0001", org_id="org:decoy_slc", entity_kind="organization"),
+        _ident("sam", "LONDECOY0001", org_id="org:decoy_lon", entity_kind="organization"),
+        _ident("sam", "AARP00000001", org_id="org:aarp", entity_kind="organization"),
+        _ident("fdic_cert", "7213", org_id="org:citibank", entity_kind="organization"),
+        _ident("sam", "SKAD00000001", org_id="org:decoy_skadden", entity_kind="organization"),
+        _ident("sam", "WILL00000001", org_id="org:decoy_williams", entity_kind="organization"),
+        _ident("sam", "EMER00000001", org_id="org:decoy_emerson", entity_kind="organization"),
+        # NIT 8: NULL and internal_evidence_only org identifiers must NOT be chosen as publishable anchors
+        _ident("sam", "QUIETNULL001", org_id="org:no_pub_id", entity_kind="organization", audience=None),
+        _ident("sam", "QUIETINT0001", org_id="org:no_pub_id", entity_kind="organization", audience="internal_evidence_only"),
+        _ident("sam", "USHOUSE00001", org_id="org:us_house_1", entity_kind="organization"),
+        _ident("sam", "USHOUSE00002", org_id="org:us_house_2", entity_kind="organization"),
+        # WARNING 6: witness person:w_lda_quar ALSO holds a quarantined lda_lobbyist identifier!
+        _ident("lda_lobbyist", "555777999", person_id="person:w_lda_quar"),
+    ]
+
+    witness_cases = [
+        # BLOCKER 1
+        ("person:w_disp_merged_name", "f000000000000001", "Legacy Disputed Org Corp"),
+        ("person:w_disp_surv_name", "f000000000000002", "Apex Disputed Survivor Corp"),
+        ("person:w_same_name", "f000000000000003", "Heritage Policy Institute"),
+        ("person:w_former_name", "f000000000000004", "Old Heritage Policy Foundation"),
+        ("person:w_orphan_merged", "f000000000000005", "Orphan Merged Entity Corp"),
+        # BLOCKER 2
+        ("person:w_geo_tor", "f000000000000006", "Toronto, Ontario, Canada"),
+        ("person:w_geo_van_bc", "f000000000000007", "Vancouver, British Columbia, Canada"),
+        ("person:w_geo_slc_usa", "f000000000000008", "Salt Lake City, Utah, USA"),
+        ("person:w_geo_van_ca", "f000000000000009", "Vancouver, Canada"),
+        ("person:w_geo_lon_uk", "f000000000000010", "London, England, United Kingdom"),
+        ("person:w_aarp_dc", "f000000000000011", "AARP, Washington, DC"),
+        ("person:w_citi_ny", "f000000000000012", "Citibank, N.A., New York, New York"),
+        # BLOCKER 3
+        ("person:w_skadden", "f000000000000013", "Skadden, Arps, Slate, Meagher & Flom"),
+        ("person:w_williams", "f000000000000014", "Williams, Novins, and Lamont"),
+        ("person:w_emerson", "f000000000000015", "Emerson, Smith, & Jones"),
+        ("person:w_skadden_llp", "f000000000000016", "Skadden, Arps, Slate, Meagher LLP"),
+        # WARNING 6 (non-witness lda_lobbyist quarantine key on same person)
+        ("person:w_lda_quar", "f000000000000017", "Heritage Policy Institute"),
+        # NIT 8
+        ("person:w_no_pub_anchor", "f000000000000018", "Quiet Research Institute"),
+        ("person:w_us_house_1", "f000000000000019", "U.S. House"),
+        ("person:w_us_house_2", "f000000000000020", "US House"),
+    ]
+    people = []
+    ct_wit_rows = []
+    for pid, wk, org_s in witness_cases:
+        people.append(_person(pid, f"Witness {wk[-2:]}"))
+        identifiers.append(_ident("ct_witness_appearance", wk, person_id=pid))
+        ct_wit_rows.append(
+            {
+                "witness_key": wk,
+                "organization": org_s,
+                "on_behalf_of": None,
+                "source_locator": f"hearing:{wk}",
+                "testified": True,
+                "superseded_by": None,
+            }
+        )
+
+    ct_wit_tbl = pa.Table.from_pylist(
+        ct_wit_rows,
+        schema=pa.schema(
+            [
+                ("witness_key", pa.string()),
+                ("organization", pa.string()),
+                ("on_behalf_of", pa.string()),
+                ("source_locator", pa.string()),
+                ("testified", pa.bool_()),
+                ("superseded_by", pa.string()),
+            ]
+        ),
+    )
+
+    cat_base = _catalog(
+        people=people,
+        identifiers=identifiers,
+        organizations=orgs,
+        projected_relationships=[],
+        review_queue=[
+            _queue_row(
+                "identity-review-quarantine",
+                ("lda_lobbyist", "555777999"),
+                ("opm_plum_appointee", "plum:2024:quar-other"),
+                disposition="held",
+                ruling="owner-witness-quarantine-held",
+            )
+        ],
+    )
+    cat = pc.CatalogTables(
+        people=cat_base.people,
+        entity_identifiers=cat_base.entity_identifiers,
+        entity_labels=cat_base.entity_labels,
+        entity_judgements=cat_base.entity_judgements,
+        projected_relationships=cat_base.projected_relationships,
+        organizations=cat_base.organizations,
+        review_queue=cat_base.review_queue,
+        entity_redirects=redirects,
+    )
+
+    res = pc.match_witness_org_affiliations(cat, ct_witnesses=ct_wit_tbl)
+    by_pid = {c.witness_person_id: c for c in res.candidates}
+
+    # ONLY the 5 clean valid cases emit candidates!
+    assert set(by_pid.keys()) == {
+        "person:w_same_name",
+        "person:w_former_name",
+        "person:w_aarp_dc",
+        "person:w_citi_ny",
+        "person:w_no_pub_anchor",
+    }
+    # BLOCKER 1: merged org with same name AND merged org with former name BOTH resolve cleanly to active survivor!
+    assert by_pid["person:w_same_name"].matched_org_id == "org:surv_same"
+    assert by_pid["person:w_former_name"].matched_org_id == "org:surv_same"
+    assert by_pid["person:w_aarp_dc"].matched_org_id == "org:aarp"
+    assert by_pid["person:w_citi_ny"].matched_org_id == "org:citibank"
+    # NIT 8: NULL/internal org identifiers are NOT emitted as publishable anchors
+    assert by_pid["person:w_no_pub_anchor"].matched_org_id == "org:no_pub_id"
+    assert by_pid["person:w_no_pub_anchor"].object_system is None
+    assert by_pid["person:w_no_pub_anchor"].object_identifier is None
+
+    # BLOCKER 1: BOTH disputed-UEI cases (via merged org name AND via survivor name) hit CATEGORY_WITNESS_ORG_DISPUTED_UEI!
+    rq_rows = res.review_queue.to_pylist()
+    disputed_wks = {
+        r["left_source_identifier"]
+        for r in rq_rows
+        if r["category"] == pc.CATEGORY_WITNESS_ORG_DISPUTED_UEI
+    }
+    assert disputed_wks == {"f000000000000001", "f000000000000002"}
+    # Zero false ambiguous_org_tie rows!
+    assert not any(r["category"] == pc.CATEGORY_WITNESS_ORG_AMBIGUOUS for r in rq_rows)
+    # WARNING 6: witness person touching quarantined lda_lobbyist key was hard-excluded!
+    assert res.summary["diagnostics"]["excluded_witness_person_touching_hold_keys"] == 1

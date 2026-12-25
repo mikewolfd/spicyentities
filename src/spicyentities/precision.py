@@ -645,14 +645,20 @@ def make_multi_stratum_json_audit_validator(
                     f"Precision gate: pinned JSON audit for {stratum!r} records non-zero "
                     f"uncertain={entry['uncertain']!r}"
                 )
-        pooled = payload.get("pooled_summary")
-        if isinstance(pooled, Mapping) and successes == n:
-            for zero_key in ("errors", "confirmed_false", "uncertain", "littlesis_conflicts"):
-                if zero_key in pooled and (not _is_exact_int(pooled[zero_key]) or pooled[zero_key] != 0):
-                    raise ValueError(
-                        f"Precision gate: multi-stratum JSON audit pooled_summary.{zero_key}="
-                        f"{pooled[zero_key]!r} must be 0"
-                    )
+        if "pooled_summary" in payload:
+            pooled = payload["pooled_summary"]
+            if not isinstance(pooled, Mapping):
+                raise ValueError(
+                    f"Precision gate: multi-stratum JSON audit pooled_summary must be a JSON object, "
+                    f"got {type(pooled).__name__}"
+                )
+            if successes == n:
+                for zero_key in ("errors", "confirmed_false", "uncertain", "littlesis_conflicts"):
+                    if zero_key in pooled and (not _is_exact_int(pooled[zero_key]) or pooled[zero_key] != 0):
+                        raise ValueError(
+                            f"Precision gate: multi-stratum JSON audit pooled_summary.{zero_key}="
+                            f"{pooled[zero_key]!r} must be 0"
+                        )
 
     return _validate
 

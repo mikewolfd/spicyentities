@@ -859,14 +859,18 @@ def test_wave2c_ratified_witness_strata_pass_and_unratified_holds_fail_all_3_wit
     import duckdb
     import pyarrow as pa
 
-    from spicyentities import precision
+    from spicyentities import precision, rulings
     from spicyentities.guards import (
         WAVE2C_CORROB_ACTOR,
         WAVE2C_CORROB_EVIDENCE_GRADE,
+        WAVE2C_CORROB_RATIFICATION_RULING,
         WAVE2C_RATIFIED_WITNESS_STRATA,
         WITNESS_REVISION_HOLDS,
         witness_guards,
     )
+
+    assert WAVE2C_CORROB_RATIFICATION_RULING in rulings.AUDIENCE_RULINGS
+    assert WAVE2C_CORROB_RATIFICATION_RULING == rulings.WITNESS_WAVE2C_RATIFICATION
 
     rules_list = witness_guards(0, 0)
     rules = {r["name"]: r["query"] for r in rules_list}
@@ -1151,3 +1155,257 @@ def test_wave2c_ratified_witness_strata_pass_and_unratified_holds_fail_all_3_wit
     assert q_res["guard:witness-positive-owner-only"] > 0
     assert q_res["guard:witness-positive-is-ratified"] > 0
     assert q_res["guard:witness-publication-ratified-only"] > 0
+
+    # 5. WARNING 5 (SQL 3VL NULL guard + reversed orientation): NULL left/right source_identifier or reversed
+    #    system orientation MUST be hard-rejected (> 0 violations) by ALL 3 witness guards!
+    null_and_reversed_cases = [
+        (
+            "ct_witness_appearance",
+            None,
+            "opm_plum_appointee",
+            "plum:2024:null-left",
+            "person-corrob-opm_plum-overlap_or_gap_le_5y@v1",
+        ),
+        (
+            "ct_witness_appearance",
+            "face000000000099",
+            "opm_plum_appointee",
+            None,
+            "person-corrob-opm_plum-overlap_or_gap_le_5y@v1",
+        ),
+        (
+            "opm_plum_appointee",
+            "plum:2024:reversed-1",
+            "ct_witness_appearance",
+            "face000000000098",
+            "person-corrob-opm_plum-overlap_or_gap_le_5y@v1",
+        ),
+    ]
+    for idx_nr, (ls, li, rs, ri, mv) in enumerate(null_and_reversed_cases):
+        nr_res = _eval_3_guards(
+            [
+                {
+                    "judgement_id": f"jdg-null-rev-{idx_nr}",
+                    "entity_kind": "person",
+                    "left_source_system": ls,
+                    "left_source_identifier": li,
+                    "right_source_system": rs,
+                    "right_source_identifier": ri,
+                    "judgement": "positive",
+                    "evidence_grade": WAVE2C_CORROB_EVIDENCE_GRADE,
+                    "method_version": mv,
+                    "actor": WAVE2C_CORROB_ACTOR,
+                    "retracted_at": None,
+                    "audience": "publishable",
+                }
+            ]
+        )
+        assert nr_res["guard:witness-positive-owner-only"] > 0, (ls, li, rs, ri, nr_res)
+        assert nr_res["guard:witness-positive-is-ratified"] > 0, (ls, li, rs, ri, nr_res)
+        assert nr_res["guard:witness-publication-ratified-only"] > 0, (ls, li, rs, ri, nr_res)
+
+
+def test_wave2c_multi_stratum_json_audit_validator_and_precision_gate_negatives() -> None:
+    """WARNING 7: make_multi_stratum_json_audit_validator() and precision_gate() fail closed on tampered
+    SHA-256, missing stratum, mismatched counts, non-bool census, bool-as-int counts, non-zero errors/
+    uncertain/littlesis_conflicts, non-zero pooled_summary.*, and non-mapping pooled_summary."""
+    import copy
+    import hashlib
+    import json
+    from dataclasses import dataclass
+
+    import pytest
+
+    from spicyentities import precision
+
+    target_stratum = "person:ct_witness_appearance~opm_plum_appointee@person-corrob-opm_plum-overlap_or_gap_le_5y@v1"
+    validator = precision.make_multi_stratum_json_audit_validator(
+        stratum=target_stratum,
+        N_h=183,
+        n=183,
+        successes=183,
+        census=True,
+    )
+
+    def _valid_doc() -> dict[str, object]:
+        return {
+            "pooled_summary": {
+                "errors": 0,
+                "confirmed_false": 0,
+                "uncertain": 0,
+                "littlesis_conflicts": 0,
+            },
+            "strata": {
+                target_stratum: {
+                    "stratum": target_stratum,
+                    "N_h": 183,
+                    "n": 183,
+                    "successes": 183,
+                    "census": True,
+                    "errors": 0,
+                    "littlesis_conflicts": 0,
+                    "uncertain": 0,
+                }
+            },
+        }
+
+    # Baseline passes cleanly.
+    validator(json.dumps(_valid_doc()).encode("utf-8"))
+
+    # 1. Invalid JSON & non-object top-level
+    with pytest.raises(ValueError, match="not valid JSON"):
+        validator(b"{not-json")
+    with pytest.raises(ValueError, match="must be a JSON object"):
+        validator(b"[]")
+
+    # 2. Missing stratum or non-mapping strata / entry
+    doc = _valid_doc()
+    doc["strata"] = {}
+    with pytest.raises(ValueError, match="missing stratum"):
+        validator(json.dumps(doc).encode("utf-8"))
+    doc = _valid_doc()
+    doc["strata"] = "bad"
+    with pytest.raises(ValueError, match="missing stratum"):
+        validator(json.dumps(doc).encode("utf-8"))
+    doc = _valid_doc()
+    doc["strata"] = {target_stratum: ["not-a-dict"]}
+    with pytest.raises(ValueError, match="must be an object"):
+        validator(json.dumps(doc).encode("utf-8"))
+
+    # 3. Mismatched N_h / n / successes / stratum name
+    for field, bad_val in (("N_h", 182), ("n", 182), ("successes", 182), ("stratum", "other@v1")):
+        d = copy.deepcopy(_valid_doc())
+        d["strata"][target_stratum][field] = bad_val  # type: ignore[index]
+        with pytest.raises(ValueError, match="disagrees with registry"):
+            validator(json.dumps(d).encode("utf-8"))
+
+    # 4. Non-bool census ("true", 1, None)
+    for bad_census in ("true", 1, None):
+        d = copy.deepcopy(_valid_doc())
+        d["strata"][target_stratum]["census"] = bad_census  # type: ignore[index]
+        with pytest.raises(ValueError, match="field 'census' must be bool"):
+            validator(json.dumps(d).encode("utf-8"))
+
+    # 5. Bool-as-int counts (N_h=True, n=True, successes=True, errors=False, littlesis_conflicts=False, uncertain=False)
+    for int_field in ("N_h", "n", "successes"):
+        d = copy.deepcopy(_valid_doc())
+        d["strata"][target_stratum][int_field] = True  # type: ignore[index]
+        with pytest.raises(ValueError, match=f"field {int_field!r} must be int"):
+            validator(json.dumps(d).encode("utf-8"))
+    for zero_field, pat in (
+        ("errors", "inconsistent errors"),
+        ("littlesis_conflicts", "littlesis_conflicts"),
+        ("uncertain", "uncertain"),
+    ):
+        for bad_val in (1, False, "0"):
+            d = copy.deepcopy(_valid_doc())
+            d["strata"][target_stratum][zero_field] = bad_val  # type: ignore[index]
+            with pytest.raises(ValueError, match=pat):
+                validator(json.dumps(d).encode("utf-8"))
+
+    # 6. Non-zero or bool pooled_summary.* counters
+    for pooled_key in ("errors", "confirmed_false", "uncertain", "littlesis_conflicts"):
+        for bad_val in (1, False, "0"):
+            d = copy.deepcopy(_valid_doc())
+            d["pooled_summary"][pooled_key] = bad_val  # type: ignore[index]
+            with pytest.raises(ValueError, match=f"pooled_summary.{pooled_key}"):
+                validator(json.dumps(d).encode("utf-8"))
+
+    # 7. Non-mapping pooled_summary (None, [], "ok", 0) -> MUST fail closed!
+    for bad_pooled in (None, [], "ok", 0):
+        d = copy.deepcopy(_valid_doc())
+        d["pooled_summary"] = bad_pooled
+        with pytest.raises(ValueError, match="pooled_summary must be a JSON object"):
+            validator(json.dumps(d).encode("utf-8"))
+
+    # 8. Tampered SHA-256 through precision_gate() -> MUST refuse with digest mismatch!
+    @dataclass(frozen=True)
+    class _FakePinEntry:
+        sha256: str
+
+    class _FakePins:
+        def __init__(self, payloads: dict[str, bytes]) -> None:
+            self._payloads = payloads
+            self._entries = {
+                k: _FakePinEntry(sha256=hashlib.sha256(v).hexdigest()) for k, v in payloads.items()
+            }
+
+        def __contains__(self, name: str) -> bool:
+            return name in self._payloads
+
+        def __getitem__(self, name: str) -> _FakePinEntry:
+            return self._entries[name]
+
+        def bytes(self, name: str) -> bytes:
+            return self._payloads[name]
+
+    lbl_a = b'{"labels":"a"}\n'
+    lbl_b = b'{"labels":"b"}\n'
+    lbl_b2_a = b'{"labels":"b2_a"}\n'
+    lbl_b2_b = b'{"labels":"b2_b"}\n'
+    base_strata = [{"N_h": 1000, "census": True, "n": 1000, "successes": 1000}]
+    base_lower = precision.pooled_lower(base_strata)["one_sided_lower"]
+    est_bytes = json.dumps(
+        {
+            "inputs": {
+                "labels_A": {"sha256": hashlib.sha256(lbl_a).hexdigest()},
+                "labels_B": {"sha256": hashlib.sha256(lbl_b).hexdigest()},
+                "b2_topup": {
+                    "labels_A": {"sha256": hashlib.sha256(lbl_b2_a).hexdigest()},
+                    "labels_B": {"sha256": hashlib.sha256(lbl_b2_b).hexdigest()},
+                },
+            },
+            "binomial_inputs": {
+                "per_stratum": [
+                    {
+                        "class": precision.GATE_CLASS,
+                        "stratum": "person:bioguide~icpsr@synthetic-base@v1",
+                        "N_h": 1000,
+                        "census": True,
+                        precision.GATE_SCENARIO: {"n": 1000, "successes": 1000},
+                    }
+                ],
+                "per_class": {
+                    precision.GATE_CLASS: {
+                        precision.GATE_SCENARIO: {"one_sided_lower": base_lower}
+                    }
+                },
+            },
+        }
+    ).encode("utf-8")
+
+    w2c_entries = tuple(
+        e for e in precision.POST_ESTIMATE_AUDIT_REGISTRY if e.evidence_pin == precision.W2C_CENSUS_AUDIT_PIN
+    )
+    tampered_w2c_bytes = json.dumps(
+        {
+            "pooled_summary": {"errors": 0, "confirmed_false": 0, "uncertain": 0, "littlesis_conflicts": 0},
+            "strata": {
+                e.stratum: {
+                    "stratum": e.stratum,
+                    "N_h": e.N_h,
+                    "n": e.n,
+                    "successes": e.successes,
+                    "census": True,
+                    "errors": 0,
+                    "littlesis_conflicts": 0,
+                    "uncertain": 0,
+                }
+                for e in w2c_entries
+            },
+        }
+    ).encode("utf-8")
+    assert hashlib.sha256(tampered_w2c_bytes).hexdigest() != precision.W2C_CENSUS_AUDIT_SHA256
+
+    fake_pins = _FakePins(
+        {
+            precision.ESTIMATE_PIN: est_bytes,
+            "est-labels-a": lbl_a,
+            "est-labels-b": lbl_b,
+            "est-b2-labels-a": lbl_b2_a,
+            "est-b2-labels-b": lbl_b2_b,
+            precision.W2C_CENSUS_AUDIT_PIN: tampered_w2c_bytes,
+        }
+    )
+    with pytest.raises(ValueError, match="digest mismatch for post-estimate audit pin"):
+        precision.precision_gate(fake_pins, post_estimate_registry=w2c_entries)  # type: ignore[arg-type]

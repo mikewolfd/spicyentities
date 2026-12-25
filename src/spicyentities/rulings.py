@@ -520,6 +520,7 @@ RULINGS: Mapping[str, Ruling] = {
 WITNESS_PUBLICATION = "owner-witness-publication@2026-12-06"
 WITNESS_PUBLICATION_V2 = "owner-witness-publication@2026-12-08"
 WITNESS_PUBLICATION_V3 = "owner-witness-publication@2026-12-08-v3"
+WITNESS_WAVE2C_RATIFICATION = "owner-witness-wave2c-ratification@2026-12-25"
 PUBLIC_FEDERAL_RECORDS = "owner-public-federal-records@2026-12-07"
 FEDERAL_JUDICIAL_RECORDS = "owner-federal-judicial-records@2026-12-08"
 PUBLIC_FEDERAL_CANDIDATES = "owner-public-federal-candidates@2026-12-08"
@@ -548,6 +549,15 @@ AUDIENCE_RULINGS: Mapping[str, str] = {
         "minted under witness-public-mint@v1 publish with their intra-witness deduplication links and "
         "ct_witness_appearance identifiers backed by L1 witness-public-mint-admissions; all 31 held quarantine pairs "
         "and uncorroborated 1-hearing private witnesses stay strictly internal_evidence_only"
+    ),
+    # Wave 2C (ss-0f84, owner A1 decision 2026-12-25): 10 census-audited Org+Time person-corroboration@v1 witness
+    # strata (309/309 SAME = 129 LittleSis precheck + 180/180 blind census, 0 conflicts, 0 challenge violations;
+    # exact finite-pop hypergeometric 95% LB = 1.0000 per stratum, pooled Wilson 95% LB = 0.99132 >= 0.99).
+    WITNESS_WAVE2C_RATIFICATION: (
+        "owner-ratified Wave 2C person-corroboration@v1 E4 witness-to-career links across 10 census-audited strata "
+        "(lda_lobbyist, opm_plum_appointee, sec_person, senate_nomination, state_lobbyist; overlap_or_gap_le_5y and "
+        "gap_6_to_20y; 309/309 SAME, 0 conflicts) publish when both endpoints are publishable; WITNESS_REVISION_HOLDS, "
+        "quarantined pairs, private/internal witnesses, and all unratified strata remain internal_evidence_only"
     ),
     # ss-abet (2026-12-07): public federal organization registries (SAM.gov registrants, SEC EDGAR issuers, FEC
     # committees, FDIC-insured institutions, agencies, congressional committees, courts, accredited schools) and public

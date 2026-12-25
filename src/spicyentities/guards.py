@@ -30,6 +30,7 @@ from spicyentities.rulings import (
     WITHDRAWN_QUEUE_ROWS,
     WITNESS_PUBLICATION,
     WITNESS_PUBLICATION_V3,
+    WITNESS_WAVE2C_RATIFICATION,
 )
 
 ENTITY_KINDS = ("person", "organization")
@@ -1604,7 +1605,7 @@ SELECT
 # finite-pop hypergeometric 95% LB = 1.0000 per stratum, pooled Wilson 95% LB = 0.99132 >= 0.99).
 WAVE2C_CORROB_ACTOR = "person-corroboration@v1"
 WAVE2C_CORROB_EVIDENCE_GRADE = "E4"
-WAVE2C_CORROB_RATIFICATION_RULING = "owner-witness-wave2c-ratification@2026-12-25"
+WAVE2C_CORROB_RATIFICATION_RULING = WITNESS_WAVE2C_RATIFICATION
 WAVE2C_RATIFIED_WITNESS_STRATA: tuple[tuple[str, str, int], ...] = (
     ("lda_lobbyist", "person-corrob-lda_lobbyist-gap_6_to_20y@v1", 8),
     ("lda_lobbyist", "person-corrob-lda_lobbyist-overlap_or_gap_le_5y@v1", 10),
@@ -1735,7 +1736,9 @@ def _audited_cross_source_witness_predicate(alias: str = "") -> str:
         # Wave 2C (PERSON-CORROBORATION, ss-0f84, owner A1 ratification 2026-12-25, 10 census-audited cross-system strata)
         f" OR ({p}actor = '{WAVE2C_CORROB_ACTOR}' AND {p}evidence_grade = '{WAVE2C_CORROB_EVIDENCE_GRADE}'"
         f" AND {p}left_source_system = 'ct_witness_appearance'"
+        f" AND {p}left_source_identifier IS NOT NULL"
         f" AND {p}left_source_identifier NOT IN ({_in(WITNESS_REVISION_HOLDS)})"
+        f" AND {p}right_source_identifier IS NOT NULL"
         f" AND ({wave2c_clauses}))"
         ")"
     )

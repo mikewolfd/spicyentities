@@ -68,6 +68,7 @@ import spicy_docs_persons as sdp
 
 from spicyentities import guards
 from spicyentities.connectors import _io as connector_io
+from spicyentities.hearing_representation import AMBIGUOUS_LABELS as HEARING_AMBIGUOUS_LABELS
 from spicyentities.names import (
     normalize_name,
     normalized_sql,
@@ -157,6 +158,8 @@ MEGA_CHAMBER_NORMALIZED_NAMES: frozenset[str] = frozenset(
         "united states house of representatives",
         "u s house of representatives",
         "us house of representatives",
+        "u s house",
+        "us house",
         "united states congress",
         "u s congress",
         "us congress",
@@ -497,6 +500,14 @@ class CorroborationConfig:
     evidence_grade: str = EVIDENCE_GRADE
 
     def __post_init__(self) -> None:
+        if not isinstance(self.include_entity_relationships, bool):
+            raise ValueError(
+                f"include_entity_relationships must be bool, got {type(self.include_entity_relationships).__name__}"
+            )
+        if not isinstance(self.exclude_people_touching_holds, bool):
+            raise ValueError(
+                f"exclude_people_touching_holds must be bool, got {type(self.exclude_people_touching_holds).__name__}"
+            )
         if self.emit_mode not in ALLOWED_EMIT_MODES:
             raise ValueError(
                 f"Invalid emit_mode {self.emit_mode!r}; expected one of {sorted(ALLOWED_EMIT_MODES)}"
@@ -2649,14 +2660,14 @@ def run_person_corroboration(
                 tprof.audience,
             )
             w_eff_aud = (
-                DEFAULT_AUDIENCE
-                if (wprof.audience == DEFAULT_AUDIENCE or w_id_aud == DEFAULT_AUDIENCE)
-                else "publishable"
+                "publishable"
+                if (wprof.audience == "publishable" and w_id_aud == "publishable")
+                else DEFAULT_AUDIENCE
             )
             t_eff_aud = (
-                DEFAULT_AUDIENCE
-                if (tprof.audience == DEFAULT_AUDIENCE or t_id_aud == DEFAULT_AUDIENCE)
-                else "publishable"
+                "publishable"
+                if (tprof.audience == "publishable" and t_id_aud == "publishable")
+                else DEFAULT_AUDIENCE
             )
             private_witness_guard = (w_eff_aud == DEFAULT_AUDIENCE) or (t_eff_aud == DEFAULT_AUDIENCE)
             if private_witness_guard:
@@ -2862,11 +2873,15 @@ def ratify_publishable_strata(
     quarantined_keys: frozenset[tuple[str, str]] = frozenset(),
     negative_pairs: frozenset[tuple[tuple[str, str], tuple[str, str]]] = frozenset(),
     allow_non_ratified_hold: bool = True,
+    enforce_frame_caps: bool = True,
 ) -> tuple[pa.Table, pa.Table]:
     """Fail-closed promotion filter for the 10 owner-ratified Wave 2C witness strata.
 
     Returns ``(promoted_publishable_table, held_internal_table)`` in ``ENTITY_JUDGEMENTS_SCHEMA``:
-    - Refuses (``ValueError``) any caller supplying a stratum outside ``RATIFIED_WAVE2C_STRATA``.
+    - Refuses (``ValueError``) any caller supplying a stratum outside ``RATIFIED_WAVE2C_STRATA``,
+      non-boolean ``allow_non_ratified_hold`` / ``enforce_frame_caps``, or (when
+      ``enforce_frame_caps=True``) any ratified stratum exceeding its audited census frame cap
+      in ``RATIFIED_WAVE2C_FRAME_CAPS``.
     - Promotes a row to ``audience="publishable"`` ONLY when:
       1. ``entity_kind == "person"``, ``judgement == "positive"``, ``retracted_at is None``,
          ``actor == "person-corroboration@v1"``, ``evidence_grade == "E4"``,
@@ -2876,11 +2891,19 @@ def ratify_publishable_strata(
          ``quarantined_keys``, or ``negative_pairs``;
       4. Its JSON rationale confirms both ``witness_audience == "publishable"`` and
          ``target_audience == "publishable"`` with ``private_witness_guard is False`` (private-citizen /
-         ``internal_evidence_only`` witnesses are NEVER promoted).
+         ``internal_evidence_only`` witnesses, missing keys, ``None``, ``0``, or ``""`` are NEVER promoted).
     - When ``allow_non_ratified_hold=False``, raises ``ValueError`` on the first ineligible row;
       otherwise keeps ineligible rows strictly in ``held_internal_table`` at
       ``audience="internal_evidence_only"``.
     """
+    if not isinstance(allow_non_ratified_hold, bool):
+        raise ValueError(
+            f"allow_non_ratified_hold must be bool, got {type(allow_non_ratified_hold).__name__}"
+        )
+    if not isinstance(enforce_frame_caps, bool):
+        raise ValueError(
+            f"enforce_frame_caps must be bool, got {type(enforce_frame_caps).__name__}"
+        )
     invalid_strata = set(ratified_strata) - set(RATIFIED_WAVE2C_STRATA)
     if invalid_strata:
         raise ValueError(
@@ -2898,6 +2921,7 @@ def ratify_publishable_strata(
 
     promoted_rows: list[dict[str, Any]] = []
     held_rows: list[dict[str, Any]] = []
+    promoted_by_stratum: Counter[str] = Counter()
 
     for row in tbl.to_pylist():
         rejection: str | None = None
@@ -2907,6 +2931,7 @@ def ratify_publishable_strata(
         ri = str(row.get("right_source_identifier") or "")
         mv = str(row.get("method_version") or "")
         pair_sorted = tuple(sorted(((ls, li), (rs, ri))))
+        stratum_key = f"person:{ls}~{rs}@{mv}"
 
         if row.get("entity_kind") != "person" or row.get("judgement") != "positive":
             rejection = "not an active positive person judgement"
@@ -2925,25 +2950,25 @@ def ratify_publishable_strata(
             rejection = f"pair touches an open quarantine hold ({ls}:{li} ~ {rs}:{ri})"
         elif pair_sorted in norm_neg_pairs:
             rejection = f"pair contradicts an existing negative judgement ({ls}:{li} ~ {rs}:{ri})"
+        elif stratum_key not in ratified_strata:
+            rejection = f"stratum {stratum_key!r} is not in ratified Wave 2C strata"
         else:
-            stratum_key = f"person:{ls}~{rs}@{mv}"
-            if stratum_key not in ratified_strata:
-                rejection = f"stratum {stratum_key!r} is not in ratified Wave 2C strata"
-            else:
-                raw_rat = row.get("rationale")
-                try:
-                    rat = json.loads(raw_rat) if isinstance(raw_rat, str) else None
-                except (TypeError, ValueError):
-                    rat = None
-                if not isinstance(rat, Mapping):
-                    rejection = "missing or malformed JSON rationale"
-                elif bool(rat.get("private_witness_guard", True)):
-                    rejection = "private_witness_guard is True (internal_evidence_only participant)"
-                elif rat.get("witness_audience") != "publishable" or rat.get("target_audience") != "publishable":
-                    rejection = (
-                        f"participant audience not publishable "
-                        f"(witness={rat.get('witness_audience')!r}, target={rat.get('target_audience')!r})"
-                    )
+            raw_rat = row.get("rationale")
+            try:
+                rat = json.loads(raw_rat) if isinstance(raw_rat, str) else None
+            except (TypeError, ValueError):
+                rat = None
+            if not isinstance(rat, Mapping):
+                rejection = "missing or malformed JSON rationale"
+            elif rat.get("private_witness_guard") is not False:
+                rejection = (
+                    f"private_witness_guard must be explicit False, got {rat.get('private_witness_guard')!r}"
+                )
+            elif rat.get("witness_audience") != "publishable" or rat.get("target_audience") != "publishable":
+                rejection = (
+                    f"participant audience not publishable "
+                    f"(witness={rat.get('witness_audience')!r}, target={rat.get('target_audience')!r})"
+                )
 
         if rejection is not None:
             if not allow_non_ratified_hold:
@@ -2957,6 +2982,19 @@ def ratify_publishable_strata(
             pub_row = dict(row)
             pub_row["audience"] = "publishable"
             promoted_rows.append(pub_row)
+            promoted_by_stratum[stratum_key] += 1
+
+    if enforce_frame_caps:
+        exceeded = [
+            (sk, count, RATIFIED_WAVE2C_FRAME_CAPS[sk])
+            for sk, count in sorted(promoted_by_stratum.items())
+            if count > RATIFIED_WAVE2C_FRAME_CAPS[sk]
+        ]
+        if exceeded:
+            detail = ", ".join(f"{sk} ({count} > audited cap {cap})" for sk, count, cap in exceeded)
+            raise ValueError(
+                f"Ratified Wave 2C strata exceeded audited census frame caps: {detail}; re-audit before promoting"
+            )
 
     promoted_tbl = (
         pa.Table.from_pylist(promoted_rows, schema=ENTITY_JUDGEMENTS_SCHEMA)
@@ -2993,17 +3031,27 @@ _COMMA_LEGAL_SUFFIX_RE = re.compile(
     r"ltd|limited|n\.?a|p\.?c|p\.?a|p\.?l\.?l\.?c|plc)\b\.?)",
     re.IGNORECASE,
 )
-_GEO_REGION_AND_COUNTRY_KEYS: frozenset[str] = frozenset(
+_GEO_PROVINCE_KEYS: frozenset[str] = frozenset(
     {
-        # Canadian provinces / territories & major international countries appearing in hearing org tails
         "ontario", "quebec", "british columbia", "alberta", "manitoba", "saskatchewan",
         "nova scotia", "new brunswick", "newfoundland", "prince edward island",
+        "on", "qc", "bc", "ab", "mb", "sk", "ns", "nb", "nl", "pe",
+    }
+)
+_GEO_COUNTRY_KEYS: frozenset[str] = frozenset(
+    {
+        "usa", "u s a", "united states", "u s", "us",
         "canada", "united kingdom", "u k", "uk", "england", "scotland", "wales", "ireland",
         "france", "germany", "italy", "spain", "netherlands", "belgium", "switzerland",
         "sweden", "norway", "denmark", "finland", "austria", "poland", "israel", "japan",
         "china", "south korea", "korea", "india", "australia", "new zealand", "mexico",
         "brazil", "singapore", "hong kong", "taiwan",
     }
+)
+_GEO_REGION_AND_COUNTRY_KEYS: frozenset[str] = _GEO_PROVINCE_KEYS | _GEO_COUNTRY_KEYS
+_PARTNERSHIP_AND_OR_AMP_RE = re.compile(r"(?i)(?:^|\b)and(?:\b|$)|&")
+_PARTNERSHIP_LEGAL_SUFFIX_RE = re.compile(
+    r"(?i)\b(?:l\.?l\.?p|p\.?l\.?l\.?c|p\.?c|p\.?a|p\.?l\.?l\.?p)\b\.?$"
 )
 
 _US_STATE_NAMES_AND_ABBRS: frozenset[str] = frozenset(
@@ -3159,27 +3207,50 @@ def _expand_legal_ending_keys(norm_k: str) -> tuple[str, ...]:
     return (norm_k, *(norm_k + ending for ending in _ORG_MATCH_LEGAL_ENDINGS))
 
 
+def _has_institutional_geo_marker(raw_part: str, part_k: str) -> bool:
+    """Return True iff ``part_k`` carries an institutional keyword, civic prefix, or all-caps acronym."""
+    tokens = part_k.split()
+    if any(tok in _INSTITUTIONAL_CITY_STATE_KEYWORDS for tok in tokens):
+        return True
+    for phrase in ("city of", "county of", "state of", "town of", "village of", "borough of"):
+        if part_k.startswith(phrase + " "):
+            return True
+    stripped = raw_part.strip()
+    if len(tokens) == 1 and stripped.replace("-", "").replace(".", "").isupper() and len(part_k) >= 3:
+        return True
+    return False
+
+
+def _is_pure_geo_tail(trailing_parts: Sequence[str]) -> bool:
+    """Return True iff ``trailing_parts`` is a 1-part ``<Region/Country>`` or 2-part
+    ``<State/Province/Region>, <Country>``."""
+    all_regions = _US_STATE_NAMES_AND_ABBRS | _GEO_REGION_AND_COUNTRY_KEYS
+    if len(trailing_parts) == 1:
+        return _witness_org_label_key(trailing_parts[0]) in all_regions
+    if len(trailing_parts) == 2:
+        k1 = _witness_org_label_key(trailing_parts[0])
+        k2 = _witness_org_label_key(trailing_parts[1])
+        return k1 in all_regions and k2 in _GEO_COUNTRY_KEYS
+    return False
+
+
 def _is_pure_city_state_geo(raw_s: str) -> bool:
-    """Return True iff ``raw_s`` is a bare ``<City>, <US State>`` geographic string lacking org tokens."""
+    """Return True iff ``raw_s`` is a bare 2-part ``<City>, <Region/Country>`` or 3-part
+    ``<City>, <State/Province>, <Country>`` geographic string lacking institutional markers."""
     if "," not in raw_s:
         return False
     parts = [p.strip() for p in raw_s.split(",") if p.strip()]
-    if len(parts) != 2:
+    if len(parts) not in (2, 3):
+        return False
+    if not _is_pure_geo_tail(parts[1:]):
         return False
     part0_k = _witness_org_label_key(parts[0])
-    part1_k = _witness_org_label_key(parts[1])
-    if part1_k not in _US_STATE_NAMES_AND_ABBRS:
-        return False
     if not part0_k or part0_k in _WITNESS_ORG_NOISE_AND_GEO_KEYS:
         return True
-    tokens = part0_k.split()
-    if len(tokens) > 4:
+    if len(part0_k.split()) > 4:
         return False
-    if any(tok in _INSTITUTIONAL_CITY_STATE_KEYWORDS for tok in tokens):
+    if _has_institutional_geo_marker(parts[0], part0_k):
         return False
-    for phrase in ("city of", "county of", "state of", "town of", "village of", "borough of"):
-        if part0_k.startswith(phrase + " "):
-            return False
     return True
 
 
@@ -3216,6 +3287,14 @@ class WitnessOrgMatchConfig:
     method_version: str = WITNESS_ORG_MATCH_METHOD_VERSION
 
     def __post_init__(self) -> None:
+        for flag_name, flag_val in (
+            ("include_comma_segments", self.include_comma_segments),
+            ("include_wcc_prelinked", self.include_wcc_prelinked),
+            ("unreached_only", self.unreached_only),
+            ("exclude_people_touching_holds", self.exclude_people_touching_holds),
+        ):
+            if not isinstance(flag_val, bool):
+                raise ValueError(f"{flag_name} must be bool, got {type(flag_val).__name__}")
         if self.audience != DEFAULT_AUDIENCE:
             raise ValueError(
                 f"Fail-closed privacy invariant violated: match_witness_org_affiliations may only emit "
@@ -3417,7 +3496,9 @@ def match_witness_org_affiliations(
             c = org_current.get(oid, oid)
             return None if c in retired_entities else c
 
-        # 2. Load open quarantine holds.
+        # 2. Load ALL open quarantine holds across all person systems (parity with run_person_corroboration
+        #    and guard:witness-publication-ratified-only).
+        quarantined_keys: set[tuple[str, str]] = set()
         quarantined_witness_keys: set[str] = set()
         if tables.review_queue is not None:
             _register_source(con, "v_rq", tables.review_queue)
@@ -3431,10 +3512,16 @@ def match_witness_org_affiliations(
                        OR COALESCE(ruling, '') <> 'owner-witness-v2-ratified-minted')
                 """
             ).fetchall():
-                if ls == "ct_witness_appearance" and li:
-                    quarantined_witness_keys.add(str(li))
-                if rs == "ct_witness_appearance" and ri:
-                    quarantined_witness_keys.add(str(ri))
+                if ls and li:
+                    ls_s, li_s = str(ls), str(li)
+                    quarantined_keys.add((ls_s, li_s))
+                    if ls_s == "ct_witness_appearance":
+                        quarantined_witness_keys.add(li_s)
+                if rs and ri:
+                    rs_s, ri_s = str(rs), str(ri)
+                    quarantined_keys.add((rs_s, ri_s))
+                    if rs_s == "ct_witness_appearance":
+                        quarantined_witness_keys.add(ri_s)
 
         # 3. Load active witness people & ct_witness_appearance keys, applying hold exclusions.
         _register_source(con, "v_people", tables.people)
@@ -3463,7 +3550,29 @@ def match_witness_org_affiliations(
         ).fetchall()
 
         person_touches_hold: set[str] = set()
-        wk_to_person_raw: dict[str, str] = {}
+        if quarantined_keys:
+            q_items = sorted(quarantined_keys)
+            con.register(
+                "v_quar_keys",
+                pa.table(
+                    {
+                        "s": pa.array([s for s, _ in q_items], type=pa.string()),
+                        "v": pa.array([v for _, v in q_items], type=pa.string()),
+                    }
+                ),
+            )
+            for (qpid,) in con.execute(
+                """
+                SELECT DISTINCT i.person_id
+                FROM v_ids i
+                JOIN v_quar_keys q ON q.s = i.source_system AND q.v = i.source_identifier
+                WHERE i.entity_kind = 'person' AND i.person_id IS NOT NULL
+                """
+            ).fetchall():
+                cqpid = _canon_person(str(qpid))
+                if cqpid:
+                    person_touches_hold.add(cqpid)
+
         all_witness_people: set[str] = set()
         for wk_raw, pid_raw in all_wk_rows:
             wk = str(wk_raw)
@@ -3473,8 +3582,6 @@ def match_witness_org_affiliations(
             all_witness_people.add(cpid)
             if wk in all_witness_holds or wk in quarantined_witness_keys:
                 person_touches_hold.add(cpid)
-                continue
-            wk_to_person_raw[wk] = cpid
 
         # Determine already-reached witness people in projected_relationships.
         reached_people: set[str] = set()
@@ -3768,29 +3875,49 @@ def match_witness_org_affiliations(
                     if _classify_witness_org_noise(seg, sk) is not None:
                         continue
                     tokens = sk.split()
+                    # Guard leading segment when EVERY trailing segment is a pure geo tail
+                    # (e.g. "Toronto, Ontario, Canada" or "Salt Lake City, Utah, USA" after tail stripping).
+                    if (
+                        idx_seg == 0
+                        and len(raw_parts) >= 2
+                        and _is_pure_geo_tail(raw_parts[1:])
+                        and len(tokens) <= 4
+                        and not _has_institutional_geo_marker(seg, sk)
+                    ):
+                        continue
                     # Skip bare city segments (idx_seg >= 1) immediately followed by a US state,
                     # Canadian province, or country (e.g. "Toronto, Ontario, Canada" or
                     # "New York, New York" or "Washington, DC") unless the segment carries an
-                    # explicit institutional keyword. (Pure 2-part "City, State" strings are
-                    # already rejected upstream by _is_pure_city_state_geo.)
+                    # explicit institutional keyword.
                     next_seg = raw_parts[idx_seg + 1] if idx_seg + 1 < len(raw_parts) else ""
                     next_k = _witness_org_label_key(next_seg) if next_seg else ""
                     if (
                         idx_seg >= 1
                         and next_k in region_keys
                         and len(tokens) <= 3
-                        and not any(tok in _INSTITUTIONAL_CITY_STATE_KEYWORDS for tok in tokens)
+                        and not _has_institutional_geo_marker(seg, sk)
                     ):
                         continue
                     if len(tokens) == 1:
-                        # Single-token comma segments (e.g. "Lobel" in "Lobel, Novins and Lamont")
-                        # must NEVER receive legal-suffix expansion ("lobel" -> "lobel llc") and must
-                        # NEVER be extracted from a partnership list ("A, B and C" / "A, B & C").
-                        if re.search(r"(?i)(?:\band\b|&)", next_seg):
-                            continue
                         is_acronym = seg.replace("-", "").replace(".", "").isupper() and len(sk) >= 3
-                        if not is_acronym and len(sk) < 7:
-                            continue
+                        if not is_acronym:
+                            # Reject single-token non-acronym surnames in hearing_representation.AMBIGUOUS_LABELS
+                            # or inside 2+/4+/Oxford-comma law-firm partnership lists ("Skadden, Arps, Slate,
+                            # Meagher & Flom", "Williams, Novins, and Lamont", "Emerson, Smith, & Jones",
+                            # or any trailing partnership suffix like LLP/PLLC/P.C./P.A.).
+                            if sk in HEARING_AMBIGUOUS_LABELS or len(sk) < 7:
+                                continue
+                            trailing_non_geo = [
+                                t_seg
+                                for t_seg in raw_parts[idx_seg + 1 :]
+                                if _witness_org_label_key(t_seg) not in region_keys
+                            ]
+                            if any(
+                                _PARTNERSHIP_AND_OR_AMP_RE.search(t_seg)
+                                or _PARTNERSHIP_LEGAL_SUFFIX_RE.search(t_seg)
+                                for t_seg in trailing_non_geo
+                            ):
+                                continue
                         seg_exact: tuple[str, ...] = (sk,)
                         seg_alts: list[str] = []
                     else:
@@ -3848,24 +3975,31 @@ def match_witness_org_affiliations(
         )
         mega_names_sql = ", ".join(f"'{n}'" for n in sorted(MEGA_CHAMBER_NORMALIZED_NAMES))
 
-        # Materialize Ring-1 active publishable organization table once inside DuckDB.
+        # Materialize current canonical Ring-1 publishable organizations once inside DuckDB
+        # (strictly CURRENT_STATUSES = ('active', 'inactive') and excluding redirected/superseded orgs).
         con.execute(
             f"""
             CREATE TEMP TABLE _ring1_orgs AS
             WITH pr_orgs AS (
-                SELECT DISTINCT subject_entity_id AS oid FROM v_proj
-                WHERE audience = 'publishable'
-                  AND (starts_with(subject_entity_id, 'org:') OR starts_with(subject_entity_id, 'ref_org:'))
+                SELECT DISTINCT COALESCE(rm.curr_id, p.subject_entity_id) AS oid
+                FROM v_proj p
+                LEFT JOIN v_org_redir_map rm ON rm.sup_id = p.subject_entity_id
+                WHERE p.audience = 'publishable'
+                  AND (starts_with(p.subject_entity_id, 'org:') OR starts_with(p.subject_entity_id, 'ref_org:'))
                 UNION
-                SELECT DISTINCT object_entity_id AS oid FROM v_proj
-                WHERE audience = 'publishable'
-                  AND (starts_with(object_entity_id, 'org:') OR starts_with(object_entity_id, 'ref_org:'))
+                SELECT DISTINCT COALESCE(rm.curr_id, p.object_entity_id) AS oid
+                FROM v_proj p
+                LEFT JOIN v_org_redir_map rm ON rm.sup_id = p.object_entity_id
+                WHERE p.audience = 'publishable'
+                  AND (starts_with(p.object_entity_id, 'org:') OR starts_with(p.object_entity_id, 'ref_org:'))
             ),
             non_sc_orgs AS (
-                SELECT DISTINCT org_id AS oid FROM v_ids
-                WHERE entity_kind = 'organization'
-                  AND org_id IS NOT NULL
-                  AND source_system <> 'state_charter'
+                SELECT DISTINCT COALESCE(rm.curr_id, i.org_id) AS oid
+                FROM v_ids i
+                LEFT JOIN v_org_redir_map rm ON rm.sup_id = i.org_id
+                WHERE i.entity_kind = 'organization'
+                  AND i.org_id IS NOT NULL
+                  AND i.source_system <> 'state_charter'
             )
             SELECT
                 o.org_id,
@@ -3873,7 +4007,8 @@ def match_witness_org_affiliations(
                 o.org_kind
             FROM v_orgs o
             WHERE o.audience = 'publishable'
-              AND COALESCE(o.status, 'active') NOT IN ('split', 'withdrawn', 'rekinded')
+              AND COALESCE(o.status, 'active') IN ('active', 'inactive')
+              AND o.org_id NOT IN (SELECT sup_id FROM v_org_redir_map)
               AND COALESCE(o.org_kind, '') NOT IN ({excluded_org_kinds_sql})
               AND trim(regexp_replace(lower(COALESCE(o.canonical_name, '')), '[^a-z0-9]+', ' ', 'g'))
                   NOT IN ({mega_names_sql})
@@ -3910,9 +4045,13 @@ def match_witness_org_affiliations(
             for k_val, oid, cname, okind in con.execute(
                 f"""
                 WITH hits AS (
-                    SELECT {key_expr_o} AS k, o.org_id
-                    FROM _ring1_orgs o
-                    WHERE o.canonical_name IS NOT NULL AND {key_expr_o} IN (SELECT k FROM v_query_keys)
+                    SELECT {key_expr_o} AS k, COALESCE(rm.curr_id, o.org_id) AS org_id
+                    FROM v_orgs o
+                    LEFT JOIN v_org_redir_map rm ON rm.sup_id = o.org_id
+                    WHERE o.audience = 'publishable'
+                      AND COALESCE(o.status, 'active') NOT IN ('split', 'withdrawn', 'rekinded')
+                      AND o.canonical_name IS NOT NULL
+                      AND {key_expr_o} IN (SELECT k FROM v_query_keys)
                     UNION
                     SELECT {key_expr_l} AS k, COALESCE(rm.curr_id, l.entity_id) AS org_id
                     FROM v_labels l
@@ -4036,11 +4175,15 @@ def match_witness_org_affiliations(
             anchors_by_oid: dict[str, list[tuple[int, int, str, str]]] = defaultdict(list)
             for oid, ssys, sid, is_prim in con.execute(
                 """
-                SELECT i.org_id, i.source_system, i.source_identifier, COALESCE(i.is_primary, FALSE)
+                SELECT COALESCE(rm.curr_id, i.org_id) AS org_id,
+                       i.source_system,
+                       i.source_identifier,
+                       COALESCE(i.is_primary, FALSE)
                 FROM v_ids i
-                JOIN v_matched_oids m ON m.oid = i.org_id
+                LEFT JOIN v_org_redir_map rm ON rm.sup_id = i.org_id
+                JOIN v_matched_oids m ON m.oid = COALESCE(rm.curr_id, i.org_id)
                 WHERE i.entity_kind = 'organization'
-                  AND COALESCE(i.audience, 'publishable') = 'publishable'
+                  AND i.audience = 'publishable'
                 """
             ).fetchall():
                 ssys_s = str(ssys)

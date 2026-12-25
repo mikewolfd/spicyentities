@@ -45,9 +45,9 @@ from spicyentities.base_snapshot import (
 from spicyentities.connector_engine import (
     PHASE_CACHE_SCHEMA_VERSION,
     EngineOptions,
-    compute_phase_key,
     connector_phase,
-    partition_connector_phases,
+    plan_connector_phases,
+    resolve_ledger_head_sha256,
     run_connectors,
     verify_phase_cache_entry,
 )
@@ -99,6 +99,61 @@ _HOST_HOME_PREFIXES: tuple[str, ...] = (
 _ENV_TOKEN_RE = re.compile(r"\$\{([A-Z0-9_]+)\}")
 _ISO_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 _RELEASE_ID_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{1,63}$")
+_RESERVED_ER_CASCADE_OPTION_KEYS: frozenset[str] = frozenset(
+    {
+        "allow_synthetic_calibration",
+        "require_calibration_provenance",
+        "calibration_artifact",
+        "calibration_artifact_pin",
+        "calibration_source",
+        "config",
+        "auto_load_max_cards",
+    }
+)
+
+
+def _require_str(value: Any, *, field_name: str) -> str:
+    if not isinstance(value, str):
+        raise ReleaseConfigError(
+            f"{field_name} must be a string, got {type(value).__name__} ({value!r})"
+        )
+    return value
+
+
+def _require_optional_str(value: Any, *, field_name: str) -> str | None:
+    if value is None:
+        return None
+    return _require_str(value, field_name=field_name)
+
+
+def _require_int_not_bool(value: Any, *, field_name: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ReleaseConfigError(
+            f"{field_name} must be an integer (not bool), got {type(value).__name__} ({value!r})"
+        )
+    return value
+
+
+def _require_float_not_bool(value: Any, *, field_name: str) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ReleaseConfigError(
+            f"{field_name} must be a number (not bool), got {type(value).__name__} ({value!r})"
+        )
+    return float(value)
+
+
+def _reject_host_paths_recursive(value: Any, *, field_name: str) -> None:
+    """Recursively reject hardcoded developer host paths inside nested dicts/lists/tuples."""
+    if isinstance(value, str):
+        _reject_host_path(value, field_name=field_name)
+    elif isinstance(value, Mapping):
+        for k, v in value.items():
+            if isinstance(k, str):
+                _reject_host_path(k, field_name=f"{field_name}.<key>")
+            _reject_host_paths_recursive(v, field_name=f"{field_name}.{k}")
+    elif isinstance(value, (list, tuple, set, frozenset)):
+        for idx, item in enumerate(value):
+            _reject_host_paths_recursive(item, field_name=f"{field_name}[{idx}]")
 
 
 class ReleaseConfigError(ValueError):
@@ -389,8 +444,20 @@ class ConnectorEntryConfig:
                 f"ConnectorEntryConfig({self.name!r}).options must be a mapping"
             )
         for key, val in self.options.items():
-            if isinstance(val, str):
-                _reject_host_path(val, field_name=f"connectors[{self.name!r}].options.{key}")
+            if not isinstance(key, str) or not key.strip():
+                raise ReleaseConfigError(
+                    f"connectors[{self.name!r}].options keys must be non-empty strings"
+                )
+            _reject_host_paths_recursive(
+                val, field_name=f"connectors[{self.name!r}].options.{key}"
+            )
+        if self.name == "er-cascade":
+            forbidden = sorted(set(self.options.keys()) & _RESERVED_ER_CASCADE_OPTION_KEYS)
+            if forbidden:
+                raise ReleaseConfigError(
+                    "connectors['er-cascade'].options cannot set reserved calibration/config "
+                    f"field(s) {forbidden}; configure them via the top-level 'er_cascade' block."
+                )
         if self.raw_visual_review_ref is not None and not isinstance(
             self.raw_visual_review_ref, RawVisualReviewRef
         ):
@@ -625,42 +692,57 @@ def parse_release_config(doc: Mapping[str, Any]) -> ReleaseConfig:
     raw_pins = doc.get("pinned_inputs", {})
     if not isinstance(raw_pins, Mapping):
         raise ReleaseConfigError("ReleaseConfig.pinned_inputs must be an object/table")
+    release_id_str = _require_str(doc["release_id"], field_name="release_id")
     parsed_pins: dict[str, dict[str, PinnedInputConfig]] = {}
     for cname, cmap in raw_pins.items():
+        cname_str = _require_str(cname, field_name="pinned_inputs.<connector>")
         if not isinstance(cmap, Mapping):
-            raise ReleaseConfigError(f"pinned_inputs[{cname!r}] must be an object/table")
+            raise ReleaseConfigError(f"pinned_inputs[{cname_str!r}] must be an object/table")
         inner: dict[str, PinnedInputConfig] = {}
         for pkey, pdoc in cmap.items():
+            pkey_str = _require_str(pkey, field_name=f"pinned_inputs[{cname_str!r}].<key>")
             if not isinstance(pdoc, Mapping):
                 raise ReleaseConfigError(
-                    f"pinned_inputs[{cname!r}][{pkey!r}] must be an object/table"
+                    f"pinned_inputs[{cname_str!r}][{pkey_str!r}] must be an object/table"
                 )
             for req_pin_k in ("system", "path", "sha256"):
                 if req_pin_k not in pdoc:
                     raise ReleaseConfigError(
-                        f"pinned_inputs[{cname!r}][{pkey!r}] missing required field {req_pin_k!r}"
+                        f"pinned_inputs[{cname_str!r}][{pkey_str!r}] missing required field {req_pin_k!r}"
                     )
-            inner[str(pkey)] = PinnedInputConfig(
-                system=str(pdoc["system"]),
-                path=str(pdoc["path"]),
-                sha256=str(pdoc["sha256"]),
-                provenance=str(pdoc.get("provenance", "retained")),
-                observed_at=str(pdoc.get("observed_at", "2026-12-24T00:00:00Z")),
-                scope=str(pdoc.get("scope", str(doc["release_id"]))),
-                source_url=(
-                    str(pdoc["source_url"]) if pdoc.get("source_url") is not None else None
+            pin_prefix = f"pinned_inputs[{cname_str!r}][{pkey_str!r}]"
+            inner[pkey_str] = PinnedInputConfig(
+                system=_require_str(pdoc["system"], field_name=f"{pin_prefix}.system"),
+                path=_require_str(pdoc["path"], field_name=f"{pin_prefix}.path"),
+                sha256=_require_str(pdoc["sha256"], field_name=f"{pin_prefix}.sha256"),
+                provenance=_require_str(
+                    pdoc.get("provenance", "retained"),
+                    field_name=f"{pin_prefix}.provenance",
+                ),
+                observed_at=_require_str(
+                    pdoc.get("observed_at", "2026-12-24T00:00:00Z"),
+                    field_name=f"{pin_prefix}.observed_at",
+                ),
+                scope=_require_str(
+                    pdoc.get("scope", release_id_str),
+                    field_name=f"{pin_prefix}.scope",
+                ),
+                source_url=_require_optional_str(
+                    pdoc.get("source_url"),
+                    field_name=f"{pin_prefix}.source_url",
                 ),
             )
-        parsed_pins[str(cname)] = inner
+        parsed_pins[cname_str] = inner
 
     raw_er = doc.get("er_cascade")
     parsed_er: ErCascadeReleaseConfig | None = None
     if raw_er is not None:
         if not isinstance(raw_er, Mapping):
             raise ReleaseConfigError("ReleaseConfig.er_cascade must be an object/table")
-        if raw_er.get("allow_synthetic_calibration", False) is not False:
+        raw_er_allow_synth = raw_er.get("allow_synthetic_calibration", False)
+        if not isinstance(raw_er_allow_synth, bool) or raw_er_allow_synth is not False:
             raise ReleaseConfigError(
-                "er_cascade.allow_synthetic_calibration=True is forbidden in production/GA configs."
+                "er_cascade.allow_synthetic_calibration must be False in production/GA configs."
             )
         for req_er_k in (
             "calibration_artifact_path",
@@ -670,12 +752,30 @@ def parse_release_config(doc: Mapping[str, Any]) -> ReleaseConfig:
             if req_er_k not in raw_er:
                 raise ReleaseConfigError(f"er_cascade missing required field {req_er_k!r}")
         parsed_er = ErCascadeReleaseConfig(
-            calibration_artifact_path=str(raw_er["calibration_artifact_path"]),
-            calibration_artifact_sha256=str(raw_er["calibration_artifact_sha256"]),
-            calibration_source=str(raw_er["calibration_source"]),
-            emit_mode=str(raw_er.get("emit_mode", "review_queue")),
-            max_ece=float(raw_er.get("max_ece", 0.03)),
-            auto_load_max_cards=int(raw_er.get("auto_load_max_cards", 250_000)),
+            calibration_artifact_path=_require_str(
+                raw_er["calibration_artifact_path"],
+                field_name="er_cascade.calibration_artifact_path",
+            ),
+            calibration_artifact_sha256=_require_str(
+                raw_er["calibration_artifact_sha256"],
+                field_name="er_cascade.calibration_artifact_sha256",
+            ),
+            calibration_source=_require_str(
+                raw_er["calibration_source"],
+                field_name="er_cascade.calibration_source",
+            ),
+            emit_mode=_require_str(
+                raw_er.get("emit_mode", "review_queue"),
+                field_name="er_cascade.emit_mode",
+            ),
+            max_ece=_require_float_not_bool(
+                raw_er.get("max_ece", 0.03),
+                field_name="er_cascade.max_ece",
+            ),
+            auto_load_max_cards=_require_int_not_bool(
+                raw_er.get("auto_load_max_cards", 250_000),
+                field_name="er_cascade.auto_load_max_cards",
+            ),
         )
 
     raw_gates = doc.get("ga_gates", list(DEFAULT_GA_GATES))
@@ -683,18 +783,18 @@ def parse_release_config(doc: Mapping[str, Any]) -> ReleaseConfig:
         raise ReleaseConfigError("ReleaseConfig.ga_gates must be a list of gate name strings")
 
     return ReleaseConfig(
-        release_id=str(doc["release_id"]),
+        release_id=release_id_str,
         as_of=_parse_as_of_date(doc["as_of"]),
-        base_snapshot_dir=str(doc["base_snapshot_dir"]),
-        output_dir=str(doc["output_dir"]),
+        base_snapshot_dir=_require_str(doc["base_snapshot_dir"], field_name="base_snapshot_dir"),
+        output_dir=_require_str(doc["output_dir"], field_name="output_dir"),
         connectors=tuple(parsed_connectors),
         pinned_inputs=parsed_pins,
-        phase_cache_dir=(
-            str(doc["phase_cache_dir"]) if doc.get("phase_cache_dir") is not None else None
+        phase_cache_dir=_require_optional_str(
+            doc.get("phase_cache_dir"), field_name="phase_cache_dir"
         ),
-        ledger_path=str(doc["ledger_path"]) if doc.get("ledger_path") is not None else None,
-        base_lock_sha256=(
-            str(doc["base_lock_sha256"]) if doc.get("base_lock_sha256") is not None else None
+        ledger_path=_require_optional_str(doc.get("ledger_path"), field_name="ledger_path"),
+        base_lock_sha256=_require_optional_str(
+            doc.get("base_lock_sha256"), field_name="base_lock_sha256"
         ),
         two_phase=doc.get("two_phase", True),
         include_enclave_sources=doc.get("include_enclave_sources", False),
@@ -704,7 +804,10 @@ def parse_release_config(doc: Mapping[str, Any]) -> ReleaseConfig:
         ga_gates=tuple(raw_gates),
         er_cascade=parsed_er,
         allow_synthetic_calibration=False,
-        schema_version=str(doc.get("schema_version", RELEASE_CONFIG_SCHEMA_VERSION)),
+        schema_version=_require_str(
+            doc.get("schema_version", RELEASE_CONFIG_SCHEMA_VERSION),
+            field_name="schema_version",
+        ),
     )
 
 
@@ -753,6 +856,12 @@ def instantiate_connectors(
             kwargs["raw_visual_review_ref"] = entry.raw_visual_review_ref
 
         if entry.name == "er-cascade" or cls is ErCascadeConnector:
+            forbidden = sorted(set(kwargs.keys()) & _RESERVED_ER_CASCADE_OPTION_KEYS)
+            if forbidden:
+                raise ReleaseConfigError(
+                    "connectors['er-cascade'].options cannot set reserved calibration/config "
+                    f"field(s) {forbidden}; configure them via the top-level 'er_cascade' block."
+                )
             if config.er_cascade is None:
                 raise ReleaseConfigError(
                     "Connector 'er-cascade' requires an explicit non-synthetic 'er_cascade' block"
@@ -786,11 +895,11 @@ def instantiate_connectors(
             kwargs["calibration_source"] = verified_source
             kwargs["allow_synthetic_calibration"] = False
             kwargs["require_calibration_provenance"] = True
-            kwargs.setdefault(
-                "config",
-                CascadeConfig(emit_mode=er_cfg.emit_mode, max_ece=er_cfg.max_ece),  # type: ignore[arg-type]
+            kwargs["config"] = CascadeConfig(
+                emit_mode=er_cfg.emit_mode,  # type: ignore[arg-type]
+                max_ece=er_cfg.max_ece,
             )
-            kwargs.setdefault("auto_load_max_cards", er_cfg.auto_load_max_cards)
+            kwargs["auto_load_max_cards"] = er_cfg.auto_load_max_cards
 
         try:
             inst = cls(**kwargs)
@@ -974,37 +1083,46 @@ def validate_release_config(
 
 
 def plan_release(ctx: ValidatedReleaseContext) -> dict[str, Any]:
-    """Compute a deterministic multi-phase execution & cache-status plan without executing connectors."""
+    """Compute a deterministic multi-phase execution & cache-status plan without executing connectors.
+
+    Delegates directly to ``connector_engine.plan_connector_phases()`` so ``plan`` and
+    ``execute_release_connectors()`` compute 100% identical phase buckets, shared pin
+    propagation, ``run_phase2_reconciliation`` expansion, ledger head binding, and phase keys.
+    """
     cfg = ctx.config
     global_pins = ctx.connector_input_pins.get("*", {})
     per_connector_pins = {
         cname: cmap for cname, cmap in ctx.connector_input_pins.items() if cname != "*"
     }
-    phase_buckets = partition_connector_phases(ctx.connectors, two_phase=cfg.two_phase)
+    engine_opts = EngineOptions(
+        as_of=cfg.as_of,
+        include_enclave_sources=cfg.include_enclave_sources,
+        allow_tier2_mint=cfg.allow_tier2_mint,
+        run_precision_gate=cfg.run_precision_gate,
+        two_phase=cfg.two_phase,
+        run_phase2_reconciliation=cfg.run_phase2_reconciliation,
+        allow_synthetic_calibration=False,
+        require_calibration_provenance=True,
+    )
+    ledger_head_sha = (
+        resolve_ledger_head_sha256(ctx.ledger_path) if ctx.ledger_path is not None else None
+    )
+    planned = plan_connector_phases(
+        base_lock_sha256=ctx.base_lock_sha256,
+        connectors=ctx.connectors,
+        options=engine_opts,
+        ledger=ctx.ledger_path,
+        input_pins=global_pins or None,
+        connector_input_pins=per_connector_pins or None,
+    )
 
-    prior_key = ctx.base_lock_sha256
     phases_plan: list[dict[str, Any]] = []
     cached_hits = 0
-    for idx, (bkey, group) in enumerate(phase_buckets):
-        is_last = idx == len(phase_buckets) - 1
-        phase_run_precision = cfg.run_precision_gate if is_last else False
-        phase_key, input_pin_digests, _ = compute_phase_key(
-            phase_index=idx,
-            prior_key=prior_key,
-            connectors=group,
-            global_pins=global_pins,
-            per_connector_pins=per_connector_pins,
-            as_of=cfg.as_of,
-            phase_bucket=bkey,
-            include_enclave_sources=cfg.include_enclave_sources,
-            allow_tier2_mint=cfg.allow_tier2_mint,
-            run_precision_gate=phase_run_precision,
-            is_last_phase=is_last,
-        )
+    for plan in planned:
         cache_state = "disabled"
         cache_entry_dir: str | None = None
         if ctx.phase_cache_dir is not None:
-            entry_dir = ctx.phase_cache_dir / phase_key
+            entry_dir = ctx.phase_cache_dir / plan.phase_key
             cache_entry_dir = str(entry_dir)
             if not entry_dir.exists() and not entry_dir.is_symlink():
                 cache_state = "miss"
@@ -1012,7 +1130,7 @@ def plan_release(ctx: ValidatedReleaseContext) -> dict[str, Any]:
                 try:
                     verify_phase_cache_entry(
                         entry_dir,
-                        expected_phase_key=phase_key,
+                        expected_phase_key=plan.phase_key,
                         expected_table_aliases=ctx.base_table_aliases,
                         phase_cache_root=ctx.phase_cache_dir,
                     )
@@ -1025,10 +1143,10 @@ def plan_release(ctx: ValidatedReleaseContext) -> dict[str, Any]:
 
         phases_plan.append(
             {
-                "phaseIndex": idx,
-                "phaseBucket": [int(bkey[0]), int(bkey[1])],
-                "phaseKey": phase_key,
-                "priorKey": prior_key,
+                "phaseIndex": plan.phase_index,
+                "phaseBucket": [int(plan.phase_bucket[0]), int(plan.phase_bucket[1])],
+                "phaseKey": plan.phase_key,
+                "priorKey": plan.prior_key,
                 "connectors": [
                     {
                         "name": c.name,
@@ -1037,24 +1155,26 @@ def plan_release(ctx: ValidatedReleaseContext) -> dict[str, Any]:
                         "exportTier": c.export_tier,
                         "mintTier": c.mint_tier,
                     }
-                    for c in group
+                    for c in plan.connectors
                 ],
-                "inputPinCount": len(input_pin_digests),
+                "inputPinCount": len(plan.input_pin_digests),
                 "cacheState": cache_state,
                 "cacheDir": cache_entry_dir,
             }
         )
-        prior_key = phase_key
 
+    effective_connector_count = sum(len(p.connectors) for p in planned)
     return {
         "schemaVersion": RELEASE_CONFIG_SCHEMA_VERSION,
         "phaseCacheSchemaVersion": PHASE_CACHE_SCHEMA_VERSION,
         "releaseId": cfg.release_id,
         "asOf": cfg.as_of.isoformat(),
         "baseLockSha256": ctx.base_lock_sha256,
+        "ledgerHeadSha256": ledger_head_sha,
         "twoPhase": cfg.two_phase,
+        "runPhase2Reconciliation": cfg.run_phase2_reconciliation,
         "allowSyntheticCalibration": False,
-        "connectorCount": len(ctx.connectors),
+        "connectorCount": effective_connector_count,
         "verifiedPinCount": ctx.verified_pin_count,
         "verifiedPinBytes": ctx.verified_pin_bytes,
         "phaseCount": len(phases_plan),
@@ -1177,7 +1297,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             plan_doc = plan_release(ctx)
             print(json.dumps(plan_doc, indent=2, sort_keys=True))
             return 0
-    except (ReleaseConfigError, ValueError, OSError) as exc:
+    except (ReleaseConfigError, ValueError, TypeError, OSError) as exc:
         print(json.dumps({"valid": False, "error": str(exc)}, indent=2), file=sys.stderr)
         return 1
     return 2

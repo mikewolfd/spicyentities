@@ -3011,6 +3011,29 @@ SYNTHETIC_CALIBRATION_RE = re.compile(
     r")"
 )
 
+_SYSTEM_SYMLINK_ROOTS: frozenset[Path] = frozenset({Path("/var"), Path("/tmp"), Path("/etc")})
+
+
+def _reject_symlinks_on_artifact_path(path: Path, *, label: str) -> None:
+    """Refuse symlinks on ``path`` or any existing ancestor component (allowing macOS system roots)."""
+    if path.is_symlink():
+        raise ValueError(f"Refusing symlink for {label}: {path}")
+    probe = path
+    chain: list[Path] = []
+    while True:
+        chain.append(probe)
+        parent = probe.parent
+        if parent == probe:
+            break
+        probe = parent
+    for candidate in reversed(chain):
+        if candidate in _SYSTEM_SYMLINK_ROOTS:
+            continue
+        if candidate.is_symlink():
+            raise ValueError(
+                f"Refusing symlink ancestor component at {candidate} for {label}: {path}"
+            )
+
 
 def is_synthetic_calibration_source(value: str) -> bool:
     """Return True if ``value`` names a synthetic, fixture, or ``tests.*`` calibration source."""
@@ -3037,8 +3060,11 @@ def validate_calibration_provenance(
     - ``calibration_source``, ``calibration_artifact_pin`` metadata/filename, or
       ``calibration_artifact.model.model_version`` references ``tests.*``, synthetic,
       fixture, or unit-test calibration datasets while ``allow_synthetic_calibration=False``;
-    - ``require_calibration_provenance=True`` (GA/production mode) and neither a non-blank
-      ``calibration_source`` nor a digest-pinned ``calibration_artifact_pin`` is supplied.
+    - ``require_calibration_provenance=True`` (GA/production mode) and:
+      - an in-memory ``calibration_artifact`` is passed without an explicit non-synthetic
+        ``calibration_source`` (even if ``calibration_artifact_pin`` is also set), OR
+      - neither a non-blank ``calibration_source`` nor a digest-pinned
+        ``calibration_artifact_pin`` is supplied.
     """
     if not isinstance(allow_synthetic_calibration, bool):
         raise ValueError(
@@ -3097,16 +3123,17 @@ def validate_calibration_provenance(
                 f"(model_version={model_version!r}) in non-test/GA mode."
             )
 
-    if (
-        require_calibration_provenance
-        and not allow_synthetic_calibration
-        and calibration_source is None
-        and calibration_artifact_pin is None
-    ):
-        raise ValueError(
-            "Production/GA ErCascade build requires explicit non-synthetic "
-            "calibration_source or digest-pinned calibration_artifact_pin."
-        )
+    if require_calibration_provenance and not allow_synthetic_calibration:
+        if calibration_artifact is not None and calibration_source is None:
+            raise ValueError(
+                "Production/GA ErCascade build with an in-memory calibration_artifact requires "
+                "explicit non-synthetic calibration_source provenance."
+            )
+        if calibration_source is None and calibration_artifact_pin is None:
+            raise ValueError(
+                "Production/GA ErCascade build requires explicit non-synthetic "
+                "calibration_source or digest-pinned calibration_artifact_pin."
+            )
 
 
 def serialize_calibration_artifact(
@@ -3163,14 +3190,14 @@ def load_verified_calibration_artifact(
 ) -> tuple[CalibrationArtifact, str]:
     """Load, verify digest & provenance, and validate ``ECE <= max_ece`` for a JSON calibration artifact.
 
-    Refuses symlinks, SHA-256 mismatches, malformed schemas, synthetic/test provenance
-    (unless ``allow_synthetic_calibration=True``), and failed calibration gates fail-closed.
+    Refuses symlinks (including ancestor symlinks), SHA-256 mismatches, malformed schemas,
+    synthetic/test provenance (unless ``allow_synthetic_calibration=True``), and failed
+    calibration gates fail-closed. Reads bytes once to eliminate double-open TOCTOU.
     """
     artifact_path = Path(path)
-    if artifact_path.is_symlink():
-        raise ValueError(
-            f"Refusing symlink for ErCascade calibration artifact: {artifact_path}"
-        )
+    _reject_symlinks_on_artifact_path(
+        artifact_path, label="ErCascade calibration artifact"
+    )
     if not artifact_path.is_file():
         raise ValueError(f"ErCascade calibration artifact file missing: {artifact_path}")
     if not isinstance(allow_synthetic_calibration, bool):
@@ -3178,18 +3205,6 @@ def load_verified_calibration_artifact(
             "allow_synthetic_calibration must be a bool, "
             f"got {type(allow_synthetic_calibration).__name__}"
         )
-    if expected_file_sha256 is not None:
-        if not is_hex64(expected_file_sha256):
-            raise ValueError(
-                f"expected_file_sha256 must be 64 lowercase hex chars, got {expected_file_sha256!r}"
-            )
-        with artifact_path.open("rb") as fh:
-            actual_sha = hashlib.file_digest(fh, "sha256").hexdigest()
-        if actual_sha != expected_file_sha256:
-            raise ValueError(
-                f"ErCascade calibration artifact SHA-256 mismatch for {artifact_path}: "
-                f"expected {expected_file_sha256}, got {actual_sha}"
-            )
 
     if is_synthetic_calibration_source(artifact_path.name) and not allow_synthetic_calibration:
         raise ValueError(
@@ -3198,8 +3213,27 @@ def load_verified_calibration_artifact(
         )
 
     try:
-        payload = json.loads(artifact_path.read_text(encoding="utf-8"))
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raw_bytes = artifact_path.read_bytes()
+    except OSError as exc:
+        raise ValueError(
+            f"Failed to read ErCascade calibration artifact {artifact_path}: {exc}"
+        ) from exc
+
+    if expected_file_sha256 is not None:
+        if not is_hex64(expected_file_sha256):
+            raise ValueError(
+                f"expected_file_sha256 must be 64 lowercase hex chars, got {expected_file_sha256!r}"
+            )
+        actual_sha = hashlib.sha256(raw_bytes).hexdigest()
+        if actual_sha != expected_file_sha256:
+            raise ValueError(
+                f"ErCascade calibration artifact SHA-256 mismatch for {artifact_path}: "
+                f"expected {expected_file_sha256}, got {actual_sha}"
+            )
+
+    try:
+        payload = json.loads(raw_bytes.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
         raise ValueError(
             f"Failed to parse ErCascade calibration artifact JSON {artifact_path}: {exc}"
         ) from exc
@@ -3410,6 +3444,21 @@ class ErCascadeConnector:
             allow_synthetic_calibration=self.allow_synthetic_calibration,
             require_calibration_provenance=self.require_calibration_provenance,
         )
+        if self.calibration_artifact is not None and self.calibration_artifact_pin is not None:
+            verify_input_pin(self.calibration_artifact_pin)
+            pinned_art, _ = load_verified_calibration_artifact(
+                self.calibration_artifact_pin.path,
+                expected_file_sha256=self.calibration_artifact_pin.sha256,
+                calibration_source=self.calibration_source,
+                allow_synthetic_calibration=self.allow_synthetic_calibration,
+                max_ece=self.config.max_ece,
+            )
+            if pinned_art.artifact_sha256 != self.calibration_artifact.artifact_sha256:
+                raise ValueError(
+                    "ErCascadeConnector calibration_artifact does not match verified "
+                    f"calibration_artifact_pin (in-memory={self.calibration_artifact.artifact_sha256[:12]}, "
+                    f"pinned={pinned_art.artifact_sha256[:12]})"
+                )
 
     def extract(self, ctx: ConnectorContext) -> ConnectorOutput:
         """Run Stages 1-5 and emit strictly ``ConnectorOutput(judgement_or_queue=...)``."""
@@ -3422,15 +3471,23 @@ class ErCascadeConnector:
         )
         active_pins: list[ConnectorInputPin] = list(self.source_pins)
         active_artifact = self.calibration_artifact
-        if active_artifact is None and self.calibration_artifact_pin is not None:
+        if self.calibration_artifact_pin is not None:
             verify_input_pin(self.calibration_artifact_pin)
-            active_artifact, _ = load_verified_calibration_artifact(
+            pinned_artifact, _ = load_verified_calibration_artifact(
                 self.calibration_artifact_pin.path,
                 expected_file_sha256=self.calibration_artifact_pin.sha256,
                 calibration_source=self.calibration_source,
                 allow_synthetic_calibration=self.allow_synthetic_calibration,
                 max_ece=self.config.max_ece,
             )
+            if active_artifact is None:
+                active_artifact = pinned_artifact
+            elif pinned_artifact.artifact_sha256 != active_artifact.artifact_sha256:
+                raise ValueError(
+                    "ErCascadeConnector calibration_artifact does not match verified "
+                    f"calibration_artifact_pin (in-memory={active_artifact.artifact_sha256[:12]}, "
+                    f"pinned={pinned_artifact.artifact_sha256[:12]})"
+                )
             if self.calibration_artifact_pin not in active_pins:
                 active_pins.append(self.calibration_artifact_pin)
         if active_artifact is None:

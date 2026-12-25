@@ -33,7 +33,7 @@ import os
 import shutil
 import tempfile
 from collections.abc import Iterable, Mapping, Sequence
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, fields as dataclass_fields, is_dataclass, replace
 from datetime import UTC, date, datetime
 from pathlib import Path
 from types import MappingProxyType
@@ -102,6 +102,7 @@ from spicyentities.ledger import (
     Anchor,
     Ledger,
     LedgerIndex,
+    head_path_for,
     lookup_ledger_anchors,
     mint_reference_ids_batch,
 )
@@ -1312,8 +1313,109 @@ def partition_connector_phases(
     return [(bkey, grp) for bkey, grp in sorted(buckets.items()) if grp]
 
 
-def _extract_receipt_digests(receipts: Any) -> list[str]:
-    """Extract sorted SHA-256 digests from BlindAuditReceipt(s) if attached to a Phase-2 connector."""
+_SYSTEM_SYMLINK_ROOTS: frozenset[Path] = frozenset({Path("/var"), Path("/tmp"), Path("/etc")})
+_CONNECTOR_OUTPUT_ONLY_ATTRS: frozenset[str] = frozenset(
+    {"last_result", "last_stats", "last_verified_merge_proposals", "extract_calls"}
+)
+
+
+def _reject_symlinks_on_cache_path(path: Path, *, label: str) -> None:
+    """Refuse symlinks on ``path`` or any existing ancestor component (allowing macOS system roots)."""
+    if path.is_symlink():
+        raise PhaseCacheCorruptionError(
+            f"{label}: symbolic link refused: {path}",
+            is_symlink_violation=True,
+        )
+    probe = path
+    chain: list[Path] = []
+    while True:
+        chain.append(probe)
+        parent = probe.parent
+        if parent == probe:
+            break
+        probe = parent
+    for candidate in reversed(chain):
+        if candidate in _SYSTEM_SYMLINK_ROOTS:
+            continue
+        if candidate.is_symlink():
+            raise PhaseCacheCorruptionError(
+                f"{label}: symbolic link ancestor refused at {candidate} (in {path})",
+                is_symlink_violation=True,
+            )
+
+
+def resolve_ledger_head_sha256(ledger: Ledger | LedgerIndex | Path) -> str:
+    """Resolve the verified 64-hex ``head_sha256`` from a ``Ledger``, ``LedgerIndex``, or ledger ``Path``."""
+    if isinstance(ledger, (Ledger, LedgerIndex)):
+        head_sha = getattr(ledger, "head_sha256", None)
+        if not is_hex64(head_sha):
+            raise ConnectorEngineError(
+                f"Ledger object has missing or malformed head_sha256: {head_sha!r}"
+            )
+        return str(head_sha)
+    if isinstance(ledger, (Path, str)):
+        ledger_path = Path(ledger)
+        head_file = head_path_for(ledger_path)
+        if head_file.is_symlink() or not head_file.is_file():
+            raise ConnectorEngineError(
+                f"Ledger head pin missing or symlinked for {ledger_path}: {head_file}"
+            )
+        try:
+            doc = json.loads(head_file.read_bytes().decode("utf-8"))
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise ConnectorEngineError(
+                f"Failed to read ledger head pin {head_file}: {exc}"
+            ) from exc
+        if not isinstance(doc, Mapping):
+            raise ConnectorEngineError(f"Ledger head pin {head_file} must be a JSON object")
+        seq = doc.get("seq")
+        head_sha = doc.get("sha256")
+        if (
+            isinstance(seq, bool)
+            or not isinstance(seq, int)
+            or seq < 0
+            or not is_hex64(head_sha)
+        ):
+            raise ConnectorEngineError(
+                f"Ledger head pin {head_file} is malformed: seq={seq!r}, sha256={head_sha!r}"
+            )
+        return str(head_sha)
+    raise ConnectorEngineError(
+        f"Unsupported ledger type {type(ledger).__name__}; expected Ledger, LedgerIndex, or Path"
+    )
+
+
+def _is_blind_audit_receipt(value: Any) -> bool:
+    return (
+        value is not None
+        and hasattr(value, "stratum")
+        and hasattr(value, "expected_sha256")
+        and hasattr(value, "method_version")
+        and hasattr(value, "frame_N_h")
+        and hasattr(value, "sample_n")
+        and hasattr(value, "successes")
+        and hasattr(value, "reviewer_family")
+        and hasattr(value, "bound_method")
+    )
+
+
+def _serialize_blind_audit_receipt(receipt: Any) -> dict[str, Any]:
+    """Deterministically serialize ALL 7 semantic fields + digest of a ``BlindAuditReceipt``."""
+    return {
+        "__type__": "BlindAuditReceipt",
+        "stratum": str(receipt.stratum),
+        "method_version": str(receipt.method_version),
+        "expected_sha256": str(receipt.expected_sha256),
+        "frame_N_h": int(receipt.frame_N_h),
+        "sample_n": int(receipt.sample_n),
+        "successes": int(receipt.successes),
+        "reviewer_family": str(receipt.reviewer_family),
+        "bound_method": str(receipt.bound_method),
+    }
+
+
+def _extract_receipt_digests(receipts: Any) -> list[dict[str, Any]]:
+    """Extract deterministically sorted semantic payloads from ``BlindAuditReceipt`` instance(s)."""
     if receipts is None:
         return []
     items: list[Any]
@@ -1323,55 +1425,201 @@ def _extract_receipt_digests(receipts: Any) -> list[str]:
         items = list(receipts)
     else:
         items = [receipts]
-    digests: list[str] = []
+    records: list[dict[str, Any]] = []
     for item in items:
-        sha = getattr(item, "expected_sha256", None)
-        stratum = getattr(item, "stratum", "")
-        if isinstance(sha, str) and sha:
-            digests.append(f"{stratum}:{sha}")
-    return sorted(set(digests))
+        if _is_blind_audit_receipt(item):
+            records.append(_serialize_blind_audit_receipt(item))
+    records.sort(
+        key=lambda r: (
+            r["stratum"],
+            r["method_version"],
+            r["expected_sha256"],
+            r["frame_N_h"],
+            r["sample_n"],
+            r["successes"],
+            r["reviewer_family"],
+            r["bound_method"],
+        )
+    )
+    return records
+
+
+def _pin_digest_tuple(cname: str, pin_key: str, pin: ConnectorInputPin) -> tuple[str, ...]:
+    """Canonical content-addressed tuple for one ``ConnectorInputPin`` (no directory paths/mtimes)."""
+    return (
+        cname,
+        pin_key,
+        pin.system,
+        pin.provenance,
+        pin.sha256,
+        pin.scope,
+        pin.observed_at,
+        pin.source_url or "",
+        Path(pin.path).suffix.lower(),
+    )
+
+
+def _canonicalize_config_value(value: Any, *, _seen: set[int]) -> Any:
+    """Recursively serialize any connector configuration value into canonical JSON-compatible data."""
+    if value is None or isinstance(value, (bool, int, str)):
+        return value
+    if isinstance(value, float):
+        if value != value or value in (float("inf"), float("-inf")):
+            return f"__float__:{value!r}"
+        return value
+    if isinstance(value, (date, datetime)):
+        return {"__date__": value.isoformat()}
+    if isinstance(value, Path):
+        return {"__path_suffix__": value.suffix.lower(), "__path_name__": value.name}
+    if isinstance(value, bytes):
+        return {"__bytes_sha256__": hashlib.sha256(value).hexdigest(), "__len__": len(value)}
+    if isinstance(value, ConnectorInputPin):
+        return {
+            "__type__": "ConnectorInputPin",
+            "system": value.system,
+            "provenance": value.provenance,
+            "sha256": value.sha256,
+            "scope": value.scope,
+            "observed_at": value.observed_at,
+            "source_url": value.source_url or "",
+            "suffix": Path(value.path).suffix.lower(),
+        }
+    if _is_blind_audit_receipt(value):
+        return _serialize_blind_audit_receipt(value)
+    # Stage 3 CalibrationArtifact
+    if hasattr(value, "artifact_sha256") and hasattr(value, "recompute_sha256"):
+        return {
+            "__type__": type(value).__name__,
+            "artifact_sha256": str(getattr(value, "artifact_sha256", "")),
+            "gate_passed": bool(getattr(value, "gate_passed", False)),
+            "max_ece_threshold": float(getattr(value, "max_ece_threshold", 0.0)),
+        }
+
+    obj_id = id(value)
+    if obj_id in _seen:
+        return f"__cycle__:{type(value).__qualname__}"
+    _seen.add(obj_id)
+    try:
+        if isinstance(value, Mapping):
+            return {
+                str(k): _canonicalize_config_value(v, _seen=_seen)
+                for k, v in sorted(value.items(), key=lambda kv: str(kv[0]))
+            }
+        if isinstance(value, (set, frozenset)):
+            encoded = [_canonicalize_config_value(item, _seen=_seen) for item in value]
+            encoded.sort(key=lambda x: json.dumps(x, sort_keys=True, separators=(",", ":")))
+            return {"__set__": encoded}
+        if isinstance(value, (list, tuple)):
+            return [_canonicalize_config_value(item, _seen=_seen) for item in value]
+        if is_dataclass(value) and not isinstance(value, type):
+            data: dict[str, Any] = {"__dataclass__": f"{type(value).__module__}.{type(value).__qualname__}"}
+            for f in dataclass_fields(value):
+                if not f.init or f.name.startswith("_") or f.name in _CONNECTOR_OUTPUT_ONLY_ATTRS:
+                    continue
+                data[f.name] = _canonicalize_config_value(getattr(value, f.name), _seen=_seen)
+            return data
+        if hasattr(value, "__dict__"):
+            data = {"__object__": f"{type(value).__module__}.{type(value).__qualname__}"}
+            for attr_name in sorted(vars(value).keys()):
+                if attr_name.startswith("_") or attr_name in _CONNECTOR_OUTPUT_ONLY_ATTRS:
+                    continue
+                attr_val = getattr(value, attr_name)
+                if callable(attr_val):
+                    continue
+                data[attr_name] = _canonicalize_config_value(attr_val, _seen=_seen)
+            return data
+        return {"__repr__": f"{type(value).__module__}.{type(value).__qualname__}:{value!r}"}
+    finally:
+        _seen.discard(obj_id)
 
 
 def _connector_config_digest(connector: ConnectorSpec) -> str:
-    """Compute a deterministic fingerprint of execution-affecting connector config attributes."""
-    cfg_payload: dict[str, Any] = {
-        "name": connector.name,
-        "version": connector.version,
-        "export_tier": connector.export_tier,
-        "mint_tier": connector.mint_tier,
-        "lineage_entry_ref": connector.lineage_entry_ref,
-        "visual_review_sha256": connector.raw_visual_review_ref.original_sha256,
-    }
-    if hasattr(connector, "defer_unverified_crosslinks"):
-        cfg_payload["defer_unverified_crosslinks"] = bool(
-            getattr(connector, "defer_unverified_crosslinks")
-        )
-    if hasattr(connector, "org_audit_receipts"):
-        cfg_payload["org_audit_receipts"] = _extract_receipt_digests(
-            getattr(connector, "org_audit_receipts")
-        )
-    if hasattr(connector, "calibration_artifact"):
-        art = getattr(connector, "calibration_artifact")
-        if art is not None:
-            cfg_payload["calibration_artifact_sha256"] = str(
-                getattr(art, "artifact_sha256", "")
-            )
-    if hasattr(connector, "calibration_source"):
-        cfg_payload["calibration_source"] = getattr(connector, "calibration_source")
-    if hasattr(connector, "allow_synthetic_calibration"):
-        cfg_payload["allow_synthetic_calibration"] = bool(
-            getattr(connector, "allow_synthetic_calibration")
-        )
-    if hasattr(connector, "blind_audit_receipt"):
-        cfg_payload["blind_audit_receipts"] = _extract_receipt_digests(
-            getattr(connector, "blind_audit_receipt")
-        )
-    cascade_cfg = getattr(connector, "config", None)
-    if cascade_cfg is not None and hasattr(cascade_cfg, "emit_mode"):
-        cfg_payload["emit_mode"] = str(getattr(cascade_cfg, "emit_mode"))
-        cfg_payload["max_ece"] = float(getattr(cascade_cfg, "max_ece", 0.03))
-    raw = json.dumps(cfg_payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    """Compute a deterministic fingerprint across ALL execution-affecting connector attributes."""
+    seen: set[int] = set()
+    cfg_payload = _canonicalize_config_value(connector, _seen=seen)
+    raw = json.dumps(
+        cfg_payload,
+        sort_keys=True,
+        separators=(",", ":"),
+        allow_nan=False,
+    ).encode("utf-8")
     return hashlib.sha256(raw).hexdigest()
+
+
+def _scan_embedded_pins_and_receipts(
+    value: Any,
+    *,
+    prefix: str,
+    pins_out: list[tuple[str, ConnectorInputPin]],
+    receipts_out: list[Any],
+    _seen: set[int],
+) -> None:
+    """Recursively discover all ``ConnectorInputPin`` and ``BlindAuditReceipt`` instances on a connector."""
+    if value is None or isinstance(value, (bool, int, float, str, bytes, date, datetime, Path)):
+        return
+    if isinstance(value, ConnectorInputPin):
+        pins_out.append((prefix, value))
+        return
+    if _is_blind_audit_receipt(value):
+        receipts_out.append(value)
+        return
+
+    obj_id = id(value)
+    if obj_id in _seen:
+        return
+    _seen.add(obj_id)
+    try:
+        if isinstance(value, Mapping):
+            for k in sorted(value.keys(), key=str):
+                _scan_embedded_pins_and_receipts(
+                    value[k],
+                    prefix=f"{prefix}.{k}",
+                    pins_out=pins_out,
+                    receipts_out=receipts_out,
+                    _seen=_seen,
+                )
+            return
+        if isinstance(value, (list, tuple, set, frozenset)):
+            items = list(value)
+            if isinstance(value, (set, frozenset)):
+                items.sort(key=repr)
+            for idx, item in enumerate(items):
+                _scan_embedded_pins_and_receipts(
+                    item,
+                    prefix=f"{prefix}[{idx}]",
+                    pins_out=pins_out,
+                    receipts_out=receipts_out,
+                    _seen=_seen,
+                )
+            return
+        if is_dataclass(value) and not isinstance(value, type):
+            for f in dataclass_fields(value):
+                if not f.init or f.name.startswith("_") or f.name in _CONNECTOR_OUTPUT_ONLY_ATTRS:
+                    continue
+                _scan_embedded_pins_and_receipts(
+                    getattr(value, f.name),
+                    prefix=f"{prefix}.{f.name}",
+                    pins_out=pins_out,
+                    receipts_out=receipts_out,
+                    _seen=_seen,
+                )
+            return
+        if hasattr(value, "__dict__"):
+            for attr_name in sorted(vars(value).keys()):
+                if attr_name.startswith("_") or attr_name in _CONNECTOR_OUTPUT_ONLY_ATTRS:
+                    continue
+                attr_val = getattr(value, attr_name)
+                if callable(attr_val):
+                    continue
+                _scan_embedded_pins_and_receipts(
+                    attr_val,
+                    prefix=f"{prefix}.{attr_name}",
+                    pins_out=pins_out,
+                    receipts_out=receipts_out,
+                    _seen=_seen,
+                )
+    finally:
+        _seen.discard(obj_id)
 
 
 def _collect_phase_input_pins(
@@ -1379,15 +1627,17 @@ def _collect_phase_input_pins(
     *,
     global_pins: Mapping[str, ConnectorInputPin],
     per_connector_pins: Mapping[str, Mapping[str, ConnectorInputPin]],
-) -> tuple[list[list[str]], list[ConnectorInputPin]]:
-    """Collect sorted digest tuples (NEVER paths/timestamps) and concrete pins for a phase."""
-    digest_records: set[tuple[str, str, str, str, str, str]] = set()
+) -> tuple[list[list[str]], list[ConnectorInputPin], list[Any]]:
+    """Collect sorted pin digest tuples (NEVER paths/mtimes), concrete pins, and receipts for a phase."""
+    digest_records: set[tuple[str, ...]] = set()
     concrete_pins: list[ConnectorInputPin] = []
-    seen_pin_ids: set[tuple[str, str, str]] = set()
+    seen_pin_ids: set[tuple[str, str, str, str, str]] = set()
+    concrete_receipts: list[Any] = []
+    seen_receipt_ids: set[tuple[str, str, str]] = set()
 
     def _record_pin(cname: str, pin_key: str, pin: ConnectorInputPin) -> None:
-        digest_records.add((cname, pin_key, pin.system, pin.provenance, pin.sha256, pin.scope))
-        dedup_key = (pin.system, str(pin.path), pin.sha256)
+        digest_records.add(_pin_digest_tuple(cname, pin_key, pin))
+        dedup_key = (pin.system, str(pin.path), pin.sha256, pin.observed_at, pin.source_url or "")
         if dedup_key not in seen_pin_ids:
             seen_pin_ids.add(dedup_key)
             concrete_pins.append(pin)
@@ -1401,19 +1651,46 @@ def _collect_phase_input_pins(
         for pkey, pin in sorted(resolved.items()):
             _record_pin(conn.name, pkey, pin)
 
-        attr_source_pins = getattr(conn, "source_pins", None)
-        if isinstance(attr_source_pins, Sequence) and not isinstance(attr_source_pins, (str, bytes)):
-            for pin in attr_source_pins:
-                if isinstance(pin, ConnectorInputPin):
-                    _record_pin(conn.name, "__attr_source_pin__", pin)
-
-        for single_pin_attr in ("pin", "calibration_artifact_pin"):
-            maybe_pin = getattr(conn, single_pin_attr, None)
-            if isinstance(maybe_pin, ConnectorInputPin):
-                _record_pin(conn.name, f"__attr_{single_pin_attr}__", maybe_pin)
+        embedded_pins: list[tuple[str, ConnectorInputPin]] = []
+        embedded_receipts: list[Any] = []
+        _scan_embedded_pins_and_receipts(
+            conn,
+            prefix="__attr__",
+            pins_out=embedded_pins,
+            receipts_out=embedded_receipts,
+            _seen=set(),
+        )
+        for attr_path, pin in embedded_pins:
+            _record_pin(conn.name, attr_path, pin)
+        for rec in embedded_receipts:
+            rkey = (str(rec.stratum), str(rec.expected_sha256), str(getattr(rec, "receipt_path", "")))
+            if rkey not in seen_receipt_ids:
+                seen_receipt_ids.add(rkey)
+                concrete_receipts.append(rec)
 
     sorted_digests = [list(rec) for rec in sorted(digest_records)]
-    return sorted_digests, concrete_pins
+    return sorted_digests, concrete_pins, concrete_receipts
+
+
+def _verify_blind_audit_receipt_file_on_hit(receipt: Any) -> None:
+    """Re-verify attached ``BlindAuditReceipt`` on-disk file bytes and SHA-256 on cache hit."""
+    rpath_raw = getattr(receipt, "receipt_path", None)
+    if rpath_raw is None:
+        return
+    rpath = Path(rpath_raw)
+    _reject_symlinks_on_cache_path(rpath, label=f"BlindAuditReceipt({receipt.stratum!r})")
+    if not rpath.is_file():
+        raise ConnectorEngineError(
+            f"BlindAuditReceipt({receipt.stratum!r}) file missing on cache hit: {rpath}"
+        )
+    expected_sha = getattr(receipt, "expected_sha256", "")
+    with rpath.open("rb") as fh:
+        actual_sha = hashlib.file_digest(fh, "sha256").hexdigest()
+    if actual_sha != expected_sha:
+        raise ConnectorEngineError(
+            f"BlindAuditReceipt({receipt.stratum!r}) SHA-256 mismatch on cache hit for {rpath}: "
+            f"expected {expected_sha[:12]}, got {actual_sha[:12]}"
+        )
 
 
 def compute_phase_key(
@@ -1424,6 +1701,7 @@ def compute_phase_key(
     global_pins: Mapping[str, ConnectorInputPin],
     per_connector_pins: Mapping[str, Mapping[str, ConnectorInputPin]],
     as_of: date,
+    ledger_head_sha256: str | None = None,
     phase_bucket: tuple[int, int] = (0, 0),
     include_enclave_sources: bool = False,
     allow_tier2_mint: bool = True,
@@ -1431,7 +1709,7 @@ def compute_phase_key(
     is_last_phase: bool = False,
     schema_version: str = PHASE_CACHE_SCHEMA_VERSION,
 ) -> tuple[str, list[list[str]], list[ConnectorInputPin]]:
-    """Compute a strict deterministic SHA-256 phase key over content digests & execution controls.
+    """Compute a strict deterministic SHA-256 phase key over content digests, ledger head & controls.
 
     Never uses filenames, row counts, or filesystem timestamps alone.
     Returns ``(phase_key_hex64, sorted_input_pin_digests, concrete_phase_pins)``.
@@ -1444,6 +1722,11 @@ def compute_phase_key(
         )
     if not isinstance(as_of, date) or isinstance(as_of, datetime):
         raise ConnectorEngineError(f"as_of must be a datetime.date, got {as_of!r}")
+    if ledger_head_sha256 is not None and not is_hex64(ledger_head_sha256):
+        raise ConnectorEngineError(
+            f"ledger_head_sha256 must be a 64-char lowercase hex SHA-256 or None, "
+            f"got {ledger_head_sha256!r}"
+        )
 
     conn_entries = sorted(
         [
@@ -1451,7 +1734,7 @@ def compute_phase_key(
             for c in connectors
         ]
     )
-    input_pin_digests, concrete_pins = _collect_phase_input_pins(
+    input_pin_digests, concrete_pins, _ = _collect_phase_input_pins(
         connectors,
         global_pins=global_pins,
         per_connector_pins=per_connector_pins,
@@ -1461,6 +1744,7 @@ def compute_phase_key(
         "phase_index": phase_index,
         "phase_bucket": [int(phase_bucket[0]), int(phase_bucket[1])],
         "prior_phase_key_or_base_lock_sha256": prior_key,
+        "ledger_head_sha256": ledger_head_sha256 or "",
         "connector_names_and_versions": conn_entries,
         "input_pin_digests_sorted": input_pin_digests,
         "as_of_iso": as_of.isoformat(),
@@ -1478,6 +1762,138 @@ def compute_phase_key(
         allow_nan=False,
     ).encode("utf-8")
     return hashlib.sha256(raw).hexdigest(), input_pin_digests, concrete_pins
+
+
+@dataclass(frozen=True, slots=True)
+class PlannedPhase:
+    """Single deterministic execution phase computed by ``plan_connector_phases()``."""
+
+    phase_index: int
+    phase_bucket: tuple[int, int]
+    phase_key: str
+    prior_key: str
+    is_last_phase: bool
+    run_precision_gate: bool
+    connectors: tuple[ConnectorSpec, ...]
+    input_pin_digests: tuple[tuple[str, ...], ...]
+    concrete_pins: tuple[ConnectorInputPin, ...]
+    concrete_receipts: tuple[Any, ...]
+
+
+def _resolve_effective_connectors(
+    connectors: Sequence[ConnectorSpec],
+    *,
+    options: EngineOptions,
+) -> list[ConnectorSpec]:
+    """Expand ``options.run_phase2_reconciliation`` identically for planning and execution."""
+    effective_connectors: list[ConnectorSpec] = list(connectors)
+    existing_reconcilers = [
+        c for c in effective_connectors if c.name == "cross-connector-reconcile"
+    ]
+    if existing_reconcilers:
+        if options.org_audit_receipts is not None:
+            for rec_conn in existing_reconcilers:
+                cur_receipts = getattr(rec_conn, "org_audit_receipts", None)
+                if cur_receipts is None:
+                    rec_conn.org_audit_receipts = options.org_audit_receipts  # type: ignore[attr-defined]
+                elif cur_receipts != options.org_audit_receipts:
+                    raise ConnectorEngineError(
+                        "Conflicting org_audit_receipts supplied on both EngineOptions "
+                        "and explicit CrossConnectorReconciler connector"
+                    )
+    elif options.run_phase2_reconciliation:
+        from spicyentities.er_cascade.runner import CrossConnectorReconciler
+
+        effective_connectors.append(
+            CrossConnectorReconciler(org_audit_receipts=options.org_audit_receipts)
+        )
+    return effective_connectors
+
+
+def plan_connector_phases(
+    *,
+    base_lock_sha256: str,
+    connectors: Sequence[ConnectorSpec],
+    options: EngineOptions,
+    ledger: Ledger | LedgerIndex | Path | None = None,
+    ledger_head_sha256: str | None = None,
+    input_pins: Mapping[str, ConnectorInputPin] | None = None,
+    connector_input_pins: Mapping[str, Mapping[str, ConnectorInputPin]] | None = None,
+) -> tuple[PlannedPhase, ...]:
+    """Shared deterministic phase planner used by BOTH ``run_connectors()`` and ``release_runner.plan_release()``.
+
+    Guarantees identical ``run_phase2_reconciliation`` expansion, shared GLEIF pin propagation,
+    phase bucketing, ledger head binding, and SHA-256 ``phase_key`` chaining across plan & run.
+    """
+    if not is_hex64(base_lock_sha256):
+        raise ConnectorEngineError(
+            f"base_lock_sha256 must be a 64-char lowercase hex SHA-256, got {base_lock_sha256!r}"
+        )
+    resolved_ledger_head = ledger_head_sha256
+    if ledger is not None:
+        from_ledger = resolve_ledger_head_sha256(ledger)
+        if resolved_ledger_head is not None and resolved_ledger_head != from_ledger:
+            raise ConnectorEngineError(
+                f"Conflicting ledger_head_sha256 ({resolved_ledger_head[:12]}) vs "
+                f"resolved ledger ({from_ledger[:12]})"
+            )
+        resolved_ledger_head = from_ledger
+    elif resolved_ledger_head is not None and not is_hex64(resolved_ledger_head):
+        raise ConnectorEngineError(
+            f"ledger_head_sha256 must be 64 lowercase hex chars, got {resolved_ledger_head!r}"
+        )
+
+    effective_connectors = _resolve_effective_connectors(connectors, options=options)
+    if not effective_connectors:
+        return ()
+
+    merged_global_pins, merged_per_connector_pins = _merge_input_pins(
+        options, input_pins, connector_input_pins
+    )
+    phase_buckets = partition_connector_phases(
+        effective_connectors, two_phase=options.two_phase
+    )
+
+    planned: list[PlannedPhase] = []
+    prior_key = base_lock_sha256
+    for idx, (bkey, group) in enumerate(phase_buckets):
+        is_last = idx == len(phase_buckets) - 1
+        phase_run_precision = options.run_precision_gate if is_last else False
+        phase_key, input_pin_digests, concrete_pins = compute_phase_key(
+            phase_index=idx,
+            prior_key=prior_key,
+            connectors=group,
+            global_pins=merged_global_pins,
+            per_connector_pins=merged_per_connector_pins,
+            as_of=options.as_of,
+            ledger_head_sha256=resolved_ledger_head,
+            phase_bucket=bkey,
+            include_enclave_sources=options.include_enclave_sources,
+            allow_tier2_mint=options.allow_tier2_mint,
+            run_precision_gate=phase_run_precision,
+            is_last_phase=is_last,
+        )
+        _, _, concrete_receipts = _collect_phase_input_pins(
+            group,
+            global_pins=merged_global_pins,
+            per_connector_pins=merged_per_connector_pins,
+        )
+        planned.append(
+            PlannedPhase(
+                phase_index=idx,
+                phase_bucket=bkey,
+                phase_key=phase_key,
+                prior_key=prior_key,
+                is_last_phase=is_last,
+                run_precision_gate=phase_run_precision,
+                connectors=tuple(group),
+                input_pin_digests=tuple(tuple(row) for row in input_pin_digests),
+                concrete_pins=tuple(concrete_pins),
+                concrete_receipts=tuple(concrete_receipts),
+            )
+        )
+        prior_key = phase_key
+    return tuple(planned)
 
 
 def _expected_phase_cache_files(table_aliases: Sequence[str]) -> tuple[str, ...]:
@@ -1784,7 +2200,19 @@ def _quarantine_and_remove_corrupt_phase_dir(phase_dir: Path, cache_root: Path, 
         os.replace(phase_dir, corrupt_tmp)
     except FileNotFoundError:
         return
-    shutil.rmtree(corrupt_tmp, ignore_errors=True)
+    if corrupt_tmp.is_dir() and not corrupt_tmp.is_symlink():
+        shutil.rmtree(corrupt_tmp, ignore_errors=True)
+    else:
+        corrupt_tmp.unlink(missing_ok=True)
+
+
+def _is_fixture_base_snapshot(base: VerifiedBaseSnapshot) -> bool:
+    """Return True iff ``base.seed_manifest`` explicitly flags ``fixtureOnly: true``."""
+    try:
+        doc = json.loads(base.seed_manifest.read_bytes().decode("utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+        return False
+    return isinstance(doc, Mapping) and doc.get("fixtureOnly") is True
 
 
 def run_connectors(
@@ -1844,27 +2272,7 @@ def run_connectors(
         resolved_arg_cache if resolved_arg_cache is not None else options.phase_cache_dir
     )
 
-    effective_connectors: list[ConnectorSpec] = list(connectors)
-    existing_reconcilers = [
-        c for c in effective_connectors if c.name == "cross-connector-reconcile"
-    ]
-    if existing_reconcilers:
-        if options.org_audit_receipts is not None:
-            for rec_conn in existing_reconcilers:
-                cur_receipts = getattr(rec_conn, "org_audit_receipts", None)
-                if cur_receipts is None:
-                    rec_conn.org_audit_receipts = options.org_audit_receipts  # type: ignore[attr-defined]
-                elif cur_receipts != options.org_audit_receipts:
-                    raise ConnectorEngineError(
-                        "Conflicting org_audit_receipts supplied on both EngineOptions "
-                        "and explicit CrossConnectorReconciler connector"
-                    )
-    elif options.run_phase2_reconciliation:
-        from spicyentities.er_cascade.runner import CrossConnectorReconciler
-
-        effective_connectors.append(
-            CrossConnectorReconciler(org_audit_receipts=options.org_audit_receipts)
-        )
+    effective_connectors = _resolve_effective_connectors(connectors, options=options)
 
     # Fast-path zero-connector parity: byte-copy L0/L1/L2/L3 + prior/* untouched (retiring
     # expired/re-issued base_matches when options.as_of advances past base.manifest.as_of).
@@ -1874,6 +2282,7 @@ def run_connectors(
     # ------------------------------------------------------------------
     # Stage 1: Registration, Attestation & Synthetic-Calibration Gate (fail-closed)
     # ------------------------------------------------------------------
+    is_fixture_snapshot = _is_fixture_base_snapshot(base)
     seen_names: set[str] = set()
     for connector in effective_connectors:
         violations = validate_connector_registration(
@@ -1897,33 +2306,45 @@ def run_connectors(
         ):
             from spicyentities.er_cascade.runner import validate_calibration_provenance
 
-            conn_allow_synth = bool(getattr(connector, "allow_synthetic_calibration", False))
-            if conn_allow_synth and not options.allow_synthetic_calibration:
+            raw_allow_synth = getattr(connector, "allow_synthetic_calibration", False)
+            if not isinstance(raw_allow_synth, bool):
+                raise ConnectorRegistrationError(
+                    f"Connector {connector.name!r}.allow_synthetic_calibration must be a bool, "
+                    f"got {type(raw_allow_synth).__name__}"
+                )
+            raw_req_prov = getattr(connector, "require_calibration_provenance", False)
+            if not isinstance(raw_req_prov, bool):
+                raise ConnectorRegistrationError(
+                    f"Connector {connector.name!r}.require_calibration_provenance must be a bool, "
+                    f"got {type(raw_req_prov).__name__}"
+                )
+            if raw_allow_synth and not options.allow_synthetic_calibration:
                 raise ConnectorRegistrationError(
                     f"Connector {connector.name!r} sets allow_synthetic_calibration=True, "
                     "which is refused unless EngineOptions.allow_synthetic_calibration=True."
                 )
+            effective_require_prov = (
+                options.require_calibration_provenance
+                or raw_req_prov
+                or (not is_fixture_snapshot)
+            )
             try:
                 validate_calibration_provenance(
                     calibration_artifact=getattr(connector, "calibration_artifact", None),
                     calibration_source=getattr(connector, "calibration_source", None),
                     calibration_artifact_pin=getattr(connector, "calibration_artifact_pin", None),
                     allow_synthetic_calibration=(
-                        options.allow_synthetic_calibration and conn_allow_synth
+                        options.allow_synthetic_calibration and raw_allow_synth
                     ),
-                    require_calibration_provenance=(
-                        options.require_calibration_provenance
-                        or bool(getattr(connector, "require_calibration_provenance", False))
-                    ),
+                    require_calibration_provenance=effective_require_prov,
                 )
             except ValueError as exc:
                 raise ConnectorRegistrationError(str(exc)) from exc
 
-    phase_buckets = partition_connector_phases(
-        effective_connectors, two_phase=options.two_phase
-    )
-
     if effective_phase_cache_dir is None:
+        phase_buckets = partition_connector_phases(
+            effective_connectors, two_phase=options.two_phase
+        )
         if len(phase_buckets) == 1:
             return _run_connectors_single_phase(
                 base,
@@ -1974,46 +2395,31 @@ def run_connectors(
     # ------------------------------------------------------------------
     # Resumable Content-Addressed Phase Cache Orchestration
     # ------------------------------------------------------------------
-    if effective_phase_cache_dir.is_symlink():
-        raise PhaseCacheCorruptionError(
-            f"phase_cache_dir is a symbolic link (refused): {effective_phase_cache_dir}",
-            is_symlink_violation=True,
-        )
+    _reject_symlinks_on_cache_path(effective_phase_cache_dir, label="phase_cache_dir")
     if effective_phase_cache_dir.exists() and not effective_phase_cache_dir.is_dir():
         raise ConnectorEngineError(
             f"phase_cache_dir exists and is not a directory: {effective_phase_cache_dir}"
         )
     effective_phase_cache_dir.mkdir(parents=True, exist_ok=True)
 
-    merged_global_pins, merged_per_connector_pins = _merge_input_pins(
-        options, input_pins, connector_input_pins
+    planned_phases = plan_connector_phases(
+        base_lock_sha256=base.manifest.lock_sha256,
+        connectors=effective_connectors,
+        options=replace(options, run_phase2_reconciliation=False),
+        ledger=ledger,
+        input_pins=input_pins,
+        connector_input_pins=connector_input_pins,
     )
     expected_table_aliases = tuple(sorted(base.tables.keys()))
     cur_base = base
-    prior_key = base.manifest.lock_sha256
     all_summaries = []
     cache_events: list[dict[str, Any]] = []
     last_res = None
     last_phase_dir: Path | None = None
     last_manifest: dict[str, Any] | None = None
 
-    for idx, (bkey, group) in enumerate(phase_buckets):
-        is_last = idx == len(phase_buckets) - 1
-        phase_run_precision = options.run_precision_gate if is_last else False
-        phase_key, input_pin_digests, concrete_pins = compute_phase_key(
-            phase_index=idx,
-            prior_key=prior_key,
-            connectors=group,
-            global_pins=merged_global_pins,
-            per_connector_pins=merged_per_connector_pins,
-            as_of=options.as_of,
-            phase_bucket=bkey,
-            include_enclave_sources=options.include_enclave_sources,
-            allow_tier2_mint=options.allow_tier2_mint,
-            run_precision_gate=phase_run_precision,
-            is_last_phase=is_last,
-        )
-        phase_dir = effective_phase_cache_dir / phase_key
+    for plan in planned_phases:
+        phase_dir = effective_phase_cache_dir / plan.phase_key
         cache_status = "miss"
         verified_manifest: dict[str, Any] | None = None
 
@@ -2021,25 +2427,27 @@ def run_connectors(
             try:
                 verified_manifest = verify_phase_cache_entry(
                     phase_dir,
-                    expected_phase_key=phase_key,
+                    expected_phase_key=plan.phase_key,
                     expected_table_aliases=expected_table_aliases,
                     phase_cache_root=effective_phase_cache_dir,
                 )
-                # Always verify pinned input bytes on disk before accepting a cache hit.
-                for pin in concrete_pins:
+                # Always verify pinned input bytes & attached audit receipt files on cache hit.
+                for pin in plan.concrete_pins:
                     verify_input_pin(pin)
+                for receipt in plan.concrete_receipts:
+                    _verify_blind_audit_receipt_file_on_hit(receipt)
                 cache_status = "hit"
             except PhaseCacheCorruptionError as exc:
                 if exc.is_symlink_violation or options.fail_on_corrupt_phase_cache:
                     raise
                 logger.warning(
                     "Phase cache verification failed for phase %d (%s); rebuilding cleanly: %s",
-                    idx,
-                    phase_key[:12],
+                    plan.phase_index,
+                    plan.phase_key[:12],
                     exc,
                 )
                 _quarantine_and_remove_corrupt_phase_dir(
-                    phase_dir, effective_phase_cache_dir, phase_key
+                    phase_dir, effective_phase_cache_dir, plan.phase_key
                 )
                 verified_manifest = None
                 cache_status = "rebuilt_after_corruption"
@@ -2056,11 +2464,11 @@ def run_connectors(
             phase_manifest = verified_manifest
         else:
             tmp_phase_dir = (
-                effective_phase_cache_dir / f".{phase_key}.{uuid4().hex[:10]}.tmp"
+                effective_phase_cache_dir / f".{plan.phase_key}.{uuid4().hex[:10]}.tmp"
             )
             phase_opts = replace(
                 options,
-                run_precision_gate=phase_run_precision,
+                run_precision_gate=plan.run_precision_gate,
                 two_phase=False,
                 run_phase2_reconciliation=False,
                 phase_cache_dir=None,
@@ -2068,7 +2476,7 @@ def run_connectors(
             try:
                 res = _run_connectors_single_phase(
                     cur_base,
-                    group,
+                    plan.connectors,
                     output_dir=tmp_phase_dir,
                     ledger=ledger,
                     options=phase_opts,
@@ -2078,13 +2486,13 @@ def run_connectors(
                 phase_manifest = _seal_phase_cache_entry(
                     tmp_phase_dir,
                     phase_dir,
-                    phase_key=phase_key,
-                    phase_index=idx,
-                    phase_bucket=bkey,
-                    prior_key=prior_key,
+                    phase_key=plan.phase_key,
+                    phase_index=plan.phase_index,
+                    phase_bucket=plan.phase_bucket,
+                    prior_key=plan.prior_key,
                     as_of=options.as_of,
-                    connectors=group,
-                    input_pin_digests=input_pin_digests,
+                    connectors=plan.connectors,
+                    input_pin_digests=plan.input_pin_digests,
                     phase_res=res,
                     expected_table_aliases=expected_table_aliases,
                 )
@@ -2100,12 +2508,12 @@ def run_connectors(
 
         cache_events.append(
             {
-                "phaseIndex": idx,
-                "phaseBucket": [int(bkey[0]), int(bkey[1])],
-                "phaseKey": phase_key,
-                "priorKey": prior_key,
+                "phaseIndex": plan.phase_index,
+                "phaseBucket": [int(plan.phase_bucket[0]), int(plan.phase_bucket[1])],
+                "phaseKey": plan.phase_key,
+                "priorKey": plan.prior_key,
                 "status": cache_status,
-                "connectors": [c.name for c in group],
+                "connectors": [c.name for c in plan.connectors],
                 "cacheDir": str(phase_dir),
             }
         )
@@ -2113,8 +2521,7 @@ def run_connectors(
         last_res = res
         last_phase_dir = phase_dir
         last_manifest = phase_manifest
-        prior_key = phase_key
-        if not is_last:
+        if not plan.is_last_phase:
             cur_base = _make_intermediate_base_snapshot(base, phase_dir, res)
 
     assert last_res is not None and last_phase_dir is not None and last_manifest is not None
@@ -4534,11 +4941,14 @@ __all__ = [
     "EngineBuildResult",
     "EngineOptions",
     "PhaseCacheCorruptionError",
+    "PlannedPhase",
     "StatutoryWallViolationError",
     "UnissuedAnchorError",
     "compute_phase_key",
     "connector_phase",
     "partition_connector_phases",
+    "plan_connector_phases",
+    "resolve_ledger_head_sha256",
     "run_connectors",
     "verify_phase_cache_entry",
 ]

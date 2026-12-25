@@ -32,7 +32,7 @@ import json
 import os
 import subprocess
 import sys
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace as dc_replace
 from datetime import date
 from pathlib import Path
 from typing import Any
@@ -51,7 +51,10 @@ from spicyentities.connector_engine import (
     ConnectorRegistrationError,
     EngineOptions,
     PhaseCacheCorruptionError,
+    UnissuedAnchorError,
     compute_phase_key,
+    plan_connector_phases,
+    resolve_ledger_head_sha256,
     run_connectors,
     verify_phase_cache_entry,
 )
@@ -76,6 +79,7 @@ from spicyentities.er_cascade.calibration import (
     train_and_calibrate_stage3,
 )
 from spicyentities.er_cascade.runner import (
+    BlindAuditReceipt,
     ErCascadeConnector,
     is_synthetic_calibration_source,
     load_verified_calibration_artifact,
@@ -83,6 +87,7 @@ from spicyentities.er_cascade.runner import (
     validate_calibration_provenance,
 )
 from spicyentities.fixtures import write_fixture_ledger
+from spicyentities.ledger import copy_ledger, issue
 from spicyentities.names import normalize_name
 from spicyentities.release_runner import (
     RELEASE_CONFIG_SCHEMA_VERSION,
@@ -91,6 +96,7 @@ from spicyentities.release_runner import (
     execute_release_connectors,
     load_release_config,
     main as release_runner_main,
+    parse_release_config,
     plan_release,
     validate_release_config,
 )
@@ -1199,3 +1205,663 @@ def test_release_runner_execute_and_replan_shows_cache_hits(
     assert plan_after["cachedPhaseHits"] == 2
     assert plan_after["phasesToBuild"] == 0
     assert [p["cacheState"] for p in plan_after["phases"]] == ["hit", "hit"]
+
+
+# ---------------------------------------------------------------------------
+# 4. Round-1 Blind Code Review Hardening Regressions (All 8 Items)
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class _AttrPinOptionConnector:
+    """Connector with arbitrary options and constructor-embedded ``*_pin`` / ``input_pins`` fields."""
+
+    custom_pin: ConnectorInputPin
+    extra_pins: dict[str, ConnectorInputPin] = field(default_factory=dict)
+    mint_us_ra_entities: bool = True
+    emit_judgements: bool = False
+    extract_calls: int = field(default=0, init=False)
+
+    name: str = "attr-pin-option-conn"
+    version: str = "1.0.0"
+    export_tier: ExportTier = "public_clean"
+    mint_tier: MintTier = "tier2_ref"
+    statutory_wall_attestation: StatutoryWallAttestation = field(default_factory=_valid_attestation)
+    raw_visual_review_ref: RawVisualReviewRef = field(default_factory=_valid_visual_ref)
+    lineage_entry_ref: str = "evaluation/lineage.md#independent-pairs"
+    identifier_systems: tuple[str, ...] = ("sam",)
+    relationship_types: tuple[str, ...] = ()
+    asserters: tuple[str, ...] = ()
+
+    def extract(self, ctx: ConnectorContext) -> ConnectorOutput:
+        self.extract_calls += 1
+        return ConnectorOutput(
+            entity_obs=ENTITY_OBS_SCHEMA.empty_table(),
+            id_claim=ID_CLAIM_SCHEMA.empty_table(),
+            rel_claim=REL_CLAIM_SCHEMA.empty_table(),
+            label_claim=LABEL_CLAIM_SCHEMA.empty_table(),
+            judgement_or_queue=JUDGEMENT_OR_QUEUE_SCHEMA.empty_table(),
+            source_pins=(self.custom_pin, *self.extra_pins.values()),
+        )
+
+
+def test_r1_blocker1_and_warning6_connector_options_embedded_pins_and_receipts_invalidate_cache(
+    frozen_env: dict[str, Any],
+    tmp_path: Path,
+) -> None:
+    """BLOCKER 1 & WARNING 6: ANY connector option, constructor *_pin, pin metadata, or receipt field invalidates cache."""
+    base = frozen_env["base"]
+    ledger_tail = frozen_env["ledger_tail"]
+    cache_dir = tmp_path / "cache_r1_b1"
+
+    pin_a = _write_pin(tmp_path / "in/custom_a.json", b'{"v": 1}')
+    pin_b = _write_pin(tmp_path / "in/custom_b.json", b'{"v": 2}')
+    extra_1 = _write_pin(tmp_path / "in/extra_1.parquet", b"PAR1-extra-1")
+    extra_2 = _write_pin(tmp_path / "in/extra_2.parquet", b"PAR1-extra-2")
+
+    conn1 = _AttrPinOptionConnector(
+        custom_pin=pin_a,
+        extra_pins={"nested": extra_1},
+        mint_us_ra_entities=True,
+    )
+    res1 = run_connectors(
+        base,
+        (conn1,),
+        output_dir=tmp_path / "out1",
+        ledger=ledger_tail,
+        options=EngineOptions(as_of=AS_OF, two_phase=True, run_precision_gate=False),
+        phase_cache_dir=cache_dir,
+    )
+    assert conn1.extract_calls == 1
+    assert res1.phase_cache_events[0]["status"] == "miss"
+
+    # Toggle arbitrary connector option (`mint_us_ra_entities=False`) -> MUST invalidate cache!
+    conn_opt = _AttrPinOptionConnector(
+        custom_pin=pin_a,
+        extra_pins={"nested": extra_1},
+        mint_us_ra_entities=False,
+    )
+    res_opt = run_connectors(
+        base,
+        (conn_opt,),
+        output_dir=tmp_path / "out_opt",
+        ledger=ledger_tail,
+        options=EngineOptions(as_of=AS_OF, two_phase=True, run_precision_gate=False),
+        phase_cache_dir=cache_dir,
+    )
+    assert conn_opt.extract_calls == 1
+    assert res_opt.phase_cache_events[0]["phaseKey"] != res1.phase_cache_events[0]["phaseKey"]
+
+    # Change constructor-embedded `custom_pin` or nested `extra_pins` -> MUST invalidate cache!
+    conn_pin = _AttrPinOptionConnector(
+        custom_pin=pin_b,
+        extra_pins={"nested": extra_1},
+        mint_us_ra_entities=True,
+    )
+    conn_extra = _AttrPinOptionConnector(
+        custom_pin=pin_a,
+        extra_pins={"nested": extra_2},
+        mint_us_ra_entities=True,
+    )
+    key1, _, _ = compute_phase_key(
+        phase_index=0,
+        prior_key=base.manifest.lock_sha256,
+        connectors=(conn1,),
+        global_pins={},
+        per_connector_pins={},
+        as_of=AS_OF,
+    )
+    key_pin, _, _ = compute_phase_key(
+        phase_index=0,
+        prior_key=base.manifest.lock_sha256,
+        connectors=(conn_pin,),
+        global_pins={},
+        per_connector_pins={},
+        as_of=AS_OF,
+    )
+    key_extra, _, _ = compute_phase_key(
+        phase_index=0,
+        prior_key=base.manifest.lock_sha256,
+        connectors=(conn_extra,),
+        global_pins={},
+        per_connector_pins={},
+        as_of=AS_OF,
+    )
+    assert len({key1, key_pin, key_extra}) == 3
+
+    # Changing materialized pin metadata (observed_at / source_url / suffix) invalidates phase_key (WARNING 6).
+    pin_diff_url = ConnectorInputPin(
+        system=pin_a.system,
+        provenance=pin_a.provenance,
+        path=pin_a.path,
+        sha256=pin_a.sha256,
+        observed_at=pin_a.observed_at,
+        scope=pin_a.scope,
+        source_url="https://example.org/new-url.json",
+    )
+    conn_url = _AttrPinOptionConnector(
+        custom_pin=pin_diff_url,
+        extra_pins={"nested": extra_1},
+        mint_us_ra_entities=True,
+    )
+    key_url, _, _ = compute_phase_key(
+        phase_index=0,
+        prior_key=base.manifest.lock_sha256,
+        connectors=(conn_url,),
+        global_pins={},
+        per_connector_pins={},
+        as_of=AS_OF,
+    )
+    assert key_url != key1
+
+    # Tampering with constructor-embedded pin on disk MUST fail closed even on cache hit!
+    pin_a.path.write_bytes(b"TAMPERED-EMBEDDED-PIN")
+    with pytest.raises(ValueError, match="SHA-256 mismatch"):
+        run_connectors(
+            base,
+            (conn1,),
+            output_dir=tmp_path / "out_tampered_embedded_pin",
+            ledger=ledger_tail,
+            options=EngineOptions(as_of=AS_OF, two_phase=True, run_precision_gate=False),
+            phase_cache_dir=cache_dir,
+        )
+
+    # WARNING 6: Changing ANY of the 7 BlindAuditReceipt semantic fields changes phase_key,
+    # AND tampering with an attached receipt file on disk fails closed on cache hit!
+    rec_file = tmp_path / "audit_receipt.json"
+    rec_file.write_bytes(b'{"stratum": "organization:sam~sec@er-cascade-stage4@1.0.0"}')
+    rec_sha = hashlib.sha256(rec_file.read_bytes()).hexdigest()
+    art = _build_calibrated_artifact()
+    rec1 = BlindAuditReceipt(
+        stratum="organization:sam~sec@er-cascade-stage4@1.0.0",
+        method_version="er-cascade-stage4@1.0.0",
+        expected_sha256=rec_sha,
+        frame_N_h=500,
+        sample_n=299,
+        successes=299,
+        reviewer_family="independent-panel-a",
+        bound_method="clopper_pearson_one_sided_95",
+        receipt_path=rec_file,
+    )
+    rec2 = dc_replace(rec1, frame_N_h=600)  # same stratum & expected_sha256, different frame_N_h!
+    er1 = ErCascadeConnector(
+        cards=[],
+        calibration_artifact=art,
+        calibration_source="blind-human-audit:panel-2026-12-24",
+        blind_audit_receipt=rec1,
+    )
+    er2 = ErCascadeConnector(
+        cards=[],
+        calibration_artifact=art,
+        calibration_source="blind-human-audit:panel-2026-12-24",
+        blind_audit_receipt=rec2,
+    )
+    k_er1, _, _ = compute_phase_key(
+        phase_index=0,
+        prior_key=base.manifest.lock_sha256,
+        connectors=(er1,),
+        global_pins={},
+        per_connector_pins={},
+        as_of=AS_OF,
+    )
+    k_er2, _, _ = compute_phase_key(
+        phase_index=0,
+        prior_key=base.manifest.lock_sha256,
+        connectors=(er2,),
+        global_pins={},
+        per_connector_pins={},
+        as_of=AS_OF,
+    )
+    assert k_er1 != k_er2
+
+    # Run er1 into cache, then tamper with receipt file on disk -> cache hit MUST fail closed!
+    cache_rec = tmp_path / "cache_receipt_hit"
+    run_connectors(
+        base,
+        (er1,),
+        output_dir=tmp_path / "out_rec_1",
+        ledger=ledger_tail,
+        options=EngineOptions(as_of=AS_OF, run_precision_gate=False),
+        phase_cache_dir=cache_rec,
+    )
+    rec_file.write_bytes(b"TAMPERED-RECEIPT")
+    with pytest.raises(ConnectorEngineError, match="SHA-256 mismatch on cache hit"):
+        run_connectors(
+            base,
+            (er1,),
+            output_dir=tmp_path / "out_rec_2",
+            ledger=ledger_tail,
+            options=EngineOptions(as_of=AS_OF, run_precision_gate=False),
+            phase_cache_dir=cache_rec,
+        )
+
+
+def test_r1_blocker2_ledger_head_in_phase_key_prevents_unissued_anchor_bypass(
+    frozen_env: dict[str, Any],
+    tmp_path: Path,
+) -> None:
+    """BLOCKER 2: Switching to a different ledger (without a Tier-1 anchor) MUST miss cache and raise UnissuedAnchorError."""
+    base = frozen_env["base"]
+    orig_ledger = frozen_env["ledger_tail"]
+    cache_dir = tmp_path / "cache_ledger_head"
+
+    # Prepare two ledgers: ledger_with_anchor has our Tier-1 UEI issued; ledger_without does NOT.
+    ledger_without = copy_ledger(tmp_path / "ledger_without", path=orig_ledger)
+    ledger_with = copy_ledger(tmp_path / "ledger_with", path=orig_ledger)
+    new_uei = "Q1W2E3R4T5Y6"
+    issue(
+        [("organization", "sam", new_uei)],
+        path=ledger_with,
+    )
+    assert resolve_ledger_head_sha256(ledger_with) != resolve_ledger_head_sha256(ledger_without)
+
+    pin_t1 = _write_pin(tmp_path / "in/t1.json", b'{"t1": true}')
+
+    @dataclass
+    class _Tier1Minter:
+        name: str = "tier1-minter"
+        version: str = "1.0.0"
+        export_tier: ExportTier = "public_clean"
+        mint_tier: MintTier = "tier1_minted"
+        statutory_wall_attestation: StatutoryWallAttestation = field(default_factory=_valid_attestation)
+        raw_visual_review_ref: RawVisualReviewRef = field(default_factory=_valid_visual_ref)
+        lineage_entry_ref: str = "evaluation/lineage.md#independent-pairs"
+        identifier_systems: tuple[str, ...] = ("sam",)
+        relationship_types: tuple[str, ...] = ()
+        asserters: tuple[str, ...] = ()
+
+        def extract(self, ctx: ConnectorContext) -> ConnectorOutput:
+            p = ctx.input_pins["t1_pin"]
+            obs = pa.Table.from_pylist(
+                [
+                    {
+                        "obs_key": f"obs-{new_uei}",
+                        "entity_kind": "organization",
+                        "anchor_system": "sam",
+                        "anchor_identifier": new_uei,
+                        "canonical_name": "Ledger Head Isolation Test Corp",
+                        "normalized_name": normalize_name("Ledger Head Isolation Test Corp"),
+                        "role_or_kind": "sam_registrant",
+                        "parent_anchor_system": None,
+                        "parent_anchor_identifier": None,
+                        "state": "VA",
+                        "country": "US",
+                        "birth_year": None,
+                        "status": "active",
+                        "audience": "publishable",
+                        "mint_tier": "tier1_minted",
+                        "source_sha256": p.sha256,
+                        "evidence_locator": f"spicy-regs:t1_test@sha256:{p.sha256}#1",
+                    }
+                ],
+                schema=ENTITY_OBS_SCHEMA,
+            )
+            return ConnectorOutput(
+                entity_obs=obs,
+                id_claim=ID_CLAIM_SCHEMA.empty_table(),
+                rel_claim=REL_CLAIM_SCHEMA.empty_table(),
+                label_claim=LABEL_CLAIM_SCHEMA.empty_table(),
+                judgement_or_queue=JUDGEMENT_OR_QUEUE_SCHEMA.empty_table(),
+                source_pins=(p,),
+            )
+
+    conn = _Tier1Minter()
+    # 1. Run with issued ledger -> succeeds and caches under ledger_with's head_sha256!
+    res_with = run_connectors(
+        base,
+        (conn,),
+        output_dir=tmp_path / "out_with_ledger",
+        ledger=ledger_with,
+        options=EngineOptions(as_of=AS_OF, run_precision_gate=False),
+        connector_input_pins={conn.name: {"t1_pin": pin_t1}},
+        phase_cache_dir=cache_dir,
+    )
+    assert res_with.phase_cache_events[0]["status"] == "miss"
+
+    # 2. Re-run with ledger_without against the SAME cache_dir -> MUST NOT hit cache; MUST raise UnissuedAnchorError!
+    with pytest.raises(UnissuedAnchorError):
+        run_connectors(
+            base,
+            (conn,),
+            output_dir=tmp_path / "out_without_ledger",
+            ledger=ledger_without,
+            options=EngineOptions(as_of=AS_OF, run_precision_gate=False),
+            connector_input_pins={conn.name: {"t1_pin": pin_t1}},
+            phase_cache_dir=cache_dir,
+        )
+
+
+def test_r1_blocker3_dual_artifact_pin_mismatch_non_fixture_ban_and_strict_bool(
+    frozen_env: dict[str, Any],
+    tmp_path: Path,
+) -> None:
+    """BLOCKER 3: Dual artifact+pin mismatch, non-fixture default provenance ban, and non-bool attribute refusal."""
+    art = _build_calibrated_artifact()
+
+    # 1. Passing BOTH an in-memory calibration_artifact AND a dummy calibration_artifact_pin MUST fail closed!
+    dummy_pin = _write_pin(tmp_path / "in/dummy_cal_file.json", b'{"not": "a_calibration"}')
+    with pytest.raises(ValueError, match="Unsupported ErCascade calibration artifact schema|calibration"):
+        ErCascadeConnector(
+            cards=[],
+            calibration_artifact=art,
+            calibration_artifact_pin=dummy_pin,
+            calibration_source="blind-human-audit:panel-2026-12-24",
+        )
+
+    # 2. Passing BOTH an in-memory artifact AND a mismatched valid pinned artifact MUST fail closed!
+    other_art = _build_calibrated_artifact()
+    cal_file = tmp_path / "in/valid_cal_ga.json"
+    cal_payload = serialize_calibration_artifact(
+        other_art,
+        calibration_source="blind-human-audit:panel-2026-12-24",
+        synthetic=False,
+    )
+    cal_file.write_text(json.dumps(cal_payload, indent=2), encoding="utf-8")
+    valid_pin = _write_pin(cal_file, cal_file.read_bytes())
+    # Tamper in-memory artifact's sha256 vs quantized pinned artifact sha256 (if different or forced diff)
+    tampered_in_mem = dc_replace(art, artifact_sha256="b" * 64)
+    with pytest.raises(ValueError, match="does not match verified calibration_artifact_pin"):
+        ErCascadeConnector(
+            cards=[],
+            calibration_artifact=tampered_in_mem,
+            calibration_artifact_pin=valid_pin,
+            calibration_source="blind-human-audit:panel-2026-12-24",
+        )
+
+    # 3. Under require_calibration_provenance=True, in-memory calibration_artifact without calibration_source is refused!
+    with pytest.raises(ValueError, match="in-memory calibration_artifact requires explicit non-synthetic"):
+        validate_calibration_provenance(
+            calibration_artifact=art,
+            calibration_source=None,
+            calibration_artifact_pin=valid_pin,
+            allow_synthetic_calibration=False,
+            require_calibration_provenance=True,
+        )
+
+    # 4. Non-fixture production snapshot (fixtureOnly=False) MUST fail closed by default when calibration_source is absent!
+    non_fixture_manifest = tmp_path / "prod-seed-manifest.json"
+    base_manifest_doc = json.loads(frozen_env["base"].seed_manifest.read_bytes())
+    base_manifest_doc["fixtureOnly"] = False
+    non_fixture_manifest.write_text(json.dumps(base_manifest_doc), encoding="utf-8")
+    prod_base = dc_replace(frozen_env["base"], seed_manifest=non_fixture_manifest)
+
+    bare_er_conn = ErCascadeConnector(cards=[], calibration_artifact=art)
+    with pytest.raises(ConnectorRegistrationError, match="explicit non-synthetic calibration_source"):
+        run_connectors(
+            prod_base,
+            (bare_er_conn,),
+            output_dir=tmp_path / "out_prod_refused",
+            ledger=frozen_env["ledger_tail"],
+            options=EngineOptions(as_of=AS_OF, run_precision_gate=False),
+        )
+
+    # 5. Non-bool allow_synthetic_calibration / require_calibration_provenance attribute is rejected (no truthy bool() coercion!).
+    evil_conn = ErCascadeConnector(cards=[], calibration_artifact=art)
+    object.__setattr__(evil_conn, "allow_synthetic_calibration", "yes")
+    with pytest.raises(ConnectorRegistrationError, match="allow_synthetic_calibration must be a bool"):
+        run_connectors(
+            frozen_env["base"],
+            (evil_conn,),
+            output_dir=tmp_path / "out_evil_bool",
+            ledger=frozen_env["ledger_tail"],
+            options=EngineOptions(as_of=AS_OF, run_precision_gate=False),
+        )
+
+
+def test_r1_blocker4_shared_planner_parity_with_phase2_reconciliation_and_shared_gleif_pins(
+    frozen_env: dict[str, Any],
+    tmp_path: Path,
+) -> None:
+    """BLOCKER 4: plan_release() and execute_release_connectors() compute IDENTICAL phase keys with
+    run_phase2_reconciliation=True and shared gleif_rr -> sec-capital-markets pin propagation."""
+    pin_gleif = _write_pin(tmp_path / "inputs/gleif_lei2.parquet", b"PAR1-gleif-lei2")
+    pin_sec = _write_pin(tmp_path / "inputs/sec_adv.parquet", b"PAR1-sec-adv")
+
+    @dataclass
+    class _GleifStub:
+        name: str = "gleif_rr"
+        version: str = "1.0.0"
+        export_tier: ExportTier = "public_clean"
+        mint_tier: MintTier = "tier2_ref"
+        statutory_wall_attestation: StatutoryWallAttestation = field(default_factory=_valid_attestation)
+        raw_visual_review_ref: RawVisualReviewRef = field(default_factory=_valid_visual_ref)
+        lineage_entry_ref: str = "evaluation/lineage.md#independent-pairs"
+        identifier_systems: tuple[str, ...] = ("lei",)
+        relationship_types: tuple[str, ...] = ()
+        asserters: tuple[str, ...] = ()
+
+        def extract(self, ctx: ConnectorContext) -> ConnectorOutput:
+            return ConnectorOutput(
+                entity_obs=ENTITY_OBS_SCHEMA.empty_table(),
+                id_claim=ID_CLAIM_SCHEMA.empty_table(),
+                rel_claim=REL_CLAIM_SCHEMA.empty_table(),
+                label_claim=LABEL_CLAIM_SCHEMA.empty_table(),
+                judgement_or_queue=JUDGEMENT_OR_QUEUE_SCHEMA.empty_table(),
+                source_pins=(ctx.input_pins["gleif_lei2"],),
+            )
+
+    @dataclass
+    class _SecCapStub:
+        name: str = "sec-capital-markets"
+        version: str = "1.0.0"
+        export_tier: ExportTier = "public_clean"
+        mint_tier: MintTier = "tier2_ref"
+        statutory_wall_attestation: StatutoryWallAttestation = field(default_factory=_valid_attestation)
+        raw_visual_review_ref: RawVisualReviewRef = field(default_factory=_valid_visual_ref)
+        lineage_entry_ref: str = "evaluation/lineage.md#independent-pairs"
+        identifier_systems: tuple[str, ...] = ("sec",)
+        relationship_types: tuple[str, ...] = ()
+        asserters: tuple[str, ...] = ()
+
+        def extract(self, ctx: ConnectorContext) -> ConnectorOutput:
+            # Verify gleif_lei2 was propagated into sec-capital-markets!
+            assert "gleif_lei2" in ctx.input_pins
+            return ConnectorOutput(
+                entity_obs=ENTITY_OBS_SCHEMA.empty_table(),
+                id_claim=ID_CLAIM_SCHEMA.empty_table(),
+                rel_claim=REL_CLAIM_SCHEMA.empty_table(),
+                label_claim=LABEL_CLAIM_SCHEMA.empty_table(),
+                judgement_or_queue=JUDGEMENT_OR_QUEUE_SCHEMA.empty_table(),
+                source_pins=(ctx.input_pins["sec_adv_firms"], ctx.input_pins["gleif_lei2"]),
+            )
+
+    snap_rel = os.path.relpath(frozen_env["snap_dir"], tmp_path)
+    ledger_rel = os.path.relpath(frozen_env["ledger_tail"], tmp_path)
+    cfg_doc = {
+        "schema_version": RELEASE_CONFIG_SCHEMA_VERSION,
+        "release_id": "seed-v73-p4-parity",
+        "as_of": AS_OF.isoformat(),
+        "base_snapshot_dir": snap_rel,
+        "phase_cache_dir": "phase_cache",
+        "output_dir": "engine_out",
+        "ledger_path": ledger_rel,
+        "two_phase": True,
+        "run_precision_gate": False,
+        "run_phase2_reconciliation": True,
+        "allow_synthetic_calibration": False,
+        "connectors": ["gleif_rr", "sec-capital-markets"],
+        "pinned_inputs": {
+            "gleif_rr": {
+                "gleif_lei2": {
+                    "system": "gleif_lei_entities",
+                    "path": "inputs/gleif_lei2.parquet",
+                    "sha256": pin_gleif.sha256,
+                    "provenance": "retained",
+                    "observed_at": "2026-12-24T00:00:00Z",
+                    "scope": "seed-v73-p4-parity",
+                }
+            },
+            "sec-capital-markets": {
+                "sec_adv_firms": {
+                    "system": "sec_adv_firms",
+                    "path": "inputs/sec_adv.parquet",
+                    "sha256": pin_sec.sha256,
+                    "provenance": "retained",
+                    "observed_at": "2026-12-24T00:00:00Z",
+                    "scope": "seed-v73-p4-parity",
+                }
+            },
+        },
+    }
+    cfg_path = tmp_path / "parity.json"
+    cfg_path.write_text(json.dumps(cfg_doc, indent=2), encoding="utf-8")
+
+    reg = {"gleif_rr": _GleifStub, "sec-capital-markets": _SecCapStub}
+    cfg = load_release_config(cfg_path)
+    ctx = validate_release_config(cfg, base_dir=tmp_path, connector_registry=reg)
+
+    plan_before = plan_release(ctx)
+    # 3 phases: (0,0) gleif_rr, (1,0) sec-capital-markets (with propagated gleif_lei2 pin!), (2,0) auto-added cross-connector-reconcile!
+    assert plan_before["phaseCount"] == 3
+    assert plan_before["phases"][1]["inputPinCount"] == 2  # sec_adv_firms + propagated gleif_lei2!
+    assert plan_before["phases"][2]["connectors"][0]["name"] == "cross-connector-reconcile"
+    assert [p["cacheState"] for p in plan_before["phases"]] == ["miss", "miss", "miss"]
+
+    exec_res = execute_release_connectors(ctx)
+    assert [e["phaseKey"] for e in exec_res["phaseCacheEvents"]] == [
+        p["phaseKey"] for p in plan_before["phases"]
+    ]
+
+    plan_after = plan_release(ctx)
+    assert plan_after["cachedPhaseHits"] == 3
+    assert plan_after["phasesToBuild"] == 0
+    assert [p["cacheState"] for p in plan_after["phases"]] == ["hit", "hit", "hit"]
+    assert plan_connector_phases is not None
+
+
+def test_r1_warning5_warning7_and_nit8_strict_types_nested_host_paths_ancestor_symlinks_and_corrupt_file(
+    frozen_env: dict[str, Any],
+    tmp_path: Path,
+) -> None:
+    """WARNING 5, WARNING 7 & NIT 8: JSON null/bool rejection, nested host paths, reserved er-cascade options,
+    ancestor symlinks, and corrupt regular-file cleanup."""
+    base_doc = {
+        "schema_version": RELEASE_CONFIG_SCHEMA_VERSION,
+        "release_id": "seed-v73-types",
+        "as_of": AS_OF.isoformat(),
+        "base_snapshot_dir": "snap",
+        "output_dir": "out",
+        "connectors": ["cisa_gov"],
+        "pinned_inputs": {
+            "cisa_gov": {
+                "domains": {
+                    "system": "cisa_dotgov_domains",
+                    "path": "in/domains.parquet",
+                    "sha256": VALID_HEX64,
+                }
+            }
+        },
+    }
+
+    # WARNING 5a: null coerced to "None" or bool coerced to float/int MUST be rejected!
+    null_path_doc = json.loads(json.dumps(base_doc))
+    null_path_doc["output_dir"] = None
+    with pytest.raises(ReleaseConfigError, match="output_dir must be a string"):
+        parse_release_config(null_path_doc)
+
+    null_pin_sys_doc = json.loads(json.dumps(base_doc))
+    null_pin_sys_doc["pinned_inputs"]["cisa_gov"]["domains"]["system"] = None
+    with pytest.raises(ReleaseConfigError, match="must be a string"):
+        parse_release_config(null_pin_sys_doc)
+
+    bool_ece_doc = json.loads(json.dumps(base_doc))
+    bool_ece_doc["connectors"] = ["er-cascade"]
+    bool_ece_doc["er_cascade"] = {
+        "calibration_artifact_path": "cal.json",
+        "calibration_artifact_sha256": VALID_HEX64,
+        "calibration_source": "blind-human-audit:panel-2026-12-24",
+        "max_ece": False,
+    }
+    with pytest.raises(ReleaseConfigError, match="must be a number \\(not bool\\)"):
+        parse_release_config(bool_ece_doc)
+
+    bool_cards_doc = json.loads(json.dumps(bool_ece_doc))
+    bool_cards_doc["er_cascade"]["max_ece"] = 0.03
+    bool_cards_doc["er_cascade"]["auto_load_max_cards"] = True
+    with pytest.raises(ReleaseConfigError, match="must be an integer \\(not bool\\)"):
+        parse_release_config(bool_cards_doc)
+
+    # WARNING 5b: Nested list/dict host path in connector options MUST be rejected!
+    nested_host_doc = json.loads(json.dumps(base_doc))
+    nested_host_doc["connectors"] = [
+        {
+            "name": "cisa_gov",
+            "options": {"nested": [{"bad": "/" + "Users/dev/secret"}]},
+        }
+    ]
+    with pytest.raises(ReleaseConfigError, match="hardcoded host path"):
+        parse_release_config(nested_host_doc)
+
+    # WARNING 5c: Reserved er-cascade calibration/config keys in entry.options MUST be refused!
+    reserved_er_doc = json.loads(json.dumps(base_doc))
+    reserved_er_doc["connectors"] = [
+        {
+            "name": "er-cascade",
+            "options": {"auto_load_max_cards": 100},
+        }
+    ]
+    reserved_er_doc["er_cascade"] = {
+        "calibration_artifact_path": "cal.json",
+        "calibration_artifact_sha256": VALID_HEX64,
+        "calibration_source": "blind-human-audit:panel-2026-12-24",
+    }
+    with pytest.raises(ReleaseConfigError, match="reserved calibration/config"):
+        parse_release_config(reserved_er_doc)
+
+    # WARNING 7: Ancestor symlink on phase_cache_dir and calibration artifact MUST be refused!
+    real_parent = tmp_path / "real_parent"
+    real_parent.mkdir()
+    sym_parent = tmp_path / "sym_parent"
+    os.symlink(real_parent, sym_parent)
+
+    pin0 = _write_pin(tmp_path / "in/p0.json", b'{"anc": 1}')
+    c0 = _CountingPhase0Connector()
+    with pytest.raises(PhaseCacheCorruptionError, match="symbolic link ancestor refused"):
+        run_connectors(
+            frozen_env["base"],
+            (c0,),
+            output_dir=tmp_path / "out_sym_anc_cache",
+            ledger=frozen_env["ledger_tail"],
+            options=EngineOptions(as_of=AS_OF, run_precision_gate=False),
+            connector_input_pins={c0.name: {"spine_pin": pin0}},
+            phase_cache_dir=sym_parent / "nested_cache",
+        )
+
+    art = _build_calibrated_artifact()
+    real_cal = real_parent / "ga_cal.json"
+    real_cal.write_text(
+        json.dumps(
+            serialize_calibration_artifact(
+                art,
+                calibration_source="blind-human-audit:panel-2026-12-24",
+                synthetic=False,
+            )
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="symlink ancestor component"):
+        load_verified_calibration_artifact(sym_parent / "ga_cal.json")
+
+    # NIT 8: Corrupt regular file at phase_dir path is cleanly removed (zero orphaned .corrupt.* files!).
+    cache_nit = tmp_path / "cache_nit8"
+    cache_nit.mkdir()
+    plans = plan_connector_phases(
+        base_lock_sha256=frozen_env["base"].manifest.lock_sha256,
+        connectors=(c0,),
+        options=EngineOptions(as_of=AS_OF, run_precision_gate=False),
+        ledger=frozen_env["ledger_tail"],
+        connector_input_pins={c0.name: {"spine_pin": pin0}},
+    )
+    bogus_file = cache_nit / plans[0].phase_key
+    bogus_file.write_bytes(b"corrupt-regular-file-not-a-dir")
+    res_nit = run_connectors(
+        frozen_env["base"],
+        (c0,),
+        output_dir=tmp_path / "out_nit8",
+        ledger=frozen_env["ledger_tail"],
+        options=EngineOptions(as_of=AS_OF, run_precision_gate=False),
+        connector_input_pins={c0.name: {"spine_pin": pin0}},
+        phase_cache_dir=cache_nit,
+    )
+    assert res_nit.phase_cache_events[0]["status"] == "rebuilt_after_corruption"
+    assert not list(cache_nit.glob(".corrupt.*"))

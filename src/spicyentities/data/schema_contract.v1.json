@@ -73,7 +73,7 @@
     },
     "appointed_to": {
       "family": "revolving_door_hearings",
-      "temporality": "dated_event",
+      "temporality": "standing",
       "ownershipOrientation": null,
       "includeInOwnershipScc": false,
       "dossierBucket": "revolving_door",
@@ -149,8 +149,8 @@
     "cms_managing_control_of": {
       "family": "boards_leadership",
       "temporality": "standing",
-      "ownershipOrientation": "parent_to_child",
-      "includeInOwnershipScc": true,
+      "ownershipOrientation": null,
+      "includeInOwnershipScc": false,
       "dossierBucket": "leadership",
       "introducedIn": "v72"
     },
@@ -324,7 +324,7 @@
     },
     "former_insider_role_of": {
       "family": "boards_leadership",
-      "temporality": "standing",
+      "temporality": "dated_event",
       "ownershipOrientation": null,
       "includeInOwnershipScc": false,
       "dossierBucket": "leadership",
@@ -901,8 +901,9 @@
       "is_strict_link": 64,
       "forbidden_reserved": 128
     },
-    "hardNeverTraverseMask": 28,
-    "reservedBit7Mask": 128
+    "conflictMask": 28,
+    "reservedBit7Mask": 128,
+    "hardNeverTraverseMask": 156
   },
   "forbiddenInternalTables": [
     "acquisitions",

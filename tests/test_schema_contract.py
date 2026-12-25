@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from importlib import resources
 import json
+from pathlib import Path
 import re
 from typing import Any
 
@@ -187,7 +188,6 @@ def test_ownership_orientation_completeness_and_scc_membership() -> None:
     expected_parent_to_child = {
         "cms_direct_owner_of",
         "cms_indirect_owner_of",
-        "cms_managing_control_of",
         "sec_adv_direct_owner_of",
         "sec_adv_indirect_owner_of",
     }
@@ -211,13 +211,24 @@ def test_ownership_orientation_completeness_and_scc_membership() -> None:
         {p for p, o in orient.items() if o == "successor_to_predecessor"}
         == expected_successor_to_predecessor
     )
-    assert len(orient) == 19
+    assert len(orient) == 18
 
-    # Phase 3B Tarjan SCC quarantine covers all 16 parent-child ownership/control predicates
-    # and strictly excludes temporal succession/merger edges.
+    # cms_managing_control_of (landlords/operational managers/lenders in live seed-v72)
+    # MUST stay out of ownershipOrientation and equity SCC quarantine.
+    mgmt = contract["predicates"]["cms_managing_control_of"]
+    assert mgmt["family"] == "boards_leadership"
+    assert mgmt["temporality"] == "standing"
+    assert mgmt["dossierBucket"] == "leadership"
+    assert mgmt["ownershipOrientation"] is None
+    assert mgmt["includeInOwnershipScc"] is False
+    assert "cms_managing_control_of" not in orient
+
+    # Phase 3B Tarjan SCC quarantine covers exact 15 equity parent-child ownership predicates
+    # (11 child_to_parent + 4 parent_to_child) and strictly excludes managerial control & succession.
     scc = sc.scc_ownership_predicates(contract)
     assert scc == expected_child_to_parent | expected_parent_to_child
-    assert len(scc) == 16
+    assert len(scc) == 15
+    assert "cms_managing_control_of" not in scc
     assert scc.isdisjoint(expected_predecessor_to_successor | expected_successor_to_predecessor)
 
 
@@ -264,9 +275,9 @@ def test_parity_with_guards_alpha_icon_entity_graph_and_forbidden_tables() -> No
     assert flags["is_link"] == entity_graph.FLAG_IS_LINK == 32
     assert flags["is_strict_link"] == entity_graph.FLAG_IS_STRICT_LINK == 64
     assert flags["forbidden_reserved"] == 128
-    assert flags["hard_never_traverse_mask"] == 28
+    assert flags["conflict_mask"] == 28
     assert flags["reserved_bit7_mask"] == 128
-    assert flags["never_traverse_with_reserved_mask"] == 156
+    assert flags["hard_never_traverse_mask"] == 156
 
     # Hub classes parity.
     assert sc.hub_classes(contract) == (
@@ -299,6 +310,9 @@ def test_parity_with_guards_alpha_icon_entity_graph_and_forbidden_tables() -> No
     assert set(buckets.keys()) == set(contract["predicates"].keys())
     assert set(temps.values()) == sc.VALID_TEMPORALITIES
     assert set(buckets.values()) == sc.VALID_DOSSIER_BUCKETS
+    # Empirical seed-v72 / ss-eizz temporality locks:
+    assert temps["appointed_to"] == "standing"
+    assert temps["former_insider_role_of"] == "dated_event"
 
 
 # ---------------------------------------------------------------------------
@@ -313,8 +327,9 @@ def test_render_typescript_constants_deterministic_and_clean() -> None:
     assert ts_a == ts_b
     assert ts_a.startswith("// AUTO-GENERATED from spicyentities/data/schema_contract.v1.json")
     assert 'export const SCHEMA_CONTRACT_VERSION = "spicyentities.schema_contract.v1" as const;' in ts_a
-    assert "export const HARD_NEVER_TRAVERSE_MASK = 28 as const;" in ts_a
+    assert "export const CONFLICT_MASK = 28 as const;" in ts_a
     assert "export const RESERVED_BIT7_MASK = 128 as const;" in ts_a
+    assert "export const HARD_NEVER_TRAVERSE_MASK = 156 as const;" in ts_a
     assert '"bank_holding_subsidiary_of"' in ts_a
     assert '"telecom_holding_subsidiary_of"' in ts_a
     assert '"grants_payments"' in ts_a
@@ -391,6 +406,19 @@ def test_validate_rejects_family_drift_and_grants_overlap() -> None:
     with pytest.raises(sc.SchemaContractError, match=r"\.id must equal"):
         sc.validate_schema_contract(doc3)
 
+    # Family key order must match CANONICAL_RELATIONSHIP_FAMILIES.
+    doc4 = _mutable_contract()
+    fams = doc4["relationshipFamilies"]
+    doc4["relationshipFamilies"] = {k: fams[k] for k in reversed(list(fams.keys()))}
+    with pytest.raises(sc.SchemaContractError, match="canonical display order"):
+        sc.validate_schema_contract(doc4)
+
+    # Extra unknown key inside relationshipFamilies[fam] must be rejected.
+    doc5 = _mutable_contract()
+    doc5["relationshipFamilies"]["lobbying_fara"]["extraField"] = "nope"
+    with pytest.raises(sc.SchemaContractError, match="unknown field"):
+        sc.validate_schema_contract(doc5)
+
 
 def test_validate_rejects_retired_holding_names_and_statutory_violations() -> None:
     for retired in ("bank_holding_parent_of", "telecom_holding_parent_of"):
@@ -419,6 +447,23 @@ def test_validate_rejects_retired_holding_names_and_statutory_violations() -> No
     doc_stat["predicates"] = dict(sorted(doc_stat["predicates"].items()))
     with pytest.raises(sc.SchemaContractError, match="Statutorily forbidden"):
         sc.validate_schema_contract(doc_stat)
+
+    # Statutory wall applies equally to deprecatedAliases and legacyDisplayAliases.
+    doc_dep_stat = _mutable_contract()
+    doc_dep_stat["predicates"]["ultimate_parent"]["deprecatedAliases"] = ["campaign_donor_of"]
+    with pytest.raises(sc.SchemaContractError, match="Statutorily forbidden.*deprecatedAliases"):
+        sc.validate_schema_contract(doc_dep_stat)
+
+    doc_leg_stat = _mutable_contract()
+    doc_leg_stat["legacyDisplayAliases"].append(
+        {
+            "name": "campaign_contribution_to",
+            "family": "grants_payments",
+            "dossierBucket": "grants_payments",
+        }
+    )
+    with pytest.raises(sc.SchemaContractError, match="Statutorily forbidden.*legacyDisplayAliases"):
+        sc.validate_schema_contract(doc_leg_stat)
 
 
 def test_validate_rejects_bad_enums_unsorted_predicates_and_scc_orientation_violations() -> None:
@@ -488,6 +533,22 @@ def test_validate_rejects_bad_enums_unsorted_predicates_and_scc_orientation_viol
     with pytest.raises(sc.SchemaContractError, match="collides with retired/deprecated"):
         sc.validate_schema_contract(doc_leg_retired)
 
+    # Extra unknown key and blank/non-string note inside legacyDisplayAliases[idx].
+    doc_leg_extra = _mutable_contract()
+    doc_leg_extra["legacyDisplayAliases"][0]["extraField"] = 123
+    with pytest.raises(sc.SchemaContractError, match="unknown field"):
+        sc.validate_schema_contract(doc_leg_extra)
+
+    doc_leg_blank_note = _mutable_contract()
+    doc_leg_blank_note["legacyDisplayAliases"][0]["note"] = "   "
+    with pytest.raises(sc.SchemaContractError, match=r"\.note must be a non-empty string"):
+        sc.validate_schema_contract(doc_leg_blank_note)
+
+    doc_leg_int_note = _mutable_contract()
+    doc_leg_int_note["legacyDisplayAliases"][0]["note"] = 42
+    with pytest.raises(sc.SchemaContractError, match=r"\.note must be a non-empty string"):
+        sc.validate_schema_contract(doc_leg_int_note)
+
     # Missing or colliding deprecatedAliases.
     doc_no_alias = _mutable_contract()
     del doc_no_alias["predicates"]["bank_holding_subsidiary_of"]["deprecatedAliases"]
@@ -537,14 +598,24 @@ def test_validate_rejects_hub_class_and_bitmask_tampering() -> None:
         sc.validate_schema_contract(doc_bool_bit)
 
     doc_mask = _mutable_contract()
-    doc_mask["edgeFlags"]["hardNeverTraverseMask"] = 156
+    doc_mask["edgeFlags"]["hardNeverTraverseMask"] = 28
     with pytest.raises(sc.SchemaContractError, match="hardNeverTraverseMask"):
         sc.validate_schema_contract(doc_mask)
+
+    doc_conflict_mask = _mutable_contract()
+    doc_conflict_mask["edgeFlags"]["conflictMask"] = 24
+    with pytest.raises(sc.SchemaContractError, match="conflictMask"):
+        sc.validate_schema_contract(doc_conflict_mask)
 
     doc_bit7 = _mutable_contract()
     doc_bit7["edgeFlags"]["reservedBit7Mask"] = 64
     with pytest.raises(sc.SchemaContractError, match="reservedBit7Mask"):
         sc.validate_schema_contract(doc_bit7)
+
+    doc_ef_extra = _mutable_contract()
+    doc_ef_extra["edgeFlags"]["extraMask"] = 1
+    with pytest.raises(sc.SchemaContractError, match="edgeFlags has unknown key"):
+        sc.validate_schema_contract(doc_ef_extra)
 
 
 def test_validate_rejects_forbidden_table_gaps_drift_and_public_overlap() -> None:
@@ -588,3 +659,62 @@ def test_verify_against_guards_fails_closed_when_guard_predicate_missing() -> No
     del doc["predicates"]["oira_meeting_with"]
     with pytest.raises(sc.SchemaContractError, match="oira_meeting_with"):
         sc.verify_against_guards(doc)
+
+
+def test_parse_rejects_duplicate_json_keys_and_nan_infinity_constants() -> None:
+    with pytest.raises(sc.SchemaContractError, match="Duplicate JSON object key"):
+        sc.parse_schema_contract_json('{"a": 1, "a": 2}')
+
+    with pytest.raises(sc.SchemaContractError, match="Duplicate JSON object key"):
+        sc.parse_schema_contract_json('{"outer": {"x": 1, "x": 2}}')
+
+    for bad_const in ("NaN", "Infinity", "-Infinity"):
+        with pytest.raises(sc.SchemaContractError, match="Disallowed JSON constant"):
+            sc.parse_schema_contract_json(f'{{"value": {bad_const}}}')
+
+
+def test_symlink_refusal_and_package_containment_fail_closed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    outside = tmp_path / "outside.json"
+    outside.write_text(sc.SCHEMA_CONTRACT_PATH.read_text(encoding="utf-8"), encoding="utf-8")
+
+    # 1. Symlinked schema_contract.v1.json file inside pkg_root/data is refused.
+    pkg_a = tmp_path / "pkg_a"
+    (pkg_a / "data").mkdir(parents=True)
+    sym_file = pkg_a / "data" / sc.SCHEMA_CONTRACT_FILENAME
+    sym_file.symlink_to(outside)
+    with pytest.raises(sc.SchemaContractError, match="Refusing symlink schema contract file"):
+        sc._read_contained_contract_bytes(sym_file, pkg_root=pkg_a)
+
+    # 2. Symlinked data/ directory inside pkg_root is refused.
+    real_data = tmp_path / "real_data"
+    real_data.mkdir()
+    (real_data / sc.SCHEMA_CONTRACT_FILENAME).write_text("{}", encoding="utf-8")
+    pkg_b = tmp_path / "pkg_b"
+    pkg_b.mkdir()
+    (pkg_b / "data").symlink_to(real_data, target_is_directory=True)
+    with pytest.raises(sc.SchemaContractError, match="Refusing symlink schema contract directory"):
+        sc._read_contained_contract_bytes(
+            pkg_b / "data" / sc.SCHEMA_CONTRACT_FILENAME, pkg_root=pkg_b
+        )
+
+    # 3. Path escaping pkg_root is refused.
+    with pytest.raises(sc.SchemaContractError, match="escapes package root"):
+        sc._read_contained_contract_bytes(outside, pkg_root=pkg_a)
+
+    # 4. End-to-end _read_packaged_contract_bytes MUST NOT swallow SchemaContractError on symlinked resources.
+    monkeypatch.setattr(sc.resources, "files", lambda _pkg: pkg_a)
+    monkeypatch.setattr(sc, "__file__", str(pkg_a / "schema_contract.py"))
+    with pytest.raises(sc.SchemaContractError, match="Refusing symlink schema contract file"):
+        sc._read_packaged_contract_bytes()
+
+    # 5. Fallback to SCHEMA_CONTRACT_PATH (when importlib.resources cannot locate package) still refuses symlinks.
+    def _missing_pkg(_pkg: str) -> Any:
+        raise ModuleNotFoundError("no module")
+
+    monkeypatch.setattr(sc.resources, "files", _missing_pkg)
+    monkeypatch.setattr(sc, "SCHEMA_CONTRACT_PATH", pkg_b / "data" / sc.SCHEMA_CONTRACT_FILENAME)
+    monkeypatch.setattr(sc, "__file__", str(pkg_b / "schema_contract.py"))
+    with pytest.raises(sc.SchemaContractError, match="Refusing symlink schema contract directory"):
+        sc._read_packaged_contract_bytes()

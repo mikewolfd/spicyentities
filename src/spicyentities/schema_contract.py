@@ -102,8 +102,9 @@ EXPECTED_EDGE_FLAG_BITS: Mapping[str, int] = MappingProxyType(
         "forbidden_reserved": 128,
     }
 )
-EXPECTED_HARD_NEVER_TRAVERSE_MASK = 28  # source_conflict (4) | cycle_quarantined (8) | conflict (16)
-EXPECTED_RESERVED_BIT7_MASK = 128
+EXPECTED_CONFLICT_MASK = 28  # source_conflict (4) | cycle_quarantined (8) | conflict (16)
+EXPECTED_RESERVED_BIT7_MASK = 128  # forbidden_reserved (128)
+EXPECTED_HARD_NEVER_TRAVERSE_MASK = 156  # conflictMask (28) | reservedBit7Mask (128)
 
 # Retired holding-company names replaced by *_subsidiary_of (NEVER allowed as live predicates).
 RETIRED_DISALLOWED_PREDICATES: frozenset[str] = frozenset(
@@ -215,6 +216,16 @@ _PREDICATE_REQUIRED_KEYS: frozenset[str] = frozenset(
 _PREDICATE_ALLOWED_KEYS: frozenset[str] = _PREDICATE_REQUIRED_KEYS | frozenset(
     {"deprecatedAliases"}
 )
+_FAMILY_META_REQUIRED_KEYS: frozenset[str] = frozenset(
+    {"id", "label", "shortLabel", "description"}
+)
+_EDGE_FLAGS_REQUIRED_KEYS: frozenset[str] = frozenset(
+    {"bits", "conflictMask", "reservedBit7Mask", "hardNeverTraverseMask"}
+)
+_LEGACY_ALIAS_REQUIRED_KEYS: frozenset[str] = frozenset(
+    {"name", "family", "dossierBucket"}
+)
+_LEGACY_ALIAS_ALLOWED_KEYS: frozenset[str] = _LEGACY_ALIAS_REQUIRED_KEYS | frozenset({"note"})
 
 
 class SchemaContractError(ValueError):
@@ -231,6 +242,37 @@ def _is_nonempty_str(value: Any) -> bool:
 
 def _matches_forbidden_predicate_pattern(name: str) -> bool:
     return any(fnmatch.fnmatchcase(name, pat) for pat in STATUTORILY_FORBIDDEN_PREDICATE_PATTERNS)
+
+
+def _reject_duplicate_json_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    obj: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in obj:
+            raise SchemaContractError(f"Duplicate JSON object key in schema contract: {key!r}")
+        obj[key] = value
+    return obj
+
+
+def _reject_json_constant(token: str) -> Any:
+    raise SchemaContractError(f"Disallowed JSON constant in schema contract: {token!r}")
+
+
+def parse_schema_contract_json(raw: str | bytes) -> Any:
+    """Parse schema contract JSON fail-closed, rejecting duplicate keys and NaN/Infinity constants."""
+    try:
+        text = raw.decode("utf-8") if isinstance(raw, bytes) else raw
+    except UnicodeDecodeError as exc:
+        raise SchemaContractError(f"Invalid UTF-8 in schema contract JSON: {exc}") from exc
+    try:
+        return json.loads(
+            text,
+            object_pairs_hook=_reject_duplicate_json_keys,
+            parse_constant=_reject_json_constant,
+        )
+    except SchemaContractError:
+        raise
+    except json.JSONDecodeError as exc:
+        raise SchemaContractError(f"Failed to parse schema contract JSON: {exc}") from exc
 
 
 def _freeze(value: Any) -> Any:
@@ -251,17 +293,47 @@ def _unfreeze(value: Any) -> Any:
     return value
 
 
+def _read_contained_contract_bytes(file_path: Path, *, pkg_root: Path) -> bytes:
+    """Read a regular schema contract file while refusing symlinks and root escapes fail-closed."""
+    pkg_root_resolved = pkg_root.resolve()
+    data_dir = file_path.parent
+    if data_dir.is_symlink():
+        raise SchemaContractError(f"Refusing symlink schema contract directory: {data_dir}")
+    if file_path.is_symlink():
+        raise SchemaContractError(f"Refusing symlink schema contract file: {file_path}")
+    if not file_path.is_file():
+        raise SchemaContractError(f"Missing schema contract file: {file_path}")
+    resolved_dir = data_dir.resolve()
+    resolved_file = file_path.resolve()
+    if not resolved_dir.is_relative_to(pkg_root_resolved) or not resolved_file.is_relative_to(
+        pkg_root_resolved
+    ):
+        raise SchemaContractError(f"Schema contract path escapes package root: {file_path}")
+    try:
+        return resolved_file.read_bytes()
+    except OSError as exc:
+        raise SchemaContractError(f"Failed to read schema contract file {file_path}: {exc}") from exc
+
+
 def _read_packaged_contract_bytes() -> bytes:
-    """Read schema_contract.v1.json via importlib.resources with direct file fallback."""
+    """Read schema_contract.v1.json via importlib.resources with fail-closed symlink/containment guards."""
+    pkg_root = Path(__file__).resolve().parent
+    pkg_file: Any = None
     try:
         pkg_file = resources.files("spicyentities").joinpath("data", SCHEMA_CONTRACT_FILENAME)
-        if pkg_file.is_file():
+    except (FileNotFoundError, ModuleNotFoundError):
+        pkg_file = None
+
+    if isinstance(pkg_file, Path):
+        return _read_contained_contract_bytes(pkg_file, pkg_root=pkg_root)
+    if pkg_file is not None and pkg_file.is_file():
+        try:
             return pkg_file.read_bytes()
-    except (FileNotFoundError, ModuleNotFoundError, OSError):
-        pass
-    if SCHEMA_CONTRACT_PATH.is_file():
-        return SCHEMA_CONTRACT_PATH.read_bytes()
-    raise FileNotFoundError(f"Missing schema contract file: {SCHEMA_CONTRACT_PATH}")
+        except OSError as exc:
+            raise SchemaContractError(
+                f"Failed to read packaged schema contract resource: {exc}"
+            ) from exc
+    return _read_contained_contract_bytes(SCHEMA_CONTRACT_PATH, pkg_root=pkg_root)
 
 
 def validate_schema_contract(doc: Any) -> None:
@@ -286,18 +358,34 @@ def validate_schema_contract(doc: Any) -> None:
             f"Unsupported schemaVersion {doc['schemaVersion']!r}; expected {SCHEMA_CONTRACT_VERSION!r}"
         )
 
-    # 1. Validate relationshipFamilies (exact 6 canonical wire keys + metadata)
+    # 1. Validate relationshipFamilies (exact 6 canonical wire keys in canonical order + strict metadata keys)
     families_raw = doc["relationshipFamilies"]
     if not isinstance(families_raw, Mapping):
         raise SchemaContractError("relationshipFamilies must be a JSON object")
     if set(families_raw.keys()) != CANONICAL_RELATIONSHIP_FAMILY_SET:
         raise SchemaContractError(
             "relationshipFamilies must define exact 6 canonical families "
-            f"{sorted(CANONICAL_RELATIONSHIP_FAMILY_SET)}; found {sorted(families_raw.keys())}"
+            f"{list(CANONICAL_RELATIONSHIP_FAMILIES)}; found {list(families_raw.keys())}"
+        )
+    if tuple(families_raw.keys()) != CANONICAL_RELATIONSHIP_FAMILIES:
+        raise SchemaContractError(
+            "relationshipFamilies must preserve canonical display order "
+            f"{list(CANONICAL_RELATIONSHIP_FAMILIES)}; found {list(families_raw.keys())}"
         )
     for fam_key, fam_meta in families_raw.items():
         if not isinstance(fam_meta, Mapping):
             raise SchemaContractError(f"relationshipFamilies[{fam_key!r}] must be an object")
+        fam_meta_keys = set(fam_meta.keys())
+        missing_fm = sorted(_FAMILY_META_REQUIRED_KEYS - fam_meta_keys)
+        if missing_fm:
+            raise SchemaContractError(
+                f"relationshipFamilies[{fam_key!r}] missing required field(s): {missing_fm}"
+            )
+        extra_fm = sorted(fam_meta_keys - _FAMILY_META_REQUIRED_KEYS)
+        if extra_fm:
+            raise SchemaContractError(
+                f"relationshipFamilies[{fam_key!r}] has unknown field(s): {extra_fm}"
+            )
         if fam_meta.get("id") != fam_key:
             raise SchemaContractError(
                 f"relationshipFamilies[{fam_key!r}].id must equal {fam_key!r}, got {fam_meta.get('id')!r}"
@@ -390,6 +478,10 @@ def validate_schema_contract(doc: Any) -> None:
                     raise SchemaContractError(
                         f"predicates[{pred!r}].deprecatedAliases contains invalid alias {alias!r}"
                     )
+                if _matches_forbidden_predicate_pattern(alias):
+                    raise SchemaContractError(
+                        f"Statutorily forbidden predicate pattern matched by deprecatedAliases entry {alias!r}"
+                    )
                 if alias in seen_local:
                     raise SchemaContractError(
                         f"predicates[{pred!r}].deprecatedAliases contains duplicate alias {alias!r}"
@@ -470,9 +562,24 @@ def validate_schema_contract(doc: Any) -> None:
         for idx, item in enumerate(legacy_raw):
             if not isinstance(item, Mapping):
                 raise SchemaContractError(f"legacyDisplayAliases[{idx}] must be an object")
+            item_keys = set(item.keys())
+            missing_lk = sorted(_LEGACY_ALIAS_REQUIRED_KEYS - item_keys)
+            if missing_lk:
+                raise SchemaContractError(
+                    f"legacyDisplayAliases[{idx}] missing required field(s): {missing_lk}"
+                )
+            extra_lk = sorted(item_keys - _LEGACY_ALIAS_ALLOWED_KEYS)
+            if extra_lk:
+                raise SchemaContractError(
+                    f"legacyDisplayAliases[{idx}] has unknown field(s): {extra_lk}"
+                )
             lname = item.get("name")
             if not isinstance(lname, str) or not _PREDICATE_NAME_RE.fullmatch(lname):
                 raise SchemaContractError(f"legacyDisplayAliases[{idx}].name invalid: {lname!r}")
+            if _matches_forbidden_predicate_pattern(lname):
+                raise SchemaContractError(
+                    f"Statutorily forbidden predicate pattern matched by legacyDisplayAliases entry {lname!r}"
+                )
             if lname in seen_legacy:
                 raise SchemaContractError(f"Duplicate legacyDisplayAliases entry {lname!r}")
             if lname in predicates_raw:
@@ -490,6 +597,10 @@ def validate_schema_contract(doc: Any) -> None:
             if not isinstance(lbucket, str) or lbucket not in VALID_DOSSIER_BUCKETS:
                 raise SchemaContractError(
                     f"legacyDisplayAliases[{lname!r}].dossierBucket invalid: {lbucket!r}"
+                )
+            if "note" in item and not _is_nonempty_str(item["note"]):
+                raise SchemaContractError(
+                    f"legacyDisplayAliases[{lname!r}].note must be a non-empty string when present"
                 )
             seen_legacy.add(lname)
 
@@ -527,11 +638,19 @@ def validate_schema_contract(doc: Any) -> None:
             if not _is_nonempty_str(lbl):
                 raise SchemaContractError(f"conduitHubClassLabels[{cls_name!r}] must be a non-empty string")
 
-    # 5. Validate edgeFlags bitmask invariants
+    # 5. Validate edgeFlags bitmask invariants (exact keys + conflictMask=28, bit7=128, hardNeverTraverseMask=156)
     edge_flags_raw = doc["edgeFlags"]
     if not isinstance(edge_flags_raw, Mapping):
         raise SchemaContractError("edgeFlags must be a JSON object")
-    bits_raw = edge_flags_raw.get("bits")
+    ef_keys = set(edge_flags_raw.keys())
+    missing_ef = sorted(_EDGE_FLAGS_REQUIRED_KEYS - ef_keys)
+    if missing_ef:
+        raise SchemaContractError(f"edgeFlags missing required key(s): {missing_ef}")
+    extra_ef = sorted(ef_keys - _EDGE_FLAGS_REQUIRED_KEYS)
+    if extra_ef:
+        raise SchemaContractError(f"edgeFlags has unknown key(s): {extra_ef}")
+
+    bits_raw = edge_flags_raw["bits"]
     if not isinstance(bits_raw, Mapping):
         raise SchemaContractError("edgeFlags.bits must be a JSON object")
     if set(bits_raw.keys()) != set(EXPECTED_EDGE_FLAG_BITS.keys()):
@@ -552,18 +671,18 @@ def validate_schema_contract(doc: Any) -> None:
     if combined_bits != 0xFF:
         raise SchemaContractError(f"edgeFlags.bits must span bits 0..7 (0xFF), got {combined_bits:#x}")
 
-    hard_mask = edge_flags_raw.get("hardNeverTraverseMask")
-    if not _is_strict_int(hard_mask) or hard_mask != EXPECTED_HARD_NEVER_TRAVERSE_MASK:
+    conflict_mask = edge_flags_raw["conflictMask"]
+    if not _is_strict_int(conflict_mask) or conflict_mask != EXPECTED_CONFLICT_MASK:
         raise SchemaContractError(
-            f"edgeFlags.hardNeverTraverseMask must equal {EXPECTED_HARD_NEVER_TRAVERSE_MASK}, got {hard_mask!r}"
+            f"edgeFlags.conflictMask must equal {EXPECTED_CONFLICT_MASK}, got {conflict_mask!r}"
         )
-    computed_hard = (
+    computed_conflict = (
         bits_raw["source_conflict"] | bits_raw["cycle_quarantined"] | bits_raw["conflict"]
     )
-    if hard_mask != computed_hard:
-        raise SchemaContractError("edgeFlags.hardNeverTraverseMask disagrees with conflict/quarantine bits")
+    if conflict_mask != computed_conflict:
+        raise SchemaContractError("edgeFlags.conflictMask disagrees with conflict/quarantine bits")
 
-    bit7_mask = edge_flags_raw.get("reservedBit7Mask")
+    bit7_mask = edge_flags_raw["reservedBit7Mask"]
     if not _is_strict_int(bit7_mask) or bit7_mask != EXPECTED_RESERVED_BIT7_MASK:
         raise SchemaContractError(
             f"edgeFlags.reservedBit7Mask must equal {EXPECTED_RESERVED_BIT7_MASK}, got {bit7_mask!r}"
@@ -571,8 +690,22 @@ def validate_schema_contract(doc: Any) -> None:
     if bit7_mask != bits_raw["forbidden_reserved"]:
         raise SchemaContractError("edgeFlags.reservedBit7Mask must equal edgeFlags.bits.forbidden_reserved")
 
+    hard_mask = edge_flags_raw["hardNeverTraverseMask"]
+    if not _is_strict_int(hard_mask) or hard_mask != EXPECTED_HARD_NEVER_TRAVERSE_MASK:
+        raise SchemaContractError(
+            f"edgeFlags.hardNeverTraverseMask must equal {EXPECTED_HARD_NEVER_TRAVERSE_MASK}, got {hard_mask!r}"
+        )
+    if hard_mask != (conflict_mask | bit7_mask):
+        raise SchemaContractError(
+            "edgeFlags.hardNeverTraverseMask must equal conflictMask | reservedBit7Mask"
+        )
+
     traversable_bits = bits_raw["is_link"] | bits_raw["is_strict_link"]
-    if (hard_mask & traversable_bits) != 0 or (bit7_mask & traversable_bits) != 0:
+    if (
+        (conflict_mask & traversable_bits) != 0
+        or (bit7_mask & traversable_bits) != 0
+        or (hard_mask & traversable_bits) != 0
+    ):
         raise SchemaContractError("Never-traverse masks must be disjoint from is_link / is_strict_link")
 
     # 6. Validate forbiddenInternalTables & forbiddenTablePrefixes
@@ -624,7 +757,7 @@ def validate_schema_contract(doc: Any) -> None:
 @lru_cache(maxsize=1)
 def load_schema_contract() -> Mapping[str, Any]:
     """Load, fail-closed validate, and cache the immutable canonical schema contract."""
-    raw = json.loads(_read_packaged_contract_bytes().decode("utf-8"))
+    raw = parse_schema_contract_json(_read_packaged_contract_bytes())
     validate_schema_contract(raw)
     return _freeze(raw)
 
@@ -727,9 +860,9 @@ def edge_flags(contract: Mapping[str, Any] | None = None) -> Mapping[str, int]:
     return MappingProxyType(
         {
             **{k: int(v) for k, v in bits.items()},
-            "hard_never_traverse_mask": int(ef["hardNeverTraverseMask"]),
+            "conflict_mask": int(ef["conflictMask"]),
             "reserved_bit7_mask": int(ef["reservedBit7Mask"]),
-            "never_traverse_with_reserved_mask": int(ef["hardNeverTraverseMask"]) | int(ef["reservedBit7Mask"]),
+            "hard_never_traverse_mask": int(ef["hardNeverTraverseMask"]),
         }
     )
 
@@ -849,10 +982,9 @@ def render_typescript_constants(contract: Mapping[str, Any] | None = None) -> st
         f"export const FLAG_IS_LINK = {bits['is_link']} as const;",
         f"export const FLAG_IS_STRICT_LINK = {bits['is_strict_link']} as const;",
         f"export const FLAG_RESERVED_BIT7 = {bits['forbidden_reserved']} as const;",
-        f"export const HARD_NEVER_TRAVERSE_MASK = {ef['hardNeverTraverseMask']} as const;",
+        f"export const CONFLICT_MASK = {ef['conflictMask']} as const;",
         f"export const RESERVED_BIT7_MASK = {ef['reservedBit7Mask']} as const;",
-        "export const HARD_NEVER_TRAVERSE_WITH_RESERVED_MASK =",
-        "  HARD_NEVER_TRAVERSE_MASK | RESERVED_BIT7_MASK;",
+        f"export const HARD_NEVER_TRAVERSE_MASK = {ef['hardNeverTraverseMask']} as const;",
         "",
         "export const HUB_CLASSES: readonly HubClass[] = [",
         *[f"  {_ts_str(h)}," for h in hub_cls],
@@ -991,6 +1123,7 @@ __all__ = [
     "CANONICAL_HUB_CLASSES",
     "CANONICAL_RELATIONSHIP_FAMILIES",
     "CANONICAL_RELATIONSHIP_FAMILY_SET",
+    "EXPECTED_CONFLICT_MASK",
     "EXPECTED_EDGE_FLAG_BITS",
     "EXPECTED_HARD_NEVER_TRAVERSE_MASK",
     "EXPECTED_RESERVED_BIT7_MASK",
@@ -1020,6 +1153,7 @@ __all__ = [
     "load_schema_contract",
     "main",
     "ownership_predicate_orientation",
+    "parse_schema_contract_json",
     "predicate_dossier_bucket",
     "predicate_temporality",
     "predicate_to_family",

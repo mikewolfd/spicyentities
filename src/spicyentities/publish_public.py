@@ -21,12 +21,17 @@ CLI usage:
 from __future__ import annotations
 
 import argparse
+import base64
 import copy
 import fnmatch
 import hashlib
+import inspect
+import io
 import json
 import os
 import re
+import shutil
+import sys
 import tempfile
 import threading
 import urllib.parse
@@ -71,6 +76,9 @@ ALWAYS_PARTITIONED_V2_TABLES: frozenset[str] = frozenset(
     {"projected_relationships", "relationship_episodes", "organization_crosswalk"}
 )
 GRAPH_ARTIFACT_FILENAMES: frozenset[str] = frozenset({"graph_topology.parquet", "graph_nodes.parquet"})
+GRAPH_ACTIVE_ARTIFACT_FILENAMES: frozenset[str] = frozenset(
+    {"graph_topology_active.parquet", "graph_nodes_active.parquet"}
+)
 GRAPH_FAMILY_SHARDS_DIR = "graph"
 GRAPH_FAMILY_SHARD_MAX_BYTES = 64 * 1024 * 1024
 GRAPH_FAMILY_SHARD_FILENAMES: Mapping[str, str] = {
@@ -79,7 +87,23 @@ GRAPH_FAMILY_SHARD_FILENAMES: Mapping[str, str] = {
     "ownership_control": "graph_topology_ownership_control.parquet",
     "sanctions_exclusions": "graph_topology_sanctions_exclusions.parquet",
     "revolving_door_hearings": "graph_topology_revolving_door_hearings.parquet",
+    "grants_payments": "graph_topology_grants_payments.parquet",
 }
+_FALLBACK_GRAPH_NODES_ACTIVE_SCHEMA = pa.schema(
+    [
+        pa.field("node_idx", pa.int32(), nullable=False),
+        pa.field("entity_id", pa.string(), nullable=False),
+        pa.field("entity_kind", pa.int8(), nullable=False),
+        pa.field("out_offset", pa.int32(), nullable=False),
+        pa.field("current_out_degree", pa.int32(), nullable=False),
+        pa.field("out_degree", pa.int32(), nullable=False),
+        pa.field("in_degree", pa.int32(), nullable=False),
+        pa.field("link_degree", pa.int32(), nullable=False),
+        pa.field("strict_degree", pa.int32(), nullable=False),
+        pa.field("hub_class", pa.string(), nullable=False),
+        pa.field("canonical_name", pa.string(), nullable=False),
+    ]
+)
 POWER_DIFF_DIR = "power_diff"
 MAX_POWER_DIFF_HISTORY = 256
 MAX_POWER_DIFF_JSON_BYTES = 16 * 1024 * 1024
@@ -214,6 +238,21 @@ PARQUET_NO_DICTIONARY_COLUMNS: frozenset[str] = frozenset(
         "epa_tri_facility_id",
         "epa_frs_id",
         "mic",
+        # Wave 2 / seed-v73 RefSpec high-cardinality organization identifier schemes
+        "cage",
+        "duns",
+        "fed_rssd",
+        "permid",
+        "qcc",
+        "nrc_docket",
+        "faa_n_number",
+        "fcc_facility_id",
+        "pcaob_firm_id",
+        "olms_file_num",
+        "faca_committee_id",
+        "ncua_charter",
+        "ferc_cid",
+        "dol_ebsa_ein_pn",
     }
 )
 _NO_DICTIONARY_SUFFIXES: tuple[str, ...] = (
@@ -244,6 +283,11 @@ LEGACY_SEARCH_ENTITIES_KEY_ENCODING: Mapping[str, str] = {
 SEARCH_ENTITIES_SOURCES: frozenset[str] = frozenset(
     {"organizations", "people", "entity_labels", "entity_identifiers", "entity_redirects"}
 )
+SEARCH_ENTITIES_RING1_SOURCES: frozenset[str] = frozenset({"organizations", "people"})
+SEARCH_ENTITIES_RING1_KEY_ENCODING: Mapping[str, str] = {
+    "organizations": "raw",
+    "people": "raw",
+}
 SEARCH_ENTITIES_KEY_ENCODING: Mapping[str, str] = {
     "organizations": "raw",
     "people": "raw",
@@ -638,6 +682,112 @@ def _store_cached_audit(
 
 _IMMUTABLE_MULTIPART_THRESHOLD = 4 * 1024 * 1024 * 1024  # 4 GiB (< 5 GiB S3/R2 PutObject cap)
 _IMMUTABLE_MULTIPART_PART_SIZE = 128 * 1024 * 1024  # 128 MiB (>= 5 MiB S3 min part size)
+
+
+@dataclass(frozen=True, slots=True)
+class _FileDigest:
+    """Single-pass verified file digest bundle (SHA-256 + MD5 + optional multipart ETag + stat identity)."""
+
+    size: int
+    sha256: str
+    md5: str
+    etag: str
+    part_size: int | None
+    part_md5s: tuple[bytes, ...]
+    dev: int
+    ino: int
+    mtime_ns: int
+    ctime_ns: int
+
+
+def hash_file_single_pass(
+    path: Path,
+    *,
+    multipart_threshold: int | None = None,
+    part_size: int | None = None,
+) -> _FileDigest:
+    """Compute SHA-256, MD5, and (if > threshold) S3 multipart ETag in ONE streaming file read."""
+    eff_threshold = _IMMUTABLE_MULTIPART_THRESHOLD if multipart_threshold is None else multipart_threshold
+    eff_part_size = _IMMUTABLE_MULTIPART_PART_SIZE if part_size is None else part_size
+    if eff_part_size <= 0:
+        raise ValueError("part_size must be positive")
+    with path.open("rb") as fh:
+        st = os.fstat(fh.fileno())
+        expected_size = st.st_size
+        use_mp = expected_size > eff_threshold
+        sha_h = sha256()
+        md5_h = hashlib.md5(usedforsecurity=False)
+        part_md5s: list[bytes] = []
+        part_h = hashlib.md5(usedforsecurity=False) if use_mp else None
+        part_read = 0
+        total_read = 0
+        while True:
+            chunk_limit = min(1 << 20, eff_part_size - part_read) if use_mp else (1 << 20)
+            chunk = fh.read(chunk_limit)
+            if not chunk:
+                break
+            sha_h.update(chunk)
+            md5_h.update(chunk)
+            total_read += len(chunk)
+            if use_mp and part_h is not None:
+                part_h.update(chunk)
+                part_read += len(chunk)
+                if part_read == eff_part_size:
+                    part_md5s.append(part_h.digest())
+                    part_h = hashlib.md5(usedforsecurity=False)
+                    part_read = 0
+        if total_read != expected_size:
+            raise RuntimeError(
+                f"Local file size changed during single-pass hashing of {path}: "
+                f"stat={expected_size}, read={total_read}"
+            )
+        full_md5 = md5_h.hexdigest()
+        if use_mp and part_h is not None:
+            if part_read > 0 or not part_md5s:
+                part_md5s.append(part_h.digest())
+            combined = hashlib.md5(b"".join(part_md5s), usedforsecurity=False).hexdigest()
+            etag = f"{combined}-{len(part_md5s)}"
+            out_part_size: int | None = eff_part_size
+            out_part_md5s: tuple[bytes, ...] = tuple(part_md5s)
+        else:
+            etag = full_md5
+            out_part_size = None
+            out_part_md5s = ()
+        return _FileDigest(
+            size=expected_size,
+            sha256=sha_h.hexdigest(),
+            md5=full_md5,
+            etag=etag,
+            part_size=out_part_size,
+            part_md5s=out_part_md5s,
+            dev=st.st_dev,
+            ino=st.st_ino,
+            mtime_ns=st.st_mtime_ns,
+            ctime_ns=st.st_ctime_ns,
+        )
+
+
+def _digest_matches_open_file(
+    pre: _FileDigest | None,
+    st: os.stat_result,
+    *,
+    size: int,
+    digest: str,
+    use_multipart: bool,
+    part_size: int,
+) -> bool:
+    """True only when a precomputed single-pass digest matches the open file's exact stat identity and mode."""
+    return (
+        pre is not None
+        and pre.size == size
+        and pre.sha256 == digest
+        and pre.dev == st.st_dev
+        and pre.ino == st.st_ino
+        and pre.mtime_ns == st.st_mtime_ns
+        and pre.ctime_ns == st.st_ctime_ns
+        and (pre.part_size is not None) == use_multipart
+        and (not use_multipart or pre.part_size == part_size)
+    )
 
 
 def _verified_upload_etag(fh: BinaryIO, size: int, digest: str) -> str:
@@ -2463,6 +2613,263 @@ def _filter_in_set(table: pa.Table, column: str, allowed: pa.Array, *, allow_nul
     return table.filter(mask)
 
 
+_EXPORT_DUCKDB_SIZE_RE = re.compile(
+    r"^[1-9][0-9]*(?:\.[0-9]+)?\s*(?:B|KB|MB|GB|TB|KiB|MiB|GiB|TiB)$"
+)
+_MACOS_SYSTEM_ROOT_SYMLINKS = frozenset({Path("/var"), Path("/tmp"), Path("/etc")})
+
+
+def _validate_local_path_no_symlinks(
+    raw: Path | str,
+    *,
+    label: str,
+    expect_dir: bool = True,
+) -> Path:
+    """Validate a local filesystem path, rejecting blank strings, remote URI schemes, and symlinks across ancestors."""
+    try:
+        raw_str = os.fspath(raw)
+    except TypeError as exc:
+        raise ValueError(f"{label} must be a local path, got {raw!r}") from exc
+    if not isinstance(raw_str, str) or not raw_str.strip():
+        raise ValueError(f"{label} must be a non-empty local path")
+    if "\x00" in raw_str:
+        raise ValueError(f"{label} must not contain NUL bytes")
+    stripped = raw_str.strip()
+    low = stripped.lower()
+    parsed = urllib.parse.urlsplit(stripped)
+    if (
+        "://" in stripped
+        or low.startswith(("file:", "md:", "motherduck:"))
+        or (parsed.scheme and len(parsed.scheme) > 1)
+    ):
+        raise ValueError(f"{label} must be a local path (remote URI refused): {raw_str!r}")
+    candidate = Path(raw_str).absolute()
+    for part in (candidate, *candidate.parents):
+        if part.is_symlink():
+            if (
+                sys.platform == "darwin"
+                and part != candidate
+                and part in _MACOS_SYSTEM_ROOT_SYMLINKS
+            ):
+                continue
+            raise ValueError(f"Refusing symlink in {label}: {part}")
+    if expect_dir and candidate.exists() and not candidate.is_dir():
+        raise ValueError(f"{label} exists and is not a directory: {candidate}")
+    if not expect_dir and candidate.exists() and not candidate.is_file():
+        raise ValueError(f"{label} exists and is not a regular file: {candidate}")
+    return candidate.resolve(strict=False)
+
+
+def _open_bounded_export_duckdb(temp_dir: Path) -> Any:
+    """Open a bounded, single-threaded DuckDB connection with explicit spill temp_directory."""
+    import duckdb
+
+    raw_mem = os.environ.get("SPICYENTITIES_EXPORT_DUCKDB_MEMORY_LIMIT")
+    if raw_mem is None or raw_mem == "":
+        mem_limit = "4GB"
+    else:
+        mem_limit = raw_mem.strip()
+        if not _EXPORT_DUCKDB_SIZE_RE.fullmatch(mem_limit):
+            raise ValueError(
+                "SPICYENTITIES_EXPORT_DUCKDB_MEMORY_LIMIT must be a valid DuckDB byte size "
+                f"(e.g. '4GB', '512MB'), got {raw_mem!r}"
+            )
+    clean_temp = _validate_local_path_no_symlinks(
+        temp_dir, label="export DuckDB temp_dir", expect_dir=True
+    )
+    clean_temp.mkdir(parents=True, exist_ok=True)
+    return duckdb.connect(
+        ":memory:",
+        config={
+            "threads": 1,
+            "memory_limit": mem_limit,
+            "temp_directory": str(clean_temp),
+            "preserve_insertion_order": False,
+        },
+    )
+
+
+def _filter_space_separated_ids_duckdb(
+    con: Any,
+    table: pa.Table,
+    column: str,
+    allowed_parquet_paths: Sequence[tuple[Path, str]],
+) -> pa.Table:
+    """Keep rows where `column` is NULL/blank or every whitespace-delimited ID token exists in `allowed_parquet_paths`."""
+    if column not in table.column_names or table.num_rows == 0:
+        return table
+    col = table[column]
+    if col.null_count == table.num_rows:
+        return table
+    if not allowed_parquet_paths:
+        # No allowed IDs -> keep only NULL/blank rows
+        s_col = _as_string_col(col)
+        keep_mask = pc.or_kleene(pc.is_null(s_col), pc.equal(pc.utf8_length(pc.utf8_trim_whitespace(s_col)), 0))
+        return table.filter(keep_mask)
+
+    union_parts: list[str] = []
+    params: list[str] = []
+    for p, id_col in allowed_parquet_paths:
+        union_parts.append(f"SELECT CAST({id_col} AS VARCHAR) AS id FROM read_parquet(?, hive_partitioning=false)")
+        params.append(str(p))
+    allowed_sql = " UNION ALL ".join(union_parts)
+
+    proj = pa.table(
+        {
+            "_rid": pa.array(range(table.num_rows), type=pa.int64()),
+            "_val": _as_string_col(col),
+        }
+    )
+    con.register("_ss_input", proj)
+    try:
+        bad_tbl = con.execute(
+            f"""
+            WITH allowed AS ({allowed_sql}),
+            tokens AS (
+                SELECT _rid, unnest(string_split_regex(trim(_val), '\\s+')) AS tok
+                FROM _ss_input
+                WHERE _val IS NOT NULL AND trim(_val) <> ''
+            )
+            SELECT DISTINCT t._rid
+            FROM tokens t
+            WHERE t.tok <> ''
+              AND NOT EXISTS (SELECT 1 FROM allowed a WHERE a.id = t.tok)
+            """,
+            params,
+        ).to_arrow_table()
+    finally:
+        con.unregister("_ss_input")
+
+    if bad_tbl.num_rows == 0:
+        return table
+    bad_rids = bad_tbl["_rid"].combine_chunks()
+    keep_mask = pc.invert(pc.is_in(pa.array(range(table.num_rows), type=pa.int64()), value_set=bad_rids))
+    return table.filter(keep_mask)
+
+
+def _filter_judgements_by_identifiers_duckdb(
+    con: Any,
+    ej_pub: pa.Table,
+    ident_parquet: Path,
+) -> pa.Table:
+    """Stream-filter `entity_judgements` against publishable `entity_identifiers.parquet` via DuckDB SQL."""
+    req_ej = {
+        "entity_kind",
+        "left_source_system",
+        "left_source_identifier",
+        "right_source_system",
+        "right_source_identifier",
+    }
+    if ej_pub.num_rows == 0 or not (req_ej <= set(ej_pub.column_names)):
+        return ej_pub
+    ident_cols = set(pq.ParquetFile(ident_parquet).schema_arrow.names)
+    if not ({"entity_kind", "source_system", "source_identifier"} <= ident_cols):
+        return ej_pub.slice(0, 0)
+
+    proj = pa.table(
+        {
+            "_rid": pa.array(range(ej_pub.num_rows), type=pa.int64()),
+            "entity_kind": _as_string_col(ej_pub["entity_kind"]),
+            "left_source_system": _as_string_col(ej_pub["left_source_system"]),
+            "left_source_identifier": _as_string_col(ej_pub["left_source_identifier"]),
+            "right_source_system": _as_string_col(ej_pub["right_source_system"]),
+            "right_source_identifier": _as_string_col(ej_pub["right_source_identifier"]),
+        }
+    )
+    con.register("_ej_input", proj)
+    try:
+        keep_tbl = con.execute(
+            """
+            WITH idents AS (
+                SELECT DISTINCT
+                    CAST(entity_kind AS VARCHAR) AS ek,
+                    CAST(source_system AS VARCHAR) AS ss,
+                    CAST(source_identifier AS VARCHAR) AS si
+                FROM read_parquet(?, hive_partitioning=false)
+            )
+            SELECT j._rid
+            FROM _ej_input j
+            WHERE EXISTS (
+                SELECT 1 FROM idents li
+                WHERE li.ek IS NOT DISTINCT FROM j.entity_kind
+                  AND li.ss IS NOT DISTINCT FROM j.left_source_system
+                  AND li.si IS NOT DISTINCT FROM j.left_source_identifier
+            )
+              AND EXISTS (
+                SELECT 1 FROM idents ri
+                WHERE ri.ek IS NOT DISTINCT FROM j.entity_kind
+                  AND ri.ss IS NOT DISTINCT FROM j.right_source_system
+                  AND ri.si IS NOT DISTINCT FROM j.right_source_identifier
+            )
+            ORDER BY j._rid
+            """,
+            [str(ident_parquet)],
+        ).to_arrow_table()
+    finally:
+        con.unregister("_ej_input")
+
+    if keep_tbl.num_rows == ej_pub.num_rows:
+        return ej_pub
+    return ej_pub.take(keep_tbl["_rid"].combine_chunks())
+
+
+def _filter_witness_decisions_by_identifiers_duckdb(
+    con: Any,
+    wd_pub: pa.Table,
+    ident_parquet: Path,
+) -> pa.Table:
+    """Stream-filter `witness_appearance_decisions` against publishable `entity_identifiers.parquet` via DuckDB SQL."""
+    if wd_pub.num_rows == 0 or "witness_key" not in wd_pub.column_names:
+        return wd_pub
+    ident_cols = set(pq.ParquetFile(ident_parquet).schema_arrow.names)
+    if not ({"entity_kind", "source_system", "source_identifier"} <= ident_cols):
+        return wd_pub.slice(0, 0)
+
+    lob_col = (
+        _as_string_col(wd_pub["lda_lobbyist_id"])
+        if "lda_lobbyist_id" in wd_pub.column_names
+        else pa.nulls(wd_pub.num_rows, type=pa.string())
+    )
+    proj = pa.table(
+        {
+            "_rid": pa.array(range(wd_pub.num_rows), type=pa.int64()),
+            "witness_key": _as_string_col(wd_pub["witness_key"]),
+            "lda_lobbyist_id": lob_col,
+        }
+    )
+    con.register("_wd_input", proj)
+    try:
+        keep_tbl = con.execute(
+            """
+            WITH wkeys AS (
+                SELECT DISTINCT CAST(source_identifier AS VARCHAR) AS k
+                FROM read_parquet(?, hive_partitioning=false)
+                WHERE source_system = 'ct_witness_appearance'
+            ),
+            lids AS (
+                SELECT DISTINCT CAST(source_identifier AS VARCHAR) AS k
+                FROM read_parquet(?, hive_partitioning=false)
+                WHERE source_system = 'lda_lobbyist'
+            )
+            SELECT w._rid
+            FROM _wd_input w
+            WHERE EXISTS (SELECT 1 FROM wkeys wk WHERE wk.k IS NOT DISTINCT FROM w.witness_key)
+              AND (
+                w.lda_lobbyist_id IS NULL
+                OR EXISTS (SELECT 1 FROM lids lk WHERE lk.k IS NOT DISTINCT FROM w.lda_lobbyist_id)
+              )
+            ORDER BY w._rid
+            """,
+            [str(ident_parquet), str(ident_parquet)],
+        ).to_arrow_table()
+    finally:
+        con.unregister("_wd_input")
+
+    if keep_tbl.num_rows == wd_pub.num_rows:
+        return wd_pub
+    return wd_pub.take(keep_tbl["_rid"].combine_chunks())
+
+
 def _filter_space_separated_ids(table: pa.Table, column: str, allowed_set: set[str]) -> pa.Table:
     """Keep rows where `column` is NULL or every whitespace-delimited ID token belongs to `allowed_set`."""
     if column not in table.column_names or table.num_rows == 0:
@@ -3466,26 +3873,38 @@ def _audit_search_entities_parquet(
                 _add_violation(f"{label}: duplicate (source_id, member_key) identity present")
 
         if expected_source_id is None and not any_null_sid and not any_null_mk:
-            if org_count != orgs_rows:
-                _add_violation(
-                    f"{label}: organizations row count {org_count} != publishable organizations.parquet {orgs_rows}"
-                )
+            is_ring1_subset = distinct_sids <= SEARCH_ENTITIES_RING1_SOURCES
             if ppl_count != people_rows:
                 _add_violation(
                     f"{label}: people row count {ppl_count} != publishable people.parquet {people_rows}"
                 )
-            if labels_rows is not None and lbl_count > labels_rows:
-                _add_violation(
-                    f"{label}: entity_labels row count {lbl_count} exceeds publishable entity_labels.parquet {labels_rows}"
-                )
-            if identifiers_rows is not None and id_count > identifiers_rows:
-                _add_violation(
-                    f"{label}: entity_identifiers row count {id_count} exceeds publishable entity_identifiers.parquet {identifiers_rows}"
-                )
-            if redirects_rows is not None and rd_count != redirects_rows:
-                _add_violation(
-                    f"{label}: entity_redirects row count {rd_count} != publishable entity_redirects.parquet {redirects_rows}"
-                )
+            if is_ring1_subset:
+                if orgs_rows == 0:
+                    if org_count != 0:
+                        _add_violation(
+                            f"{label}: organizations row count {org_count} != publishable organizations.parquet 0"
+                        )
+                elif org_count <= 0 or org_count > orgs_rows:
+                    _add_violation(
+                        f"{label}: Ring-1 organizations row count {org_count} outside valid range [1, {orgs_rows}]"
+                    )
+            else:
+                if org_count != orgs_rows:
+                    _add_violation(
+                        f"{label}: organizations row count {org_count} != publishable organizations.parquet {orgs_rows}"
+                    )
+                if labels_rows is not None and lbl_count > labels_rows:
+                    _add_violation(
+                        f"{label}: entity_labels row count {lbl_count} exceeds publishable entity_labels.parquet {labels_rows}"
+                    )
+                if identifiers_rows is not None and id_count > identifiers_rows:
+                    _add_violation(
+                        f"{label}: entity_identifiers row count {id_count} exceeds publishable entity_identifiers.parquet {identifiers_rows}"
+                    )
+                if redirects_rows is not None and rd_count != redirects_rows:
+                    _add_violation(
+                        f"{label}: entity_redirects row count {rd_count} != publishable entity_redirects.parquet {redirects_rows}"
+                    )
 
         if require_zstd_and_sort and bad_sort_row is not None:
             _add_violation(f"{label}: not sorted ascending on {list(SEARCH_ENTITIES_SORT_KEYS)} at row {bad_sort_row}")
@@ -3521,6 +3940,7 @@ def _run_audit_export_dir(
     v2_table_shards: dict[str, list[tuple[str, str, str, Path]]] = {}
     v2_search_shards: list[tuple[str, str, Path]] = []
     graph_artifact_files: dict[str, Path] = {}
+    graph_active_artifact_files: dict[str, Path] = {}
     graph_family_shard_files: dict[str, Path] = {}
     derived_table_files: dict[str, Path] = {}
     _allowed_family_fnames = set(GRAPH_FAMILY_SHARD_FILENAMES.values())
@@ -3534,6 +3954,9 @@ def _run_audit_export_dir(
             continue
         if len(rel.parts) == 1 and rel.parts[0] in GRAPH_ARTIFACT_FILENAMES:
             graph_artifact_files[rel.parts[0]] = path
+            continue
+        if len(rel.parts) == 1 and rel.parts[0] in GRAPH_ACTIVE_ARTIFACT_FILENAMES:
+            graph_active_artifact_files[rel.parts[0]] = path
             continue
         if len(rel.parts) == 2 and rel.parts[0] == GRAPH_FAMILY_SHARDS_DIR and rel.parts[1] in _allowed_family_fnames:
             graph_family_shard_files[rel.parts[1]] = path
@@ -3586,18 +4009,29 @@ def _run_audit_export_dir(
             + ", ".join(p.name for p in search_parquet_files)
         )
     search_parquet_path: Path | None = search_parquet_files[0] if len(search_parquet_files) == 1 else None
-    if search_parquet_path is None and (require_search_entities or (root / SEARCH_ENTITIES_DIR).exists()):
+    if search_parquet_path is None and not v2_search_shards and (require_search_entities or (root / SEARCH_ENTITIES_DIR).exists()):
         violations.append(f"Missing required unified search pack under {SEARCH_ENTITIES_DIR}/part-<sha12>.parquet")
 
     if "people" not in by_name:
         violations.append("Missing required publishable spine table: people.parquet")
-    if "organizations" not in by_name:
+    if "organizations" not in by_name and "organizations" not in v2_table_shards:
         violations.append("Missing required publishable spine table: organizations.parquet")
     if violations:
         raise PrivacyAuditError("Privacy audit failed:\n- " + "\n- ".join(violations))
 
-    # Load all tables with PyArrow
+    # Load all tables with PyArrow (including v2-only sharded tables when emit_legacy_v1=False).
     tables: dict[str, pa.Table] = {name: pq.read_table(path) for name, path in by_name.items()}
+    v2_only_tables: set[str] = set()
+    for tname, shard_items in sorted(v2_table_shards.items()):
+        if tname not in tables and tname in PUBLIC_TABLE_MAP:
+            shard_tables = [pq.read_table(sp) for _, _, _, sp in shard_items]
+            if shard_tables:
+                first_schema = shard_tables[0].schema.remove_metadata()
+                if all(st.schema.remove_metadata() == first_schema for st in shard_tables[1:]):
+                    tables[tname] = pa.concat_tables(shard_tables)
+                    v2_only_tables.add(tname)
+                else:
+                    violations.append(f"v2-only sharded table {tname!r} has inconsistent shard schemas")
 
     # 1. Universal audience check: ZERO non-'publishable' rows in ANY table carrying an `audience` column
     for name, tbl in tables.items():
@@ -4020,7 +4454,7 @@ def _run_audit_export_dir(
         spec_for_shard = PUBLIC_TABLE_MAP.get(tname)
         seen_shard_keys: set[tuple[str, str]] = set()
         expected_schema = tables[tname].schema.remove_metadata() if tname in tables else None
-        if expected_schema is None:
+        if expected_schema is None and tname not in v2_only_tables:
             violations.append(f"v2 shards present for {tname!r} without matching unsharded {tname}.parquet")
         for dom_col, dom_val, bucket, spath in shard_items:
             rel_s = spath.relative_to(root).as_posix()
@@ -4071,12 +4505,16 @@ def _run_audit_export_dir(
             violations.append(f"v2 shards for {tname!r} row count {total_shard_rows} != unsharded table rows {tables[tname].num_rows}")
 
     # Audit CSR graph artifacts (strict schema + publishable entity containment; zero private/internal nodes).
-    if graph_artifact_files or graph_family_shard_files:
-        from spicyentities.entity_graph import (
-            GRAPH_NODES_SCHEMA,
-            GRAPH_TOPOLOGY_SCHEMA,
-            _validate_topology_flags,
-        )
+    if graph_artifact_files or graph_active_artifact_files or graph_family_shard_files:
+        from spicyentities import entity_graph as _eg
+        from spicyentities import schema_contract as _sc
+
+        GRAPH_NODES_SCHEMA = _eg.GRAPH_NODES_SCHEMA
+        GRAPH_TOPOLOGY_SCHEMA = _eg.GRAPH_TOPOLOGY_SCHEMA
+        GRAPH_NODES_ACTIVE_SCHEMA = getattr(_eg, "GRAPH_NODES_ACTIVE_SCHEMA", _FALLBACK_GRAPH_NODES_ACTIVE_SCHEMA)
+        HUB_CLASSES = getattr(_eg, "HUB_CLASSES", _sc.CANONICAL_HUB_CLASSES)
+        _validate_topology_flags = _eg._validate_topology_flags
+        validate_csr_directory = getattr(_eg, "validate_csr_directory", None)
 
         missing_ga = sorted(set(GRAPH_ARTIFACT_FILENAMES) - set(graph_artifact_files))
         if missing_ga:
@@ -4102,6 +4540,110 @@ def _run_audit_export_dir(
                     )
                     if pc.any(bad_idx).as_py():
                         violations.append(f"graph_topology.parquet.{idx_col} out of range [0, {gn_num_rows - 1}]")
+        if graph_active_artifact_files:
+            missing_active_ga = sorted(set(GRAPH_ACTIVE_ARTIFACT_FILENAMES) - set(graph_active_artifact_files))
+            if missing_active_ga:
+                violations.append(f"Incomplete active CSR graph artifacts (missing {missing_active_ga})")
+            gn_act_tbl: pa.Table | None = None
+            gt_act_tbl: pa.Table | None = None
+            gn_active_rows: int | None = None
+            if "graph_nodes_active.parquet" in graph_active_artifact_files:
+                gn_act_path = graph_active_artifact_files["graph_nodes_active.parquet"]
+                if gn_act_path.is_symlink():
+                    violations.append("graph_nodes_active.parquet must not be a symlink")
+                else:
+                    gn_act_tbl = pq.read_table(gn_act_path)
+                    if gn_act_tbl.schema.remove_metadata() != GRAPH_NODES_ACTIVE_SCHEMA:
+                        violations.append(
+                            "graph_nodes_active.parquet schema disagrees with entity_graph.GRAPH_NODES_ACTIVE_SCHEMA"
+                        )
+                        gn_act_tbl = None
+                    else:
+                        gn_active_rows = gn_act_tbl.num_rows
+                        check_id_col("graph_nodes_active", gn_act_tbl, "entity_id", pub_entities_arr, allow_null=False)
+                        if gn_active_rows > 0:
+                            hub_col = gn_act_tbl["hub_class"].combine_chunks()
+                            if hub_col.null_count > 0 or not pc.all(
+                                pc.is_in(hub_col, value_set=pa.array(HUB_CLASSES, type=pa.string()))
+                            ).as_py():
+                                violations.append(
+                                    f"graph_nodes_active.parquet.hub_class contains value outside {HUB_CLASSES!r}"
+                                )
+            if "graph_topology_active.parquet" in graph_active_artifact_files:
+                gt_act_path = graph_active_artifact_files["graph_topology_active.parquet"]
+                if gt_act_path.is_symlink():
+                    violations.append("graph_topology_active.parquet must not be a symlink")
+                else:
+                    gt_act_tbl = pq.read_table(gt_act_path)
+                    if gt_act_tbl.schema.remove_metadata() != GRAPH_TOPOLOGY_SCHEMA:
+                        violations.append(
+                            "graph_topology_active.parquet schema disagrees with entity_graph.GRAPH_TOPOLOGY_SCHEMA"
+                        )
+                        gt_act_tbl = None
+                    else:
+                        gt_act_meta = gt_act_tbl.schema.metadata or {}
+                        parsed_vocab: list[str] | None = None
+                        if b"spicyentities.rel_type_vocab" not in gt_act_meta:
+                            violations.append(
+                                "graph_topology_active.parquet missing spicyentities.rel_type_vocab metadata"
+                            )
+                        else:
+                            try:
+                                raw_vocab = json.loads(
+                                    gt_act_meta[b"spicyentities.rel_type_vocab"].decode("utf-8")
+                                )
+                                if not isinstance(raw_vocab, list) or not all(
+                                    isinstance(v, str) and v.strip() for v in raw_vocab
+                                ):
+                                    violations.append(
+                                        "graph_topology_active.parquet spicyentities.rel_type_vocab must be a JSON list of non-empty strings"
+                                    )
+                                else:
+                                    parsed_vocab = raw_vocab
+                            except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+                                violations.append(
+                                    f"graph_topology_active.parquet invalid spicyentities.rel_type_vocab metadata: {exc}"
+                                )
+                        try:
+                            _validate_topology_flags(gt_act_tbl["flags"])
+                        except ValueError as exc:
+                            violations.append(f"graph_topology_active.parquet: {exc}")
+                        if gt_act_tbl.num_rows > 0:
+                            flags_arr = gt_act_tbl["flags"].combine_chunks()
+                            active_bits = pc.bit_wise_and(flags_arr, pa.scalar(32, type=pa.uint8()))
+                            if pc.any(pc.equal(active_bits, 0)).as_py():
+                                violations.append(
+                                    "graph_topology_active.parquet contains non-active edge with (flags & 32) == 0"
+                                )
+                            if parsed_vocab is not None:
+                                rel_arr = gt_act_tbl["rel_type_id"]
+                                bad_rel = pc.or_kleene(
+                                    pc.is_null(rel_arr),
+                                    pc.or_kleene(
+                                        pc.less(rel_arr, 0),
+                                        pc.greater_equal(rel_arr, len(parsed_vocab)),
+                                    ),
+                                )
+                                if pc.any(bad_rel).as_py():
+                                    violations.append(
+                                        f"graph_topology_active.parquet.rel_type_id out of range [0, {len(parsed_vocab) - 1}]"
+                                    )
+                        if gn_active_rows is not None and gt_act_tbl.num_rows > 0:
+                            for idx_col in ("src_idx", "dst_idx"):
+                                arr = gt_act_tbl[idx_col]
+                                bad_idx = pc.or_kleene(
+                                    pc.is_null(arr),
+                                    pc.or_kleene(pc.less(arr, 0), pc.greater_equal(arr, gn_active_rows)),
+                                )
+                                if pc.any(bad_idx).as_py():
+                                    violations.append(
+                                        f"graph_topology_active.parquet.{idx_col} out of range [0, {gn_active_rows - 1}]"
+                                    )
+            if gn_act_tbl is not None and gt_act_tbl is not None and validate_csr_directory is not None:
+                try:
+                    validate_csr_directory(gn_act_tbl, gt_act_tbl, require_v2_metadata=True)
+                except ValueError as exc:
+                    violations.append(f"active CSR directory validation failed: {exc}")
         for fname, fpath in sorted(graph_family_shard_files.items()):
             fsize = fpath.stat().st_size
             if fsize > GRAPH_FAMILY_SHARD_MAX_BYTES:
@@ -4339,26 +4881,42 @@ def _run_audit_export_dir(
             violations.append(
                 f"v2 search_entities shards total rows {v2_se_total_rows} != unsharded search_entities rows {search_entities_rows}"
             )
-        if v2_se_rows_by_src.get("organizations", 0) != orgs_rows:
-            violations.append(
-                f"v2 search_entities organizations rows {v2_se_rows_by_src.get('organizations', 0)} != publishable organizations.parquet {orgs_rows}"
-            )
+        if search_parquet_path is None:
+            search_entities_rows = v2_se_total_rows
+        v2_se_sids = set(v2_se_rows_by_src)
+        v2_is_ring1_subset = bool(v2_se_sids) and v2_se_sids <= SEARCH_ENTITIES_RING1_SOURCES
         if v2_se_rows_by_src.get("people", 0) != people_rows:
             violations.append(
                 f"v2 search_entities people rows {v2_se_rows_by_src.get('people', 0)} != publishable people.parquet {people_rows}"
             )
-        if redirects_rows is not None and v2_se_rows_by_src.get("entity_redirects", 0) != redirects_rows:
-            violations.append(
-                f"v2 search_entities entity_redirects rows {v2_se_rows_by_src.get('entity_redirects', 0)} != publishable entity_redirects.parquet {redirects_rows}"
-            )
-        if labels_rows is not None and v2_se_rows_by_src.get("entity_labels", 0) > labels_rows:
-            violations.append(
-                f"v2 search_entities entity_labels rows {v2_se_rows_by_src.get('entity_labels', 0)} exceeds publishable entity_labels.parquet {labels_rows}"
-            )
-        if identifiers_rows is not None and v2_se_rows_by_src.get("entity_identifiers", 0) > identifiers_rows:
-            violations.append(
-                f"v2 search_entities entity_identifiers rows {v2_se_rows_by_src.get('entity_identifiers', 0)} exceeds publishable entity_identifiers.parquet {identifiers_rows}"
-            )
+        if v2_is_ring1_subset:
+            v2_org_cnt = v2_se_rows_by_src.get("organizations", 0)
+            if orgs_rows == 0:
+                if v2_org_cnt != 0:
+                    violations.append(
+                        f"v2 search_entities organizations rows {v2_org_cnt} != publishable organizations.parquet 0"
+                    )
+            elif v2_org_cnt <= 0 or v2_org_cnt > orgs_rows:
+                violations.append(
+                    f"v2 search_entities Ring-1 organizations rows {v2_org_cnt} outside valid range [1, {orgs_rows}]"
+                )
+        else:
+            if v2_se_rows_by_src.get("organizations", 0) != orgs_rows:
+                violations.append(
+                    f"v2 search_entities organizations rows {v2_se_rows_by_src.get('organizations', 0)} != publishable organizations.parquet {orgs_rows}"
+                )
+            if redirects_rows is not None and v2_se_rows_by_src.get("entity_redirects", 0) != redirects_rows:
+                violations.append(
+                    f"v2 search_entities entity_redirects rows {v2_se_rows_by_src.get('entity_redirects', 0)} != publishable entity_redirects.parquet {redirects_rows}"
+                )
+            if labels_rows is not None and v2_se_rows_by_src.get("entity_labels", 0) > labels_rows:
+                violations.append(
+                    f"v2 search_entities entity_labels rows {v2_se_rows_by_src.get('entity_labels', 0)} exceeds publishable entity_labels.parquet {labels_rows}"
+                )
+            if identifiers_rows is not None and v2_se_rows_by_src.get("entity_identifiers", 0) > identifiers_rows:
+                violations.append(
+                    f"v2 search_entities entity_identifiers rows {v2_se_rows_by_src.get('entity_identifiers', 0)} exceeds publishable entity_identifiers.parquet {identifiers_rows}"
+                )
 
     if violations:
         raise PrivacyAuditError("Privacy audit failed:\n- " + "\n- ".join(violations))
@@ -4429,6 +4987,423 @@ def audit_export_dir(
 _AUDIT_EXPORT_DIR_IMPL = audit_export_dir
 
 
+_MIN_STRICT_SHARD_BYTES = 16 * 1024  # Below 16 KiB, a 41-col Parquet footer alone exceeds cap (legacy tiny-cap fixtures)
+
+
+def _write_sharded_partition_streaming(
+    sub: pa.Table,
+    *,
+    table_name: str,
+    domain_col: str,
+    dom_val: str,
+    stage_dir: Path,
+    max_shard_bytes: int,
+    max_row_group_rows: int = PARQUET_ROW_GROUP_SIZE,
+    max_row_group_bytes: int = PARQUET_ROW_GROUP_MAX_BYTES,
+    min_row_group_rows: int = 1,
+    strict_shard_bytes: bool | None = None,
+    seq: list[int],
+) -> list[tuple[Path, _ParquetWriteResult]]:
+    """Single-pass streaming Parquet row-group shard writer (eliminates recursive binary-split write amp).
+
+    Streams bounded row groups directly into `_HashingFileSink` + `pq.ParquetWriter`, tracking exact
+    compressed bytes written and rolling cleanly to the next shard before exceeding `max_shard_bytes`
+    while computing exact `(sha256, bytes, rows, rowGroups)` in the same write pass.
+
+    Fail-closed valid control: whenever a single row group exceeds `max_shard_bytes` under strict mode
+    (`strict_shard_bytes=True`, or `strict_shard_bytes is None` with `max_shard_bytes >= 16 KiB` or
+    `rg_rows > 1`), raises `ValueError` immediately.
+    """
+    if max_row_group_rows < 1:
+        raise ValueError("max_row_group_rows must be >= 1")
+    if max_row_group_bytes < 1:
+        raise ValueError("max_row_group_bytes must be >= 1")
+    if min_row_group_rows < 1 or min_row_group_rows > max_row_group_rows:
+        raise ValueError("min_row_group_rows must be in [1, max_row_group_rows]")
+
+    is_strict = (
+        strict_shard_bytes
+        if strict_shard_bytes is not None
+        else (max_shard_bytes >= _MIN_STRICT_SHARD_BYTES)
+    )
+    dict_cols = _select_dictionary_columns(sub)
+
+    # Measure exact empty-schema Parquet header+footer bytes (~0.05 ms in-memory) and real
+    # per-row-group footer + ColumnIndex + OffsetIndex overhead on actual data samples so wide
+    # string tables (e.g. 41-col organization_crosswalk with 15-86 KiB/RG footers) never
+    # underestimate footer overhead.
+    _empty_buf = io.BytesIO()
+    pq.write_table(
+        sub.slice(0, 0),
+        _empty_buf,
+        compression=PARQUET_COMPRESSION,
+        compression_level=PARQUET_COMPRESSION_LEVEL,
+        use_dictionary=dict_cols,
+        dictionary_pagesize_limit=PARQUET_DICTIONARY_PAGE_SIZE_LIMIT,
+        write_statistics=PARQUET_WRITE_STATISTICS,
+        write_page_index=PARQUET_WRITE_PAGE_INDEX,
+    )
+    base_footer_bytes = _empty_buf.tell()
+    if sub.num_rows > 0:
+        s0 = sub.slice(0, 1)
+        _b1 = io.BytesIO()
+        _w1 = pq.ParquetWriter(
+            _b1,
+            sub.schema,
+            compression=PARQUET_COMPRESSION,
+            compression_level=PARQUET_COMPRESSION_LEVEL,
+            use_dictionary=dict_cols,
+            dictionary_pagesize_limit=PARQUET_DICTIONARY_PAGE_SIZE_LIMIT,
+            write_statistics=PARQUET_WRITE_STATISTICS,
+            write_page_index=PARQUET_WRITE_PAGE_INDEX,
+        )
+        _w1.write_table(s0, row_group_size=1)
+        _pre1 = _b1.tell()
+        _w1.close()
+        _f1 = max(0, _b1.tell() - _pre1)
+
+        s1 = sub.slice(sub.num_rows - 1, 1)
+        _b2 = io.BytesIO()
+        _w2 = pq.ParquetWriter(
+            _b2,
+            sub.schema,
+            compression=PARQUET_COMPRESSION,
+            compression_level=PARQUET_COMPRESSION_LEVEL,
+            use_dictionary=dict_cols,
+            dictionary_pagesize_limit=PARQUET_DICTIONARY_PAGE_SIZE_LIMIT,
+            write_statistics=PARQUET_WRITE_STATISTICS,
+            write_page_index=PARQUET_WRITE_PAGE_INDEX,
+        )
+        _w2.write_table(s0, row_group_size=1)
+        _w2.write_table(s1, row_group_size=1)
+        _pre2 = _b2.tell()
+        _w2.close()
+        _f2 = max(0, _b2.tell() - _pre2)
+
+        est_per_rg_footer = max(256, _f2 - _f1, _f1 - base_footer_bytes)
+        est_base_footer = max(base_footer_bytes, _f1 - est_per_rg_footer)
+    else:
+        est_base_footer = base_footer_bytes
+        est_per_rg_footer = max(256, base_footer_bytes // 2)
+
+    # Size each row group cleanly relative to max_shard_bytes:
+    # - Production (>= 2x RG cap, e.g. 64 MiB): full 32,768 rows / 32 MiB uncompressed RGs.
+    # - Caps above footer overhead: scale uncompressed RG budget to ~50% of available payload budget
+    #   for tight 1-pass packing (keeping small test caps like 4096 packing multiple rows per shard).
+    # - Legacy sub-footer fixture caps (e.g. 1 or 1024 with strict_shard_bytes is None): 1 row per shard.
+    payload_budget = max_shard_bytes - est_base_footer - est_per_rg_footer
+    if not is_strict and payload_budget <= 0:
+        eff_rg_rows = max(min_row_group_rows, 1)
+        target_arrow_bytes = 1
+    else:
+        eff_rg_rows = max_row_group_rows
+        if max_shard_bytes >= max_row_group_bytes * 2:
+            target_arrow_bytes = (
+                max(1, int(max_row_group_bytes * 0.95))
+                if max_row_group_bytes >= 1024
+                else max_row_group_bytes
+            )
+        else:
+            avail = max(1, payload_budget if payload_budget > 0 else max_shard_bytes)
+            target_arrow_bytes = min(max_row_group_bytes, max(1, int(avail * 0.50)))
+
+    def _open_shard() -> tuple[Path, BinaryIO, _HashingFileSink, pq.ParquetWriter]:
+        seq[0] += 1
+        tmp_path = stage_dir / f".part-{seq[0]:06d}.parquet.tmp"
+        raw_fh = tmp_path.open("wb")
+        sink = _HashingFileSink(raw_fh)
+        try:
+            writer = pq.ParquetWriter(
+                sink,
+                sub.schema,
+                compression=PARQUET_COMPRESSION,
+                compression_level=PARQUET_COMPRESSION_LEVEL,
+                use_dictionary=dict_cols,
+                dictionary_pagesize_limit=PARQUET_DICTIONARY_PAGE_SIZE_LIMIT,
+                write_statistics=PARQUET_WRITE_STATISTICS,
+                write_page_index=PARQUET_WRITE_PAGE_INDEX,
+            )
+        except BaseException:
+            raw_fh.close()
+            tmp_path.unlink(missing_ok=True)
+            raise
+        return tmp_path, raw_fh, sink, writer
+
+    def _close_shard(
+        tmp_path: Path,
+        raw_fh: BinaryIO,
+        sink: _HashingFileSink,
+        writer: pq.ParquetWriter,
+    ) -> tuple[_ParquetWriteResult, int]:
+        pre_close_bytes = sink.bytes_written
+        try:
+            try:
+                writer.close()
+            finally:
+                if not raw_fh.closed:
+                    raw_fh.close()
+            final_bytes = sink.bytes_written
+            footer_bytes = max(0, final_bytes - pre_close_bytes)
+            meta = pq.ParquetFile(tmp_path).metadata
+            num_rgs = meta.num_row_groups
+            max_rg_r = max((meta.row_group(i).num_rows for i in range(num_rgs)), default=0)
+            max_rg_b = max((meta.row_group(i).total_byte_size for i in range(num_rgs)), default=0)
+            res = _ParquetWriteResult(
+                path=tmp_path,
+                sha256=sink.hexdigest,
+                bytes=final_bytes,
+                rows=meta.num_rows,
+                num_row_groups=num_rgs,
+                max_row_group_rows=max_rg_r,
+                max_row_group_uncompressed_bytes=max_rg_b,
+            )
+            return res, footer_bytes
+        except BaseException:
+            tmp_path.unlink(missing_ok=True)
+            raise
+
+    def _rewrite_prefix_slices(prefix_slices: Sequence[tuple[int, int]]) -> tuple[Path, _ParquetWriteResult]:
+        p_path, p_fh, p_sink, p_writer = _open_shard()
+        try:
+            for s_off, s_take in prefix_slices:
+                p_writer.write_table(sub.slice(s_off, s_take), row_group_size=s_take)
+            p_res, _ = _close_shard(p_path, p_fh, p_sink, p_writer)
+            return p_path, p_res
+        except BaseException:
+            try:
+                p_writer.close()
+            except Exception:
+                pass
+            if not p_fh.closed:
+                p_fh.close()
+            p_path.unlink(missing_ok=True)
+            raise
+
+    slices: list[tuple[Path, _ParquetWriteResult]] = []
+    n = sub.num_rows
+    if n == 0:
+        tmp_path, raw_fh, sink, writer = _open_shard()
+        try:
+            writer.write_table(sub)
+            res, _ = _close_shard(tmp_path, raw_fh, sink, writer)
+        except BaseException:
+            tmp_path.unlink(missing_ok=True)
+            raise
+        if is_strict and res.bytes > max_shard_bytes:
+            tmp_path.unlink(missing_ok=True)
+            raise ValueError(
+                f"Single empty shard ({res.bytes} bytes) in {table_name}.{domain_col}={dom_val!r} "
+                f"exceeds max_shard_bytes ({max_shard_bytes})"
+            )
+        return [(tmp_path, res)]
+
+    cur_handle: tuple[Path, BinaryIO, _HashingFileSink, pq.ParquetWriter] | None = None
+    shard_rows = 0
+    shard_rgs = 0
+    shard_rg_slices: list[tuple[int, int]] = []
+    max_obs_rg_bytes = 0
+    max_obs_ratio = 0.0
+    obs_base_footer = est_base_footer
+    obs_per_rg_footer = est_per_rg_footer
+
+    def _check_single_rg_oversize(rg_rows: int, actual_bytes: int, tmp_path: Path) -> None:
+        if actual_bytes <= max_shard_bytes:
+            return
+        if is_strict or rg_rows > 1:
+            tmp_path.unlink(missing_ok=True)
+            raise ValueError(
+                f"Single row group ({rg_rows} rows, {actual_bytes} bytes) in "
+                f"{table_name}.{domain_col}={dom_val!r} exceeds max_shard_bytes ({max_shard_bytes})"
+            )
+
+    def _emit_or_peel_closed(
+        tmp_path: Path,
+        res: _ParquetWriteResult,
+        footer_bytes: int,
+        rg_slices: list[tuple[int, int]],
+    ) -> int | None:
+        """Finalize a closed shard; returns rewind offset if trailing RG(s) spilled over cap."""
+        nonlocal obs_base_footer, obs_per_rg_footer
+        if res.num_row_groups >= 1:
+            net_rg_footer = max(0, footer_bytes - base_footer_bytes)
+            per_rg = (net_rg_footer + res.num_row_groups - 1) // res.num_row_groups
+            obs_per_rg_footer = max(obs_per_rg_footer, per_rg)
+            obs_base_footer = max(obs_base_footer, base_footer_bytes + 256)
+        if res.bytes <= max_shard_bytes:
+            slices.append((tmp_path, res))
+            return None
+        if len(rg_slices) == 1:
+            if not is_strict and rg_slices[0][1] > 1:
+                # Tiny legacy cap (< 16 KiB) where schema+RG metadata exceeded cap on a small multi-row slice:
+                # shrink to single-row slices for that boundary rather than failing legacy fixture tests.
+                tmp_path.unlink(missing_ok=True)
+                s_off, s_take = rg_slices[0]
+                for r_idx in range(s_take):
+                    if len(slices) >= 100:
+                        raise ValueError(
+                            f"Partition {table_name}.{domain_col}={dom_val!r} split into >100 shards "
+                            "(max 100 for 2-digit shard_bucket '00'..'99'); increase shard_max_bytes"
+                        )
+                    r_path, r_res = _rewrite_prefix_slices([(s_off + r_idx, 1)])
+                    slices.append((r_path, r_res))
+                return None
+            _check_single_rg_oversize(rg_slices[0][1], res.bytes, tmp_path)
+            slices.append((tmp_path, res))
+            return None
+
+        # Multi-RG shard exceeded max_shard_bytes (entropy spike or wide-table footer growth).
+        # Try peeling 1 trailing RG first; if that still exceeds max_shard_bytes, binary-search
+        # the largest fitting prefix rg_slices[:k] (1 <= k < len(rg_slices)) and rewind to rg_slices[k][0].
+        tmp_path.unlink(missing_ok=True)
+        k_try = len(rg_slices) - 1
+        cand_path, cand_res = _rewrite_prefix_slices(rg_slices[:k_try])
+        if cand_res.bytes <= max_shard_bytes:
+            slices.append((cand_path, cand_res))
+            return rg_slices[k_try][0]
+
+        best_k = 0
+        best_pair: tuple[Path, _ParquetWriteResult] | None = None
+        first_fail: tuple[Path, _ParquetWriteResult] | None = None
+        if k_try == 1:
+            first_fail = (cand_path, cand_res)
+        else:
+            cand_path.unlink(missing_ok=True)
+            lo = 1
+            hi = k_try - 1
+            try:
+                while lo <= hi:
+                    mid = (lo + hi) // 2
+                    m_path, m_res = _rewrite_prefix_slices(rg_slices[:mid])
+                    if m_res.bytes <= max_shard_bytes:
+                        if best_pair is not None:
+                            best_pair[0].unlink(missing_ok=True)
+                        best_k = mid
+                        best_pair = (m_path, m_res)
+                        lo = mid + 1
+                    else:
+                        if mid == 1:
+                            if first_fail is not None:
+                                first_fail[0].unlink(missing_ok=True)
+                            first_fail = (m_path, m_res)
+                        else:
+                            m_path.unlink(missing_ok=True)
+                        hi = mid - 1
+            except BaseException:
+                if best_pair is not None:
+                    best_pair[0].unlink(missing_ok=True)
+                if first_fail is not None:
+                    first_fail[0].unlink(missing_ok=True)
+                raise
+
+        if best_pair is not None:
+            if first_fail is not None:
+                first_fail[0].unlink(missing_ok=True)
+            slices.append(best_pair)
+            return rg_slices[best_k][0]
+
+        # Even a single RG (rg_slices[:1]) exceeded max_shard_bytes.
+        if first_fail is None:
+            first_path, first_res = _rewrite_prefix_slices(rg_slices[:1])
+        else:
+            first_path, first_res = first_fail
+        if not is_strict and rg_slices[0][1] > 1:
+            first_path.unlink(missing_ok=True)
+            s_off, s_take = rg_slices[0]
+            for r_idx in range(s_take):
+                if len(slices) >= 100:
+                    raise ValueError(
+                        f"Partition {table_name}.{domain_col}={dom_val!r} split into >100 shards "
+                        "(max 100 for 2-digit shard_bucket '00'..'99'); increase shard_max_bytes"
+                    )
+                r_path, r_res = _rewrite_prefix_slices([(s_off + r_idx, 1)])
+                slices.append((r_path, r_res))
+            return rg_slices[1][0]
+        _check_single_rg_oversize(rg_slices[0][1], first_res.bytes, first_path)
+        slices.append((first_path, first_res))
+        return rg_slices[1][0]
+
+    try:
+        offset = 0
+        while offset < n:
+            if len(slices) >= 100:
+                raise ValueError(
+                    f"Partition {table_name}.{domain_col}={dom_val!r} split into >100 shards "
+                    "(max 100 for 2-digit shard_bucket '00'..'99'); increase shard_max_bytes"
+                )
+            take = min(eff_rg_rows, n - offset)
+            chunk = sub.slice(offset, take)
+            while take > min_row_group_rows and chunk.nbytes > target_arrow_bytes:
+                est = max(min_row_group_rows, int(take * (target_arrow_bytes / chunk.nbytes) * 0.9))
+                take = min(max(min_row_group_rows, take // 2), est) if est >= take else est
+                chunk = sub.slice(offset, take)
+
+            # Roll cleanly to the next shard BEFORE writing `chunk` if adding it would exceed cap.
+            if cur_handle is not None and shard_rows > 0:
+                tmp_p, r_fh, s_sink, p_wr = cur_handle
+                est_next_rg = max(max_obs_rg_bytes, int(chunk.nbytes * max_obs_ratio * 1.15) + 64)
+                est_footer = obs_base_footer + obs_per_rg_footer * (shard_rgs + 1)
+                if s_sink.bytes_written + est_next_rg + est_footer > max_shard_bytes:
+                    cur_handle = None
+                    res, f_bytes = _close_shard(tmp_p, r_fh, s_sink, p_wr)
+                    rewind_off = _emit_or_peel_closed(tmp_p, res, f_bytes, shard_rg_slices)
+                    shard_rows = 0
+                    shard_rgs = 0
+                    shard_rg_slices = []
+                    if rewind_off is not None:
+                        offset = rewind_off
+                        continue
+                    if len(slices) >= 100:
+                        raise ValueError(
+                            f"Partition {table_name}.{domain_col}={dom_val!r} split into >100 shards "
+                            "(max 100 for 2-digit shard_bucket '00'..'99'); increase shard_max_bytes"
+                        )
+
+            if cur_handle is None:
+                cur_handle = _open_shard()
+                shard_rows = 0
+                shard_rgs = 0
+                shard_rg_slices = []
+
+            tmp_p, r_fh, s_sink, p_wr = cur_handle
+            before_bytes = s_sink.bytes_written
+            p_wr.write_table(chunk, row_group_size=take)
+            rg_written = s_sink.bytes_written - before_bytes
+            shard_rows += take
+            shard_rgs += 1
+            shard_rg_slices.append((offset, take))
+            max_obs_rg_bytes = max(max_obs_rg_bytes, rg_written)
+            max_obs_ratio = max(max_obs_ratio, rg_written / max(1, chunk.nbytes))
+            offset += take
+
+            # Close now if at/over budget OR if we just wrote the final rows of the partition;
+            # any peeled tail RGs rewind `offset` and re-enter the unified main loop.
+            est_footer_now = obs_base_footer + obs_per_rg_footer * shard_rgs
+            if offset >= n or s_sink.bytes_written + est_footer_now > max_shard_bytes:
+                cur_handle = None
+                res, f_bytes = _close_shard(tmp_p, r_fh, s_sink, p_wr)
+                rewind_off = _emit_or_peel_closed(tmp_p, res, f_bytes, shard_rg_slices)
+                shard_rows = 0
+                shard_rgs = 0
+                shard_rg_slices = []
+                if rewind_off is not None:
+                    offset = rewind_off
+    except BaseException:
+        if cur_handle is not None:
+            tmp_p, r_fh, _s_sink, p_wr = cur_handle
+            try:
+                p_wr.close()
+            except Exception:
+                pass
+            if not r_fh.closed:
+                r_fh.close()
+            tmp_p.unlink(missing_ok=True)
+        for p, _ in slices:
+            p.unlink(missing_ok=True)
+        raise
+
+    return slices
+
+
 def _write_sharded_public_table(
     tbl: pa.Table,
     *,
@@ -4440,10 +5415,16 @@ def _write_sharded_public_table(
     clean_base: str,
     max_shard_bytes: int,
     written_hashes: dict[Path, str],
+    max_row_group_rows: int = PARQUET_ROW_GROUP_SIZE,
+    max_row_group_bytes: int = PARQUET_ROW_GROUP_MAX_BYTES,
+    min_row_group_rows: int = 1,
+    strict_shard_bytes: bool | None = None,
 ) -> dict[str, Any]:
     """Shard a publishable table into composite `(domain_col, shard_bucket)` Parquet parts (`<= max_shard_bytes`).
 
-    Keeps `domain_col` physically inside every Parquet part and guarantees unique
+    Uses a single-pass streaming Parquet row-group shard writer (`_write_sharded_partition_streaming`)
+    that computes exact `(sha256, bytes, rows)` in the same write pass with zero binary-split write
+    amplification. Keeps `domain_col` physically inside every Parquet part and guarantees unique
     `(domain_col, shard_bucket)` tuples compatible with DDK and DocSpec.
     """
     if max_shard_bytes < 1:
@@ -4465,25 +5446,25 @@ def _write_sharded_public_table(
     seen_pvals: set[tuple[str, str]] = set()
     seq = [0]
 
-    def _write_slice_bounded(slice_tbl: pa.Table, stage_dir: Path) -> list[tuple[Path, _ParquetWriteResult]]:
-        seq[0] += 1
-        tmp_path = stage_dir / f".part-{seq[0]:06d}.parquet.tmp"
-        _, res = _write_optimized_parquet_with_meta(slice_tbl, tmp_path, actual_keys)
-        if res.bytes <= max_shard_bytes or slice_tbl.num_rows <= 1:
-            return [(tmp_path, res)]
-        tmp_path.unlink(missing_ok=True)
-        mid = slice_tbl.num_rows // 2
-        return _write_slice_bounded(slice_tbl.slice(0, mid), stage_dir) + _write_slice_bounded(
-            slice_tbl.slice(mid, slice_tbl.num_rows - mid), stage_dir
-        )
-
     with tempfile.TemporaryDirectory(prefix=f".shard-{table_name}-", dir=table_dir) as tmp_stage:
         stage_dir = Path(tmp_stage)
         for dom_val in distinct_vals:
             sub = tbl.filter(pc.equal(tbl[domain_col], dom_val))
             if actual_keys and sub.num_rows > 1:
-                sub = sub.sort_by([(k, "ascending") for k in actual_keys])
-            slices = _write_slice_bounded(sub, stage_dir)
+                sub = sub.sort_by([(k, "ascending", "at_end") for k in actual_keys])
+            slices = _write_sharded_partition_streaming(
+                sub,
+                table_name=table_name,
+                domain_col=domain_col,
+                dom_val=dom_val,
+                stage_dir=stage_dir,
+                max_shard_bytes=max_shard_bytes,
+                max_row_group_rows=max_row_group_rows,
+                max_row_group_bytes=max_row_group_bytes,
+                min_row_group_rows=min_row_group_rows,
+                strict_shard_bytes=strict_shard_bytes,
+                seq=seq,
+            )
             if len(slices) > 100:
                 raise ValueError(
                     f"Partition {table_name}.{domain_col}={dom_val!r} split into {len(slices)} shards "
@@ -4525,6 +5506,40 @@ def _write_sharded_public_table(
     }
 
 
+def _search_writer_supports_ring1(fn: Any) -> bool:
+    """Return True if a search_entities writer explicitly declares Track 1 `ring1_only` parameter."""
+    return "ring1_only" in inspect.signature(fn).parameters
+
+
+def _resolve_search_dataset_input_location(
+    *,
+    search_input_uri: str | None,
+    r2_bucket: str | None,
+    r2_prefix: str,
+    search_rel_path: str,
+    search_url: str,
+    local_fallback_path: Path,
+) -> str:
+    if search_input_uri is not None:
+        return _validate_spicyengine_input_location(search_input_uri)
+    if isinstance(r2_bucket, str) and r2_bucket.strip():
+        clean_r2_prefix = validate_r2_prefix(r2_prefix)
+        return _validate_spicyengine_input_location(
+            f"r2://{r2_bucket.strip()}/{clean_r2_prefix}/{search_rel_path}"
+        )
+    parsed_search_url = urllib.parse.urlsplit(search_url)
+    if (
+        parsed_search_url.scheme in {"https", "s3", "r2"}
+        and parsed_search_url.hostname
+        and parsed_search_url.username is None
+        and parsed_search_url.password is None
+        and not parsed_search_url.query
+        and not parsed_search_url.fragment
+    ):
+        return search_url
+    return str(local_fallback_path.resolve())
+
+
 def _emit_publication_v2(
     *,
     v1_manifest: Mapping[str, Any],
@@ -4537,8 +5552,12 @@ def _emit_publication_v2(
     emit_derived_tables: bool = False,
     power_diff_prev_dir: Path | None = None,
     written_hashes: dict[Path, str],
+    search_input_uri: str | None = None,
+    r2_bucket: str | None = None,
+    r2_prefix: str = DEFAULT_R2_PREFIX,
+    release_slug: str = "",
 ) -> dict[str, Any]:
-    """Emit additive `publication.v2.json` with composite `(key, shard_bucket)` shards, optional CSR graph artifacts + familyShards, optional derived tables, and optional static powerDiff."""
+    """Emit additive `publication.v2.json` with composite `(key, shard_bucket)` shards, optional CSR graph artifacts + active CSR + familyShards, optional derived tables, and optional static powerDiff."""
     v2_tables: dict[str, dict[str, Any]] = {}
     for tname, v1_entry in v1_manifest["tables"].items():
         dom_col = SHARDED_TABLE_PARTITION_COLUMNS.get(tname)
@@ -4587,9 +5606,19 @@ def _emit_publication_v2(
                 ],
             }
 
-    v1_se = v1_manifest["searchEntities"]
-    if shard_max_bytes is not None and int(v1_se["rows"]) > 0:
+    v1_se = v1_manifest.get("searchEntities")
+    want_sharded_se = shard_max_bytes is not None and (v1_se is None or int(v1_se["rows"]) > 0)
+    if want_sharded_se:
+        assert shard_max_bytes is not None
         search_dir = release_dir / SEARCH_ENTITIES_DIR
+        search_dir.mkdir(parents=True, exist_ok=True)
+        sharded_extra: dict[str, Any] = {}
+        if _search_writer_supports_ring1(write_search_entities_sharded):
+            sharded_extra = {
+                "projected_relationships": release_dir / PUBLIC_TABLE_MAP["projected_relationships"].output_filename,
+                "sources": sorted(SEARCH_ENTITIES_RING1_SOURCES),
+                "ring1_only": True,
+            }
         with tempfile.TemporaryDirectory(prefix=".search-sharded-", dir=release_dir) as tmp_se:
             sharded_res = write_search_entities_sharded(
                 release_dir / PUBLIC_TABLE_MAP["organizations"].output_filename,
@@ -4599,6 +5628,7 @@ def _emit_publication_v2(
                 entity_identifiers=release_dir / PUBLIC_TABLE_MAP["entity_identifiers"].output_filename,
                 entity_redirects=release_dir / PUBLIC_TABLE_MAP["entity_redirects"].output_filename,
                 max_shard_bytes=shard_max_bytes,
+                **sharded_extra,
             )
             se_parts: list[dict[str, Any]] = []
             for shard in sharded_res["shards"]:
@@ -4621,18 +5651,56 @@ def _emit_publication_v2(
                         "rowGroups": int(shard["rowGroups"]),
                     }
                 )
+        if v1_se is not None:
+            dm_entry_v2 = dict(v1_se["datasetManifest"])
+            se_collection = v1_se["collection"]
+            se_key_enc = dict(sharded_res.get("keyEncoding") or v1_se["keyEncoding"])
+            se_sources = sorted(sharded_res.get("sources") or v1_se["sources"])
+        else:
+            # v2-only export (emit_legacy_v1=False): write search_entities/dataset.json pointing at sharded glob.
+            sharded_glob_rel = f"{rel_prefix}/{SEARCH_ENTITIES_DIR}/source_id=*/shard_bucket=*/part-*.parquet"
+            dataset_input_location = _resolve_search_dataset_input_location(
+                search_input_uri=search_input_uri,
+                r2_bucket=r2_bucket,
+                r2_prefix=r2_prefix,
+                search_rel_path=sharded_glob_rel,
+                search_url=f"{clean_base}/{sharded_glob_rel}",
+                local_fallback_path=search_dir,
+            )
+            eff_slug = release_slug or _slugify_release(str(v1_manifest["releaseId"]), str(v1_manifest["lockSha256"]))
+            dm_doc = build_search_entities_dataset_manifest(
+                dataset_input_location,
+                release_id=str(v1_manifest["releaseId"]),
+                release_slug=eff_slug,
+            )
+            dm_path = search_dir / SEARCH_ENTITIES_DATASET_FILENAME
+            staged_dm = dm_path.with_name(f".{SEARCH_ENTITIES_DATASET_FILENAME}.tmp")
+            dm_bytes = (json.dumps(dm_doc, indent=2, sort_keys=True) + "\n").encode("utf-8")
+            staged_dm.write_bytes(dm_bytes)
+            os.replace(staged_dm, dm_path)
+            dm_rel = f"{rel_prefix}/{SEARCH_ENTITIES_DIR}/{SEARCH_ENTITIES_DATASET_FILENAME}"
+            dm_entry_v2 = {
+                "path": dm_rel,
+                "url": f"{clean_base}/{dm_rel}",
+                "sha256": sha256(dm_bytes).hexdigest(),
+                "bytes": len(dm_bytes),
+            }
+            se_collection = SEARCH_ENTITIES_COLLECTION
+            se_key_enc = dict(sharded_res.get("keyEncoding") or SEARCH_ENTITIES_KEY_ENCODING)
+            se_sources = sorted(sharded_res.get("sources") or SEARCH_ENTITIES_SOURCES)
         v2_search_entities: dict[str, Any] = {
-            "collection": v1_se["collection"],
+            "collection": se_collection,
             "audience": "publishable",
             "rows": int(sharded_res["rows"]),
             "bytes": int(sharded_res["bytes"]),
             "partitionKeys": list(sharded_res["partitionKeys"]),
-            "keyEncoding": dict(v1_se["keyEncoding"]),
-            "sources": list(v1_se["sources"]),
+            "keyEncoding": se_key_enc,
+            "sources": se_sources,
             "parts": se_parts,
-            "datasetManifest": dict(v1_se["datasetManifest"]),
+            "datasetManifest": dm_entry_v2,
         }
     else:
+        assert v1_se is not None
         v2_search_entities = {
             "collection": v1_se["collection"],
             "audience": "publishable",
@@ -4678,12 +5746,13 @@ def _emit_publication_v2(
         from spicyentities.entity_graph import export_csr_parquet
 
         try:
-            csr_res = export_csr_parquet(
-                out_root,
-                release_dir,
-                emit_family_shards=True,
-                max_family_shard_bytes=GRAPH_FAMILY_SHARD_MAX_BYTES,
-            )
+            csr_kwargs: dict[str, Any] = {
+                "emit_family_shards": True,
+                "max_family_shard_bytes": GRAPH_FAMILY_SHARD_MAX_BYTES,
+            }
+            if "emit_active_csr" in inspect.signature(export_csr_parquet).parameters:
+                csr_kwargs["emit_active_csr"] = True
+            csr_res = export_csr_parquet(out_root, release_dir, **csr_kwargs)
         except BaseException:
             v2_path.unlink(missing_ok=True)
             raise
@@ -4702,6 +5771,29 @@ def _emit_publication_v2(
                 "bytes": int(fam_info["bytes"]),
                 "rows": int(fam_info["rows"]),
             }
+        active_manifest: dict[str, dict[str, Any]] | None = None
+        if csr_res.get("active"):
+            act_res = csr_res["active"]
+            act_topo_rel = f"{rel_prefix}/{act_res['topology']['rel_path']}"
+            act_nodes_rel = f"{rel_prefix}/{act_res['nodes']['rel_path']}"
+            written_hashes[Path(act_res["topology"]["path"]).resolve()] = act_res["topology"]["sha256"]
+            written_hashes[Path(act_res["nodes"]["path"]).resolve()] = act_res["nodes"]["sha256"]
+            active_manifest = {
+                "topology": {
+                    "path": act_topo_rel,
+                    "url": f"{clean_base}/{act_topo_rel}",
+                    "sha256": act_res["topology"]["sha256"],
+                    "bytes": int(act_res["topology"]["bytes"]),
+                    "rows": int(act_res["topology"]["rows"]),
+                },
+                "nodes": {
+                    "path": act_nodes_rel,
+                    "url": f"{clean_base}/{act_nodes_rel}",
+                    "sha256": act_res["nodes"]["sha256"],
+                    "bytes": int(act_res["nodes"]["bytes"]),
+                    "rows": int(act_res["nodes"]["rows"]),
+                },
+            }
         v2_manifest["graphArtifacts"] = {
             "audience": "publishable",
             "topology": {
@@ -4718,6 +5810,7 @@ def _emit_publication_v2(
                 "bytes": int(csr_res["nodes"]["bytes"]),
                 "rows": int(csr_res["nodes"]["rows"]),
             },
+            **({"active": active_manifest} if active_manifest is not None else {}),
             **({"familyShards": family_shards_manifest} if family_shards_manifest else {}),
         }
         staged_v2.write_text(json.dumps(v2_manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8")
@@ -4801,12 +5894,27 @@ def export_public_release(
     r2_bucket: str | None = None,
     r2_prefix: str = DEFAULT_R2_PREFIX,
     emit_v2: bool = False,
+    emit_legacy_v1: bool = True,
     shard_max_bytes: int | None = None,
     emit_graph_artifacts: bool = False,
     emit_derived_tables: bool = False,
     power_diff_prev_dir: Path | None = None,
 ) -> dict[str, Any]:
-    """Export a compiled catalog's `publishable`-only tables, run fail-closed audit, and write `publication.v1.json` (plus optional `publication.v2.json`)."""
+    """Export a compiled catalog's `publishable`-only tables, run fail-closed audit, and write `publication.v1.json` (unless `emit_legacy_v1=False`) plus optional `publication.v2.json`."""
+    if not isinstance(emit_legacy_v1, bool):
+        raise ValueError(f"emit_legacy_v1 must be a bool, got {emit_legacy_v1!r}")
+    will_emit_v2 = bool(
+        emit_v2
+        or shard_max_bytes is not None
+        or emit_graph_artifacts
+        or emit_derived_tables
+        or power_diff_prev_dir is not None
+    )
+    if not emit_legacy_v1 and not will_emit_v2:
+        raise ValueError(
+            "emit_legacy_v1=False requires emit_v2=True (or shard_max_bytes / emit_graph_artifacts / "
+            "emit_derived_tables / power_diff_prev_dir)"
+        )
     verified = verify_compiled_catalog(
         catalog_dir,
         data_dir=data_dir,
@@ -4855,16 +5963,14 @@ def export_public_release(
 
     orgs_raw = pq.read_table(verified.table_paths["organizations"])
     orgs_pub = _filter_publishable_audience(orgs_raw)
-    pub_org_ids = {v for v in orgs_pub["org_id"].to_pylist() if v is not None}
-    pub_org_arr = pa.array(sorted(pub_org_ids), type=pa.string())
+    pub_org_arr = pc.unique(pc.drop_null(_as_string_col(orgs_pub["org_id"])))
     orgs_pub = _filter_in_set(orgs_pub, "parent_org_id", pub_org_arr, allow_null=True)
-    # Recompute fixed-point org set in case any parent_org_id filter dropped a row
+    # Recompute fixed-point org set in Arrow (zero multi-million-row Python sets)
     while True:
-        next_org_ids = {v for v in orgs_pub["org_id"].to_pylist() if v is not None}
-        if next_org_ids == pub_org_ids:
+        next_org_arr = pc.unique(pc.drop_null(_as_string_col(orgs_pub["org_id"])))
+        if len(next_org_arr) == len(pub_org_arr):
             break
-        pub_org_ids = next_org_ids
-        pub_org_arr = pa.array(sorted(pub_org_ids), type=pa.string())
+        pub_org_arr = next_org_arr
         orgs_pub = _filter_in_set(orgs_pub, "parent_org_id", pub_org_arr, allow_null=True)
     orgs_total = orgs_raw.num_rows
     orgs_pub_count = orgs_pub.num_rows
@@ -4874,10 +5980,8 @@ def export_public_release(
     internal_rows_dropped += orgs_total - orgs_pub_count
     del orgs_raw
 
-    pub_people_ids = {v for v in people_pub["person_id"].to_pylist() if v is not None}
-    pub_people_arr = pa.array(sorted(pub_people_ids), type=pa.string())
-    pub_entity_ids = pub_people_ids | pub_org_ids
-    pub_entity_arr = pa.array(sorted(pub_entity_ids), type=pa.string())
+    pub_people_arr = pc.unique(pc.drop_null(_as_string_col(people_pub["person_id"])))
+    pub_entity_arr = pc.unique(pa.chunked_array([pub_people_arr, pub_org_arr]))
 
     # 2. entity_identifiers (strictly read-only audience filter for rev >= 68; legacy endpoint + hold filter for rev < 68)
     id_raw = pq.read_table(verified.table_paths["entity_identifiers"])
@@ -4920,13 +6024,15 @@ def export_public_release(
     internal_rows_dropped += identifiers_total - identifiers_pub_count
     del id_raw
 
-    # Write spine tables + entity_identifiers now and release people_pub/orgs_pub immediately;
-    # keep id_pub only long enough to extract publishable identifier lookup sets below.
+    # Write spine tables + entity_identifiers now and release all three immediately; downstream
+    # entity_resolution / entity_judgements / witness_appearance_decisions joins stream directly
+    # against these written Parquet files via bounded DuckDB SQL (zero 23M-tuple Python sets).
     _write_public_table("people", people_pub)
     del people_pub
     _write_public_table("organizations", orgs_pub)
     del orgs_pub
     _write_public_table("entity_identifiers", id_pub)
+    del id_pub
 
     # person_crosswalk (strictly read-only filter; identifier_count computed in DocSpec SQL)
     pcw_raw = pq.read_table(verified.table_paths["person_crosswalk"])
@@ -4937,275 +6043,254 @@ def export_public_release(
     _write_public_table("person_crosswalk", pcw_pub)
     del pcw_pub
 
-    # Build lookup sets of publishable identifier keys for judgements and witness decisions
-    pub_ident_keys: set[tuple[str, str, str]] = set()
-    pub_witness_keys: set[str] = set()
-    pub_lobbyist_ids: set[str] = set()
-    if {"entity_kind", "source_system", "source_identifier"} <= set(id_pub.column_names):
-        ek_list = id_pub["entity_kind"].to_pylist()
-        ss_list = id_pub["source_system"].to_pylist()
-        si_list = id_pub["source_identifier"].to_pylist()
-        for ek, ss, si in zip(ek_list, ss_list, si_list, strict=True):
-            pub_ident_keys.add((ek, ss, si))
-            if ss == "ct_witness_appearance":
-                pub_witness_keys.add(si)
-            elif ss == "lda_lobbyist":
-                pub_lobbyist_ids.add(si)
-        del ek_list, ss_list, si_list
-    del id_pub
-
     # 3. Remaining public tables: project, evict *_raw, write Parquet with hash-on-write, evict *_pub.
-    gov_unit_ids: set[str] = set()
-    if GOVERNMENT_NAMES.intersection(verified.table_paths):
+    has_gov = bool(GOVERNMENT_NAMES.intersection(verified.table_paths))
+    gov_unit_arr: pa.Array | None = None
+    if has_gov:
         for name in sorted(GOVERNMENT_NAMES):
             gov_tbl = pq.read_table(verified.table_paths[name])
             _assert_publishable_input(gov_tbl, name, require_column=True)
             if name == "government_units":
-                gov_unit_ids = set(gov_tbl["gov_unit_id"].to_pylist())
+                gov_unit_arr = pc.unique(pc.drop_null(_as_string_col(gov_tbl["gov_unit_id"])))
             _write_public_table(name, gov_tbl)
             del gov_tbl
 
-    resolution_ids = (pub_entity_ids | gov_unit_ids) if gov_unit_ids else pub_entity_ids
-    resolution_arr = pa.array(sorted(resolution_ids), type=pa.string()) if gov_unit_ids else pub_entity_arr
-    er_raw = pq.read_table(verified.table_paths["entity_resolution"])
-    as_of_str = as_of_str or _extract_as_of(er_raw)
-    er_pub = _filter_publishable_audience(er_raw)
-    er_pub = _filter_in_set(er_pub, "entity_id", resolution_arr, allow_null=False)
-    er_pub = _filter_in_set(er_pub, "current_entity_id", resolution_arr, allow_null=True)
-    er_pub = _filter_space_separated_ids(er_pub, "successor_entity_ids", resolution_ids)
-    er_pub = _filter_space_separated_ids(er_pub, "current_successor_entity_ids", resolution_ids)
-    internal_rows_dropped += er_raw.num_rows - er_pub.num_rows
-    del er_raw, gov_unit_ids, resolution_ids, resolution_arr
-    _write_public_table("entity_resolution", er_pub)
-    del er_pub
+    ident_parquet_path = release_dir / PUBLIC_TABLE_MAP["entity_identifiers"].output_filename
+    res_allowed_parquets: list[tuple[Path, str]] = [
+        (release_dir / PUBLIC_TABLE_MAP["people"].output_filename, "person_id"),
+        (release_dir / PUBLIC_TABLE_MAP["organizations"].output_filename, "org_id"),
+    ]
+    if has_gov and (release_dir / PUBLIC_TABLE_MAP["government_units"].output_filename).is_file():
+        res_allowed_parquets.append(
+            (release_dir / PUBLIC_TABLE_MAP["government_units"].output_filename, "gov_unit_id")
+        )
 
-    ocw_raw = pq.read_table(verified.table_paths["organization_crosswalk"])
-    ocw_pub = _filter_in_set(_filter_publishable_audience(ocw_raw), "org_id", pub_org_arr, allow_null=False)
-    ocw_pub = _filter_in_set(ocw_pub, "parent_org_id", pub_org_arr, allow_null=True)
-    internal_rows_dropped += ocw_raw.num_rows - ocw_pub.num_rows
-    del ocw_raw
-    _write_public_table("organization_crosswalk", ocw_pub)
-    del ocw_pub
+    with tempfile.TemporaryDirectory(prefix="spicyentities-export-duckdb-") as duckdb_tmp:
+        export_con = _open_bounded_export_duckdb(Path(duckdb_tmp))
+        try:
+            resolution_arr = (
+                pc.unique(pa.chunked_array([pub_entity_arr, gov_unit_arr]))
+                if gov_unit_arr is not None
+                else pub_entity_arr
+            )
+            er_raw = pq.read_table(verified.table_paths["entity_resolution"])
+            as_of_str = as_of_str or _extract_as_of(er_raw)
+            er_pub = _filter_publishable_audience(er_raw)
+            er_pub = _filter_in_set(er_pub, "entity_id", resolution_arr, allow_null=False)
+            er_pub = _filter_in_set(er_pub, "current_entity_id", resolution_arr, allow_null=True)
+            er_pub = _filter_space_separated_ids_duckdb(
+                export_con, er_pub, "successor_entity_ids", res_allowed_parquets
+            )
+            er_pub = _filter_space_separated_ids_duckdb(
+                export_con, er_pub, "current_successor_entity_ids", res_allowed_parquets
+            )
+            internal_rows_dropped += er_raw.num_rows - er_pub.num_rows
+            del er_raw, gov_unit_arr, resolution_arr
+            _write_public_table("entity_resolution", er_pub)
+            del er_pub
 
-    lab_raw = pq.read_table(verified.table_paths["entity_labels"])
-    lab_pub = _filter_in_set(_filter_publishable_audience(lab_raw), "entity_id", pub_entity_arr, allow_null=False)
-    internal_rows_dropped += lab_raw.num_rows - lab_pub.num_rows
-    del lab_raw
-    _write_public_table("entity_labels", lab_pub)
-    del lab_pub
+            ocw_raw = pq.read_table(verified.table_paths["organization_crosswalk"])
+            ocw_pub = _filter_in_set(_filter_publishable_audience(ocw_raw), "org_id", pub_org_arr, allow_null=False)
+            ocw_pub = _filter_in_set(ocw_pub, "parent_org_id", pub_org_arr, allow_null=True)
+            internal_rows_dropped += ocw_raw.num_rows - ocw_pub.num_rows
+            del ocw_raw
+            _write_public_table("organization_crosswalk", ocw_pub)
+            del ocw_pub
 
-    le_raw = pq.read_table(verified.table_paths["entity_lifecycle_events"])
-    le_pub = _filter_in_set(_filter_publishable_audience(le_raw), "entity_id", pub_entity_arr, allow_null=False)
-    le_pub = _filter_in_set(le_pub, "related_entity_id", pub_entity_arr, allow_null=True)
-    internal_rows_dropped += le_raw.num_rows - le_pub.num_rows
-    del le_raw
-    _write_public_table("entity_lifecycle_events", le_pub)
-    del le_pub
+            lab_raw = pq.read_table(verified.table_paths["entity_labels"])
+            lab_pub = _filter_in_set(_filter_publishable_audience(lab_raw), "entity_id", pub_entity_arr, allow_null=False)
+            internal_rows_dropped += lab_raw.num_rows - lab_pub.num_rows
+            del lab_raw
+            _write_public_table("entity_labels", lab_pub)
+            del lab_pub
 
-    rd_raw = pq.read_table(verified.table_paths["entity_redirects"])
-    rd_pub = _filter_publishable_audience(rd_raw)
-    rd_pub = _filter_in_set(rd_pub, "superseded_id", pub_entity_arr, allow_null=False)
-    rd_pub = _filter_in_set(rd_pub, "current_id", pub_entity_arr, allow_null=False)
-    rd_pub = _filter_in_set(rd_pub, "target_entity_id", pub_entity_arr, allow_null=True)
-    rd_pub = _filter_in_set(rd_pub, "entity_id", pub_entity_arr, allow_null=True)
-    internal_rows_dropped += rd_raw.num_rows - rd_pub.num_rows
-    del rd_raw
-    _write_public_table("entity_redirects", rd_pub)
-    del rd_pub
+            le_raw = pq.read_table(verified.table_paths["entity_lifecycle_events"])
+            le_pub = _filter_in_set(_filter_publishable_audience(le_raw), "entity_id", pub_entity_arr, allow_null=False)
+            le_pub = _filter_in_set(le_pub, "related_entity_id", pub_entity_arr, allow_null=True)
+            internal_rows_dropped += le_raw.num_rows - le_pub.num_rows
+            del le_raw
+            _write_public_table("entity_lifecycle_events", le_pub)
+            del le_pub
 
-    ej_raw = pq.read_table(verified.table_paths["entity_judgements"])
-    ej_pub = _filter_publishable_audience(ej_raw)
-    if "judgement" in ej_pub.column_names and ej_pub.num_rows > 0:
-        ej_pub = ej_pub.filter(pc.and_kleene(pc.is_valid(ej_pub["judgement"]), pc.equal(ej_pub["judgement"], "positive")))
-    if "retracted_at" in ej_pub.column_names and ej_pub.num_rows > 0:
-        ej_pub = ej_pub.filter(pc.is_null(ej_pub["retracted_at"]))
-    ej_pub = _filter_in_set(ej_pub, "left_entity_id", pub_entity_arr, allow_null=True)
-    ej_pub = _filter_in_set(ej_pub, "right_entity_id", pub_entity_arr, allow_null=True)
-    if (
-        ej_pub.num_rows > 0
-        and {"entity_kind", "left_source_system", "left_source_identifier", "right_source_system", "right_source_identifier"} <= set(ej_pub.column_names)
-    ):
-        ek_l = ej_pub["entity_kind"].to_pylist()
-        ls_l = ej_pub["left_source_system"].to_pylist()
-        li_l = ej_pub["left_source_identifier"].to_pylist()
-        rs_l = ej_pub["right_source_system"].to_pylist()
-        ri_l = ej_pub["right_source_identifier"].to_pylist()
-        keep_j = [
-            ((ek, ls, li) in pub_ident_keys and (ek, rs, ri) in pub_ident_keys)
-            for ek, ls, li, rs, ri in zip(ek_l, ls_l, li_l, rs_l, ri_l, strict=True)
-        ]
-        if not all(keep_j):
-            ej_pub = ej_pub.filter(pa.array(keep_j, type=pa.bool_()))
-    internal_rows_dropped += ej_raw.num_rows - ej_pub.num_rows
-    del ej_raw, pub_ident_keys
-    _write_public_table("entity_judgements", ej_pub)
-    del ej_pub
+            rd_raw = pq.read_table(verified.table_paths["entity_redirects"])
+            rd_pub = _filter_publishable_audience(rd_raw)
+            rd_pub = _filter_in_set(rd_pub, "superseded_id", pub_entity_arr, allow_null=False)
+            rd_pub = _filter_in_set(rd_pub, "current_id", pub_entity_arr, allow_null=False)
+            rd_pub = _filter_in_set(rd_pub, "target_entity_id", pub_entity_arr, allow_null=True)
+            rd_pub = _filter_in_set(rd_pub, "entity_id", pub_entity_arr, allow_null=True)
+            internal_rows_dropped += rd_raw.num_rows - rd_pub.num_rows
+            del rd_raw
+            _write_public_table("entity_redirects", rd_pub)
+            del rd_pub
 
-    rel_raw = pq.read_table(verified.table_paths["projected_relationships"])
-    as_of_str = as_of_str or _extract_as_of(rel_raw)
-    rel_pub = _filter_publishable_audience(rel_raw)
-    rel_pub = _filter_in_set(rel_pub, "subject_entity_id", pub_entity_arr, allow_null=False)
-    rel_pub = _filter_in_set(rel_pub, "object_entity_id", pub_entity_arr, allow_null=False)
-    relationships_total = rel_raw.num_rows
-    relationships_pub_count = rel_pub.num_rows
-    relationships_by_type = _grouped_audience_counts(rel_raw, rel_pub, "relationship_type")
-    internal_rows_dropped += relationships_total - relationships_pub_count
-    del rel_raw
-    _write_public_table("projected_relationships", rel_pub)
-    pub_rel_keys_arr = (
-        pc.unique(pc.drop_null(_as_string_col(rel_pub["relationship_key"])))
-        if "relationship_key" in rel_pub.column_names and rel_pub.num_rows > 0
-        else pa.array([], type=pa.string())
-    )
-    del rel_pub
+            ej_raw = pq.read_table(verified.table_paths["entity_judgements"])
+            ej_pub = _filter_publishable_audience(ej_raw)
+            if "judgement" in ej_pub.column_names and ej_pub.num_rows > 0:
+                ej_pub = ej_pub.filter(
+                    pc.and_kleene(pc.is_valid(ej_pub["judgement"]), pc.equal(ej_pub["judgement"], "positive"))
+                )
+            if "retracted_at" in ej_pub.column_names and ej_pub.num_rows > 0:
+                ej_pub = ej_pub.filter(pc.is_null(ej_pub["retracted_at"]))
+            ej_pub = _filter_in_set(ej_pub, "left_entity_id", pub_entity_arr, allow_null=True)
+            ej_pub = _filter_in_set(ej_pub, "right_entity_id", pub_entity_arr, allow_null=True)
+            ej_pub = _filter_judgements_by_identifiers_duckdb(export_con, ej_pub, ident_parquet_path)
+            internal_rows_dropped += ej_raw.num_rows - ej_pub.num_rows
+            del ej_raw
+            _write_public_table("entity_judgements", ej_pub)
+            del ej_pub
 
-    episodes_counts: dict[str, int] | None = None
-    if "relationship_episodes" in verified.table_paths:
-        ep_raw = pq.read_table(verified.table_paths["relationship_episodes"])
-        as_of_str = as_of_str or _extract_as_of(ep_raw)
-        ep_pub = _filter_publishable_audience(ep_raw)
-        ep_pub = _filter_in_set(ep_pub, "subject_entity_id", pub_entity_arr, allow_null=False)
-        ep_pub = _filter_in_set(ep_pub, "object_entity_id", pub_entity_arr, allow_null=False)
-        ep_pub = _filter_in_set(ep_pub, "relationship_key", pub_rel_keys_arr, allow_null=False)
-        ep_total = ep_raw.num_rows
-        ep_pub_count = ep_pub.num_rows
-        episodes_counts = {
-            "total": ep_total,
-            "publishable": ep_pub_count,
-            "internal": ep_total - ep_pub_count,
-        }
-        internal_rows_dropped += ep_total - ep_pub_count
-        del ep_raw
-        _write_public_table("relationship_episodes", ep_pub)
-        del ep_pub
-    del pub_rel_keys_arr
+            rel_raw = pq.read_table(verified.table_paths["projected_relationships"])
+            as_of_str = as_of_str or _extract_as_of(rel_raw)
+            rel_pub = _filter_publishable_audience(rel_raw)
+            rel_pub = _filter_in_set(rel_pub, "subject_entity_id", pub_entity_arr, allow_null=False)
+            rel_pub = _filter_in_set(rel_pub, "object_entity_id", pub_entity_arr, allow_null=False)
+            relationships_total = rel_raw.num_rows
+            relationships_pub_count = rel_pub.num_rows
+            relationships_by_type = _grouped_audience_counts(rel_raw, rel_pub, "relationship_type")
+            internal_rows_dropped += relationships_total - relationships_pub_count
+            del rel_raw
+            _write_public_table("projected_relationships", rel_pub)
+            pub_rel_keys_arr = (
+                pc.unique(pc.drop_null(_as_string_col(rel_pub["relationship_key"])))
+                if "relationship_key" in rel_pub.column_names and rel_pub.num_rows > 0
+                else pa.array([], type=pa.string())
+            )
+            del rel_pub
 
-    wd_raw = pq.read_table(verified.table_paths["witness_appearance_decisions"])
-    wd_pub = _filter_publishable_audience(wd_raw)
-    if "decision" in wd_pub.column_names and wd_pub.num_rows > 0:
-        wd_pub = wd_pub.filter(pc.equal(wd_pub["decision"], "accepted"))
-    wd_pub = _filter_in_set(wd_pub, "entity_id", pub_people_arr, allow_null=True)
-    wd_pub = _filter_in_set(wd_pub, "person_id", pub_people_arr, allow_null=True)
-    if wd_pub.num_rows > 0 and "witness_key" in wd_pub.column_names:
-        wk_list = wd_pub["witness_key"].to_pylist()
-        lob_list = wd_pub["lda_lobbyist_id"].to_pylist() if "lda_lobbyist_id" in wd_pub.column_names else [None] * len(wk_list)
-        keep_w = [
-            (wk in pub_witness_keys and (lob is None or lob in pub_lobbyist_ids))
-            for wk, lob in zip(wk_list, lob_list, strict=True)
-        ]
-        if not all(keep_w):
-            wd_pub = wd_pub.filter(pa.array(keep_w, type=pa.bool_()))
-    internal_rows_dropped += wd_raw.num_rows - wd_pub.num_rows
-    del wd_raw, pub_witness_keys, pub_lobbyist_ids, pub_org_ids, pub_org_arr, pub_people_ids, pub_people_arr, pub_entity_ids, pub_entity_arr
-    _write_public_table("witness_appearance_decisions", wd_pub)
-    del wd_pub
+            episodes_counts: dict[str, int] | None = None
+            if "relationship_episodes" in verified.table_paths:
+                ep_raw = pq.read_table(verified.table_paths["relationship_episodes"])
+                as_of_str = as_of_str or _extract_as_of(ep_raw)
+                ep_pub = _filter_publishable_audience(ep_raw)
+                ep_pub = _filter_in_set(ep_pub, "subject_entity_id", pub_entity_arr, allow_null=False)
+                ep_pub = _filter_in_set(ep_pub, "object_entity_id", pub_entity_arr, allow_null=False)
+                ep_pub = _filter_in_set(ep_pub, "relationship_key", pub_rel_keys_arr, allow_null=False)
+                ep_total = ep_raw.num_rows
+                ep_pub_count = ep_pub.num_rows
+                episodes_counts = {
+                    "total": ep_total,
+                    "publishable": ep_pub_count,
+                    "internal": ep_total - ep_pub_count,
+                }
+                internal_rows_dropped += ep_total - ep_pub_count
+                del ep_raw
+                _write_public_table("relationship_episodes", ep_pub)
+                del ep_pub
+            del pub_rel_keys_arr
+
+            wd_raw = pq.read_table(verified.table_paths["witness_appearance_decisions"])
+            wd_pub = _filter_publishable_audience(wd_raw)
+            if "decision" in wd_pub.column_names and wd_pub.num_rows > 0:
+                wd_pub = wd_pub.filter(pc.equal(wd_pub["decision"], "accepted"))
+            wd_pub = _filter_in_set(wd_pub, "entity_id", pub_people_arr, allow_null=True)
+            wd_pub = _filter_in_set(wd_pub, "person_id", pub_people_arr, allow_null=True)
+            wd_pub = _filter_witness_decisions_by_identifiers_duckdb(export_con, wd_pub, ident_parquet_path)
+            internal_rows_dropped += wd_raw.num_rows - wd_pub.num_rows
+            del wd_raw, pub_org_arr, pub_people_arr, pub_entity_arr
+            _write_public_table("witness_appearance_decisions", wd_pub)
+            del wd_pub
+        finally:
+            export_con.close()
 
     tables_manifest: dict[str, dict[str, Any]] = {
         spec.name: raw_tables_manifest[spec.name] for spec in publication_tables(verified.release_id)
     }
 
     # 4b. Emit unified content-addressed search_entities/part-<sha12>.parquet + dataset.json
-    # by streaming the already-written, privacy-filtered publishable Parquet files through DuckDB
-    # (5 sources, plural facets, bounded RSS < 2 GiB).
+    # when emitting v1 (or unsharded v2). When emit_legacy_v1=False AND shard_max_bytes is set,
+    # skip building the legacy monolithic search_entities parquet (-5.65 GiB) and emit only sharded v2 parts.
     pa.default_memory_pool().release_unused()
-    search_dir = release_dir / SEARCH_ENTITIES_DIR
-    search_written = write_search_entities_duckdb(
-        release_dir / PUBLIC_TABLE_MAP["organizations"].output_filename,
-        release_dir / PUBLIC_TABLE_MAP["entity_labels"].output_filename,
-        release_dir / PUBLIC_TABLE_MAP["people"].output_filename,
-        search_dir,
-        entity_identifiers=release_dir / PUBLIC_TABLE_MAP["entity_identifiers"].output_filename,
-        entity_redirects=release_dir / PUBLIC_TABLE_MAP["entity_redirects"].output_filename,
-    )
-    search_stats = search_written["stats"]
-    written_hashes[search_written["path"].resolve()] = search_written["sha256"]
-    search_rel_path = f"{rel_prefix}/{SEARCH_ENTITIES_DIR}/{search_written['filename']}"
-    search_url = f"{clean_base}/{search_rel_path}"
-
-    # Resolve search_entities/dataset.json input.parquet URI:
-    # - Release-pinned paths (`releases/<slug>/search_entities/part-<sha12>.parquet`) update SereneDB
-    #   via `spicyengine publish <dataset.json> --collection spicy_entities`; `spicyengine refresh`
-    #   reindexes a stable glob URI supplied via `--search-input-uri`.
-    # - Prefer explicit `search_input_uri`, then direct `r2://<bucket>/<prefix>/...` (avoiding WAF
-    #   and using Wave 2A persistent R2 secrets), then HTTPS, falling back to local path only for
-    #   non-R2 local exports (refused fail-closed by `publish_export_to_r2()`).
-    if search_input_uri is not None:
-        dataset_input_location = _validate_spicyengine_input_location(search_input_uri)
-    elif isinstance(r2_bucket, str) and r2_bucket.strip():
-        clean_r2_prefix = validate_r2_prefix(r2_prefix)
-        dataset_input_location = _validate_spicyengine_input_location(
-            f"r2://{r2_bucket.strip()}/{clean_r2_prefix}/{search_rel_path}"
+    emit_monolithic_search = emit_legacy_v1 or shard_max_bytes is None
+    search_written: dict[str, Any] | None = None
+    search_entities_manifest: dict[str, Any] | None = None
+    if emit_monolithic_search:
+        search_dir = release_dir / SEARCH_ENTITIES_DIR
+        se_extra: dict[str, Any] = {}
+        if _search_writer_supports_ring1(write_search_entities_duckdb):
+            se_extra = {
+                "projected_relationships": release_dir / PUBLIC_TABLE_MAP["projected_relationships"].output_filename,
+                "sources": sorted(SEARCH_ENTITIES_RING1_SOURCES),
+                "ring1_only": True,
+            }
+        search_written = write_search_entities_duckdb(
+            release_dir / PUBLIC_TABLE_MAP["organizations"].output_filename,
+            release_dir / PUBLIC_TABLE_MAP["entity_labels"].output_filename,
+            release_dir / PUBLIC_TABLE_MAP["people"].output_filename,
+            search_dir,
+            entity_identifiers=release_dir / PUBLIC_TABLE_MAP["entity_identifiers"].output_filename,
+            entity_redirects=release_dir / PUBLIC_TABLE_MAP["entity_redirects"].output_filename,
+            **se_extra,
         )
-    else:
-        parsed_search_url = urllib.parse.urlsplit(search_url)
-        if (
-            parsed_search_url.scheme in {"https", "s3", "r2"}
-            and parsed_search_url.hostname
-            and parsed_search_url.username is None
-            and parsed_search_url.password is None
-            and not parsed_search_url.query
-            and not parsed_search_url.fragment
-        ):
-            dataset_input_location = search_url
-        else:
-            dataset_input_location = str(search_written["path"].resolve())
+        search_stats = search_written["stats"]
+        written_hashes[search_written["path"].resolve()] = search_written["sha256"]
+        search_rel_path = f"{rel_prefix}/{SEARCH_ENTITIES_DIR}/{search_written['filename']}"
+        search_url = f"{clean_base}/{search_rel_path}"
 
-    dataset_manifest_doc = build_search_entities_dataset_manifest(
-        dataset_input_location,
-        release_id=verified.release_id,
-        release_slug=release_slug,
-    )
-    dataset_manifest_path = search_dir / SEARCH_ENTITIES_DATASET_FILENAME
-    staged_dataset_manifest = dataset_manifest_path.with_name(f".{SEARCH_ENTITIES_DATASET_FILENAME}.tmp")
-    dataset_manifest_bytes = (json.dumps(dataset_manifest_doc, indent=2, sort_keys=True) + "\n").encode("utf-8")
-    staged_dataset_manifest.write_bytes(dataset_manifest_bytes)
-    os.replace(staged_dataset_manifest, dataset_manifest_path)
-    dataset_manifest_rel_path = f"{rel_prefix}/{SEARCH_ENTITIES_DIR}/{SEARCH_ENTITIES_DATASET_FILENAME}"
+        dataset_input_location = _resolve_search_dataset_input_location(
+            search_input_uri=search_input_uri,
+            r2_bucket=r2_bucket,
+            r2_prefix=r2_prefix,
+            search_rel_path=search_rel_path,
+            search_url=search_url,
+            local_fallback_path=search_written["path"],
+        )
 
-    search_entities_manifest: dict[str, Any] = {
-        "collection": SEARCH_ENTITIES_COLLECTION,
-        "audience": "publishable",
-        "path": search_rel_path,
-        "url": search_url,
-        "sha256": search_written["sha256"],
-        "bytes": search_written["bytes"],
-        "rows": search_written["rows"],
-        "rowGroups": search_written["rowGroups"],
-        "maxRowGroupRows": search_written["maxRowGroupRows"],
-        "maxRowGroupUncompressedBytes": search_written["maxRowGroupUncompressedBytes"],
-        "compression": SEARCH_PARQUET_COMPRESSION,
-        "compressionLevel": SEARCH_PARQUET_COMPRESSION_LEVEL,
-        "writePageIndex": SEARCH_PARQUET_WRITE_PAGE_INDEX,
-        "sortKey": search_written["sortKey"],
-        "keyEncoding": dict(SEARCH_ENTITIES_KEY_ENCODING),
-        "sources": sorted(SEARCH_ENTITIES_SOURCES),
-        "rowsBySource": dict(search_stats["rowsBySource"]),
-        "buildStats": {
-            "droppedOverlongKeys": search_stats["droppedOverlongKeys"],
-            "droppedInvalidRows": search_stats["droppedInvalidRows"],
-            "dedupedRows": search_stats["dedupedRows"],
-        },
-        "datasetManifest": {
-            "path": dataset_manifest_rel_path,
-            "url": f"{clean_base}/{dataset_manifest_rel_path}",
-            "sha256": sha256(dataset_manifest_bytes).hexdigest(),
-            "bytes": len(dataset_manifest_bytes),
-        },
-    }
+        dataset_manifest_doc = build_search_entities_dataset_manifest(
+            dataset_input_location,
+            release_id=verified.release_id,
+            release_slug=release_slug,
+        )
+        dataset_manifest_path = search_dir / SEARCH_ENTITIES_DATASET_FILENAME
+        staged_dataset_manifest = dataset_manifest_path.with_name(f".{SEARCH_ENTITIES_DATASET_FILENAME}.tmp")
+        dataset_manifest_bytes = (json.dumps(dataset_manifest_doc, indent=2, sort_keys=True) + "\n").encode("utf-8")
+        staged_dataset_manifest.write_bytes(dataset_manifest_bytes)
+        os.replace(staged_dataset_manifest, dataset_manifest_path)
+        dataset_manifest_rel_path = f"{rel_prefix}/{SEARCH_ENTITIES_DIR}/{SEARCH_ENTITIES_DATASET_FILENAME}"
 
-    # 5. FAIL-CLOSED PRIVACY AUDIT before writing publication.v1.json!
+        search_entities_manifest = {
+            "collection": SEARCH_ENTITIES_COLLECTION,
+            "audience": "publishable",
+            "path": search_rel_path,
+            "url": search_url,
+            "sha256": search_written["sha256"],
+            "bytes": search_written["bytes"],
+            "rows": search_written["rows"],
+            "rowGroups": search_written["rowGroups"],
+            "maxRowGroupRows": search_written["maxRowGroupRows"],
+            "maxRowGroupUncompressedBytes": search_written["maxRowGroupUncompressedBytes"],
+            "compression": SEARCH_PARQUET_COMPRESSION,
+            "compressionLevel": SEARCH_PARQUET_COMPRESSION_LEVEL,
+            "writePageIndex": SEARCH_PARQUET_WRITE_PAGE_INDEX,
+            "sortKey": search_written["sortKey"],
+            "keyEncoding": dict(search_written.get("keyEncoding") or SEARCH_ENTITIES_KEY_ENCODING),
+            "sources": sorted(search_written.get("sources") or SEARCH_ENTITIES_SOURCES),
+            "rowsBySource": dict(search_stats["rowsBySource"]),
+            "buildStats": {
+                "droppedOverlongKeys": search_stats["droppedOverlongKeys"],
+                "droppedInvalidRows": search_stats["droppedInvalidRows"],
+                "dedupedRows": search_stats["dedupedRows"],
+            },
+            "datasetManifest": {
+                "path": dataset_manifest_rel_path,
+                "url": f"{clean_base}/{dataset_manifest_rel_path}",
+                "sha256": sha256(dataset_manifest_bytes).hexdigest(),
+                "bytes": len(dataset_manifest_bytes),
+            },
+        }
+
+    # 5. FAIL-CLOSED PRIVACY AUDIT before writing publication manifest(s)!
     if audit_export_dir is _AUDIT_EXPORT_DIR_IMPL:
         audit_report = _audit_export_dir_impl(
             release_dir,
             require_zstd_and_sort=True,
-            require_search_entities=True,
+            require_search_entities=emit_monolithic_search,
             known_hashes=written_hashes,
         )
     else:
         audit_report = audit_export_dir(
             release_dir,
             require_zstd_and_sort=True,
-            require_search_entities=True,
+            require_search_entities=emit_monolithic_search,
         )
 
     pending_review_counts = _aggregate_pending_review_counts(verified.data_dir)
@@ -5269,7 +6354,7 @@ def export_public_release(
         "baseUrl": clean_base,
         "prefix": rel_prefix,
         "tables": tables_manifest,
-        "searchEntities": search_entities_manifest,
+        **({"searchEntities": search_entities_manifest} if search_entities_manifest is not None else {}),
         **({"coverageLedger": coverage_ledger_manifest} if coverage_ledger_manifest is not None else {}),
         "privacyAudit": {
             "passed": True,
@@ -5282,20 +6367,27 @@ def export_public_release(
             "verifiedAt": audit_report["verifiedAt"],
         },
         "statutoryNotice": STATUTORY_NOTICE,
-        "duckdbExamples": _build_duckdb_examples(
-            clean_base,
-            rel_prefix,
-            search_entities_filename=search_written["filename"],
+        **(
+            {
+                "duckdbExamples": _build_duckdb_examples(
+                    clean_base,
+                    rel_prefix,
+                    search_entities_filename=search_written["filename"],
+                )
+            }
+            if search_written is not None
+            else {}
         ),
     }
 
-    manifest_path = out_root / "publication.v1.json"
-    staged_manifest = manifest_path.with_name("publication.v1.json.tmp")
-    staged_manifest.write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8")
-    os.replace(staged_manifest, manifest_path)
+    if emit_legacy_v1:
+        manifest_path = out_root / "publication.v1.json"
+        staged_manifest = manifest_path.with_name("publication.v1.json.tmp")
+        staged_manifest.write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        os.replace(staged_manifest, manifest_path)
 
-    if emit_v2 or shard_max_bytes is not None or emit_graph_artifacts or emit_derived_tables or power_diff_prev_dir is not None:
-        _emit_publication_v2(
+    if will_emit_v2:
+        v2_manifest = _emit_publication_v2(
             v1_manifest=manifest,
             out_root=out_root,
             release_dir=release_dir,
@@ -5306,21 +6398,41 @@ def export_public_release(
             emit_derived_tables=emit_derived_tables,
             power_diff_prev_dir=power_diff_prev_dir,
             written_hashes=written_hashes,
+            search_input_uri=search_input_uri,
+            r2_bucket=r2_bucket,
+            r2_prefix=r2_prefix,
+            release_slug=release_slug,
         )
+        if not emit_legacy_v1:
+            # Remove unsharded monolith Parquet files superseded by multi-part v2 shards (-8.25 GiB).
+            for tname, v2_entry in v2_manifest["tables"].items():
+                if v2_entry.get("partitionKeys"):
+                    mono_path = (release_dir / PUBLIC_TABLE_MAP[tname].output_filename).resolve()
+                    mono_path.unlink(missing_ok=True)
+                    written_hashes.pop(mono_path, None)
         # Re-audit release_dir fail-closed including all newly written v2 shards & graph artifacts.
         if audit_export_dir is _AUDIT_EXPORT_DIR_IMPL:
-            _audit_export_dir_impl(
+            final_audit = _audit_export_dir_impl(
                 release_dir,
                 require_zstd_and_sort=True,
                 require_search_entities=True,
                 known_hashes=written_hashes,
             )
         else:
-            audit_export_dir(
+            final_audit = audit_export_dir(
                 release_dir,
                 require_zstd_and_sort=True,
                 require_search_entities=True,
             )
+        if not emit_legacy_v1:
+            v2_manifest["privacyAudit"]["publishableSearchEntities"] = final_audit["publishableSearchEntities"]
+            v2_manifest["privacyAudit"]["searchEntitiesAudited"] = final_audit["searchEntitiesAudited"]
+            v2_manifest["privacyAudit"]["verifiedAt"] = final_audit["verifiedAt"]
+            v2_path = out_root / "publication.v2.json"
+            staged_v2 = v2_path.with_name("publication.v2.json.tmp")
+            staged_v2.write_text(json.dumps(v2_manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+            os.replace(staged_v2, v2_path)
+            return v2_manifest
     return manifest
 
 
@@ -5405,24 +6517,18 @@ def _validate_v2_top_level_single_part_fields(
 
 
 def verify_export_dir(export_dir: Path) -> dict[str, Any]:
-    """Verify `publication.v1.json`, every file's SHA-256/size/rows, and re-run `audit_export_dir`."""
+    """Verify `publication.v1.json` (and/or standalone `publication.v2.json`), every file's single-pass SHA-256/MD5/ETag/size/rows, and re-run `audit_export_dir`."""
     root = Path(export_dir).resolve(strict=True)
     manifest_path = root / "publication.v1.json"
-    if not manifest_path.is_file():
+    v2_path = root / "publication.v2.json"
+    if manifest_path.is_symlink():
+        raise ValueError("publication.v1.json traverses or targets a symlink")
+    if v2_path.is_symlink():
+        raise ValueError("publication.v2.json traverses or targets a symlink")
+    has_v1 = manifest_path.is_file()
+    has_v2 = v2_path.is_file()
+    if not has_v1 and not has_v2:
         raise FileNotFoundError(f"Missing publication.v1.json in {root}")
-    manifest_bytes = manifest_path.read_bytes()
-    manifest = json.loads(manifest_bytes)
-    if manifest.get("schemaVersion") != SCHEMA_VERSION:
-        raise ValueError(f"Unsupported schemaVersion {manifest.get('schemaVersion')!r}; expected {SCHEMA_VERSION!r}")
-
-    prefix = str(manifest.get("prefix") or "").strip("/")
-    release_dir = (root / prefix).resolve() if prefix else root
-    try:
-        release_dir.relative_to(root)
-    except ValueError as exc:
-        raise ValueError(f"Manifest prefix {prefix!r} escapes export directory {root}") from exc
-    if not release_dir.is_dir():
-        raise FileNotFoundError(f"Manifest release directory missing on disk: {prefix!r}")
 
     # Refuse any forbidden internal/quarantine parquet anywhere under the export root
     for p in sorted(root.rglob("*.parquet")):
@@ -5432,165 +6538,198 @@ def verify_export_dir(export_dir: Path) -> dict[str, Any]:
                 f"Forbidden internal/quarantine table present in export: {p.relative_to(root).as_posix()}"
             )
 
-    tables = manifest.get("tables") or {}
-    rev = seed_revision(manifest["releaseId"]) or 0
-    expected = {spec.name for spec in publication_tables(manifest["releaseId"])}
-    missing_required = sorted(expected - set(tables))
-    if set(tables).intersection(GOVERNMENT_NAMES - expected):
-        raise PrivacyAuditError("Unexpected government table on an earlier release")
-    if set(tables).intersection(EPISODE_NAMES - expected):
-        raise PrivacyAuditError("Unexpected episode table on an earlier release")
-    if missing_required:
-        raise ValueError(
-            "publication.v1.json is missing required public table(s): " + ", ".join(missing_required)
-        )
     manifest_paths: set[Path] = set()
     verified_hashes: dict[Path, str] = {}
-    for name, entry in tables.items():
-        clean_rel_path = _validate_manifest_rel_path(name, entry.get("path"))
-        path = (root / clean_rel_path).resolve()
-        try:
-            path.relative_to(release_dir)
-        except ValueError as exc:
-            raise ValueError(f"Manifest table {name!r} path {entry['path']!r} escapes release dir") from exc
-        if not path.is_file():
-            raise FileNotFoundError(f"Manifest table {name!r} missing on disk: {entry['path']}")
-        manifest_paths.add(path)
-        size = path.stat().st_size
-        if size != entry["bytes"]:
-            raise ValueError(f"Table {name!r} byte size {size} != manifest {entry['bytes']}")
-        digest = _sha256_file(path)
-        if digest != entry["sha256"]:
-            raise ValueError(f"Table {name!r} SHA-256 {digest} != manifest {entry['sha256']}")
-        verified_hashes[path] = digest
-        pf = pq.ParquetFile(path)
-        if pf.metadata.num_rows != entry["rows"]:
-            raise ValueError(f"Table {name!r} row count {pf.metadata.num_rows} != manifest {entry['rows']}")
-        if rev >= 68 and name == "entity_identifiers" and "audience" not in pf.schema_arrow.names:
+    verified_digests: dict[Path, _FileDigest] = {}
+
+    def _hash_verified_path(p: Path) -> _FileDigest:
+        rp = p.resolve()
+        cached = verified_digests.get(rp)
+        if cached is not None:
+            return cached
+        fdig = hash_file_single_pass(rp)
+        verified_digests[rp] = fdig
+        verified_hashes[rp] = fdig.sha256
+        return fdig
+
+    manifest: dict[str, Any] | None = None
+    manifest_bytes: bytes | None = None
+    tables: dict[str, Any] = {}
+    search_entry: Mapping[str, Any] | None = None
+    prefix: str
+    release_dir: Path
+    rev: int
+    expected_table_names: set[str]
+
+    if has_v1:
+        manifest_bytes = manifest_path.read_bytes()
+        manifest = json.loads(manifest_bytes)
+        if manifest.get("schemaVersion") != SCHEMA_VERSION:
             raise ValueError(
-                f"entity_identifiers.parquet is missing required 'audience' column for {manifest['releaseId']!r}"
+                f"Unsupported schemaVersion {manifest.get('schemaVersion')!r}; expected {SCHEMA_VERSION!r}"
             )
 
-    search_entry = manifest.get("searchEntities")
-    if search_entry is not None:
-        if not isinstance(search_entry, Mapping):
-            raise ValueError("publication.v1.json searchEntities entry must be a JSON object")
-        if search_entry.get("audience") != "publishable":
-            raise PrivacyAuditError(
-                f"searchEntities has audience={search_entry.get('audience')!r}, expected 'publishable'"
-            )
-        se_rel_path = _validate_manifest_rel_path("searchEntities", search_entry.get("path"))
-        se_path = (root / se_rel_path).resolve()
+        prefix = str(manifest.get("prefix") or "").strip("/")
+        release_dir = (root / prefix).resolve() if prefix else root
         try:
-            se_path.relative_to(release_dir)
+            release_dir.relative_to(root)
         except ValueError as exc:
-            raise ValueError(f"Manifest searchEntities path {search_entry['path']!r} escapes release dir") from exc
-        if not se_path.is_file():
-            raise FileNotFoundError(f"Manifest searchEntities Parquet missing on disk: {search_entry['path']}")
-        se_match = _SEARCH_PART_FILENAME_RE.fullmatch(se_path.name)
-        if se_match is None or se_path.parent != (release_dir / SEARCH_ENTITIES_DIR):
-            raise ValueError(
-                f"Manifest searchEntities path {se_rel_path!r} must point to {SEARCH_ENTITIES_DIR}/part-<sha12>.parquet"
-            )
-        manifest_paths.add(se_path)
-        se_size = se_path.stat().st_size
-        if se_size != search_entry["bytes"]:
-            raise ValueError(f"searchEntities byte size {se_size} != manifest {search_entry['bytes']}")
-        se_digest = _sha256_file(se_path)
-        if se_digest != search_entry["sha256"]:
-            raise ValueError(f"searchEntities SHA-256 {se_digest} != manifest {search_entry['sha256']}")
-        verified_hashes[se_path] = se_digest
-        if se_match.group(1) != se_digest[:12]:
-            raise ValueError(
-                f"searchEntities filename hash {se_match.group(1)!r} != SHA-256 prefix {se_digest[:12]!r}"
-            )
-        se_pf = pq.ParquetFile(se_path)
-        if se_pf.metadata.num_rows != search_entry["rows"]:
-            raise ValueError(f"searchEntities row count {se_pf.metadata.num_rows} != manifest {search_entry['rows']}")
+            raise ValueError(f"Manifest prefix {prefix!r} escapes export directory {root}") from exc
+        if not release_dir.is_dir():
+            raise FileNotFoundError(f"Manifest release directory missing on disk: {prefix!r}")
 
-        dm_entry = search_entry.get("datasetManifest")
-        if not isinstance(dm_entry, Mapping):
-            raise ValueError("publication.v1.json searchEntities is missing datasetManifest object")
-        dm_rel_path = _validate_manifest_rel_path("searchEntities.datasetManifest", dm_entry.get("path"))
-        dm_path = (root / dm_rel_path).resolve()
-        try:
-            dm_path.relative_to(release_dir)
-        except ValueError as exc:
+        tables = manifest.get("tables") or {}
+        rev = seed_revision(manifest["releaseId"]) or 0
+        expected_table_names = {spec.name for spec in publication_tables(manifest["releaseId"])}
+        missing_required = sorted(expected_table_names - set(tables))
+        if set(tables).intersection(GOVERNMENT_NAMES - expected_table_names):
+            raise PrivacyAuditError("Unexpected government table on an earlier release")
+        if set(tables).intersection(EPISODE_NAMES - expected_table_names):
+            raise PrivacyAuditError("Unexpected episode table on an earlier release")
+        if missing_required:
             raise ValueError(
-                f"Manifest searchEntities.datasetManifest path {dm_entry['path']!r} escapes release dir"
-            ) from exc
-        expected_dm_path = (release_dir / SEARCH_ENTITIES_DIR / SEARCH_ENTITIES_DATASET_FILENAME).resolve()
-        if dm_path != expected_dm_path:
-            raise ValueError(
-                f"Manifest searchEntities.datasetManifest path {dm_rel_path!r} must point to "
-                f"{SEARCH_ENTITIES_DIR}/{SEARCH_ENTITIES_DATASET_FILENAME}"
+                "publication.v1.json is missing required public table(s): " + ", ".join(missing_required)
             )
-        if not dm_path.is_file():
-            raise FileNotFoundError(
-                f"Manifest searchEntities dataset.json missing on disk: {dm_entry['path']}"
-            )
-        dm_bytes = dm_path.read_bytes()
-        if len(dm_bytes) != dm_entry["bytes"]:
-            raise ValueError(
-                f"searchEntities dataset.json byte size {len(dm_bytes)} != manifest {dm_entry['bytes']}"
-            )
-        dm_digest = sha256(dm_bytes).hexdigest()
-        if dm_digest != dm_entry["sha256"]:
-            raise ValueError(
-                f"searchEntities dataset.json SHA-256 {dm_digest} != manifest {dm_entry['sha256']}"
-            )
-        _validate_search_dataset_manifest_doc(json.loads(dm_bytes.decode("utf-8")))
+        for name, entry in tables.items():
+            clean_rel_path = _validate_manifest_rel_path(name, entry.get("path"))
+            path = (root / clean_rel_path).resolve()
+            try:
+                path.relative_to(release_dir)
+            except ValueError as exc:
+                raise ValueError(f"Manifest table {name!r} path {entry['path']!r} escapes release dir") from exc
+            if not path.is_file():
+                raise FileNotFoundError(f"Manifest table {name!r} missing on disk: {entry['path']}")
+            manifest_paths.add(path)
+            size = path.stat().st_size
+            if size != entry["bytes"]:
+                raise ValueError(f"Table {name!r} byte size {size} != manifest {entry['bytes']}")
+            fdig = _hash_verified_path(path)
+            if fdig.sha256 != entry["sha256"]:
+                raise ValueError(f"Table {name!r} SHA-256 {fdig.sha256} != manifest {entry['sha256']}")
+            pf = pq.ParquetFile(path)
+            if pf.metadata.num_rows != entry["rows"]:
+                raise ValueError(f"Table {name!r} row count {pf.metadata.num_rows} != manifest {entry['rows']}")
+            if rev >= 68 and name == "entity_identifiers" and "audience" not in pf.schema_arrow.names:
+                raise ValueError(
+                    f"entity_identifiers.parquet is missing required 'audience' column for {manifest['releaseId']!r}"
+                )
 
-    coverage_entry = manifest.get("coverageLedger")
-    if rev >= 68 and coverage_entry is None:
-        raise ValueError("publication.v1.json is missing required coverageLedger for seed-v68+ release")
-    if coverage_entry is not None:
-        if not isinstance(coverage_entry, Mapping):
-            raise ValueError("publication.v1.json coverageLedger entry must be a JSON object")
-        cl_rel_path = _validate_manifest_rel_path("coverageLedger", coverage_entry.get("path"))
-        cl_path = (root / cl_rel_path).resolve()
-        try:
-            cl_path.relative_to(release_dir)
-        except ValueError as exc:
-            raise ValueError(f"Manifest coverageLedger path {coverage_entry['path']!r} escapes release dir") from exc
-        expected_cl_path = (release_dir / COVERAGE_LEDGER_FILENAME).resolve()
-        if cl_path != expected_cl_path:
-            raise ValueError(
-                f"Manifest coverageLedger path {cl_rel_path!r} must point to {COVERAGE_LEDGER_FILENAME}"
+        search_entry = manifest.get("searchEntities")
+        if search_entry is not None:
+            if not isinstance(search_entry, Mapping):
+                raise ValueError("publication.v1.json searchEntities entry must be a JSON object")
+            if search_entry.get("audience") != "publishable":
+                raise PrivacyAuditError(
+                    f"searchEntities has audience={search_entry.get('audience')!r}, expected 'publishable'"
+                )
+            se_rel_path = _validate_manifest_rel_path("searchEntities", search_entry.get("path"))
+            se_path = (root / se_rel_path).resolve()
+            try:
+                se_path.relative_to(release_dir)
+            except ValueError as exc:
+                raise ValueError(f"Manifest searchEntities path {search_entry['path']!r} escapes release dir") from exc
+            if not se_path.is_file():
+                raise FileNotFoundError(f"Manifest searchEntities Parquet missing on disk: {search_entry['path']}")
+            se_match = _SEARCH_PART_FILENAME_RE.fullmatch(se_path.name)
+            if se_match is None or se_path.parent != (release_dir / SEARCH_ENTITIES_DIR):
+                raise ValueError(
+                    f"Manifest searchEntities path {se_rel_path!r} must point to {SEARCH_ENTITIES_DIR}/part-<sha12>.parquet"
+                )
+            manifest_paths.add(se_path)
+            se_size = se_path.stat().st_size
+            if se_size != search_entry["bytes"]:
+                raise ValueError(f"searchEntities byte size {se_size} != manifest {search_entry['bytes']}")
+            se_fdig = _hash_verified_path(se_path)
+            if se_fdig.sha256 != search_entry["sha256"]:
+                raise ValueError(f"searchEntities SHA-256 {se_fdig.sha256} != manifest {search_entry['sha256']}")
+            if se_match.group(1) != se_fdig.sha256[:12]:
+                raise ValueError(
+                    f"searchEntities filename hash {se_match.group(1)!r} != SHA-256 prefix {se_fdig.sha256[:12]!r}"
+                )
+            se_pf = pq.ParquetFile(se_path)
+            if se_pf.metadata.num_rows != search_entry["rows"]:
+                raise ValueError(f"searchEntities row count {se_pf.metadata.num_rows} != manifest {search_entry['rows']}")
+
+            dm_entry = search_entry.get("datasetManifest")
+            if not isinstance(dm_entry, Mapping):
+                raise ValueError("publication.v1.json searchEntities is missing datasetManifest object")
+            dm_rel_path = _validate_manifest_rel_path("searchEntities.datasetManifest", dm_entry.get("path"))
+            dm_path = (root / dm_rel_path).resolve()
+            try:
+                dm_path.relative_to(release_dir)
+            except ValueError as exc:
+                raise ValueError(
+                    f"Manifest searchEntities.datasetManifest path {dm_entry['path']!r} escapes release dir"
+                ) from exc
+            expected_dm_path = (release_dir / SEARCH_ENTITIES_DIR / SEARCH_ENTITIES_DATASET_FILENAME).resolve()
+            if dm_path != expected_dm_path:
+                raise ValueError(
+                    f"Manifest searchEntities.datasetManifest path {dm_rel_path!r} must point to "
+                    f"{SEARCH_ENTITIES_DIR}/{SEARCH_ENTITIES_DATASET_FILENAME}"
+                )
+            if not dm_path.is_file():
+                raise FileNotFoundError(
+                    f"Manifest searchEntities dataset.json missing on disk: {dm_entry['path']}"
+                )
+            dm_fdig = _hash_verified_path(dm_path)
+            dm_bytes = dm_path.read_bytes()
+            if dm_fdig.size != dm_entry["bytes"]:
+                raise ValueError(
+                    f"searchEntities dataset.json byte size {dm_fdig.size} != manifest {dm_entry['bytes']}"
+                )
+            if dm_fdig.sha256 != dm_entry["sha256"]:
+                raise ValueError(
+                    f"searchEntities dataset.json SHA-256 {dm_fdig.sha256} != manifest {dm_entry['sha256']}"
+                )
+            _validate_search_dataset_manifest_doc(json.loads(dm_bytes.decode("utf-8")))
+
+        coverage_entry = manifest.get("coverageLedger")
+        if rev >= 68 and coverage_entry is None:
+            raise ValueError("publication.v1.json is missing required coverageLedger for seed-v68+ release")
+        if coverage_entry is not None:
+            if not isinstance(coverage_entry, Mapping):
+                raise ValueError("publication.v1.json coverageLedger entry must be a JSON object")
+            cl_rel_path = _validate_manifest_rel_path("coverageLedger", coverage_entry.get("path"))
+            cl_path = (root / cl_rel_path).resolve()
+            try:
+                cl_path.relative_to(release_dir)
+            except ValueError as exc:
+                raise ValueError(f"Manifest coverageLedger path {coverage_entry['path']!r} escapes release dir") from exc
+            expected_cl_path = (release_dir / COVERAGE_LEDGER_FILENAME).resolve()
+            if cl_path != expected_cl_path:
+                raise ValueError(
+                    f"Manifest coverageLedger path {cl_rel_path!r} must point to {COVERAGE_LEDGER_FILENAME}"
+                )
+            if not cl_path.is_file():
+                raise FileNotFoundError(f"Manifest coverage_ledger.json missing on disk: {coverage_entry['path']}")
+            root_cl_path = (root / COVERAGE_LEDGER_FILENAME).resolve()
+            if not root_cl_path.is_file():
+                raise FileNotFoundError(f"Root {COVERAGE_LEDGER_FILENAME} missing on disk alongside publication.v1.json")
+            cl_fdig = _hash_verified_path(cl_path)
+            cl_bytes = cl_path.read_bytes()
+            root_cl_bytes = root_cl_path.read_bytes()
+            if cl_bytes != root_cl_bytes:
+                raise ValueError(
+                    f"Root {COVERAGE_LEDGER_FILENAME} disagrees with release {coverage_entry['path']}"
+                )
+            cl_expected_bytes = coverage_entry.get("bytes")
+            if isinstance(cl_expected_bytes, bool) or not isinstance(cl_expected_bytes, int) or cl_fdig.size != cl_expected_bytes:
+                raise ValueError(
+                    f"coverage_ledger.json byte size {cl_fdig.size} != manifest {cl_expected_bytes!r}"
+                )
+            if cl_fdig.sha256 != coverage_entry.get("sha256"):
+                raise ValueError(f"coverage_ledger.json SHA-256 {cl_fdig.sha256} != manifest {coverage_entry.get('sha256')!r}")
+            cl_text = cl_bytes.decode("utf-8")
+            _validate_coverage_ledger_doc(
+                json.loads(cl_text),
+                cl_text,
+                expected_release_id=manifest["releaseId"],
+                expected_lock_sha256=manifest["lockSha256"],
             )
-        if not cl_path.is_file():
-            raise FileNotFoundError(f"Manifest coverage_ledger.json missing on disk: {coverage_entry['path']}")
-        root_cl_path = (root / COVERAGE_LEDGER_FILENAME).resolve()
-        if not root_cl_path.is_file():
-            raise FileNotFoundError(f"Root {COVERAGE_LEDGER_FILENAME} missing on disk alongside publication.v1.json")
-        cl_bytes = cl_path.read_bytes()
-        root_cl_bytes = root_cl_path.read_bytes()
-        if cl_bytes != root_cl_bytes:
-            raise ValueError(
-                f"Root {COVERAGE_LEDGER_FILENAME} disagrees with release {coverage_entry['path']}"
-            )
-        cl_expected_bytes = coverage_entry.get("bytes")
-        if isinstance(cl_expected_bytes, bool) or not isinstance(cl_expected_bytes, int) or len(cl_bytes) != cl_expected_bytes:
-            raise ValueError(
-                f"coverage_ledger.json byte size {len(cl_bytes)} != manifest {cl_expected_bytes!r}"
-            )
-        cl_digest = sha256(cl_bytes).hexdigest()
-        if cl_digest != coverage_entry.get("sha256"):
-            raise ValueError(f"coverage_ledger.json SHA-256 {cl_digest} != manifest {coverage_entry.get('sha256')!r}")
-        cl_text = cl_bytes.decode("utf-8")
-        _validate_coverage_ledger_doc(
-            json.loads(cl_text),
-            cl_text,
-            expected_release_id=manifest["releaseId"],
-            expected_lock_sha256=manifest["lockSha256"],
-        )
 
     v2_manifest: dict[str, Any] | None = None
     v2_manifest_sha: str | None = None
-    v2_path = root / "publication.v2.json"
-    if v2_path.is_symlink():
-        raise ValueError("publication.v2.json traverses or targets a symlink")
-    if v2_path.is_file():
+    if has_v2:
         v2_manifest_bytes = v2_path.read_bytes()
         v2_manifest_sha = sha256(v2_manifest_bytes).hexdigest()
         v2_manifest = json.loads(v2_manifest_bytes)
@@ -5598,21 +6737,50 @@ def verify_export_dir(export_dir: Path) -> dict[str, Any]:
             raise ValueError("publication.v2.json must be a JSON object")
         if v2_manifest.get("schemaVersion") != SCHEMA_VERSION_V2:
             raise ValueError(f"Unsupported v2 schemaVersion {v2_manifest.get('schemaVersion')!r}")
-        if v2_manifest.get("releaseId") != manifest["releaseId"] or v2_manifest.get("lockSha256") != manifest["lockSha256"]:
-            raise ValueError("publication.v2.json releaseId/lockSha256 disagrees with publication.v1.json")
-        v1_base = str(manifest.get("baseUrl") or "").rstrip("/")
-        v2_base = str(v2_manifest.get("baseUrl") or "").rstrip("/")
-        if not v2_base or v2_base != v1_base:
-            raise ValueError(f"publication.v2.json baseUrl {v2_base!r} disagrees with publication.v1.json {v1_base!r}")
-        if "prefix" in v2_manifest and v2_manifest["prefix"] is not None:
-            v2_prefix = str(v2_manifest["prefix"]).strip("/")
-            if v2_prefix != prefix:
-                raise ValueError(
-                    f"publication.v2.json prefix {v2_prefix!r} disagrees with publication.v1.json {prefix!r}"
-                )
+        if manifest is not None:
+            if v2_manifest.get("releaseId") != manifest["releaseId"] or v2_manifest.get("lockSha256") != manifest["lockSha256"]:
+                raise ValueError("publication.v2.json releaseId/lockSha256 disagrees with publication.v1.json")
+            v1_base = str(manifest.get("baseUrl") or "").rstrip("/")
+            v2_base = str(v2_manifest.get("baseUrl") or "").rstrip("/")
+            if not v2_base or v2_base != v1_base:
+                raise ValueError(f"publication.v2.json baseUrl {v2_base!r} disagrees with publication.v1.json {v1_base!r}")
+            if "prefix" in v2_manifest and v2_manifest["prefix"] is not None:
+                v2_prefix = str(v2_manifest["prefix"]).strip("/")
+                if v2_prefix != prefix:
+                    raise ValueError(
+                        f"publication.v2.json prefix {v2_prefix!r} disagrees with publication.v1.json {prefix!r}"
+                    )
+        else:
+            v2_base = str(v2_manifest.get("baseUrl") or "").rstrip("/")
+            if not v2_base:
+                raise ValueError("publication.v2.json is missing baseUrl")
+            prefix = str(v2_manifest.get("prefix") or "").strip("/")
+            release_dir = (root / prefix).resolve() if prefix else root
+            try:
+                release_dir.relative_to(root)
+            except ValueError as exc:
+                raise ValueError(f"Manifest prefix {prefix!r} escapes export directory {root}") from exc
+            if not release_dir.is_dir():
+                raise FileNotFoundError(f"Manifest release directory missing on disk: {prefix!r}")
+            rev = seed_revision(str(v2_manifest["releaseId"])) or 0
+            expected_table_names = {spec.name for spec in publication_tables(str(v2_manifest["releaseId"]))}
+
         v2_tables = v2_manifest.get("tables")
-        if not isinstance(v2_tables, Mapping) or set(v2_tables) != set(tables):
-            raise ValueError("publication.v2.json tables disagree with publication.v1.json")
+        if manifest is not None:
+            if not isinstance(v2_tables, Mapping) or set(v2_tables) != set(tables):
+                raise ValueError("publication.v2.json tables disagree with publication.v1.json")
+        else:
+            if not isinstance(v2_tables, Mapping):
+                raise ValueError("publication.v2.json tables must be an object")
+            if set(v2_tables).intersection(GOVERNMENT_NAMES - expected_table_names):
+                raise PrivacyAuditError("Unexpected government table on an earlier release")
+            if set(v2_tables).intersection(EPISODE_NAMES - expected_table_names):
+                raise PrivacyAuditError("Unexpected episode table on an earlier release")
+            missing_v2 = sorted(expected_table_names - set(v2_tables))
+            if missing_v2:
+                raise ValueError(
+                    "publication.v2.json is missing required public table(s): " + ", ".join(missing_v2)
+                )
         for tname, tentry in v2_tables.items():
             if not isinstance(tentry, Mapping) or tentry.get("audience") != "publishable":
                 raise PrivacyAuditError(f"publication.v2.json table {tname!r} audience != 'publishable'")
@@ -5674,18 +6842,22 @@ def verify_export_dir(export_dir: Path) -> dict[str, Any]:
                 p_size = p_path.stat().st_size
                 if p_size != p_expected_bytes:
                     raise ValueError(f"publication.v2.json {tname}.parts[{idx}] size {p_size} != {p_expected_bytes}")
-                p_dig = verified_hashes.get(p_path) or _sha256_file(p_path)
-                if p_dig != p_expected_sha:
+                p_fdig = _hash_verified_path(p_path)
+                if p_fdig.sha256 != p_expected_sha:
                     raise ValueError(f"publication.v2.json {tname}.parts[{idx}] sha256 mismatch")
-                verified_hashes[p_path] = p_dig
-                p_rows = pq.ParquetFile(p_path).metadata.num_rows
+                p_pf = pq.ParquetFile(p_path)
+                p_rows = p_pf.metadata.num_rows
                 if p_rows != p_expected_rows:
                     raise ValueError(f"publication.v2.json {tname}.parts[{idx}] rows {p_rows} != {p_expected_rows}")
+                if rev >= 68 and tname == "entity_identifiers" and "audience" not in p_pf.schema_arrow.names:
+                    raise ValueError(
+                        f"entity_identifiers part {p_rel!r} is missing required 'audience' column for {v2_manifest['releaseId']!r}"
+                    )
                 sum_rows += p_rows
                 sum_bytes += p_size
             if sum_rows != t_expected_rows or sum_bytes != t_expected_bytes:
                 raise ValueError(f"publication.v2.json {tname} part totals disagree with table rows/bytes")
-            if t_expected_rows != tables[tname]["rows"]:
+            if manifest is not None and t_expected_rows != tables[tname]["rows"]:
                 raise ValueError(
                     f"publication.v2.json {tname} rows {t_expected_rows} != publication.v1.json rows {tables[tname]['rows']}"
                 )
@@ -5693,6 +6865,30 @@ def verify_export_dir(export_dir: Path) -> dict[str, Any]:
         if v2_se is not None:
             if not isinstance(v2_se, Mapping) or v2_se.get("audience") != "publishable":
                 raise PrivacyAuditError("publication.v2.json searchEntities audience != 'publishable'")
+            v2_se_sources: list[str] | None = None
+            if "sources" in v2_se:
+                cand_s = v2_se["sources"]
+                if not isinstance(cand_s, list) or not cand_s or not all(isinstance(s, str) for s in cand_s):
+                    raise ValueError("publication.v2.json searchEntities.sources must be a non-empty list of strings")
+                if len(set(cand_s)) != len(cand_s):
+                    raise ValueError(f"publication.v2.json searchEntities.sources contains duplicates: {cand_s!r}")
+                for s in cand_s:
+                    if s not in SEARCH_ENTITIES_SOURCES:
+                        raise PrivacyAuditError(f"publication.v2.json searchEntities disallowed source {s!r}")
+                v2_se_sources = cand_s
+            v2_se_enc: Mapping[str, Any] | None = None
+            if "keyEncoding" in v2_se:
+                cand_e = v2_se["keyEncoding"]
+                if not isinstance(cand_e, Mapping) or not cand_e:
+                    raise ValueError("publication.v2.json searchEntities.keyEncoding must be a non-empty object")
+                for s, enc in cand_e.items():
+                    if not isinstance(s, str) or s not in SEARCH_ENTITIES_SOURCES:
+                        raise PrivacyAuditError(f"publication.v2.json searchEntities.keyEncoding disallowed key {s!r}")
+                    if enc != SEARCH_ENTITIES_KEY_ENCODING[s]:
+                        raise ValueError(f"publication.v2.json searchEntities.keyEncoding[{s!r}] != {SEARCH_ENTITIES_KEY_ENCODING[s]!r}")
+                if v2_se_sources is not None and set(cand_e) != set(v2_se_sources):
+                    raise ValueError("publication.v2.json searchEntities.keyEncoding keys disagree with sources")
+                v2_se_enc = cand_e
             raw_se_pkeys = v2_se.get("partitionKeys", [])
             if not isinstance(raw_se_pkeys, list) or not all(isinstance(k, str) and k.strip() for k in raw_se_pkeys) or len(set(raw_se_pkeys)) != len(raw_se_pkeys):
                 raise ValueError("publication.v2.json searchEntities has invalid partitionKeys")
@@ -5725,6 +6921,20 @@ def verify_export_dir(export_dir: Path) -> dict[str, Any]:
                 spvals = {str(k): str(v) for k, v in raw_spv.items()}
                 if set(spvals) != se_pkeys:
                     raise ValueError(f"publication.v2.json searchEntities.parts[{idx}] partitionValues mismatch")
+                if "source_id" in spvals:
+                    p_src = spvals["source_id"]
+                    if not isinstance(raw_spv.get("source_id"), str) or p_src not in SEARCH_ENTITIES_SOURCES:
+                        raise PrivacyAuditError(
+                            f"publication.v2.json searchEntities.parts[{idx}] disallowed source_id {raw_spv.get('source_id')!r}"
+                        )
+                    if v2_se_sources is not None and p_src not in set(v2_se_sources):
+                        raise ValueError(
+                            f"publication.v2.json searchEntities.parts[{idx}] source_id {p_src!r} not in sources"
+                        )
+                    if v2_se_enc is not None and p_src not in set(v2_se_enc):
+                        raise ValueError(
+                            f"publication.v2.json searchEntities.parts[{idx}] source_id {p_src!r} not in keyEncoding"
+                        )
                 spv_key = tuple(sorted(spvals.items()))
                 if spv_key in seen_se_pv:
                     raise ValueError(f"publication.v2.json searchEntities duplicate partitionValues {spvals!r}")
@@ -5751,10 +6961,9 @@ def verify_export_dir(export_dir: Path) -> dict[str, Any]:
                     raise ValueError(f"publication.v2.json searchEntities.parts[{idx}].sha256 missing or invalid")
                 manifest_paths.add(p_path)
                 p_size = p_path.stat().st_size
-                p_dig = verified_hashes.get(p_path) or _sha256_file(p_path)
-                if p_size != p_expected_bytes or p_dig != p_expected_sha:
+                p_fdig = _hash_verified_path(p_path)
+                if p_size != p_expected_bytes or p_fdig.sha256 != p_expected_sha:
                     raise ValueError(f"publication.v2.json searchEntities.parts[{idx}] digest/size mismatch")
-                verified_hashes[p_path] = p_dig
                 p_rows = pq.ParquetFile(p_path).metadata.num_rows
                 if p_rows != p_expected_rows:
                     raise ValueError(f"publication.v2.json searchEntities.parts[{idx}] rows mismatch")
@@ -5784,16 +6993,19 @@ def verify_export_dir(export_dir: Path) -> dict[str, Any]:
                 )
                 if not v2_dm_path.is_file():
                     raise FileNotFoundError(f"publication.v2.json searchEntities.datasetManifest missing: {v2_dm_rel}")
+                v2_dm_fdig = _hash_verified_path(v2_dm_path)
                 v2_dm_bytes = v2_dm_path.read_bytes()
                 v2_dm_exp_bytes = _require_non_bool_int(
                     v2_dm.get("bytes"), "publication.v2.json searchEntities.datasetManifest.bytes", min_val=1
                 )
-                if len(v2_dm_bytes) != v2_dm_exp_bytes:
+                if v2_dm_fdig.size != v2_dm_exp_bytes:
                     raise ValueError("publication.v2.json searchEntities.datasetManifest byte size mismatch")
-                if sha256(v2_dm_bytes).hexdigest() != v2_dm.get("sha256"):
+                if v2_dm_fdig.sha256 != v2_dm.get("sha256"):
                     raise ValueError("publication.v2.json searchEntities.datasetManifest sha256 mismatch")
                 _validate_search_dataset_manifest_doc(json.loads(v2_dm_bytes.decode("utf-8")))
         v2_cl = v2_manifest.get("coverageLedger")
+        if manifest is None and rev >= 68 and v2_cl is None:
+            raise ValueError("publication.v2.json is missing required coverageLedger for seed-v68+ release")
         if v2_cl is not None:
             if not isinstance(v2_cl, Mapping):
                 raise ValueError("publication.v2.json coverageLedger must be an object")
@@ -5809,28 +7021,48 @@ def verify_export_dir(export_dir: Path) -> dict[str, Any]:
                 boundary=release_dir,
                 label="publication.v2.json coverageLedger",
             )
+            expected_v2_cl_path = (release_dir / COVERAGE_LEDGER_FILENAME).resolve()
+            if v2_cl_path != expected_v2_cl_path:
+                raise ValueError(
+                    f"publication.v2.json coverageLedger path {v2_cl_rel!r} must point to {COVERAGE_LEDGER_FILENAME}"
+                )
             if not v2_cl_path.is_file():
                 raise FileNotFoundError(f"publication.v2.json coverageLedger missing: {v2_cl_rel}")
+            v2_cl_fdig = _hash_verified_path(v2_cl_path)
             v2_cl_bytes = v2_cl_path.read_bytes()
+            if manifest is None:
+                root_cl_raw = root / COVERAGE_LEDGER_FILENAME
+                if root_cl_raw.is_symlink():
+                    raise ValueError(f"Root {COVERAGE_LEDGER_FILENAME} traverses or targets a symlink")
+                root_cl_path = root_cl_raw.resolve()
+                if not root_cl_path.is_file():
+                    raise FileNotFoundError(
+                        f"Root {COVERAGE_LEDGER_FILENAME} missing on disk alongside publication.v2.json"
+                    )
+                if v2_cl_bytes != root_cl_path.read_bytes():
+                    raise ValueError(
+                        f"Root {COVERAGE_LEDGER_FILENAME} disagrees with release {v2_cl_rel!r}"
+                    )
             v2_cl_exp_bytes = _require_non_bool_int(
                 v2_cl.get("bytes"), "publication.v2.json coverageLedger.bytes", min_val=1
             )
-            if len(v2_cl_bytes) != v2_cl_exp_bytes:
+            if v2_cl_fdig.size != v2_cl_exp_bytes:
                 raise ValueError("publication.v2.json coverageLedger byte size mismatch")
-            if sha256(v2_cl_bytes).hexdigest() != v2_cl.get("sha256"):
+            if v2_cl_fdig.sha256 != v2_cl.get("sha256"):
                 raise ValueError("publication.v2.json coverageLedger sha256 mismatch")
             v2_cl_text = v2_cl_bytes.decode("utf-8")
+            ref_manifest = manifest if manifest is not None else v2_manifest
             _validate_coverage_ledger_doc(
                 json.loads(v2_cl_text),
                 v2_cl_text,
-                expected_release_id=manifest["releaseId"],
-                expected_lock_sha256=manifest["lockSha256"],
+                expected_release_id=ref_manifest["releaseId"],
+                expected_lock_sha256=ref_manifest["lockSha256"],
             )
         v2_ga = v2_manifest.get("graphArtifacts")
         if v2_ga is not None:
             if not isinstance(v2_ga, Mapping) or v2_ga.get("audience") != "publishable":
                 raise PrivacyAuditError("publication.v2.json graphArtifacts audience != 'publishable'")
-            allowed_ga_keys = {"audience", "topology", "nodes", "familyShards"}
+            allowed_ga_keys = {"audience", "topology", "nodes", "familyShards", "active"}
             unknown_ga = sorted(set(v2_ga) - allowed_ga_keys)
             if unknown_ga:
                 raise PrivacyAuditError(
@@ -5886,16 +7118,36 @@ def verify_export_dir(export_dir: Path) -> dict[str, Any]:
                     raise ValueError(f"publication.v2.json {label}.sha256 missing or invalid")
                 manifest_paths.add(g_path)
                 g_size = g_path.stat().st_size
-                g_dig = verified_hashes.get(g_path) or _sha256_file(g_path)
-                if g_size != g_expected_bytes or g_dig != g_expected_sha:
+                g_fdig = _hash_verified_path(g_path)
+                if g_size != g_expected_bytes or g_fdig.sha256 != g_expected_sha:
                     raise ValueError(f"publication.v2.json {label} digest/size mismatch")
-                verified_hashes[g_path] = g_dig
                 if pq.ParquetFile(g_path).metadata.num_rows != g_expected_rows:
                     raise ValueError(f"publication.v2.json {label} row count mismatch")
 
             for gkey, gfile in (("topology", "graph_topology.parquet"), ("nodes", "graph_nodes.parquet")):
                 exp_grel = f"{prefix}/{gfile}" if prefix else gfile
                 _verify_graph_parquet_pin(v2_ga.get(gkey), label=f"graphArtifacts.{gkey}", expected_rel=exp_grel)
+
+            if "active" in v2_ga:
+                v2_act = v2_ga["active"]
+                if not isinstance(v2_act, Mapping):
+                    raise ValueError("publication.v2.json graphArtifacts.active must be an object")
+                unknown_act = sorted(set(v2_act) - {"topology", "nodes"})
+                if unknown_act:
+                    raise PrivacyAuditError(
+                        "publication.v2.json graphArtifacts.active contains disallowed key(s): "
+                        + ", ".join(unknown_act)
+                    )
+                for akey, afile in (
+                    ("topology", "graph_topology_active.parquet"),
+                    ("nodes", "graph_nodes_active.parquet"),
+                ):
+                    exp_arel = f"{prefix}/{afile}" if prefix else afile
+                    _verify_graph_parquet_pin(
+                        v2_act.get(akey),
+                        label=f"graphArtifacts.active.{akey}",
+                        expected_rel=exp_arel,
+                    )
 
             if "familyShards" in v2_ga:
                 v2_fs = v2_ga["familyShards"]
@@ -5979,10 +7231,9 @@ def verify_export_dir(export_dir: Path) -> dict[str, Any]:
                     raise ValueError(f"publication.v2.json derivedTables.{dkey}.sha256 missing or invalid")
                 manifest_paths.add(d_path)
                 d_size = d_path.stat().st_size
-                d_dig = verified_hashes.get(d_path) or _sha256_file(d_path)
-                if d_size != d_expected_bytes or d_dig != d_expected_sha:
+                d_fdig = _hash_verified_path(d_path)
+                if d_size != d_expected_bytes or d_fdig.sha256 != d_expected_sha:
                     raise ValueError(f"publication.v2.json derivedTables.{dkey} digest/size mismatch")
-                verified_hashes[d_path] = d_dig
                 if pq.ParquetFile(d_path).metadata.num_rows != d_expected_rows:
                     raise ValueError(f"publication.v2.json derivedTables.{dkey} row count mismatch")
         v2_pd = v2_manifest.get("powerDiff")
@@ -6060,11 +7311,10 @@ def verify_export_dir(export_dir: Path) -> dict[str, Any]:
                 p_expected_sha = item.get("sha256")
                 if not isinstance(p_expected_sha, str) or not _HEX64_RE.fullmatch(p_expected_sha):
                     raise ValueError(f"publication.v2.json {label}.sha256 missing or invalid")
+                p_fdig = _hash_verified_path(p_path)
                 raw_bytes = p_path.read_bytes()
-                p_dig = sha256(raw_bytes).hexdigest()
-                if len(raw_bytes) != p_expected_bytes or p_dig != p_expected_sha:
+                if p_fdig.size != p_expected_bytes or p_fdig.sha256 != p_expected_sha:
                     raise ValueError(f"publication.v2.json {label} digest/size mismatch")
-                verified_hashes[p_path] = p_dig
                 doc = json.loads(raw_bytes.decode("utf-8"))
                 if not isinstance(doc, Mapping):
                     raise ValueError(f"publication.v2.json {label} must contain a JSON object")
@@ -6126,7 +7376,7 @@ def verify_export_dir(export_dir: Path) -> dict[str, Any]:
             + ", ".join(p.relative_to(root).as_posix() for p in extra_files)
         )
 
-    need_search_audit = search_entry is not None
+    need_search_audit = search_entry is not None or (v2_manifest is not None and v2_manifest.get("searchEntities") is not None)
     if audit_export_dir is _AUDIT_EXPORT_DIR_IMPL:
         audit_report = _audit_export_dir_impl(
             release_dir,
@@ -6140,8 +7390,12 @@ def verify_export_dir(export_dir: Path) -> dict[str, Any]:
             require_zstd_and_sort=True,
             require_search_entities=need_search_audit,
         )
+    primary_manifest = manifest if manifest is not None else v2_manifest
+    assert primary_manifest is not None
+    primary_sha = sha256(manifest_bytes).hexdigest() if manifest_bytes is not None else v2_manifest_sha
+    assert primary_sha is not None
     return {
-        "manifest": manifest,
+        "manifest": primary_manifest,
         **(
             {
                 "manifestV2": v2_manifest,
@@ -6151,7 +7405,8 @@ def verify_export_dir(export_dir: Path) -> dict[str, Any]:
             else {}
         ),
         "audit": audit_report,
-        "publicationSha256": sha256(manifest_bytes).hexdigest(),
+        "publicationSha256": primary_sha,
+        "verifiedDigests": verified_digests,
     }
 
 
@@ -6244,6 +7499,7 @@ def _upload_immutable_multipart(
     )
     upload_id = str(created["UploadId"])
     uploaded_parts: list[dict[str, Any]] = []
+    stream_sha = sha256()
     try:
         remaining = size
         for part_num, expected_md5 in enumerate(part_md5s, start=1):
@@ -6254,6 +7510,11 @@ def _upload_immutable_multipart(
                     f"Short read during multipart upload of {key} part {part_num}: "
                     f"expected {to_read}, got {len(body)}"
                 )
+            if hashlib.md5(body, usedforsecurity=False).digest() != expected_md5:
+                raise RuntimeError(
+                    f"Local release file changed during multipart upload of {key} part {part_num}"
+                )
+            stream_sha.update(body)
             remaining -= len(body)
             resp = client.upload_part(
                 Bucket=bucket,
@@ -6269,8 +7530,8 @@ def _upload_immutable_multipart(
                     f"expected {expected_md5.hex()}, got {part_etag}"
                 )
             uploaded_parts.append({"PartNumber": part_num, "ETag": resp["ETag"]})
-        if remaining != 0 or fh.read(1):
-            raise RuntimeError(f"Local release file size changed during multipart upload of {key}")
+        if remaining != 0 or fh.read(1) or stream_sha.hexdigest() != digest:
+            raise RuntimeError(f"Local release file changed during multipart upload of {key}")
         client.complete_multipart_upload(
             Bucket=bucket,
             Key=key,
@@ -6286,15 +7547,34 @@ def _upload_immutable_multipart(
 
 
 def _upload_immutable_objects(
-    client: Any, bucket: str, release_id: str, objects: list[tuple[str, str, Path, int, str, str]],
+    client: Any,
+    bucket: str,
+    release_id: str,
+    objects: list[tuple[str, str, Path, int, str, str]],
+    *,
+    verified_digests: Mapping[Path, _FileDigest] | None = None,
 ) -> tuple[list[str], list[str]]:
-    """Verify immutable objects before making the release discoverable."""
+    """Verify immutable objects before making the release discoverable, reusing single-pass digests when stat identity matches."""
     uploaded: list[str] = []
     skipped: list[str] = []
     for _name, key, local_path, size, digest, content_type in objects:
         use_multipart = size > _IMMUTABLE_MULTIPART_THRESHOLD
+        resolved_local = local_path.resolve()
+        pre = verified_digests.get(resolved_local) if verified_digests is not None else None
         with local_path.open("rb") as fh:
-            if use_multipart:
+            st = os.fstat(fh.fileno())
+            if _digest_matches_open_file(
+                pre,
+                st,
+                size=size,
+                digest=digest,
+                use_multipart=use_multipart,
+                part_size=_IMMUTABLE_MULTIPART_PART_SIZE,
+            ):
+                assert pre is not None
+                etag = pre.etag
+                part_md5s = list(pre.part_md5s)
+            elif use_multipart:
                 etag, part_md5s = _verified_multipart_etags(
                     fh, size, digest, _IMMUTABLE_MULTIPART_PART_SIZE
                 )
@@ -6318,9 +7598,15 @@ def _upload_immutable_objects(
                         part_md5s=part_md5s,
                     )
                 else:
+                    content_md5 = base64.b64encode(bytes.fromhex(etag)).decode("ascii")
                     client.put_object(
-                        Bucket=bucket, Key=key, Body=fh, IfNoneMatch="*",
-                        ContentType=content_type, CacheControl=CACHE_CONTROL_IMMUTABLE,
+                        Bucket=bucket,
+                        Key=key,
+                        Body=fh,
+                        IfNoneMatch="*",
+                        ContentMD5=content_md5,
+                        ContentType=content_type,
+                        CacheControl=CACHE_CONTROL_IMMUTABLE,
                         Metadata={"sha256": digest, "release-id": release_id, "audience": "publishable"},
                     )
                 head = _head_object_or_none(client, bucket, key)
@@ -6447,13 +7733,27 @@ def _upload_mutable_objects(
     objects: list[tuple[str, str, Path, int, str, str]],
     *,
     pre_plans: Mapping[str, tuple[Mapping[str, Any] | None, Mapping[str, str], bool]],
+    verified_digests: Mapping[Path, _FileDigest] | None = None,
 ) -> tuple[list[str], list[str]]:
     """Upload mutable release objects (e.g. top-level power_diff/index.json) with no-store & CAS."""
     uploaded: list[str] = []
     skipped: list[str] = []
     for _name, key, local_path, size, digest, content_type in objects:
+        pre = verified_digests.get(local_path.resolve()) if verified_digests is not None else None
         with local_path.open("rb") as fh:
-            etag = _verified_upload_etag(fh, size, digest)
+            st = os.fstat(fh.fileno())
+            if _digest_matches_open_file(
+                pre,
+                st,
+                size=size,
+                digest=digest,
+                use_multipart=False,
+                part_size=_IMMUTABLE_MULTIPART_PART_SIZE,
+            ):
+                assert pre is not None
+                etag = pre.etag
+            else:
+                etag = _verified_upload_etag(fh, size, digest)
             pre_head, cas_kwargs, pre_matched_expected = pre_plans[key]
             meta = {"sha256": digest, "release-id": release_id, "audience": "publishable"}
             if _head_matches_manifest_object(
@@ -6465,12 +7765,14 @@ def _upload_mutable_objects(
                 skipped.append(key)
                 continue
             reconciled_head: dict[str, Any] | None = None
+            content_md5 = base64.b64encode(bytes.fromhex(etag)).decode("ascii")
             try:
                 client.put_object(
                     Bucket=bucket,
                     Key=key,
                     Body=fh,
                     **cas_kwargs,
+                    ContentMD5=content_md5,
                     ContentType=content_type,
                     CacheControl=CACHE_CONTROL_MANIFEST,
                     Metadata=meta,
@@ -6503,6 +7805,370 @@ def _upload_mutable_objects(
     return uploaded, skipped
 
 
+_RESOLVER_CACHE_META_FILENAME = "meta.json"
+
+
+def _compress_resolver_zstd_fallback(src: Path, dst: Path, *, level: int = 3) -> _FileDigest:
+    """Fallback streaming zstd compression for resolver.sqlite3 when resolver_pack.build lacks native emit_zst."""
+    staged = dst.with_name(f".{dst.name}.tmp")
+    try:
+        try:
+            import backports.zstd as bzstd  # type: ignore[import-not-found]
+        except ImportError:
+            bzstd = None
+        if bzstd is not None:
+            with src.open("rb") as inp, bzstd.open(staged, "wb", level=level) as out:
+                while chunk := inp.read(1 << 20):
+                    out.write(chunk)
+        else:
+            with src.open("rb") as inp, pa.CompressedOutputStream(str(staged), "zstd") as out:
+                while chunk := inp.read(1 << 20):
+                    out.write(chunk)
+        os.replace(staged, dst)
+    except BaseException:
+        staged.unlink(missing_ok=True)
+        raise
+    return hash_file_single_pass(dst)
+
+
+def _refuse_symlink_path(path: Path, *, label: str) -> None:
+    if path.is_symlink():
+        raise ValueError(f"Refusing symlink in {label}: {path}")
+
+
+def _resolver_format_slug(format_version: str) -> str:
+    return re.sub(r"[^a-z0-9]+", "-", format_version.lower()).strip("-") or "resolver"
+
+
+def _resolver_build_supports_emit_zst(build_fn: Any) -> bool:
+    return "emit_zst" in inspect.signature(build_fn).parameters
+
+
+def _try_load_cached_resolver_pack(
+    entry_dir: Path,
+    *,
+    resolver_mod: Any,
+    resolver_pack_mod: Any,
+    expected_format: str,
+    supported_formats: frozenset[str],
+    expected_release_id: str,
+    expected_publication_sha256: str,
+    emit_resolver_zst: bool,
+) -> tuple[dict[str, Any], Path, Path | None, dict[Path, _FileDigest]] | None:
+    """Verify a persisted resolver pack directory fail-closed; return None on any mismatch to force rebuild.
+
+    Raises ValueError immediately if any symlink is detected under `entry_dir`.
+    """
+    database_name = resolver_mod.DATABASE
+    seal_name = resolver_mod.SEAL
+    _refuse_symlink_path(entry_dir, label="resolver_pack_dir entry")
+    if not entry_dir.exists():
+        return None
+    if not entry_dir.is_dir():
+        return None
+
+    pack_dir = entry_dir / "pack"
+    meta_path = entry_dir / _RESOLVER_CACHE_META_FILENAME
+    zst_path = entry_dir / f"{database_name}.zst"
+    for p, lbl in (
+        (pack_dir, "resolver_pack_dir pack"),
+        (meta_path, "resolver_pack_dir meta"),
+        (zst_path, "resolver_pack_dir zst"),
+    ):
+        _refuse_symlink_path(p, label=lbl)
+
+    if not pack_dir.is_dir() or not meta_path.is_file():
+        return None
+    if set(os.listdir(pack_dir)) != {seal_name, database_name}:
+        return None
+
+    seal_path = pack_dir / seal_name
+    db_path = pack_dir / database_name
+    _refuse_symlink_path(seal_path, label="resolver_pack_dir seal")
+    _refuse_symlink_path(db_path, label="resolver_pack_dir database")
+    if not seal_path.is_file() or not db_path.is_file():
+        return None
+
+    try:
+        seal_fdig = hash_file_single_pass(seal_path)
+        seal_meta = json.loads(seal_path.read_bytes())
+        cache_meta = json.loads(meta_path.read_bytes())
+    except (OSError, json.JSONDecodeError, UnicodeDecodeError):
+        return None
+    if not isinstance(seal_meta, Mapping) or not isinstance(cache_meta, Mapping):
+        return None
+
+    seal_sha = seal_fdig.sha256
+    fmt = seal_meta.get("format")
+    if (
+        fmt != expected_format
+        or fmt not in supported_formats
+        or seal_meta.get("runtime") != resolver_mod.RUNTIME
+        or seal_meta.get("privacy") != "publishable"
+        or seal_meta.get("releaseId") != expected_release_id
+        or seal_meta.get("publicationSha256") != expected_publication_sha256
+    ):
+        return None
+
+    if (
+        cache_meta.get("sealSha256") != seal_sha
+        or cache_meta.get("publicationSha256") != expected_publication_sha256
+        or cache_meta.get("format") != expected_format
+        or not isinstance(cache_meta.get("challenge"), Mapping)
+    ):
+        return None
+
+    challenge_path = getattr(resolver_pack_mod, "CHALLENGE_PATH", None)
+    if challenge_path is not None and Path(challenge_path).is_file():
+        if cache_meta.get("challengeSha256") != resolver_mod.digest(Path(challenge_path)):
+            return None
+
+    try:
+        db_fdig = hash_file_single_pass(db_path)
+    except OSError:
+        return None
+    if db_fdig.size != seal_meta.get("bytes") or db_fdig.sha256 != seal_meta.get("sha256"):
+        return None
+
+    # Open via Resolver(..., seal_sha256=seal_sha) to verify SQLite snapshot table + integrity.
+    try:
+        with resolver_mod.Resolver(pack_dir, seal_sha256=seal_sha):
+            pass
+    except Exception:
+        return None
+
+    digests: dict[Path, _FileDigest] = {
+        db_path.resolve(): db_fdig,
+        seal_path.resolve(): seal_fdig,
+    }
+    build_supports_zst = _resolver_build_supports_emit_zst(resolver_pack_mod.build)
+    compressed_meta = seal_meta.get("compressed")
+    zst_out_fields: dict[str, Any] = {}
+    ret_zst: Path | None = None
+    if emit_resolver_zst:
+        if not zst_path.is_file():
+            return None
+        try:
+            zst_fdig = hash_file_single_pass(zst_path)
+        except OSError:
+            return None
+        if isinstance(compressed_meta, Mapping):
+            if (
+                compressed_meta.get("codec") != "zstd"
+                or compressed_meta.get("bytes") != zst_fdig.size
+                or compressed_meta.get("sha256") != zst_fdig.sha256
+            ):
+                return None
+        elif build_supports_zst:
+            # Native Track-1 builder seals compressed metadata into resolver.json; force rebuild.
+            return None
+        else:
+            if cache_meta.get("zstSha256") != zst_fdig.sha256 or cache_meta.get("zstBytes") != zst_fdig.size:
+                return None
+        digests[zst_path.resolve()] = zst_fdig
+        zst_out_fields = {"zstSha256": zst_fdig.sha256, "zstBytes": zst_fdig.size}
+        ret_zst = zst_path
+    else:
+        if isinstance(compressed_meta, Mapping):
+            return None
+
+    pack: dict[str, Any] = {
+        **dict(seal_meta),
+        **zst_out_fields,
+        "sealSha256": seal_sha,
+        "challenge": cache_meta.get("challenge"),
+        "challengeSha256": cache_meta.get("challengeSha256"),
+    }
+    return pack, pack_dir, ret_zst, digests
+
+
+def _acquire_or_build_resolver_pack(
+    export_root: Path,
+    *,
+    manifest: Mapping[str, Any],
+    manifest_sha: str,
+    emit_resolver_zst: bool,
+    resolver_pack_dir: Path | None,
+    ephemeral_parent: Path | None,
+) -> tuple[dict[str, Any], Path, Path | None, dict[Path, _FileDigest]]:
+    """Reuse a verified persisted resolver pack keyed by (publicationSha256, formatVersion), or atomically build one."""
+    from . import resolver as resolver_mod
+    from . import resolver_pack
+
+    supported_formats = frozenset(getattr(resolver_mod, "SUPPORTED_FORMATS", (resolver_mod.FORMAT,)))
+    expected_format = str(resolver_mod.FORMAT)
+    database_name = resolver_mod.DATABASE
+    seal_name = resolver_mod.SEAL
+
+    cache_root: Path | None = None
+    entry_dir: Path | None = None
+    if resolver_pack_dir is not None:
+        cache_root = _validate_local_path_no_symlinks(
+            resolver_pack_dir, label="resolver_pack_dir", expect_dir=True
+        )
+        if cache_root.is_relative_to(export_root.resolve()):
+            raise ValueError("resolver_pack_dir must stay outside the source export directory")
+        cache_root.mkdir(parents=True, exist_ok=True)
+        _refuse_symlink_path(cache_root, label="resolver_pack_dir")
+        entry_name = f"{_resolver_format_slug(expected_format)}-{manifest_sha[:16]}"
+        entry_dir = cache_root / entry_name
+        cached = _try_load_cached_resolver_pack(
+            entry_dir,
+            resolver_mod=resolver_mod,
+            resolver_pack_mod=resolver_pack,
+            expected_format=expected_format,
+            supported_formats=supported_formats,
+            expected_release_id=str(manifest["releaseId"]),
+            expected_publication_sha256=manifest_sha,
+            emit_resolver_zst=emit_resolver_zst,
+        )
+        if cached is not None:
+            return cached
+
+    # Build fresh into an isolated staging directory (inside cache_root for atomic rename if persisted).
+    stage_base = cache_root if cache_root is not None else ephemeral_parent
+    assert stage_base is not None
+    stage_parent = Path(tempfile.mkdtemp(prefix=".resolver-stage-", dir=stage_base))
+    try:
+        stage_pack = stage_parent / "pack"
+        stage_zst = (stage_parent / f"{database_name}.zst") if emit_resolver_zst else None
+        build_params = inspect.signature(resolver_pack.build).parameters
+        build_kwargs: dict[str, Any] = {"publication_sha256": manifest_sha}
+        if "emit_zst" in build_params:
+            build_kwargs["emit_zst"] = emit_resolver_zst
+        if "zst_path" in build_params:
+            build_kwargs["zst_path"] = stage_zst
+        pack = dict(resolver_pack.build(export_root, stage_pack, **build_kwargs))
+        if pack.get("format") not in supported_formats:
+            raise ValueError(f"Unsupported resolver pack format: {pack.get('format')!r}")
+        if pack.get("publicationSha256") != manifest_sha:
+            raise ValueError(
+                f"Resolver pack publicationSha256 {pack.get('publicationSha256')!r} != expected {manifest_sha!r}"
+            )
+
+        db_path = stage_pack / database_name
+        seal_path = stage_pack / seal_name
+        if not db_path.is_file() or not seal_path.is_file():
+            raise RuntimeError("Resolver pack build did not emit required sqlite3 and seal files")
+        db_fdig = hash_file_single_pass(db_path)
+        seal_fdig = hash_file_single_pass(seal_path)
+        if db_fdig.sha256 != pack["sha256"] or seal_fdig.sha256 != pack["sealSha256"]:
+            raise RuntimeError("Resolver pack built files disagree with returned digests")
+
+        zst_fdig: _FileDigest | None = None
+        if emit_resolver_zst and stage_zst is not None:
+            if not stage_zst.is_file():
+                raw_emitted = pack.get("zstPath")
+                emitted_candidate: Path | None = None
+                if isinstance(raw_emitted, (str, os.PathLike)) and str(raw_emitted).strip():
+                    emitted_candidate = _validate_local_path_no_symlinks(
+                        raw_emitted, label="resolver_pack zstPath", expect_dir=False
+                    )
+                else:
+                    pack_zst_default = stage_pack / f"{database_name}.zst"
+                    if pack_zst_default.exists() or pack_zst_default.is_symlink():
+                        emitted_candidate = _validate_local_path_no_symlinks(
+                            pack_zst_default, label="resolver_pack zstPath", expect_dir=False
+                        )
+                if emitted_candidate is not None:
+                    if not emitted_candidate.is_file():
+                        raise RuntimeError(
+                            f"Resolver pack zstPath does not exist as a regular file: {emitted_candidate}"
+                        )
+                    stage_parent_resolved = stage_parent.resolve()
+                    if emitted_candidate.is_relative_to(stage_parent_resolved):
+                        os.replace(emitted_candidate, stage_zst)
+                    else:
+                        staged_copy = stage_zst.with_name(f".{stage_zst.name}.copy.tmp")
+                        try:
+                            shutil.copyfile(emitted_candidate, staged_copy)
+                            os.replace(staged_copy, stage_zst)
+                        except BaseException:
+                            staged_copy.unlink(missing_ok=True)
+                            raise
+            if stage_zst.is_file():
+                _refuse_symlink_path(stage_zst, label="resolver_pack staged zst")
+                zst_fdig = hash_file_single_pass(stage_zst)
+                expected_zst_sha = pack.get("zstSha256")
+                if expected_zst_sha is not None and expected_zst_sha != zst_fdig.sha256:
+                    raise RuntimeError("Resolver .zst sidecar SHA-256 disagrees with returned zstSha256")
+                comp_meta = pack.get("compressed")
+                if isinstance(comp_meta, Mapping):
+                    if comp_meta.get("codec") not in (None, "zstd"):
+                        raise RuntimeError(
+                            f"Resolver .zst compressed.codec unexpected: {comp_meta.get('codec')!r}"
+                        )
+                    if comp_meta.get("sha256") != zst_fdig.sha256:
+                        raise RuntimeError("Resolver .zst sidecar SHA-256 disagrees with compressed.sha256")
+                    if comp_meta.get("bytes") is not None and comp_meta.get("bytes") != zst_fdig.size:
+                        raise RuntimeError("Resolver .zst sidecar byte size disagrees with compressed.bytes")
+                pack["zstSha256"] = zst_fdig.sha256
+                pack["zstBytes"] = zst_fdig.size
+            else:
+                zst_fdig = _compress_resolver_zstd_fallback(db_path, stage_zst)
+                pack["zstSha256"] = zst_fdig.sha256
+                pack["zstBytes"] = zst_fdig.size
+
+        if entry_dir is not None and cache_root is not None:
+            cache_meta_doc = {
+                "format": pack["format"],
+                "publicationSha256": manifest_sha,
+                "releaseId": pack["releaseId"],
+                "sealSha256": pack["sealSha256"],
+                "challenge": pack.get("challenge"),
+                "challengeSha256": pack.get("challengeSha256"),
+                **(
+                    {"zstSha256": pack["zstSha256"], "zstBytes": pack["zstBytes"]}
+                    if emit_resolver_zst and zst_fdig is not None
+                    else {}
+                ),
+            }
+            meta_file = stage_parent / _RESOLVER_CACHE_META_FILENAME
+            meta_file.write_text(json.dumps(cache_meta_doc, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+
+            _refuse_symlink_path(entry_dir, label="resolver_pack_dir entry")
+            trash_dir: Path | None = None
+            if entry_dir.exists():
+                trash_dir = cache_root / f".stale-{entry_dir.name}-{os.getpid()}-{id(stage_parent)}"
+                os.rename(entry_dir, trash_dir)
+            try:
+                os.rename(stage_parent, entry_dir)
+            except BaseException:
+                if trash_dir is not None and trash_dir.exists() and not entry_dir.exists():
+                    try:
+                        os.rename(trash_dir, entry_dir)
+                    except OSError:
+                        pass
+                raise
+            finally:
+                if trash_dir is not None and (trash_dir.exists() or trash_dir.is_symlink()):
+                    if trash_dir.is_dir() and not trash_dir.is_symlink():
+                        shutil.rmtree(trash_dir, ignore_errors=True)
+                    else:
+                        trash_dir.unlink(missing_ok=True)
+
+            final_pack_dir = entry_dir / "pack"
+            final_zst = (entry_dir / f"{database_name}.zst") if emit_resolver_zst else None
+            digests: dict[Path, _FileDigest] = {
+                (final_pack_dir / database_name).resolve(): db_fdig,
+                (final_pack_dir / seal_name).resolve(): seal_fdig,
+            }
+            if final_zst is not None and zst_fdig is not None:
+                digests[final_zst.resolve()] = zst_fdig
+            return pack, final_pack_dir, final_zst, digests
+
+        digests = {
+            db_path.resolve(): db_fdig,
+            seal_path.resolve(): seal_fdig,
+        }
+        if stage_zst is not None and zst_fdig is not None:
+            digests[stage_zst.resolve()] = zst_fdig
+        return pack, stage_pack, stage_zst, digests
+    except BaseException:
+        shutil.rmtree(stage_parent, ignore_errors=True)
+        raise
+
+
 def publish_export_to_r2(
     export_dir: Path,
     *,
@@ -6515,31 +8181,64 @@ def publish_export_to_r2(
     expected_manifest_v2_etag: str | None = None,
     expected_manifest_v2_sha256: str | None = None,
     include_resolver_pack: bool = True,
+    emit_resolver_zst: bool = False,
+    resolver_pack_dir: Path | None = None,
 ) -> dict[str, Any]:
     """Check the export and resolver before uploading any objects or selecting the release."""
-    from . import resolver_pack
     from .resolver import DATABASE, SEAL
 
-    if not include_resolver_pack and not dry_run:
-        raise ValueError("include_resolver_pack=False is only supported when dry_run=True")
+    if not isinstance(emit_resolver_zst, bool):
+        raise ValueError(f"emit_resolver_zst must be a bool, got {emit_resolver_zst!r}")
 
     clean_prefix = validate_r2_prefix(prefix)
-    verified = verify_export_dir(export_dir)
-    manifest = verified["manifest"]
     root = Path(export_dir).resolve(strict=True)
     manifest_path = root / "publication.v1.json"
-    manifest_bytes = manifest_path.read_bytes()
-    manifest_sha = sha256(manifest_bytes).hexdigest()
-    if verified["publicationSha256"] != manifest_sha or (
-        expected_manifest_sha256 is not None and manifest_sha != expected_manifest_sha256
-    ):
+    v2_manifest_path = root / "publication.v2.json"
+    if manifest_path.is_symlink():
+        raise ValueError("publication.v1.json traverses or targets a symlink")
+    if v2_manifest_path.is_symlink():
+        raise ValueError("publication.v2.json traverses or targets a symlink")
+    has_v1 = manifest_path.is_file()
+    if has_v1 and not include_resolver_pack and not dry_run:
+        raise ValueError("include_resolver_pack=False is only supported when dry_run=True")
+    if not has_v1 and include_resolver_pack:
+        from . import resolver_pack
+
+        if not bool(getattr(resolver_pack, "SUPPORTS_V2_ONLY_EXPORT", False)):
+            raise ValueError(
+                "Standalone v2 export (without publication.v1.json) requires include_resolver_pack=False "
+                "until resolver_pack supports v2-only exports"
+            )
+
+    verified = verify_export_dir(export_dir)
+    verified_digests: dict[Path, _FileDigest] = dict(verified.get("verifiedDigests") or {})
+    has_v1_after = manifest_path.is_file() or manifest_path.is_symlink()
+    if has_v1_after != has_v1:
         raise ValueError("Publication changed after verification")
 
+    manifest: dict[str, Any] | None = None
+    manifest_bytes: bytes | None = None
+    manifest_sha: str | None = None
+    if has_v1:
+        manifest = verified["manifest"]
+        manifest_bytes = manifest_path.read_bytes()
+        manifest_sha = sha256(manifest_bytes).hexdigest()
+        if verified["publicationSha256"] != manifest_sha or (
+            expected_manifest_sha256 is not None and manifest_sha != expected_manifest_sha256
+        ):
+            raise ValueError("Publication changed after verification")
+    elif expected_manifest_etag is not None or expected_manifest_sha256 is not None:
+        raise ValueError(
+            "expected_manifest_etag/expected_manifest_sha256 supplied, "
+            "but export_dir has no publication.v1.json"
+        )
+
     v2_manifest = verified.get("manifestV2")
-    v2_manifest_path = root / "publication.v2.json"
     has_v2_file = v2_manifest_path.is_file() or v2_manifest_path.is_symlink()
     if has_v2_file != (v2_manifest is not None):
         raise ValueError("Publication v2 changed after verification")
+    if not has_v1 and v2_manifest is None:
+        raise FileNotFoundError(f"Missing publication.v1.json and publication.v2.json in {root}")
     if v2_manifest is None and (
         expected_manifest_v2_etag is not None or expected_manifest_v2_sha256 is not None
     ):
@@ -6562,9 +8261,14 @@ def publish_export_to_r2(
     if not dry_run and client is None:
         raise ValueError("An S3/R2 client is required when dry_run=False")
 
-    release_prefix = _validate_manifest_rel_path("release", manifest["prefix"])
+    primary_manifest = manifest if manifest is not None else v2_manifest
+    assert primary_manifest is not None
+    primary_sha = manifest_sha if manifest_sha is not None else v2_manifest_sha
+    assert primary_sha is not None
+
+    release_prefix = _validate_manifest_rel_path("release", primary_manifest["prefix"])
     release_dir = _resolve_no_symlink_under(root, release_prefix, boundary=root, label="release")
-    manifest_key = f"{clean_prefix}/publication.v1.json"
+    manifest_key: str | None = f"{clean_prefix}/publication.v1.json" if has_v1 else None
     manifest_v2_key = f"{clean_prefix}/publication.v2.json" if v2_manifest is not None else None
     reserved_manifest_keys = {k for k in (manifest_key, manifest_v2_key) if k is not None}
 
@@ -6629,64 +8333,70 @@ def publish_export_to_r2(
         return True
 
     planned_parquet_keys: list[str] = []
-    for name in sorted(manifest["tables"]):
-        entry = manifest["tables"][name]
-        clean_rel_path = _validate_manifest_rel_path(name, entry.get("path"))
-        url_entries.append((clean_rel_path, entry))
-        key = f"{clean_prefix}/{clean_rel_path}"
-        planned_parquet_keys.append(key)
-        _plan_immutable(
-            name, key, root / clean_rel_path, int(entry["bytes"]), str(entry["sha256"]), "application/vnd.apache.parquet"
-        )
-
     planned_dataset_manifest_key: str | None = None
-    search_entry = manifest.get("searchEntities")
-    if isinstance(search_entry, Mapping):
-        se_rel_path = _validate_manifest_rel_path("searchEntities", search_entry.get("path"))
-        url_entries.append((se_rel_path, search_entry))
-        se_key = f"{clean_prefix}/{se_rel_path}"
-        planned_parquet_keys.append(se_key)
-        _plan_immutable(
-            "search_entities",
-            se_key,
-            root / se_rel_path,
-            int(search_entry["bytes"]),
-            str(search_entry["sha256"]),
-            "application/vnd.apache.parquet",
-        )
-        dm_entry = search_entry.get("datasetManifest")
-        if isinstance(dm_entry, Mapping):
-            dm_rel_path = _validate_manifest_rel_path("searchEntities.datasetManifest", dm_entry.get("path"))
-            url_entries.append((dm_rel_path, dm_entry))
-            dm_local_path = root / dm_rel_path
-            _validate_search_dataset_manifest_doc(
-                json.loads(dm_local_path.read_text(encoding="utf-8")),
-                require_remote_input=True,
-            )
-            planned_dataset_manifest_key = f"{clean_prefix}/{dm_rel_path}"
+    planned_coverage_ledger_key: str | None = None
+    if manifest is not None:
+        for name in sorted(manifest["tables"]):
+            entry = manifest["tables"][name]
+            clean_rel_path = _validate_manifest_rel_path(name, entry.get("path"))
+            url_entries.append((clean_rel_path, entry))
+            key = f"{clean_prefix}/{clean_rel_path}"
+            planned_parquet_keys.append(key)
             _plan_immutable(
-                "search_entities_dataset_manifest",
-                planned_dataset_manifest_key,
-                dm_local_path,
-                int(dm_entry["bytes"]),
-                str(dm_entry["sha256"]),
+                name,
+                key,
+                root / clean_rel_path,
+                int(entry["bytes"]),
+                str(entry["sha256"]),
+                "application/vnd.apache.parquet",
+            )
+
+        search_entry = manifest.get("searchEntities")
+        if isinstance(search_entry, Mapping):
+            se_rel_path = _validate_manifest_rel_path("searchEntities", search_entry.get("path"))
+            url_entries.append((se_rel_path, search_entry))
+            se_key = f"{clean_prefix}/{se_rel_path}"
+            planned_parquet_keys.append(se_key)
+            _plan_immutable(
+                "search_entities",
+                se_key,
+                root / se_rel_path,
+                int(search_entry["bytes"]),
+                str(search_entry["sha256"]),
+                "application/vnd.apache.parquet",
+            )
+            dm_entry = search_entry.get("datasetManifest")
+            if isinstance(dm_entry, Mapping):
+                dm_rel_path = _validate_manifest_rel_path("searchEntities.datasetManifest", dm_entry.get("path"))
+                url_entries.append((dm_rel_path, dm_entry))
+                dm_local_path = root / dm_rel_path
+                _validate_search_dataset_manifest_doc(
+                    json.loads(dm_local_path.read_text(encoding="utf-8")),
+                    require_remote_input=True,
+                )
+                planned_dataset_manifest_key = f"{clean_prefix}/{dm_rel_path}"
+                _plan_immutable(
+                    "search_entities_dataset_manifest",
+                    planned_dataset_manifest_key,
+                    dm_local_path,
+                    int(dm_entry["bytes"]),
+                    str(dm_entry["sha256"]),
+                    "application/json",
+                )
+
+        coverage_entry = manifest.get("coverageLedger")
+        if isinstance(coverage_entry, Mapping):
+            cl_rel_path = _validate_manifest_rel_path("coverageLedger", coverage_entry.get("path"))
+            url_entries.append((cl_rel_path, coverage_entry))
+            planned_coverage_ledger_key = f"{clean_prefix}/{cl_rel_path}"
+            _plan_immutable(
+                "coverage_ledger",
+                planned_coverage_ledger_key,
+                root / cl_rel_path,
+                int(coverage_entry["bytes"]),
+                str(coverage_entry["sha256"]),
                 "application/json",
             )
-
-    planned_coverage_ledger_key: str | None = None
-    coverage_entry = manifest.get("coverageLedger")
-    if isinstance(coverage_entry, Mapping):
-        cl_rel_path = _validate_manifest_rel_path("coverageLedger", coverage_entry.get("path"))
-        url_entries.append((cl_rel_path, coverage_entry))
-        planned_coverage_ledger_key = f"{clean_prefix}/{cl_rel_path}"
-        _plan_immutable(
-            "coverage_ledger",
-            planned_coverage_ledger_key,
-            root / cl_rel_path,
-            int(coverage_entry["bytes"]),
-            str(coverage_entry["sha256"]),
-            "application/json",
-        )
 
     planned_v2_keys: list[str] = []
     if v2_manifest is not None:
@@ -6777,13 +8487,18 @@ def publish_export_to_r2(
                     json.loads(v2_dm_local.read_text(encoding="utf-8")),
                     require_remote_input=True,
                 )
+                if planned_dataset_manifest_key is None:
+                    planned_dataset_manifest_key = f"{clean_prefix}/{v2_dm_rel}"
                 _plan_v2_entry("v2_search_entities_dataset_manifest", v2_dm, "application/json")
 
         v2_cl = v2_manifest.get("coverageLedger")
         if isinstance(v2_cl, Mapping):
+            v2_cl_rel = _validate_manifest_rel_path("v2.coverageLedger", v2_cl.get("path"))
+            if planned_coverage_ledger_key is None:
+                planned_coverage_ledger_key = f"{clean_prefix}/{v2_cl_rel}"
             _plan_v2_entry("v2_coverage_ledger", v2_cl, "application/json")
 
-        # 3. graphArtifacts.{topology, nodes, familyShards[*]}
+        # 3. graphArtifacts.{topology, nodes, active.{topology, nodes}, familyShards[*]}
         v2_ga = v2_manifest.get("graphArtifacts")
         if isinstance(v2_ga, Mapping):
             for gkey in ("topology", "nodes"):
@@ -6794,6 +8509,16 @@ def publish_export_to_r2(
                         gitem,
                         "application/vnd.apache.parquet",
                     )
+            v2_act = v2_ga.get("active")
+            if isinstance(v2_act, Mapping):
+                for akey in ("topology", "nodes"):
+                    aitem = v2_act.get(akey)
+                    if isinstance(aitem, Mapping):
+                        _plan_v2_entry(
+                            f"v2_graph_active_{akey}",
+                            aitem,
+                            "application/vnd.apache.parquet",
+                        )
             v2_fs = v2_ga.get("familyShards")
             if isinstance(v2_fs, Mapping):
                 for fam_key in sorted(v2_fs):
@@ -6856,7 +8581,7 @@ def publish_export_to_r2(
 
     # DDK resolves public URLs directly to keys under spicyentities/releases/.
     # A nested upload can pass every HEAD check and still point at an older release.
-    base = manifest["baseUrl"]
+    base = primary_manifest["baseUrl"]
     origin = urllib.parse.urlsplit(base)
     if (clean_prefix != DEFAULT_R2_PREFIX or origin.path != f"/{clean_prefix}"
             or origin.scheme != "https" or not origin.hostname or origin.username is not None
@@ -6882,8 +8607,8 @@ def publish_export_to_r2(
             "dryRun": True,
             "bucket": bucket,
             "prefix": clean_prefix,
-            "releaseId": manifest["releaseId"],
-            "lockSha256": manifest["lockSha256"],
+            "releaseId": primary_manifest["releaseId"],
+            "lockSha256": primary_manifest["lockSha256"],
             "plannedParquetKeys": planned_parquet_keys,
             "plannedDatasetManifestKey": planned_dataset_manifest_key,
             "plannedCoverageLedgerKey": planned_coverage_ledger_key,
@@ -6896,54 +8621,108 @@ def publish_export_to_r2(
 
     # A seal binds the exact publication bytes. Keep its key in the receipt
     # and object metadata so the publication never has to include its own hash.
-    with tempfile.TemporaryDirectory(prefix="spicyentities-lookup-") as tmp:
-        lookup = Path(tmp) / "pack"
-        pack = resolver_pack.build(root, lookup, publication_sha256=manifest_sha)
-        pack["prefix"] = f"{clean_prefix}/{release_prefix}/resolver/{pack['sealSha256']}"
-        for filename, content_type, checksum in (
-            (DATABASE, "application/vnd.sqlite3", pack["sha256"]),
-            (SEAL, "application/json", pack["sealSha256"]),
-        ):
-            path = lookup / filename
-            _plan_immutable(
-                filename, f"{pack['prefix']}/{filename}", path, path.stat().st_size, checksum, content_type
+    # When `resolver_pack_dir` is supplied, persist/reuse the verified sealed pack outside
+    # TemporaryDirectory keyed by (publicationSha256, formatVersion) so dry-runs and retries
+    # perform 0 SQLite rebuilds.
+    def _run_publish(
+        ephemeral_parent: Path | None,
+    ) -> tuple[
+        dict[str, Any] | None,
+        dict[str, Any] | None,
+        list[str],
+        list[str],
+        Any,
+        Any,
+        Any,
+        Any,
+        Any,
+        Any,
+    ]:
+        pack: dict[str, Any] | None = None
+        if include_resolver_pack:
+            pack, lookup, zst_sidecar, resolver_digests = _acquire_or_build_resolver_pack(
+                root,
+                manifest=primary_manifest,
+                manifest_sha=primary_sha,
+                emit_resolver_zst=emit_resolver_zst,
+                resolver_pack_dir=resolver_pack_dir,
+                ephemeral_parent=ephemeral_parent,
             )
+            verified_digests.update(resolver_digests)
+            pack["prefix"] = f"{clean_prefix}/{release_prefix}/resolver/{pack['sealSha256']}"
+            pack.pop("zstPath", None)
+            for filename, content_type, checksum in (
+                (DATABASE, "application/vnd.sqlite3", pack["sha256"]),
+                (SEAL, "application/json", pack["sealSha256"]),
+            ):
+                path = lookup / filename
+                _plan_immutable(
+                    filename, f"{pack['prefix']}/{filename}", path, path.stat().st_size, checksum, content_type
+                )
+            if emit_resolver_zst and zst_sidecar is not None:
+                zst_name = f"{DATABASE}.zst"
+                zst_key = f"{pack['prefix']}/{zst_name}"
+                pack["zstKey"] = zst_key
+                _plan_immutable(
+                    zst_name,
+                    zst_key,
+                    zst_sidecar,
+                    zst_sidecar.stat().st_size,
+                    pack["zstSha256"],
+                    "application/zstd",
+                )
 
         if dry_run:
-            return {
-                "dryRun": True,
-                "bucket": bucket,
-                "prefix": clean_prefix,
-                "releaseId": manifest["releaseId"],
-                "lockSha256": manifest["lockSha256"],
-                "plannedParquetKeys": planned_parquet_keys,
-                "plannedDatasetManifestKey": planned_dataset_manifest_key,
-                "plannedCoverageLedgerKey": planned_coverage_ledger_key,
-                "plannedManifestKey": manifest_key,
-                **v2_dry_fields,
-                "resolver": pack,
-                "uploaded": [],
-                "skipped": [],
-            }
+            return (
+                {
+                    "dryRun": True,
+                    "bucket": bucket,
+                    "prefix": clean_prefix,
+                    "releaseId": primary_manifest["releaseId"],
+                    "lockSha256": primary_manifest["lockSha256"],
+                    "plannedParquetKeys": planned_parquet_keys,
+                    "plannedDatasetManifestKey": planned_dataset_manifest_key,
+                    "plannedCoverageLedgerKey": planned_coverage_ledger_key,
+                    "plannedManifestKey": manifest_key,
+                    **v2_dry_fields,
+                    "resolver": pack,
+                    "uploaded": [],
+                    "skipped": [],
+                },
+                pack,
+                [],
+                [],
+                None,
+                {},
+                True,
+                None,
+                {},
+                True,
+            )
 
-        # 1. Read pre-cutover origin HEAD ETags for BOTH publication.v1.json and
-        # publication.v2.json (plus any mutable objects) BEFORE uploading any objects
-        # so concurrent publishes during upload or cutover cannot be silently overwritten.
-        pre_head = _head_object_or_none(client, bucket, manifest_key)
-        cas_kwargs, pre_matched_expected = _plan_manifest_cas(
-            pre_head,
-            manifest_key=manifest_key,
-            expected_etag=expected_manifest_etag,
-        )
+        # 1. Read pre-cutover origin HEAD ETags for publication.v1.json (when present) and
+        # publication.v2.json (when present), plus any mutable objects, BEFORE uploading any
+        # objects so concurrent publishes during upload or cutover cannot be silently overwritten.
+        pre_head_l: dict[str, Any] | None = None
+        cas_kwargs_l: dict[str, str] = {}
+        pre_matched_l = True
+        if has_v1:
+            assert manifest_key is not None
+            pre_head_l = _head_object_or_none(client, bucket, manifest_key)
+            cas_kwargs_l, pre_matched_l = _plan_manifest_cas(
+                pre_head_l,
+                manifest_key=manifest_key,
+                expected_etag=expected_manifest_etag,
+            )
 
-        pre_head_v2: dict[str, Any] | None = None
-        cas_kwargs_v2: dict[str, str] = {}
-        pre_matched_expected_v2 = True
+        pre_head_v2_l: dict[str, Any] | None = None
+        cas_kwargs_v2_l: dict[str, str] = {}
+        pre_matched_v2_l = True
         if v2_manifest is not None:
             assert manifest_v2_key is not None
-            pre_head_v2 = _head_object_or_none(client, bucket, manifest_v2_key)
-            cas_kwargs_v2, pre_matched_expected_v2 = _plan_manifest_cas(
-                pre_head_v2,
+            pre_head_v2_l = _head_object_or_none(client, bucket, manifest_v2_key)
+            cas_kwargs_v2_l, pre_matched_v2_l = _plan_manifest_cas(
+                pre_head_v2_l,
                 manifest_key=manifest_v2_key,
                 expected_etag=expected_manifest_v2_etag,
             )
@@ -6956,16 +8735,17 @@ def publish_export_to_r2(
 
         # Fail closed BEFORE uploading any immutable/mutable objects or flipping any pointer
         # whenever an explicit pre-cutover CAS expectation already disagrees with live origin.
-        if not pre_matched_expected:
-            pre_etag_v1 = str(pre_head.get("ETag") or "").strip('"') if pre_head is not None else ""
+        if has_v1 and not pre_matched_l:
+            assert manifest_key is not None
+            pre_etag_v1 = str(pre_head_l.get("ETag") or "").strip('"') if pre_head_l is not None else ""
             raise _precondition_failed_error(
                 manifest_key,
                 expected_etag=expected_manifest_etag,
                 actual_etag=pre_etag_v1,
             )
-        if v2_manifest is not None and not pre_matched_expected_v2:
+        if v2_manifest is not None and not pre_matched_v2_l:
             assert manifest_v2_key is not None
-            pre_etag_v2 = str(pre_head_v2.get("ETag") or "").strip('"') if pre_head_v2 is not None else ""
+            pre_etag_v2 = str(pre_head_v2_l.get("ETag") or "").strip('"') if pre_head_v2_l is not None else ""
             raise _precondition_failed_error(
                 manifest_v2_key,
                 expected_etag=expected_manifest_v2_etag,
@@ -6973,45 +8753,76 @@ def publish_export_to_r2(
             )
 
         # 2. Upload and verify ALL immutable v1 + v2 + resolver objects first (then any mutable v2 objects).
-        uploaded, skipped = _upload_immutable_objects(client, bucket, str(manifest["releaseId"]), planned_immutable)
+        uploaded_l, skipped_l = _upload_immutable_objects(
+            client,
+            bucket,
+            str(primary_manifest["releaseId"]),
+            planned_immutable,
+            verified_digests=verified_digests,
+        )
         if planned_mutable:
             m_uploaded, m_skipped = _upload_mutable_objects(
                 client,
                 bucket,
-                str(manifest["releaseId"]),
+                str(primary_manifest["releaseId"]),
                 planned_mutable,
                 pre_plans=pre_mutable_plans,
+                verified_digests=verified_digests,
             )
-            uploaded.extend(m_uploaded)
-            skipped.extend(m_skipped)
+            uploaded_l.extend(m_uploaded)
+            skipped_l.extend(m_skipped)
 
-    # 3. Flip publication.v1.json with CAS + readback verification.
-    metadata = {
-        "sha256": manifest_sha,
-        "release-id": str(manifest["releaseId"]),
-        "lock-sha256": str(manifest["lockSha256"]),
-        "resolver-seal-sha256": pack["sealSha256"],
-    }
-    target_etag = hashlib.md5(manifest_bytes, usedforsecurity=False).hexdigest()
-    reconciled_v1, reconciled_head = _commit_manifest_pointer(
-        client,
-        bucket,
-        manifest_key=manifest_key,
-        manifest_bytes=manifest_bytes,
-        metadata=metadata,
-        pre_head=pre_head,
-        cas_kwargs=cas_kwargs,
-        pre_matched_expected=pre_matched_expected,
-    )
+        return (
+            None,
+            pack,
+            uploaded_l,
+            skipped_l,
+            pre_head_l,
+            cas_kwargs_l,
+            pre_matched_l,
+            pre_head_v2_l,
+            cas_kwargs_v2_l,
+            pre_matched_v2_l,
+        )
 
-    uploaded.append(manifest_key)
+    if not include_resolver_pack or resolver_pack_dir is not None:
+        (
+            dry_res,
+            pack,
+            uploaded,
+            skipped,
+            pre_head,
+            cas_kwargs,
+            pre_matched_expected,
+            pre_head_v2,
+            cas_kwargs_v2,
+            pre_matched_expected_v2,
+        ) = _run_publish(None)
+    else:
+        with tempfile.TemporaryDirectory(prefix="spicyentities-lookup-") as tmp:
+            (
+                dry_res,
+                pack,
+                uploaded,
+                skipped,
+                pre_head,
+                cas_kwargs,
+                pre_matched_expected,
+                pre_head_v2,
+                cas_kwargs_v2,
+                pre_matched_expected_v2,
+            ) = _run_publish(Path(tmp))
+
+    if dry_res is not None:
+        return dry_res
+
     receipt: dict[str, Any] = {
         "dryRun": False,
         "selectionVerified": False,
         "bucket": bucket,
         "prefix": clean_prefix,
-        "releaseId": manifest["releaseId"],
-        "lockSha256": manifest["lockSha256"],
+        "releaseId": primary_manifest["releaseId"],
+        "lockSha256": primary_manifest["lockSha256"],
         "manifestKey": manifest_key,
         **(
             {
@@ -7025,22 +8836,45 @@ def publish_export_to_r2(
         "uploaded": uploaded,
         "skipped": skipped,
     }
-    if reconciled_v1:
-        head: dict[str, Any] | None = reconciled_head
-        receipt["reconciledAfterPutError"] = True
-    else:
-        try:
-            head = _head_object_or_none(client, bucket, manifest_key)
-        except Exception as exc:
-            raise PublicationReadbackError(receipt) from exc
-    if not _head_matches_manifest_object(
-        head,
-        expected_size=len(manifest_bytes),
-        expected_etag=target_etag,
-        expected_metadata=metadata,
-    ):
-        raise PublicationReadbackError(receipt)
-    receipt["selectionVerified"] = True
+
+    # 3. Flip publication.v1.json with CAS + readback verification when present.
+    if has_v1:
+        assert manifest is not None and manifest_key is not None and manifest_bytes is not None and manifest_sha is not None
+        metadata = {
+            "sha256": manifest_sha,
+            "release-id": str(manifest["releaseId"]),
+            "lock-sha256": str(manifest["lockSha256"]),
+            **({"resolver-seal-sha256": pack["sealSha256"]} if pack is not None else {}),
+        }
+        target_etag = hashlib.md5(manifest_bytes, usedforsecurity=False).hexdigest()
+        reconciled_v1, reconciled_head = _commit_manifest_pointer(
+            client,
+            bucket,
+            manifest_key=manifest_key,
+            manifest_bytes=manifest_bytes,
+            metadata=metadata,
+            pre_head=pre_head,
+            cas_kwargs=cas_kwargs,
+            pre_matched_expected=pre_matched_expected,
+        )
+
+        uploaded.append(manifest_key)
+        if reconciled_v1:
+            head: dict[str, Any] | None = reconciled_head
+            receipt["reconciledAfterPutError"] = True
+        else:
+            try:
+                head = _head_object_or_none(client, bucket, manifest_key)
+            except Exception as exc:
+                raise PublicationReadbackError(receipt) from exc
+        if not _head_matches_manifest_object(
+            head,
+            expected_size=len(manifest_bytes),
+            expected_etag=target_etag,
+            expected_metadata=metadata,
+        ):
+            raise PublicationReadbackError(receipt)
+        receipt["selectionVerified"] = True
 
     # 4. Flip publication.v2.json with CAS + readback verification when present.
     if v2_manifest is not None:
@@ -7049,11 +8883,25 @@ def publish_export_to_r2(
             "sha256": v2_manifest_sha,
             "release-id": str(v2_manifest["releaseId"]),
             "lock-sha256": str(v2_manifest["lockSha256"]),
-            "resolver-seal-sha256": pack["sealSha256"],
-            "publication-v1-sha256": manifest_sha,
+            **({"resolver-seal-sha256": pack["sealSha256"]} if pack is not None else {}),
+            **({"publication-v1-sha256": manifest_sha} if manifest_sha is not None else {}),
         }
         target_etag_v2 = hashlib.md5(v2_manifest_bytes, usedforsecurity=False).hexdigest()
-        try:
+        if has_v1:
+            try:
+                reconciled_v2, reconciled_head_v2 = _commit_manifest_pointer(
+                    client,
+                    bucket,
+                    manifest_key=manifest_v2_key,
+                    manifest_bytes=v2_manifest_bytes,
+                    metadata=metadata_v2,
+                    pre_head=pre_head_v2,
+                    cas_kwargs=cas_kwargs_v2,
+                    pre_matched_expected=pre_matched_expected_v2,
+                )
+            except Exception as exc:
+                raise PublicationReadbackError(receipt, manifest_key=manifest_v2_key) from exc
+        else:
             reconciled_v2, reconciled_head_v2 = _commit_manifest_pointer(
                 client,
                 bucket,
@@ -7064,8 +8912,6 @@ def publish_export_to_r2(
                 cas_kwargs=cas_kwargs_v2,
                 pre_matched_expected=pre_matched_expected_v2,
             )
-        except Exception as exc:
-            raise PublicationReadbackError(receipt, manifest_key=manifest_v2_key) from exc
         uploaded.append(manifest_v2_key)
         if reconciled_v2:
             head_v2: dict[str, Any] | None = reconciled_head_v2
@@ -7083,6 +8929,8 @@ def publish_export_to_r2(
         ):
             raise PublicationReadbackError(receipt, manifest_key=manifest_v2_key)
         receipt["selectionV2Verified"] = True
+        if not has_v1:
+            receipt["selectionVerified"] = True
 
     return receipt
 
@@ -7100,7 +8948,10 @@ def publish_catalog(
     search_input_uri: str | None = None,
     dry_run: bool = False,
     include_resolver_pack: bool = True,
+    emit_resolver_zst: bool = False,
+    resolver_pack_dir: Path | None = None,
     emit_v2: bool = False,
+    emit_legacy_v1: bool = True,
     shard_max_bytes: int | None = None,
     emit_graph_artifacts: bool = False,
     emit_derived_tables: bool = False,
@@ -7114,8 +8965,20 @@ def publish_catalog(
     defaults to `r2://<bucket>/<prefix>/releases/<slug>/search_entities/part-<sha12>.parquet`
     (direct R2 reads via Wave 2A persistent secrets, avoiding public HTTPS WAF).
     """
-    if not include_resolver_pack and not dry_run:
+    if not isinstance(emit_resolver_zst, bool):
+        raise ValueError(f"emit_resolver_zst must be a bool, got {emit_resolver_zst!r}")
+    if not isinstance(emit_legacy_v1, bool):
+        raise ValueError(f"emit_legacy_v1 must be a bool, got {emit_legacy_v1!r}")
+    if emit_legacy_v1 and not include_resolver_pack and not dry_run:
         raise ValueError("include_resolver_pack=False is only supported when dry_run=True")
+    if not emit_legacy_v1 and include_resolver_pack:
+        from . import resolver_pack
+
+        if not bool(getattr(resolver_pack, "SUPPORTS_V2_ONLY_EXPORT", False)):
+            raise ValueError(
+                "emit_legacy_v1=False (standalone v2 export) requires include_resolver_pack=False "
+                "until resolver_pack supports v2-only exports"
+            )
     clean_prefix = validate_r2_prefix(prefix)
     eff_r2_bucket = bucket.strip() if isinstance(bucket, str) and bucket.strip() else None
 
@@ -7130,6 +8993,7 @@ def publish_catalog(
             r2_bucket=eff_r2_bucket,
             r2_prefix=clean_prefix,
             emit_v2=emit_v2,
+            emit_legacy_v1=emit_legacy_v1,
             shard_max_bytes=shard_max_bytes,
             emit_graph_artifacts=emit_graph_artifacts,
             emit_derived_tables=emit_derived_tables,
@@ -7144,6 +9008,8 @@ def publish_catalog(
             expected_manifest_etag=expected_manifest_etag,
             expected_manifest_v2_etag=expected_manifest_v2_etag,
             include_resolver_pack=include_resolver_pack,
+            emit_resolver_zst=emit_resolver_zst,
+            resolver_pack_dir=resolver_pack_dir,
         )
 
     if staging_dir is not None:
@@ -7169,6 +9035,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     exp.add_argument("--expected-lock-sha256", help="Optional expected catalog.lock.json SHA-256 pin")
     exp.add_argument("--search-input-uri", help="Optional explicit input.parquet URI for search_entities/dataset.json")
     exp.add_argument("--emit-v2", action="store_true", help="Also emit multi-part publication.v2.json")
+    exp.add_argument(
+        "--emit-legacy-v1",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Emit legacy publication.v1.json and unsharded monolith Parquets (pass --no-emit-legacy-v1 for v2-only)",
+    )
     exp.add_argument("--shard-max-bytes", type=int, default=None, help="Max compressed shard size in bytes for v2 composite sharding")
     exp.add_argument("--emit-graph-artifacts", action="store_true", help="Also emit CSR graph_topology.parquet, graph_nodes.parquet, and familyShards in publication.v2.json")
     exp.add_argument("--emit-derived-tables", action="store_true", help="Also emit isolated derived_ultimate_controllers.parquet (alpha-ICON) in publication.v2.json")
@@ -7191,13 +9063,26 @@ def main(argv: Sequence[str] | None = None) -> int:
     pub.add_argument("--expected-lock-sha256", help="Optional expected catalog.lock.json SHA-256 pin")
     pub.add_argument("--search-input-uri", help="Optional explicit input.parquet URI for search_entities/dataset.json")
     pub.add_argument("--emit-v2", action="store_true", help="Also emit and publish multi-part publication.v2.json")
+    pub.add_argument(
+        "--emit-legacy-v1",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Emit legacy publication.v1.json and unsharded monolith Parquets (pass --no-emit-legacy-v1 for v2-only)",
+    )
     pub.add_argument("--shard-max-bytes", type=int, default=None, help="Max compressed shard size in bytes for v2 composite sharding")
     pub.add_argument("--emit-graph-artifacts", action="store_true", help="Also emit and publish CSR graph_topology.parquet, graph_nodes.parquet, and familyShards in publication.v2.json")
     pub.add_argument("--emit-derived-tables", action="store_true", help="Also emit and publish isolated derived_ultimate_controllers.parquet (alpha-ICON) in publication.v2.json")
     pub.add_argument("--power-diff-prev-dir", type=Path, default=None, help="Optional previous public export directory to compute static powerDiff artifacts in publication.v2.json")
     pub.add_argument("--expected-manifest-etag", default=None, help="Optional expected live ETag for publication.v1.json CAS")
     pub.add_argument("--expected-manifest-v2-etag", default=None, help="Optional expected live ETag for publication.v2.json CAS")
+    pub.add_argument("--resolver-pack-dir", type=Path, default=None, help="Optional persistent directory to cache verified sealed resolver packs across retries")
+    pub.add_argument("--emit-resolver-zst", action="store_true", help="Also emit and upload compressed resolver.sqlite3.zst sidecar")
     pub.add_argument("--dry-run", action="store_true", help="Export and audit locally without uploading to R2")
+    pub.add_argument(
+        "--skip-resolver-pack",
+        action="store_true",
+        help="Skip building resolver pack (supported with --dry-run or --no-emit-legacy-v1)",
+    )
 
     pub_exp = sub.add_parser(
         "publish-export",
@@ -7216,6 +9101,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     pub_exp.add_argument("--expected-manifest-sha256", default=None, help="Optional expected SHA-256 pin for local publication.v1.json")
     pub_exp.add_argument("--expected-manifest-v2-etag", default=None, help="Optional expected live ETag for publication.v2.json CAS")
     pub_exp.add_argument("--expected-manifest-v2-sha256", default=None, help="Optional expected SHA-256 pin for local publication.v2.json")
+    pub_exp.add_argument("--resolver-pack-dir", type=Path, default=None, help="Optional persistent directory to cache verified sealed resolver packs across retries")
+    pub_exp.add_argument("--emit-resolver-zst", action="store_true", help="Also emit and upload compressed resolver.sqlite3.zst sidecar")
     pub_exp.add_argument("--dry-run", action="store_true", help="Verify and plan R2 upload keys locally without uploading to R2")
     pub_exp.add_argument("--skip-resolver-pack", action="store_true", help="Skip building resolver pack (only supported with --dry-run)")
 
@@ -7229,6 +9116,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             expected_lock_sha256=args.expected_lock_sha256,
             search_input_uri=args.search_input_uri,
             emit_v2=args.emit_v2,
+            emit_legacy_v1=args.emit_legacy_v1,
             shard_max_bytes=args.shard_max_bytes,
             emit_graph_artifacts=args.emit_graph_artifacts,
             emit_derived_tables=args.emit_derived_tables,
@@ -7256,7 +9144,18 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 0
 
     if args.command == "publish-export" and args.skip_resolver_pack and not args.dry_run:
-        parser.error("--skip-resolver-pack requires --dry-run")
+        exp_v1 = args.export_dir / "publication.v1.json"
+        exp_v2 = args.export_dir / "publication.v2.json"
+        is_standalone_v2 = (
+            not exp_v1.is_file()
+            and not exp_v1.is_symlink()
+            and exp_v2.is_file()
+            and not exp_v2.is_symlink()
+        )
+        if not is_standalone_v2:
+            parser.error("--skip-resolver-pack requires --dry-run")
+    if args.command == "publish" and args.skip_resolver_pack and not args.dry_run and args.emit_legacy_v1:
+        parser.error("--skip-resolver-pack requires --dry-run (or --no-emit-legacy-v1)")
     validate_r2_prefix(args.prefix)
     bucket = args.bucket or ("dry-run-bucket" if args.dry_run else None)
     if not bucket:
@@ -7279,6 +9178,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             expected_manifest_v2_etag=args.expected_manifest_v2_etag,
             expected_manifest_v2_sha256=args.expected_manifest_v2_sha256,
             include_resolver_pack=not args.skip_resolver_pack,
+            emit_resolver_zst=args.emit_resolver_zst,
+            resolver_pack_dir=args.resolver_pack_dir,
         )
         print(json.dumps(result, indent=2, sort_keys=True))
         return 0
@@ -7294,7 +9195,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         expected_lock_sha256=args.expected_lock_sha256,
         search_input_uri=args.search_input_uri,
         dry_run=args.dry_run,
+        include_resolver_pack=not args.skip_resolver_pack,
+        emit_resolver_zst=args.emit_resolver_zst,
+        resolver_pack_dir=args.resolver_pack_dir,
         emit_v2=args.emit_v2,
+        emit_legacy_v1=args.emit_legacy_v1,
         shard_max_bytes=args.shard_max_bytes,
         emit_graph_artifacts=args.emit_graph_artifacts,
         emit_derived_tables=args.emit_derived_tables,

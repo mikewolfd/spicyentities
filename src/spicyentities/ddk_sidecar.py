@@ -57,7 +57,7 @@ ICEBERG_METADATA_FORMAT_REVISION = "v2-partitions-507-split-133-name-mapping"
 MAX_PARQUET_FOOTER_BYTES = 128 << 20
 
 DEFAULT_PUBLIC_BASE_URL = "https://data.spicygov.ai"
-DEFAULT_PUBLICATION_URL = f"{DEFAULT_PUBLIC_BASE_URL}/spicyentities/publication.v1.json"
+DEFAULT_PUBLICATION_URL = f"{DEFAULT_PUBLIC_BASE_URL}/spicyentities/publication.v2.json"
 DEFAULT_BUCKET = "spicy-regs"
 DEFAULT_DATASET = "spicyentities"
 DEFAULT_CATALOG_ID = "urn:spicyentities:catalog:public"
@@ -749,6 +749,35 @@ def validate_publication_manifest(
             raise SidecarError(f"Fail-closed privacy refusal: searchEntities has audience={se.get('audience')!r}, expected 'publishable'")
         if not _is_non_bool_int(se.get("bytes")) or se["bytes"] <= 0 or not _is_non_bool_int(se.get("rows")) or se["rows"] < 0:
             raise SidecarError("searchEntities has invalid bytes/rows")
+        raw_sources: list[str] | None = None
+        if "sources" in se:
+            cand_sources = se["sources"]
+            if not isinstance(cand_sources, list) or not cand_sources or not all(isinstance(s, str) for s in cand_sources):
+                raise SidecarError("searchEntities.sources must be a non-empty list of source IDs")
+            if len(set(cand_sources)) != len(cand_sources):
+                raise SidecarError(f"searchEntities.sources contains duplicate source ID(s): {cand_sources!r}")
+            for src in cand_sources:
+                if _is_forbidden_table_name(src) or src not in pp.SEARCH_ENTITIES_SOURCES:
+                    raise SidecarError(f"Fail-closed privacy refusal: disallowed searchEntities source {src!r}")
+            raw_sources = cand_sources
+        raw_enc: Mapping[str, Any] | None = None
+        if "keyEncoding" in se:
+            cand_enc = se["keyEncoding"]
+            if not isinstance(cand_enc, Mapping) or not cand_enc:
+                raise SidecarError(f"searchEntities.keyEncoding must be a non-empty JSON object, got {cand_enc!r}")
+            for src, enc in cand_enc.items():
+                if not isinstance(src, str) or _is_forbidden_table_name(src) or src not in pp.SEARCH_ENTITIES_SOURCES:
+                    raise SidecarError(
+                        f"Fail-closed privacy refusal: disallowed searchEntities.keyEncoding key {src!r}"
+                    )
+                expected_enc = pp.SEARCH_ENTITIES_KEY_ENCODING[src]
+                if enc != expected_enc:
+                    raise SidecarError(
+                        f"searchEntities.keyEncoding must be {expected_enc!r} for {src!r}, got {enc!r}"
+                    )
+            if raw_sources is not None and set(cand_enc) != set(raw_sources):
+                raise SidecarError(f"searchEntities.keyEncoding keys {sorted(cand_enc)} != searchEntities.sources {sorted(raw_sources)}")
+            raw_enc = cand_enc
         if is_v2 and isinstance(se.get("parts"), list):
             if not se["parts"]:
                 raise SidecarError("searchEntities.parts must be non-empty")
@@ -775,6 +804,24 @@ def validate_publication_manifest(
                 se_pvals = {str(k): str(v) for k, v in raw_se_pv.items()}
                 if set(se_pvals) != expected_se_pkeys:
                     raise SidecarError(f"searchEntities.parts[{idx}].partitionValues keys {sorted(se_pvals)} != {sorted(expected_se_pkeys)}")
+                if "source_id" in se_pvals:
+                    part_src = se_pvals["source_id"]
+                    if (
+                        not isinstance(raw_se_pv.get("source_id"), str)
+                        or _is_forbidden_table_name(part_src)
+                        or part_src not in pp.SEARCH_ENTITIES_SOURCES
+                    ):
+                        raise SidecarError(
+                            f"Fail-closed privacy refusal: disallowed searchEntities.parts[{idx}] source_id {raw_se_pv.get('source_id')!r}"
+                        )
+                    if raw_sources is not None and part_src not in set(raw_sources):
+                        raise SidecarError(
+                            f"searchEntities.parts[{idx}] source_id {part_src!r} not in searchEntities.sources {sorted(raw_sources)}"
+                        )
+                    if raw_enc is not None and part_src not in set(raw_enc):
+                        raise SidecarError(
+                            f"searchEntities.parts[{idx}] source_id {part_src!r} not in searchEntities.keyEncoding {sorted(raw_enc)}"
+                        )
                 pv = tuple(sorted(se_pvals.items()))
                 if pv in seen_se_pv:
                     raise SidecarError(f"searchEntities has duplicate partitionValues {se_pvals!r}")
@@ -801,19 +848,6 @@ def validate_publication_manifest(
                 se_rel = _validate_rel_path(se.get("path"), label="searchEntities.path", allow_equals=False, suffix=sfx)
                 if se_rkey != f"spicyentities/{se_rel}":
                     raise SidecarError(f"searchEntities.path {se_rel!r} disagrees with url remote_key {se_rkey!r}")
-        if (raw_sources := se.get("sources")) is not None:
-            if not isinstance(raw_sources, list) or not raw_sources or not all(isinstance(s, str) for s in raw_sources):
-                raise SidecarError("searchEntities.sources must be a non-empty list of source IDs")
-            for src in raw_sources:
-                if _is_forbidden_table_name(src) or src not in pp.SEARCH_ENTITIES_SOURCES:
-                    raise SidecarError(f"Fail-closed privacy refusal: disallowed searchEntities source {src!r}")
-        if "keyEncoding" in se:
-            raw_enc = se.get("keyEncoding")
-            allowed_encs = (dict(pp.SEARCH_ENTITIES_KEY_ENCODING), dict(pp.LEGACY_SEARCH_ENTITIES_KEY_ENCODING))
-            if not isinstance(raw_enc, Mapping) or dict(raw_enc) not in allowed_encs:
-                raise SidecarError(f"searchEntities.keyEncoding must be one of {allowed_encs!r}, got {raw_enc!r}")
-            if raw_sources is not None and set(raw_enc) != set(raw_sources):
-                raise SidecarError(f"searchEntities.keyEncoding keys {sorted(raw_enc)} != searchEntities.sources {sorted(raw_sources)}")
         if "datasetManifest" in se:
             _validate_file_pin(se.get("datasetManifest"), label="searchEntities.datasetManifest", suffix=f"/{pp.SEARCH_ENTITIES_DIR}/{pp.SEARCH_ENTITIES_DATASET_FILENAME}", clean_origin=clean_origin, req_prefix=req_prefix, allow_insecure_http=allow_insecure_http)
 
@@ -823,7 +857,7 @@ def validate_publication_manifest(
     if is_v2 and (ga := manifest.get("graphArtifacts")) is not None:
         if not isinstance(ga, Mapping) or ga.get("audience") != "publishable":
             raise SidecarError("Fail-closed privacy refusal: graphArtifacts must be a publishable JSON object")
-        allowed_ga_keys = {"audience", "topology", "nodes", "familyShards"}
+        allowed_ga_keys = {"audience", "topology", "nodes", "familyShards", "active"}
         if unknown_ga := sorted(set(ga) - allowed_ga_keys):
             raise SidecarError(f"Fail-closed privacy refusal: disallowed graphArtifacts key(s): {', '.join(unknown_ga)}")
         for gkey, gfile in (("topology", "graph_topology.parquet"), ("nodes", "graph_nodes.parquet")):
@@ -835,6 +869,40 @@ def validate_publication_manifest(
                     cur_gpath = cur_gpath / seg
                     if cur_gpath.is_symlink():
                         raise SidecarError(f"Local graphArtifacts.{gkey}.path traverses or targets a symlink: {gitem['path']!r}")
+        if "active" in ga:
+            raw_active = ga["active"]
+            if not isinstance(raw_active, Mapping):
+                raise SidecarError("graphArtifacts.active must be a JSON object")
+            if unknown_act := sorted(set(raw_active) - {"topology", "nodes"}):
+                raise SidecarError(
+                    f"Fail-closed privacy refusal: disallowed graphArtifacts.active key(s): {', '.join(unknown_act)}"
+                )
+            for akey, afile in (("topology", "graph_topology_active.parquet"), ("nodes", "graph_nodes_active.parquet")):
+                aitem = raw_active.get(akey)
+                if not isinstance(aitem, Mapping):
+                    raise SidecarError(f"graphArtifacts.active.{akey} must be a JSON object")
+                if "audience" in aitem and aitem["audience"] != "publishable":
+                    raise SidecarError(
+                        f"Fail-closed privacy refusal: graphArtifacts.active.{akey}.audience != 'publishable'"
+                    )
+                _validate_file_pin(
+                    aitem,
+                    label=f"graphArtifacts.active.{akey}",
+                    suffix=f"/{afile}",
+                    clean_origin=clean_origin,
+                    req_prefix=req_prefix,
+                    allow_insecure_http=allow_insecure_http,
+                    require_rows=True,
+                    require_url=True,
+                )
+                if resolved_dir is not None and isinstance(aitem.get("path"), str):
+                    cur_apath = resolved_dir
+                    for seg in _safe_rel_path(aitem["path"], label=f"graphArtifacts.active.{akey}.path", allow_equals=False).split("/"):
+                        cur_apath = cur_apath / seg
+                        if cur_apath.is_symlink():
+                            raise SidecarError(
+                                f"Local graphArtifacts.active.{akey}.path traverses or targets a symlink: {aitem['path']!r}"
+                            )
         if "familyShards" in ga:
             raw_shards = ga["familyShards"]
             if not isinstance(raw_shards, Mapping) or not raw_shards:
@@ -1665,7 +1733,7 @@ def load_publication_manifest(
     elif public_dir is not None:
         pdir = Path(public_dir).resolve(strict=True)
         v2, v1 = pdir / "publication.v2.json", pdir / "publication.v1.json"
-        if verify_local_export and v1.is_file():
+        if verify_local_export and (v1.is_file() or v2.is_file()):
             verified = pp.verify_export_dir(pdir)
             raw = json.loads(v2.read_text(encoding="utf-8")) if v2.is_file() else verified["manifest"]
         else:

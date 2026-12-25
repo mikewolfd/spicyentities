@@ -226,7 +226,7 @@ def test_materialize_seed_clears_bundle_cache_and_drops_bulk_before_docspec(
         fixture_only=True,
     )
     assert len(injected_bulk_rows) == 1
-    assert len(observed_at_docspec) == 3  # seed-materialize, seed-projections, and seed-crosswalks
+    assert len(observed_at_docspec) == 5  # entities, episodes, projections, person-crosswalk, org-crosswalk
     for snap in observed_at_docspec:
         assert snap["bytes_cache_len"] == 0
         assert snap["bulk_is_none"] is True

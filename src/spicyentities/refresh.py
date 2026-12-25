@@ -830,16 +830,25 @@ def _try_publish_sidecar(
         raise
 
     # Real zero-copy DDK sidecar module (`spicyentities.ddk_sidecar`) consumes the staged public export.
+    # Prefer publication.v2.json by default (ss-f48a), falling back to legacy publication.v1.json.
+    pub_manifest_path: Path | None = None
+    if stage_dir is not None:
+        v2_candidate = stage_dir / "publication.v2.json"
+        v1_candidate = stage_dir / "publication.v1.json"
+        if not v2_candidate.is_symlink() and v2_candidate.is_file():
+            pub_manifest_path = v2_candidate
+        elif not v1_candidate.is_symlink() and v1_candidate.is_file():
+            pub_manifest_path = v1_candidate
     if (
         stage_dir is not None
-        and (stage_dir / "publication.v1.json").is_file()
+        and pub_manifest_path is not None
         and callable(getattr(mod, "load_publication_manifest", None))
         and callable(getattr(mod, "build_sidecar_bundle", None))
         and hasattr(mod, "SidecarStorageAdapter")
     ):
         origin_url = _origin_base_url(base_url)
         publication = mod.load_publication_manifest(
-            publication_manifest=stage_dir / "publication.v1.json",
+            publication_manifest=pub_manifest_path,
             public_dir=stage_dir,
             public_base_url=origin_url,
         )
@@ -870,7 +879,7 @@ def _try_publish_sidecar(
         storage = mod.SidecarStorageAdapter(client=client, bucket=bucket, sidecar_prefix=clean_prefix)
         result = mod.publish_sidecar(
             storage=storage,
-            publication_manifest=stage_dir / "publication.v1.json",
+            publication_manifest=pub_manifest_path,
             public_dir=stage_dir,
             public_base_url=origin_url,
             sidecar_prefix=clean_prefix,
@@ -1508,7 +1517,7 @@ def _build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Override maximum allowed caused spine churn ratio in [0.0, 1.0] (default 0.02 or SPICYENTITIES_MAX_SPINE_CHURN_PCT)",
     )
-    run.add_argument("--base-url", help="Public base URL for publication.v1.json")
+    run.add_argument("--base-url", help="Public base URL for publication.v2.json (and legacy publication.v1.json)")
     run.add_argument("--r2-prefix", default=publish_public.DEFAULT_R2_PREFIX, help="Public R2 prefix (must be 'spicyentities')")
     run.add_argument(
         "--sidecar-prefix",

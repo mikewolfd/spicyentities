@@ -480,6 +480,22 @@ RULINGS: Mapping[str, Ruling] = {
         "held",
         "State lobbying dual-employment official matched multiple OpenStates candidates: held without bare-name merge.",
     ),
+    # LegiScan state bills & legislator external-ID bridge (ss-ckyg)
+    "legiscan-external-id-collision-held": Ruling(
+        0,
+        "held",
+        "LegiScan external ID collides across multiple non-US states or multiple base people: held without auto-merge.",
+    ),
+    "legiscan-bill-join-ambiguous-held": Ruling(
+        0,
+        "held",
+        "State lobbying bill reference matched multiple LegiScan bills within the same state/session window: held fail-closed.",
+    ),
+    "legiscan-openstates-candidate-held": Ruling(
+        0,
+        "held",
+        "LegiScan state legislator matched an OpenStates ocd_person on (state, chamber, district, term, exact name) without a shared external ID: held for audit without bare-name merge.",
+    ),
     # Wave 4B: 5-Stage Context-Grounded AI ER Cascade
     "er-cascade-residual-held": Ruling(
         0,
@@ -801,6 +817,13 @@ CATEGORY_RULINGS: Mapping[str, str] = {
     "reg-comments-agency-unmapped-held": "reg-comments-agency-unmapped-held",
     "state-dual-employment-ambiguous": "state-dual-employment-ambiguous-held",
     "state-dual-employment-ambiguous-held": "state-dual-employment-ambiguous-held",
+    # LegiScan state bills & legislator bridge (ss-ckyg)
+    "legiscan-external-id-collision": "legiscan-external-id-collision-held",
+    "legiscan-external-id-collision-held": "legiscan-external-id-collision-held",
+    "legiscan-bill-join-ambiguous": "legiscan-bill-join-ambiguous-held",
+    "legiscan-bill-join-ambiguous-held": "legiscan-bill-join-ambiguous-held",
+    "legiscan-openstates-candidate": "legiscan-openstates-candidate-held",
+    "legiscan-openstates-candidate-held": "legiscan-openstates-candidate-held",
     # Wave 4B
     "er-cascade-residual-held": "er-cascade-residual-held",
     "er-cascade-budget-deferred-held": "er-cascade-budget-deferred-held",

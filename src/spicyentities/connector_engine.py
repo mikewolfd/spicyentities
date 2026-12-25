@@ -180,6 +180,7 @@ _NON_IDENTITY_HOLD_CATEGORIES: frozenset[str] = frozenset({
     "irs990-self-grant",
     "lda-target-agency-unmapped",
     "reg-comments-agency-unmapped",
+    "legiscan-bill-join-ambiguous",
 })
 
 # `relationship-source-conflict` (including `[held-same-name]` parent edges) stays
@@ -1122,6 +1123,7 @@ _PHASE1B_CONNECTOR_NAMES: frozenset[str] = frozenset(
         "pudl_ex21",
         "state_charters",
         "odf_state_charters_enclave",
+        "legiscan_state_bills",
         "irs990_grants",
         "lobbying_targets",
         "rulemaking_comments",
@@ -1132,6 +1134,7 @@ _PHASE1B_CONNECTOR_NAMES: frozenset[str] = frozenset(
         "state_lobbying_and_travel",
     }
 )
+_PHASE1C_CONNECTOR_NAMES: frozenset[str] = frozenset({"legiscan_state_bills"})
 _PHASE2_CONNECTOR_NAMES: frozenset[str] = frozenset(
     {"cross-connector-reconcile", "er-cascade"}
 )
@@ -1283,9 +1286,15 @@ def run_connectors(
         seen_names.add(connector.name)
 
     if options.two_phase:
-        buckets: dict[int, list[ConnectorSpec]] = {0: [], 1: [], 2: []}
+        buckets: dict[tuple[int, int], list[ConnectorSpec]] = {
+            (0, 0): [],
+            (1, 0): [],
+            (1, 1): [],
+            (2, 0): [],
+        }
         for conn in effective_connectors:
-            buckets[connector_phase(conn)].append(conn)
+            sub = 1 if conn.name in _PHASE1C_CONNECTOR_NAMES else 0
+            buckets[(connector_phase(conn), sub)].append(conn)
         phase_groups = [grp for _, grp in sorted(buckets.items()) if grp]
     else:
         phase_groups = [effective_connectors]

@@ -26,6 +26,7 @@ from spicyentities.connectors.historical_eins import HistoricalEinsConnector
 from spicyentities.connectors.irs527_gov import Irs527GovernanceConnector
 from spicyentities.connectors.irs990_part7 import Irs990Part7Connector
 from spicyentities.connectors.lda import LdaLobbyingConnector
+from spicyentities.connectors.legiscan_state_bills import LegiScanStateBillsConnector
 from spicyentities.connectors.ofac import OfacConnector
 from spicyentities.connectors.oira import OiraConnector
 from spicyentities.connectors.openstates import OpenStatesConnector
@@ -126,6 +127,12 @@ JUICE_TIER0_CONNECTOR_CLASSES: tuple[type[ConnectorSpec], ...] = (
     CrossConnectorReconciler,
 )
 
+# LegiScan state bills, sponsors & legislator crosswalk bridge (ss-ckyg; kept separate from
+# WAVE2/3/4 tuples to preserve backward compatibility with Wave 3/4 contract tests).
+LEGISCAN_CONNECTOR_CLASSES: tuple[type[ConnectorSpec], ...] = (
+    LegiScanStateBillsConnector,
+)
+
 
 def get_wave2_connectors() -> tuple[ConnectorSpec, ...]:
     """Return all 19 Wave 2 ``ConnectorSpec`` instances in deterministic 2A -> 2B -> 2C -> 2D order."""
@@ -152,11 +159,17 @@ def get_juice_tier0_connectors() -> tuple[ConnectorSpec, ...]:
     return tuple(cls() for cls in JUICE_TIER0_CONNECTOR_CLASSES)
 
 
+def get_legiscan_connectors() -> tuple[ConnectorSpec, ...]:
+    """Return LegiScan state bills & legislator crosswalk connectors."""
+    return tuple(cls() for cls in LEGISCAN_CONNECTOR_CLASSES)
+
+
 def get_full_stack_connectors() -> tuple[ConnectorSpec, ...]:
-    """Return the full two-phase stack (SecEdgarSpine + Wave 2/3/4 + CrossConnectorReconciler)."""
+    """Return the full two-phase stack (SecEdgarSpine + Wave 2/3/4 + LegiScan + CrossConnectorReconciler)."""
     return (
         SecEdgarSpineConnector(),
         *get_all_connectors(),
+        *get_legiscan_connectors(),
         CrossConnectorReconciler(),
     )
 
@@ -170,6 +183,7 @@ __all__ = [
     "ALL_CONNECTORS",
     "ALL_CONNECTOR_CLASSES",
     "JUICE_TIER0_CONNECTOR_CLASSES",
+    "LEGISCAN_CONNECTOR_CLASSES",
     "WAVE2_CONNECTORS",
     "WAVE2_CONNECTOR_CLASSES",
     "WAVE3_CONNECTORS",
@@ -197,6 +211,7 @@ __all__ = [
     "Irs990Part7Connector",
     "Irs990ScheduleRCanaryConnector",
     "LdaLobbyingConnector",
+    "LegiScanStateBillsConnector",
     "OfacConnector",
     "OfacSanctionsConnector",
     "OiraConnector",
@@ -221,6 +236,7 @@ __all__ = [
     "get_all_connectors",
     "get_full_stack_connectors",
     "get_juice_tier0_connectors",
+    "get_legiscan_connectors",
     "get_wave2_connectors",
     "get_wave3_connectors",
     "get_wave4_connectors",

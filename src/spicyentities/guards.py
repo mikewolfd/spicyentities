@@ -340,6 +340,8 @@ SYSTEM_DEFINITIONS: Mapping[str, str | None] = {
     "state_lobbying_firm": None,
     "state_lobbying_client": None,
     "state_lobbyist": None,
+    # LegiScan state bills & legislator crosswalk (ss-ckyg; multiplicity=multiple across chamber/state->federal tenures).
+    "legiscan_person": None,
 }
 # Grammars for registered systems with no RefSpec definition; the landing,
 # the relationship extraction and guard:relationship-endpoint-registered read them with the definitions'.
@@ -370,6 +372,7 @@ LOCAL_GRAMMARS: Mapping[str, str] = {
     "state_lobbying_firm": r"^slob-firm:[a-z]{2}:[a-z0-9_.-]{1,48}$",
     "state_lobbying_client": r"^slob-client:[a-z]{2}:[a-z0-9_.-]{1,48}$",
     "state_lobbyist": r"^slob-person:[a-z]{2}:[a-z0-9_.-]{1,48}$",
+    "legiscan_person": r"^ls-person:[1-9][0-9]{0,11}$",
 }
 # The entity kind each system keys (guard:system-single-kind holds the index to one kind).
 PERSON_SYSTEMS = (
@@ -377,7 +380,7 @@ PERSON_SYSTEMS = (
     "google_entity_id", "govtrack", "house_history", "icpsr", "lis", "maplight", "opensecrets", "pictorial",
     "thomas", "votesmart", "wikidata", "wikipedia", "lda_lobbyist", "sec_person", "ct_witness_appearance",
     "courtlistener_person", "scdb_justice", "senate_nomination", "ocd_person", "opm_plum_appointee",
-    "state_lobbyist",
+    "state_lobbyist", "legiscan_person",
 )
 # Name-only relationship endpoints (plans/relationships.md "mention keys"): `<family>:<sha16 of the
 # normalized text>`. Never anchors, never merge keys, never in the identifier index; a mention resolves
@@ -2275,6 +2278,10 @@ RELATIONSHIP_TYPES: Mapping[str, tuple[tuple[str, ...], tuple[str, ...]]] = {
         ("state_lobbying_client", "state_lobbying_firm", "state_charter", "sam", "sec"),
         ("ocd_organization", "org_mention"),
     ),
+    "lobbied_bill_sponsored_by": (
+        ("state_lobbying_client", "state_lobbying_firm", "state_charter", "sam", "sec"),
+        ("ocd_person", "bioguide"),
+    ),
     "state_official_dual_employment": (
         ("ocd_person",),
         ("state_lobbying_firm", "state_lobbying_client", "state_charter", "sam", "sec"),
@@ -2387,6 +2394,7 @@ RELATIONSHIP_AUDIENCE_RULES: Mapping[str, str] = {
     "state_lobbies_for": PUBLIC_FEDERAL_RECORDS,
     "state_lobbyist_at": PUBLIC_FEDERAL_RECORDS,
     "state_lobbied_bill": PUBLIC_FEDERAL_RECORDS,
+    "lobbied_bill_sponsored_by": PUBLIC_FEDERAL_RECORDS,
     "state_official_dual_employment": PUBLIC_FEDERAL_RECORDS,
     "sponsored_official_travel": PUBLIC_FEDERAL_RECORDS,
 }
@@ -2480,6 +2488,7 @@ RELATIONSHIP_ASSERTERS: Mapping[str, str | None] = {
     "eavs-clc:election-vendor-checkbooks": "election_vendor_checkbooks",
     "state-lobbying:filings": "state_lobbying",
     "senate:gift-rule-travel": "senate_travel",
+    "legiscan:state-bills": "legiscan_state_bills",
     "seed:constructed": None,  # the constructed fixtures; locator `seed:<dataset>#<key>`
 }
 # Owner rule E5 (R12): asserters whose standing roles carry no stated end, and the years past the last-seen filing
@@ -2500,6 +2509,7 @@ LOCATOR_NAMESPACES: Mapping[str, str] = {
     "ror:relationships": "ror",
     "gleif:rr-cdf": "gleif",
     "eavs-clc:election-vendor-checkbooks": "eavs-clc",
+    "legiscan:state-bills": "legiscan",
 }
 DEFAULT_LOCATOR_NAMESPACE = "spicy-regs"
 

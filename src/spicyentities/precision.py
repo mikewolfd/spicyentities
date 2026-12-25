@@ -270,6 +270,32 @@ WOC_MERGE_CAB_CT_FJC_AUDIT_SHA256 = "5e8db7636223ef821f7e1aaea6956cfb814bbca4040
 WOC_MERGE_CAB_CT_LDA_AUDIT_SHA256 = "55fb28e4317170336cfc8b284da572df8ebdb24bc030311a2b28027eda70ce88"
 WOC_MERGE_CTX_CT_LDA_AUDIT_SHA256 = "4a40e29cb7d342340539c4ca69153bd59570806b7a7bab5812304443284c8f98"
 WOC_MERGE_CAB_CT_NOM_AUDIT_SHA256 = "de9091ed7a4284802426fb92e49a6c101ab7b5a48a6be16b1786733acccd5a70"
+# Wave 2C (ss-0f84, owner A1 ratification 2026-12-25) digest-pinned 100%-census blind-audit strata
+# (PERSON-CORROBORATION, 10 strata, 309/309 SAME = 129 LittleSis precheck + 180/180 blind census, 0 conflicts).
+W2C_CENSUS_AUDIT_PIN = "person-corrob-wave2c-census-180"
+W2C_CENSUS_AUDIT_SHA256 = "3cf27c1c6646fd25aae8a19f939c4ce4b832af0a0c676b61c258f9f5258d162e"
+W2C_LDA_GAP_STRATUM = "person:ct_witness_appearance~lda_lobbyist@person-corrob-lda_lobbyist-gap_6_to_20y@v1"
+W2C_LDA_TIGHT_STRATUM = "person:ct_witness_appearance~lda_lobbyist@person-corrob-lda_lobbyist-overlap_or_gap_le_5y@v1"
+W2C_PLUM_GAP_STRATUM = "person:ct_witness_appearance~opm_plum_appointee@person-corrob-opm_plum-gap_6_to_20y@v1"
+W2C_PLUM_TIGHT_STRATUM = "person:ct_witness_appearance~opm_plum_appointee@person-corrob-opm_plum-overlap_or_gap_le_5y@v1"
+W2C_SEC_GAP_STRATUM = "person:ct_witness_appearance~sec_person@person-corrob-sec_s16-gap_6_to_20y@v1"
+W2C_SEC_TIGHT_STRATUM = "person:ct_witness_appearance~sec_person@person-corrob-sec_s16-overlap_or_gap_le_5y@v1"
+W2C_NOM_GAP_STRATUM = "person:ct_witness_appearance~senate_nomination@person-corrob-senate_nom-gap_6_to_20y@v1"
+W2C_NOM_TIGHT_STRATUM = "person:ct_witness_appearance~senate_nomination@person-corrob-senate_nom-overlap_or_gap_le_5y@v1"
+W2C_STATE_GAP_STRATUM = "person:ct_witness_appearance~state_lobbyist@person-corrob-state_lobbyist-gap_6_to_20y@v1"
+W2C_STATE_TIGHT_STRATUM = "person:ct_witness_appearance~state_lobbyist@person-corrob-state_lobbyist-overlap_or_gap_le_5y@v1"
+WAVE2C_WITNESS_STRATA_FRAMES: tuple[tuple[str, int], ...] = (
+    (W2C_LDA_GAP_STRATUM, 8),
+    (W2C_LDA_TIGHT_STRATUM, 10),
+    (W2C_PLUM_GAP_STRATUM, 8),
+    (W2C_PLUM_TIGHT_STRATUM, 183),
+    (W2C_SEC_GAP_STRATUM, 18),
+    (W2C_SEC_TIGHT_STRATUM, 71),
+    (W2C_NOM_GAP_STRATUM, 1),
+    (W2C_NOM_TIGHT_STRATUM, 7),
+    (W2C_STATE_GAP_STRATUM, 1),
+    (W2C_STATE_TIGHT_STRATUM, 2),
+)
 # Individual E4 human adjudications (Heffernan, Bartlett) are per-pair owner verdicts, not automated/rule strata.
 # Rule ratifications (`owner:rule-ratification@...`) are NOT exempted: they cover bulk rule output and must be audited.
 OWNER_ADJUDICATION_ACTOR = "owner:adjudication"
@@ -400,8 +426,12 @@ def person_merge_bearing_counts(judgements: Sequence[Mapping[str, Any]]) -> dict
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 
 
+def _is_exact_int(value: Any) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
 def _require_int(value: Any, name: str) -> int:
-    if type(value) is not int:
+    if not _is_exact_int(value):
         raise TypeError(f"{name} must be an int (not {type(value).__name__}): {value!r}")
     return value
 
@@ -424,9 +454,9 @@ class PostEstimateAuditEntry:
         _require_int(self.N_h, f"PostEstimateAuditEntry({self.stratum!r}).N_h")
         _require_int(self.n, f"PostEstimateAuditEntry({self.stratum!r}).n")
         _require_int(self.successes, f"PostEstimateAuditEntry({self.stratum!r}).successes")
-        if type(self.census) is not bool:
+        if not isinstance(self.census, bool):
             raise TypeError(f"PostEstimateAuditEntry({self.stratum!r}).census must be bool")
-        if type(self.optional) is not bool:
+        if not isinstance(self.optional, bool):
             raise TypeError(f"PostEstimateAuditEntry({self.stratum!r}).optional must be bool")
         if self.N_h < 1:
             raise ValueError(f"PostEstimateAuditEntry({self.stratum!r}): N_h must be >= 1, got {self.N_h}")
@@ -459,7 +489,7 @@ class ProposedStratum:
         _require_int(self.expected_errors, f"ProposedStratum({self.stratum_id!r}).expected_errors")
         if self.n_h is not None:
             _require_int(self.n_h, f"ProposedStratum({self.stratum_id!r}).n_h")
-        if type(self.census) is not bool:
+        if not isinstance(self.census, bool):
             raise TypeError(f"ProposedStratum({self.stratum_id!r}).census must be bool")
         if self.N_h < 1:
             raise ValueError(f"ProposedStratum({self.stratum_id!r}): N_h must be >= 1, got {self.N_h}")
@@ -511,13 +541,13 @@ def make_json_audit_validator(
         if not isinstance(payload, Mapping):
             raise ValueError(f"Precision gate: audit artifact for {stratum!r} must be a JSON object")
         for key in ("N_h", "n", "successes"):
-            if type(payload.get(key)) is not int:
+            if not _is_exact_int(payload.get(key)):
                 raise ValueError(
                     f"Precision gate: pinned JSON audit for {stratum!r} field {key!r} must be int, "
                     f"got {type(payload.get(key)).__name__}"
                 )
         raw_census = payload.get("census", False)
-        if type(raw_census) is not bool:
+        if not isinstance(raw_census, bool):
             raise ValueError(
                 f"Precision gate: pinned JSON audit for {stratum!r} field 'census' must be bool, "
                 f"got {type(raw_census).__name__}"
@@ -536,11 +566,99 @@ def make_json_audit_validator(
                 f"(expected {expected}, got {actual})"
             )
         if "errors" in payload:
-            if type(payload["errors"]) is not int or payload["errors"] != n - successes:
+            if not _is_exact_int(payload["errors"]) or payload["errors"] != n - successes:
                 raise ValueError(
                     f"Precision gate: pinned JSON audit for {stratum!r} has inconsistent errors={payload['errors']!r} "
                     f"vs n - successes={n - successes}"
                 )
+
+    return _validate
+
+
+def make_multi_stratum_json_audit_validator(
+    *,
+    stratum: str,
+    N_h: int,
+    n: int,
+    successes: int,
+    census: bool = False,
+) -> Callable[[bytes], None]:
+    """Return a byte validator for a multi-stratum structured JSON blind-audit census artifact (Wave 2C)."""
+
+    def _validate(raw: bytes) -> None:
+        try:
+            payload = json.loads(raw)
+        except Exception as exc:  # noqa: BLE001
+            raise ValueError(f"Precision gate: audit artifact for {stratum!r} is not valid JSON") from exc
+        if not isinstance(payload, Mapping):
+            raise ValueError(f"Precision gate: audit artifact for {stratum!r} must be a JSON object")
+        strata_map = payload.get("strata")
+        if not isinstance(strata_map, Mapping) or stratum not in strata_map:
+            raise ValueError(
+                f"Precision gate: multi-stratum JSON audit artifact is missing stratum {stratum!r}"
+            )
+        entry = strata_map[stratum]
+        if not isinstance(entry, Mapping):
+            raise ValueError(
+                f"Precision gate: multi-stratum JSON audit entry for {stratum!r} must be an object"
+            )
+        for key in ("N_h", "n", "successes"):
+            if not _is_exact_int(entry.get(key)):
+                raise ValueError(
+                    f"Precision gate: pinned JSON audit for {stratum!r} field {key!r} must be int, "
+                    f"got {type(entry.get(key)).__name__}"
+                )
+        raw_census = entry.get("census", False)
+        if not isinstance(raw_census, bool):
+            raise ValueError(
+                f"Precision gate: pinned JSON audit for {stratum!r} field 'census' must be bool, "
+                f"got {type(raw_census).__name__}"
+            )
+        expected = {"stratum": stratum, "N_h": N_h, "n": n, "successes": successes, "census": census}
+        actual = {
+            "stratum": entry.get("stratum"),
+            "N_h": entry.get("N_h"),
+            "n": entry.get("n"),
+            "successes": entry.get("successes"),
+            "census": raw_census,
+        }
+        if actual != expected:
+            raise ValueError(
+                f"Precision gate: pinned JSON audit for {stratum!r} disagrees with registry "
+                f"(expected {expected}, got {actual})"
+            )
+        if "errors" in entry:
+            if not _is_exact_int(entry["errors"]) or entry["errors"] != n - successes:
+                raise ValueError(
+                    f"Precision gate: pinned JSON audit for {stratum!r} has inconsistent errors={entry['errors']!r} "
+                    f"vs n - successes={n - successes}"
+                )
+        if "littlesis_conflicts" in entry:
+            if not _is_exact_int(entry["littlesis_conflicts"]) or entry["littlesis_conflicts"] != 0:
+                raise ValueError(
+                    f"Precision gate: pinned JSON audit for {stratum!r} records non-zero "
+                    f"littlesis_conflicts={entry['littlesis_conflicts']!r}"
+                )
+        if "uncertain" in entry:
+            if not _is_exact_int(entry["uncertain"]) or entry["uncertain"] != 0:
+                raise ValueError(
+                    f"Precision gate: pinned JSON audit for {stratum!r} records non-zero "
+                    f"uncertain={entry['uncertain']!r}"
+                )
+        if "pooled_summary" in payload:
+            pooled = payload["pooled_summary"]
+            if not isinstance(pooled, Mapping):
+                raise ValueError(
+                    f"Precision gate: multi-stratum JSON audit pooled_summary must be a JSON object, "
+                    f"got {type(pooled).__name__}"
+                )
+            if successes == n:
+                for zero_key in ("errors", "confirmed_false", "uncertain", "littlesis_conflicts"):
+                    if zero_key in pooled and (not _is_exact_int(pooled[zero_key]) or pooled[zero_key] != 0):
+                        raise ValueError(
+                            f"Precision gate: multi-stratum JSON audit pooled_summary.{zero_key}="
+                            f"{pooled[zero_key]!r} must be 0"
+                        )
 
     return _validate
 
@@ -1295,6 +1413,28 @@ POST_ESTIMATE_AUDIT_REGISTRY: tuple[PostEstimateAuditEntry, ...] = (
             (WOC_MERGE_CAB_CT_NOM_STRATUM, WOC_MERGE_CAB_CT_NOM_AUDIT_PIN, 124, 124, True, WOC_MERGE_CAB_CT_NOM_AUDIT_SHA256),
         )
     ],
+    # Wave 2C (ss-0f84, owner A1 ratification 2026-12-25): Org+Time witness-to-career unification
+    # (10 census-audited merge-bearing strata, 309/309 SAME = 129 LittleSis precheck + 180/180 blind census, 0 conflicts).
+    *[
+        PostEstimateAuditEntry(
+            stratum=_s,
+            evidence_pin=W2C_CENSUS_AUDIT_PIN,
+            N_h=_N,
+            n=_N,
+            successes=_N,
+            census=True,
+            optional=True,
+            expected_sha256=W2C_CENSUS_AUDIT_SHA256,
+            validator=make_multi_stratum_json_audit_validator(
+                stratum=_s,
+                N_h=_N,
+                n=_N,
+                successes=_N,
+                census=True,
+            ),
+        )
+        for _s, _N in WAVE2C_WITNESS_STRATA_FRAMES
+    ],
 )
 
 
@@ -1372,7 +1512,7 @@ def _coerce_proposed(item: ProposedStratum | Mapping[str, Any] | tuple[Any, ...]
         raw_n = item.get("n_h", item.get("n"))
         n_sample = None if raw_n is None else _require_int(raw_n, "n_h")
         raw_census = item.get("census", False)
-        if type(raw_census) is not bool:
+        if not isinstance(raw_census, bool):
             raise TypeError(f"census must be bool, got {type(raw_census).__name__}")
         if "expected_errors" in item:
             expected_errors = _require_int(item["expected_errors"], "expected_errors")
@@ -1394,7 +1534,7 @@ def _normalize_baseline_stratum(row: Mapping[str, Any]) -> dict[str, Any]:
     else:
         raise KeyError("Baseline stratum must carry 'successes' or 'expected_errors'")
     raw_census = row.get("census", False)
-    if type(raw_census) is not bool:
+    if not isinstance(raw_census, bool):
         raise TypeError(f"census must be bool, got {type(raw_census).__name__}")
     return {"N_h": n_frame, "census": raw_census, "n": n_sample, "successes": successes}
 
@@ -1875,18 +2015,18 @@ def _extract_record_outcome(
     for key in ("success", "correct", "is_correct"):
         if key in record and record[key] is not None:
             val = record[key]
-            if type(val) is bool:
+            if isinstance(val, bool):
                 return val
-            if type(val) is int and val in (0, 1):
+            if _is_exact_int(val) and val in (0, 1):
                 return bool(val)
             raise ValueError(f"Audit record field {key!r} must be bool or 0/1, got {val!r}")
 
     for key in ("error", "is_error"):
         if key in record and record[key] is not None:
             val = record[key]
-            if type(val) is bool:
+            if isinstance(val, bool):
                 return not val
-            if type(val) is int and val in (0, 1):
+            if _is_exact_int(val) and val in (0, 1):
                 return not bool(val)
             raise ValueError(f"Audit record field {key!r} must be bool or 0/1, got {val!r}")
 
@@ -2121,7 +2261,7 @@ def _resolve_stratum_for_cluster_diag(
 ) -> dict[str, Any] | None:
     name = str(row.get("stratum", row.get("stratum_id", f"stratum_{idx}")))
     raw_census = row.get("census", False)
-    if type(raw_census) is not bool:
+    if not isinstance(raw_census, bool):
         raise TypeError(f"Stratum {name!r} field 'census' must be bool, got {type(raw_census).__name__}")
 
     raw_n_h = row.get("N_h")
@@ -2142,7 +2282,7 @@ def _resolve_stratum_for_cluster_diag(
         if not recs:
             return None
         default_success = row.get("default_success")
-        if default_success is not None and type(default_success) is not bool:
+        if default_success is not None and not isinstance(default_success, bool):
             raise TypeError(f"Stratum {name!r}.default_success must be bool or None")
         stats = cluster_stratum_stats(
             recs, fallback_prefix=name, cluster_keys=cluster_keys, default_success=default_success,
@@ -2395,7 +2535,7 @@ def cluster_precision_from_records(
     """Convenience wrapper running `cluster_precision_diagnostic` on a single sequence of audit records."""
     if isinstance(alpha, bool) or not isinstance(alpha, (int, float)) or not (0.0 < float(alpha) < 1.0):
         raise ValueError(f"alpha must be in (0, 1), got {alpha!r}")
-    if type(census) is not bool:
+    if not isinstance(census, bool):
         raise TypeError(f"census must be bool, got {type(census).__name__}")
     item = _resolve_stratum_for_cluster_diag(
         {"stratum": stratum, "N_h": N_h, "census": census, "records": records},
@@ -2543,12 +2683,12 @@ def _extract_nonneg_collection_count(value: Any) -> int:
     if isinstance(value, Mapping):
         for count_key in ("count", "n", "total"):
             raw = value.get(count_key)
-            if type(raw) is int and raw >= 0:
+            if _is_exact_int(raw) and raw >= 0:
                 return raw
         return len(value)
     if isinstance(value, list):
         return len(value)
-    if type(value) is int and value >= 0:
+    if _is_exact_int(value) and value >= 0:
         return value
     return 0
 

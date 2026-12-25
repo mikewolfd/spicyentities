@@ -263,6 +263,11 @@ def open_bounded_xlsx(
     """Validate an XLSX archive against traversal/bomb limits and open it read-only."""
     if isinstance(source, Path):
         local = validate_local_path(source, label=label)
+        st_size = local.stat().st_size
+        if st_size > max_total_bytes:
+            raise ValueError(
+                f"{label}: XLSX file byte size exceeds cap ({st_size} > {max_total_bytes})"
+            )
         data = local.read_bytes()
     else:
         data = source

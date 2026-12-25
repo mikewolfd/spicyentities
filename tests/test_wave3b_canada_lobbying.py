@@ -778,3 +778,135 @@ def test_wave3b_all_seven_connectors_e2e_run_connectors_and_phase_cache(
         assert dangling_appointed == [], f"Dangling appointed_to subjects: {dangling_appointed}"
     finally:
         con.close()
+
+
+def test_canada_ocl_preserves_open_ended_null_valid_through_and_scratch_symlink_guard(
+    tmp_path: Path,
+) -> None:
+    """Round-2 BLOCKER 1 & NITs 1/3 regression:
+    - Collapsing a closed 2020 registration (END_DATE_FIN='2020-12-31') with an active open-ended
+      2024 registration (END_DATE_FIN='null') for the same client & government institution MUST
+      preserve valid_through=None (not overwrite NULL with 2020-12-31!).
+    - Merging an open-ended reg_inst span sharing valid_from with a 1-day dpoh_communication row
+      MUST also preserve valid_through=None in rel_agg_keys!
+    - Symlinked SQLite scratch DBs and oversized XLSX files are refused fail-closed.
+    """
+    from spicyentities.connectors._wave3b_zip import open_bounded_xlsx
+
+    reg_zip = tmp_path / "ocl_reg_open_span.zip"
+    with zipfile.ZipFile(reg_zip, "w") as zf:
+        zf.writestr(
+            "Registration_PrimaryExport.csv",
+            "REG_ID_ENR,REG_TYPE_ENR,REG_NUM_ENR,EN_FIRM_NM_FIRME_AN,FR_FIRM_NM_FIRME,"
+            "RGSTRNT_NUM_DECLARANT,RGSTRNT_LAST_NM_DCLRNT,RGSTRNT_1ST_NM_PRENOM_DCLRNT,"
+            "CLIENT_ORG_CORP_PROFIL_ID_PROFIL_CLIENT_ORG_CORP,CLIENT_ORG_CORP_NUM,"
+            "EN_CLIENT_ORG_CORP_NM_AN,FR_CLIENT_ORG_CORP_NM,EFFECTIVE_DATE_VIGUEUR,END_DATE_FIN\n"
+            "1001,2,100-1,null,null,100,Smith,Pat,500,9001,Northern Grid Corp.,null,2020-01-01,2020-12-31\n"
+            "1002,2,100-2,null,null,100,Smith,Pat,500,9001,Northern Grid Corp.,null,2024-03-01,null\n",
+        )
+        zf.writestr(
+            "Registration_GovernmentInstExport.csv",
+            "REG_ID_ENR,INSTITUTION\n"
+            "1001,Natural Resources Canada (NRCan)\n"
+            "1002,Natural Resources Canada (NRCan)\n",
+        )
+
+    # Case A: registrations only -> closed 2020 + active 2024 -> valid_from=2020-01-01, valid_through=None, obs=2!
+    pin_reg = _pin_file(reg_zip, "canada_ocl_registrations")
+    conn = CanadaLobbyingConnector()
+    out_reg = conn.extract(
+        ConnectorContext(
+            as_of=date(2026, 12, 25),
+            base_tables={},
+            scratch_dir=tmp_path / "scratch_a",
+            input_pins={"canada_ocl_registrations": pin_reg},
+        )
+    )
+    _validate_connector_output_duckdb(
+        conn, out_reg, allowed_source_shas=frozenset({pin_reg.sha256}), allow_tier2_mint=True
+    )
+    rels_a = out_reg.rel_claim.to_pylist()
+    assert len(rels_a) == 1
+    assert rels_a[0]["valid_from"] == date(2020, 1, 1)
+    assert rels_a[0]["valid_through"] is None
+    assert rels_a[0]["last_observed_on"] == date(2024, 3, 1)
+    assert rels_a[0]["observation_count"] == 2
+
+    # Case B: add a 1-day dpoh_communication on the exact same valid_from (2020-01-01) -> rel_agg_keys
+    # MUST STILL preserve valid_through=None with observation_count=3!
+    comm_zip = tmp_path / "ocl_comm_same_date.zip"
+    with zipfile.ZipFile(comm_zip, "w") as zf:
+        zf.writestr(
+            "Communication_PrimaryExport.csv",
+            "COMLOG_ID,CLIENT_ORG_CORP_NUM,EN_CLIENT_ORG_CORP_NM_AN,FR_CLIENT_ORG_CORP_NM,"
+            "COMM_DATE,POSTED_DATE_PUBLICATION\n"
+            "7001,9001,Northern Grid Corp.,null,2020-01-01,2020-01-15\n",
+        )
+        zf.writestr(
+            "Communication_DpohExport.csv",
+            "COMLOG_ID,DPOH_LAST_NM_TCPD,DPOH_FIRST_NM_PRENOM_TCPD,DPOH_TITLE_TITRE_TCPD,INSTITUTION\n"
+            "7001,Hincke,Joseph,Assistant Deputy Minister,Natural Resources Canada (NRCan)\n",
+        )
+    pin_comm = _pin_file(comm_zip, "canada_ocl_communications")
+    out_both = conn.extract(
+        ConnectorContext(
+            as_of=date(2026, 12, 25),
+            base_tables={},
+            scratch_dir=tmp_path / "scratch_b",
+            input_pins={
+                "canada_ocl_registrations": pin_reg,
+                "canada_ocl_communications": pin_comm,
+            },
+        )
+    )
+    _validate_connector_output_duckdb(
+        conn,
+        out_both,
+        allowed_source_shas=frozenset({pin_reg.sha256, pin_comm.sha256}),
+        allow_tier2_mint=True,
+    )
+    rels_b = out_both.rel_claim.to_pylist()
+    assert len(rels_b) == 1
+    assert rels_b[0]["valid_from"] == date(2020, 1, 1)
+    assert rels_b[0]["valid_through"] is None
+    assert rels_b[0]["last_observed_on"] == date(2024, 3, 1)
+    assert rels_b[0]["observation_count"] == 3
+
+    # NIT 3: symlinked SQLite scratch DBs refused fail-closed in canada_lobbying and gsa_faca!
+    sym_scratch = tmp_path / "scratch_sym"
+    sym_scratch.mkdir()
+    decoy = tmp_path / "decoy.sqlite"
+    decoy.write_bytes(b"decoy")
+    (sym_scratch / "canada_ocl_rel_stage.sqlite").symlink_to(decoy)
+    with pytest.raises(ValueError, match="symlink"):
+        conn.extract(
+            ConnectorContext(
+                as_of=date(2026, 12, 25),
+                base_tables={},
+                scratch_dir=sym_scratch,
+                input_pins={"canada_ocl_registrations": pin_reg},
+            )
+        )
+
+    faca_csv = tmp_path / "faca_min.csv"
+    faca_csv.write_text(
+        "Agency Abbr,Agency Name,Committee Number,Fiscal Year,First Name,Last Name\n"
+        "USDA,Department of Agriculture,1294,2025,Jane,Doe\n",
+        encoding="utf-8",
+    )
+    (sym_scratch / "gsa_faca_rel_stage.sqlite").symlink_to(decoy)
+    with pytest.raises(ValueError, match="symlink"):
+        GsaFacaConnector().extract(
+            ConnectorContext(
+                as_of=date(2026, 12, 25),
+                base_tables={},
+                scratch_dir=sym_scratch,
+                input_pins={"gsa_faca_min": _pin_file(faca_csv, "gsa_faca_min")},
+            )
+        )
+
+    # NIT 1: open_bounded_xlsx(Path) rejects oversized XLSX file by stat().st_size before read_bytes()!
+    big_xlsx = tmp_path / "too_large.xlsx"
+    big_xlsx.write_bytes(b"X" * 2_048)
+    with pytest.raises(ValueError, match="XLSX file byte size exceeds cap"):
+        open_bounded_xlsx(big_xlsx, label="test_size_cap", max_total_bytes=1_024)

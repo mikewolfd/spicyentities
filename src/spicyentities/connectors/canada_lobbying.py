@@ -26,8 +26,8 @@ Enforces all mandatory PII stripping rules from ``manifest.json`` fail-closed:
    validates every outer ZIP via ``_wave3b_zip`` (traversal, backslashes,
    symlinks, decompression bombs), streams all CSVs via indexed readers, clears
    registration lookup state before opening ``communications_ocl_cal.zip``, and
-   aggregates relationship claims in bounded disk-backed DuckDB so peak RSS
-   stays well below 2 GiB on the full 2.8M-edge live export.
+   aggregates relationship claims in bounded on-disk SQLite scratch + streaming
+   Arrow RecordBatches so peak RSS stays well below 2 GiB on the full live export.
 5. **Canonical schema alignment:**
    emits Canada OCL firms (``state_lobbying_firm`` ``slob-firm:ca:ocl-...``),
    corporate clients & corporate beneficiaries (``state_lobbying_client``
@@ -562,6 +562,8 @@ class CanadaLobbyingConnector:
         # zero DuckDB buffer-pool overlap with PyArrow -> peak RSS stays well below 2 GiB!).
         ctx.scratch_dir.mkdir(parents=True, exist_ok=True)
         stage_db = ctx.scratch_dir / "canada_ocl_rel_stage.sqlite"
+        if stage_db.is_symlink():
+            raise ValueError(f"canada_lobbying: refusing symlink scratch database: {stage_db}")
         stage_db.unlink(missing_ok=True)
         sql_con = sqlite3.connect(str(stage_db))
         try:
@@ -1137,7 +1139,10 @@ class CanadaLobbyingConnector:
                     SELECT
                         MIN(seq) AS first_seq,
                         MIN(valid_from) AS min_valid_from,
-                        MAX(valid_through) AS max_valid_through,
+                        CASE
+                            WHEN COUNT(*) > COUNT(valid_through) THEN NULL
+                            ELSE MAX(valid_through)
+                        END AS max_valid_through,
                         MAX(last_observed_on) AS max_last_obs,
                         COUNT(*) AS obs_count
                     FROM reg_inst_stage
@@ -1410,7 +1415,10 @@ class CanadaLobbyingConnector:
                     SELECT
                         MIN(seq) AS first_seq,
                         SUM(obs_count) AS observation_count,
-                        MAX(valid_through) AS valid_through,
+                        CASE
+                            WHEN COUNT(*) > COUNT(valid_through) THEN NULL
+                            ELSE MAX(valid_through)
+                        END AS valid_through,
                         MIN(first_observed_on) AS first_observed_on,
                         MAX(last_observed_on) AS last_observed_on
                     FROM rel_stage

@@ -22,7 +22,8 @@ FY2018–FY2025 (``FACAMembersList2019/2020.csv.gz``, ``FACAMemberList2021..2024
 3. **Bounded-memory streaming & Witness ER person pool:**
    - Two-pass streaming: Pass 1 loads ``Committee History`` and
      ``Sub-Committee History`` metadata; Pass 2 streams member rows directly
-     into bounded disk-backed DuckDB aggregation (no giant in-memory list).
+     into bounded on-disk SQLite scratch + streaming Arrow RecordBatches
+     (no giant in-memory list).
    - Mints advisory committees as ``tier2_ref`` organizations anchored on
      ``faca_committee_id`` (``once_per_entity``, ``^[1-9][0-9]{0,7}$``).
    - Emits ``faca_committee_member_of`` (``asserted_by='gsa:faca-members'``),
@@ -987,6 +988,8 @@ class GsaFacaConnector:
         # no giant RAM list and no DuckDB buffer-pool overlap with PyArrow!).
         ctx.scratch_dir.mkdir(parents=True, exist_ok=True)
         stage_db = ctx.scratch_dir / "gsa_faca_rel_stage.sqlite"
+        if stage_db.is_symlink():
+            raise ValueError(f"gsa_faca: refusing symlink scratch database: {stage_db}")
         stage_db.unlink(missing_ok=True)
         jq_rows: list[dict[str, Any]] = []
         queued_hints: set[tuple[str, str, str]] = set()

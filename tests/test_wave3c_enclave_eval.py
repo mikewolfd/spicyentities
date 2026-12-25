@@ -1,0 +1,304 @@
+"""Wave 3C tests for offline read-only EnclaveBenchmarkEvaluator & export contamination auditor."""
+
+from __future__ import annotations
+
+import gzip
+import hashlib
+import json
+import zipfile
+from pathlib import Path
+
+import openpyxl
+import pyarrow as pa
+import pyarrow.parquet as pq
+import pytest
+
+from spicyentities.enclave_eval import (
+    CORPFAM_EXCLUDED_PAIR_COUNT,
+    CORPFAM_EXCLUDED_PAIR_SHA256S,
+    CorpFamRefusedError,
+    EnclaveBenchmarkEvaluator,
+    PublicExportContaminationError,
+    assert_not_corpfam_path,
+    audit_public_export_dir,
+    canonical_pair_sha256,
+    filter_non_corpfam_pairs,
+    is_excluded_corpfam_pair,
+    load_corpfam_exclusion_hashes,
+)
+
+
+def _make_candidate_catalog(root: Path) -> dict[str, Path]:
+    root.mkdir(parents=True, exist_ok=True)
+    orgs_p = root / "organizations.parquet"
+    ids_p = root / "entity-identifiers.parquet"
+    rels_p = root / "entity-relationships.parquet"
+
+    # Include two real public org_ids whose unordered pair hash matches one of the 276 CorpFam exclusions
+    # plus clean independent orgs for PSLF, LittleSis, ICIJ, and DISCERN recall evaluation!
+    pq.write_table(
+        pa.table({
+            "org_id": [
+                "org:a5d8d0a04daef733",
+                "org:b06502a53e46da1b",
+                "org:1000000000000001",
+                "org:1000000000000002",
+                "org:2000000000000001",
+                "org:3000000000000001",
+            ],
+            "canonical_name": [
+                "CorpFam Parent Alpha Inc",
+                "CorpFam Sub Beta LLC",
+                "St. Anthony Hospital",
+                "Walmart Inc.",
+                "Tiansheng Industry And Trading Co., Ltd.",
+                "Independent Parent Holdings Corp",
+            ],
+            "status": ["active"] * 6,
+            "audience": ["publishable"] * 6,
+        }),
+        orgs_p,
+    )
+    pq.write_table(
+        pa.table({
+            "entity_kind": ["organization"] * 6,
+            "org_id": [
+                "org:a5d8d0a04daef733",
+                "org:b06502a53e46da1b",
+                "org:1000000000000001",
+                "org:1000000000000002",
+                "org:2000000000000001",
+                "org:3000000000000001",
+            ],
+            "source_system": ["sam", "sam", "ein", "lda_registrant", "lei", "sec"],
+            "source_identifier": [
+                "AAAAAAAAAAAA",
+                "BBBBBBBBBBBB",
+                "953797624",
+                "40305",
+                "5493001KJTIIGC8Y1R12",
+                "0000001234",
+            ],
+            "audience": ["publishable"] * 6,
+        }),
+        ids_p,
+    )
+    pq.write_table(
+        pa.table({
+            "relationship_type": ["ultimate_parent", "gleif_direct_parent"],
+            "subject_system": ["sam", "lei"],
+            "subject_identifier": ["BBBBBBBBBBBB", "5493001KJTIIGC8Y1R12"],
+            "object_system": ["sam", "sec"],
+            "object_identifier": ["AAAAAAAAAAAA", "0000001234"],
+            "asserted_by": ["usaspending:prime-transaction-parent", "gleif:rr-cdf"],
+            "evidence_locator": [
+                "usaspending:prime_transaction@sha256:" + "a" * 64 + "#k1",
+                "gleif:gleif_relationships@sha256:" + "b" * 64 + "#k2",
+            ],
+            "audience": ["publishable", "publishable"],
+        }),
+        rels_p,
+    )
+    return {
+        "linked/organizations": orgs_p,
+        "linked/entity-identifiers": ids_p,
+        "linked/entity-relationships": rels_p,
+    }
+
+
+def test_corpfam_276_exclusion_set_path_and_symlink_refusal(tmp_path: Path) -> None:
+    # Exact 276 built-in opaque SHA-256 exclusion digests!
+    assert len(CORPFAM_EXCLUDED_PAIR_SHA256S) == 276 == CORPFAM_EXCLUDED_PAIR_COUNT
+
+    # Known CorpFam pair (both forward & reversed order!) is unconditionally excluded!
+    assert is_excluded_corpfam_pair("org:a5d8d0a04daef733", "org:b06502a53e46da1b") is True
+    assert is_excluded_corpfam_pair("org:b06502a53e46da1b", "org:a5d8d0a04daef733") is True
+    assert canonical_pair_sha256("org:a5d8d0a04daef733", "org:b06502a53e46da1b") in CORPFAM_EXCLUDED_PAIR_SHA256S
+
+    # Circular USAspending origin also excluded regardless of IDs!
+    assert is_excluded_corpfam_pair(
+        "org:9999999999999991", "org:9999999999999992", origin="usaspending:prime-transaction-parent"
+    ) is True
+    assert is_excluded_corpfam_pair("org:9999999999999991", "org:9999999999999992") is False
+
+    # filter_non_corpfam_pairs drops CorpFam + dynamic exclusion CSV pairs cleanly
+    excl_csv = tmp_path / "supplier_excl.csv"
+    excl_csv.write_text(
+        "profile_a_v66,profile_b_v66\norg:cccccccccccccccc,org:dddddddddddddddd\n",
+        encoding="utf-8",
+    )
+    extra = load_corpfam_exclusion_hashes(excl_csv)
+    kept, dropped = filter_non_corpfam_pairs(
+        [
+            ("org:a5d8d0a04daef733", "org:b06502a53e46da1b"),
+            ("org:dddddddddddddddd", "org:cccccccccccccccc"),
+            ("org:1000000000000001", "org:3000000000000001"),
+        ],
+        extra_excluded_hashes=extra,
+    )
+    assert dropped == 2
+    assert kept == [("org:1000000000000001", "org:3000000000000001")]
+
+    # Direct CorpFam path, corp-fam variant, and symlink to CorpFam path ALL REFUSED!
+    real_cf = tmp_path / "secret_corpfam_dir"
+    real_cf.mkdir()
+    real_file = real_cf / "pairs.csv"
+    real_file.write_text("a,b\n", encoding="utf-8")
+
+    with pytest.raises(CorpFamRefusedError):
+        assert_not_corpfam_path(real_file)
+    with pytest.raises(CorpFamRefusedError):
+        assert_not_corpfam_path(tmp_path / "corp-fam-benchmark.tar.gz")
+
+    benign_sym = tmp_path / "innocent_benchmark.csv"
+    benign_sym.symlink_to(real_file)
+    with pytest.raises(CorpFamRefusedError):
+        assert_not_corpfam_path(benign_sym)
+
+    # Remote URI refused via _io
+    with pytest.raises(ValueError, match="remote URI"):
+        assert_not_corpfam_path("s3://enclave/pslf.xlsx")
+
+
+def test_enclave_benchmark_evaluator_readonly_across_pslf_littlesis_icij_discern(tmp_path: Path) -> None:
+    catalog = _make_candidate_catalog(tmp_path / "catalog")
+    # Record exact SHA-256 of every candidate catalog table BEFORE running enclave evaluator!
+    before_shas = {k: hashlib.sha256(p.read_bytes()).hexdigest() for k, p in catalog.items()}
+
+    # 1. PSLF xlsx fixture with NBSP headers matching real ED FOIA file
+    pslf_xlsx = tmp_path / "pslf_part_a.xlsx"
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.append(["Review id\xa0", "Organization ", "Organization EIN\xa0", "Organization State\xa0"])
+    ws.append(["70", "ST. ANTHONY HOSPITAL", "953797624", "OK"])
+    ws.append(["71", "UNMATCHED PUBLIC SCHOOL", "123456789", "TX"])
+    wb.save(pslf_xlsx)
+    wb.close()
+
+    # 2. LittleSis JSON.GZ fixture
+    ls_gz = tmp_path / "littlesis_entities.json.gz"
+    with gzip.open(ls_gz, "wt", encoding="utf-8") as fh:
+        json.dump(
+            [
+                {"type": "entities", "id": 1, "attributes": {"name": "Walmart Inc.", "primary_ext": "Org", "extensions": {"Org": {"lda_registrant_id": "40305"}}}},
+                {"type": "entities", "id": 2, "attributes": {"name": "Unknown Non-Matched Org", "primary_ext": "Org", "extensions": {"Org": {}}}},
+            ],
+            fh,
+        )
+
+    # 3. ICIJ ZIP fixture
+    icij_zip = tmp_path / "full-oldb.LATEST.zip"
+    with zipfile.ZipFile(icij_zip, "w") as zf:
+        zf.writestr(
+            "nodes-entities.csv",
+            'node_id,name,jurisdiction\n'
+            '10000001,"TIANSHENG INDUSTRY AND TRADING CO., LTD.",SAM\n'
+            '10000002,"OFFSHORE UNMATCHED LTD",BVI\n',
+        )
+
+    # 4. DISCERN 2.0.1 ZIP fixture: 1 CorpFam pair (MUST BE EXCLUDED!) + 1 valid GLEIF-linked pair!
+    discern_zip = tmp_path / "DISCERN_2_0_1.zip"
+    with zipfile.ZipFile(discern_zip, "w") as zf:
+        zf.writestr(
+            "output_files/csv_files/discern_sub_names.csv",
+            "id_name,sample,name_std,name_acq1\n"
+            "1,S,CorpFam Sub Beta LLC,CorpFam Parent Alpha Inc\n"
+            "2,S,Tiansheng Industry And Trading Co. Ltd.,Independent Parent Holdings Corp\n",
+        )
+
+    # Clean public export directory
+    clean_export = tmp_path / "clean_public_export"
+    clean_export.mkdir()
+    pq.write_table(
+        pa.table({
+            "org_id": ["org:1000000000000001"],
+            "canonical_name": ["St. Anthony Hospital"],
+            "audience": ["publishable"],
+            "evidence_locator": ["agency-enforcement:agency_enforcement_actions@sha256:" + "1" * 64 + "#row=1"],
+        }),
+        clean_export / "organizations.parquet",
+    )
+
+    evaluator = EnclaveBenchmarkEvaluator()
+    report = evaluator.evaluate_all(
+        catalog_tables=catalog,
+        pslf_paths=[pslf_xlsx],
+        littlesis_entities=ls_gz,
+        icij_path=icij_zip,
+        discern_path=discern_zip,
+        public_export_dir=clean_export,
+    )
+
+    assert report.built_in_corpfam_excluded_count == 276
+    assert report.export_audit is not None and report.export_audit.clean is True
+    by_src = {m.source_name: m for m in report.source_metrics}
+    assert by_src["pslf_foia_a_f"].matched_records == 1
+    assert by_src["pslf_foia_a_f"].concordant_records == 1
+    assert by_src["littlesis_enclave"].matched_records == 1
+    assert by_src["icij_offshore_leaks"].matched_records == 1
+    # DISCERN MUST exclude the CorpFam pair (denominator = 1 independent pair, NOT 2!) and match the independent GLEIF edge!
+    assert by_src["duke_discern_2_0_1"].records_evaluated == 1
+    assert by_src["duke_discern_2_0_1"].matched_records == 1
+    assert by_src["duke_discern_2_0_1"].excluded_corpfam_pairs >= 2  # catalog USAspending edge + DISCERN CorpFam pair!
+
+    # Strictly READ-ONLY invariant: zero bytes modified in candidate catalog!
+    after_shas = {k: hashlib.sha256(p.read_bytes()).hexdigest() for k, p in catalog.items()}
+    assert after_shas == before_shas
+
+
+def test_audit_public_export_dir_catches_planted_statutory_enclave_internal_and_symlink_leaks(tmp_path: Path) -> None:
+    # 1. Planted 52 U.S.C. 30111(a)(4) leak in Parquet
+    d1 = tmp_path / "exp_52usc"
+    d1.mkdir()
+    pq.write_table(
+        pa.table({"evidence_locator": ["spicy-regs:fec_receipts@sha256:" + "a" * 64 + "#1"], "audience": ["publishable"]}),
+        d1 / "rels.parquet",
+    )
+    with pytest.raises(PublicExportContaminationError, match="statutory_52_usc_30111_a_4"):
+        audit_public_export_dir(d1)
+
+    # 2. Planted 5 U.S.C. 13107 financial disclosure leak in Parquet
+    d2 = tmp_path / "exp_5usc"
+    d2.mkdir()
+    pq.write_table(
+        pa.table({"evidence_locator": ["spicy-regs:court_financial_disclosure@sha256:" + "b" * 64 + "#2"], "audience": ["publishable"]}),
+        d2 / "rels.parquet",
+    )
+    with pytest.raises(PublicExportContaminationError, match="statutory_5_usc_13107"):
+        audit_public_export_dir(d2)
+
+    # 3. Planted enclave leak (LittleSis / PSLF / ICIJ / DISCERN / CorpFam) in JSON / Parquet
+    for marker in ("littlesis", "pslf_foia", "icij", "discern_2_0_1", "corpfam"):
+        d_enc = tmp_path / f"exp_enc_{marker}"
+        d_enc.mkdir()
+        pq.write_table(
+            pa.table({"evidence_locator": [f"enclave:{marker}@sha256:" + "c" * 64 + "#1"], "audience": ["publishable"]}),
+            d_enc / "obs.parquet",
+        )
+        rep = audit_public_export_dir(d_enc, raise_on_violation=False)
+        assert not rep.clean
+        assert rep.enclave_contamination_violations >= 1
+        with pytest.raises(PublicExportContaminationError, match="enclave_contamination"):
+            audit_public_export_dir(d_enc)
+
+    # 4. Planted internal_evidence_only row inside public export
+    d4 = tmp_path / "exp_internal_aud"
+    d4.mkdir()
+    pq.write_table(
+        pa.table({"org_id": ["org:1111111111111111"], "audience": ["internal_evidence_only"]}),
+        d4 / "orgs.parquet",
+    )
+    with pytest.raises(PublicExportContaminationError, match="internal_audience_leak"):
+        audit_public_export_dir(d4)
+
+    # 5. Symlink inside export dir & remote URI refused fail-closed
+    d5 = tmp_path / "exp_sym"
+    d5.mkdir()
+    outside = tmp_path / "outside.json"
+    outside.write_text('{"ok": true}', encoding="utf-8")
+    (d5 / "leak.json").symlink_to(outside)
+    with pytest.raises(ValueError, match="symlink"):
+        audit_public_export_dir(d5)
+
+    with pytest.raises(ValueError, match="remote URI"):
+        audit_public_export_dir("https://data.spicygov.ai/spicyentities/")

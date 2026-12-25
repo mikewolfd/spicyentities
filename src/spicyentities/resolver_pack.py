@@ -10,7 +10,6 @@ from datetime import date
 import hashlib
 import inspect
 import json
-import math
 import os
 from pathlib import Path
 import re
@@ -272,11 +271,11 @@ def _prepare_and_validate_full_owners(
         SELECT CAST(file_row_number + 1 AS BIGINT) AS num, * EXCLUDE (file_row_number)
         FROM read_parquet({owners_sql}, file_row_number=true)
     """)
-    if con.execute("SELECT 1 FROM full_owners WHERE status IS NULL OR current_id IS NULL LIMIT 1").fetchone():
+    if con.execute("SELECT 1 FROM full_owners WHERE status IS NULL LIMIT 1").fetchone():
         raise ValueError("Missing entity_resolution row for entity")
     if con.execute("""
         SELECT 1 FROM entity_redirects d FULL JOIN
-          (SELECT id, current_id FROM full_owners WHERE current_id<>id AND kind<>'gov_unit') o
+          (SELECT id, current_id FROM full_owners WHERE current_id IS NOT NULL AND current_id<>id AND kind<>'gov_unit') o
           ON d.superseded_id=o.id AND d.current_id=o.current_id
         WHERE o.id IS NULL OR d.superseded_id IS NULL LIMIT 1
     """).fetchone():
@@ -285,7 +284,7 @@ def _prepare_and_validate_full_owners(
         WITH targets AS (
             SELECT kind, unnest(string_split(successors,' ')) AS target FROM full_owners
             WHERE successors IS NOT NULL AND successors <> ''
-            UNION ALL SELECT kind, current_id FROM full_owners WHERE current_id<>id
+            UNION ALL SELECT kind, current_id FROM full_owners WHERE current_id IS NOT NULL AND current_id<>id
         )
         SELECT 1 FROM targets t ANTI JOIN full_owners p
           ON t.target=p.id AND (t.kind='gov_unit')=(p.kind='gov_unit') LIMIT 1
@@ -293,7 +292,8 @@ def _prepare_and_validate_full_owners(
         raise ValueError("Nonpublic successor or link across the government unit boundary")
     if con.execute("""
         SELECT 1 FROM full_owners e LEFT JOIN full_owners p ON p.id = e.current_id
-        WHERE e.current_id <> e.id AND (p.id IS NULL OR p.current_id <> p.id) LIMIT 1
+        WHERE e.current_id IS NOT NULL AND e.current_id <> e.id
+          AND (p.id IS NULL OR p.current_id IS NULL OR p.current_id <> p.id) LIMIT 1
     """).fetchone():
         raise ValueError("Dangling or multi-hop resolution")
     return owners_pq
@@ -305,37 +305,42 @@ def _build_ring1_ids(
     has_projected: bool,
     work_dir: Path,
 ) -> Path:
-    """Compute exact Ring-1 membership via recursive fixed-point closure under entity_resolution & entity_redirects."""
+    """Compute exact Ring-1 membership via tiny-graph recursive closure under entity_resolution & entity_redirects."""
     proj_clause = (
         """
-        OR o.org_id IN (
-            SELECT subject_entity_id FROM projected_relationships WHERE subject_entity_id IS NOT NULL
-            UNION
-            SELECT object_entity_id FROM projected_relationships WHERE object_entity_id IS NOT NULL
-        )
+        UNION ALL
+        SELECT CAST(subject_entity_id AS VARCHAR) AS id FROM projected_relationships WHERE subject_entity_id IS NOT NULL
+        UNION ALL
+        SELECT CAST(object_entity_id AS VARCHAR) AS id FROM projected_relationships WHERE object_entity_id IS NOT NULL
         """
         if has_projected
         else ""
     )
+    seed_pq = work_dir / "ring1_seed.parquet"
+    seed_sql = _sql_quote(seed_pq.as_posix())
     ring1_pq = work_dir / "ring1_ids.parquet"
     ring1_sql = _sql_quote(ring1_pq.as_posix())
+
+    # 1. Spillable DISTINCT seed set (avoids pinning 5M+ rows in DuckDB recursive CTE working table).
     con.execute(f"""
-        CREATE OR REPLACE TEMP VIEW _ring1_seed AS
-        SELECT person_id AS id FROM people
-        UNION ALL
-        SELECT gov_unit_id AS id FROM government_units
-        UNION ALL
-        SELECT o.org_id AS id
-        FROM organizations o
-        WHERE starts_with(o.org_id, 'org:')
-           {proj_clause}
-           OR o.org_id IN (
-               SELECT org_id FROM entity_identifiers
-               WHERE org_id IS NOT NULL AND source_system <> 'state_charter'
-           )
+        COPY (
+            SELECT DISTINCT id FROM (
+                SELECT CAST(person_id AS VARCHAR) AS id FROM people WHERE person_id IS NOT NULL
+                UNION ALL
+                SELECT CAST(gov_unit_id AS VARCHAR) AS id FROM government_units WHERE gov_unit_id IS NOT NULL
+                UNION ALL
+                SELECT CAST(org_id AS VARCHAR) AS id FROM organizations WHERE starts_with(CAST(org_id AS VARCHAR), 'org:')
+                {proj_clause}
+                UNION ALL
+                SELECT CAST(org_id AS VARCHAR) AS id FROM entity_identifiers
+                WHERE org_id IS NOT NULL AND source_system IS NOT NULL AND source_system <> 'state_charter'
+            ) WHERE id IS NOT NULL AND id <> ''
+        ) TO {seed_sql} (FORMAT PARQUET, COMPRESSION ZSTD, ROW_GROUP_SIZE 65536)
     """)
+
+    # 2. Run WITH RECURSIVE strictly on the small resolution/redirect edge graph seeded by (seed ∩ V(edges)).
     con.execute("""
-        CREATE OR REPLACE TEMP VIEW _ring1_closure_links AS
+        CREATE OR REPLACE TEMP TABLE _ring1_closure_links AS
         WITH raw_pairs AS (
             SELECT entity_id AS a, current_entity_id AS b
             FROM entity_resolution
@@ -359,29 +364,38 @@ def _build_ring1_ids(
         SELECT b AS src, a AS dst FROM clean_pairs
     """)
     con.execute(f"""
+        CREATE OR REPLACE TEMP TABLE _ring1_closure_extra AS
+        WITH RECURSIVE closed(id) AS (
+            SELECT DISTINCT l.src AS id
+            FROM _ring1_closure_links l
+            SEMI JOIN read_parquet({seed_sql}) s ON s.id = l.src
+            UNION
+            SELECT l.dst FROM closed c JOIN _ring1_closure_links l ON l.src = c.id
+        )
+        SELECT DISTINCT id FROM closed WHERE id IS NOT NULL AND id <> ''
+    """)
+    con.execute(f"""
         COPY (
-            WITH RECURSIVE closed(id) AS (
-                SELECT DISTINCT id FROM _ring1_seed WHERE id IS NOT NULL AND id <> ''
-                UNION
-                SELECT l.dst FROM closed c JOIN _ring1_closure_links l ON l.src = c.id
-            )
-            SELECT DISTINCT id FROM closed WHERE id IS NOT NULL AND id <> ''
+            SELECT id FROM read_parquet({seed_sql})
+            UNION
+            SELECT id FROM _ring1_closure_extra
         ) TO {ring1_sql} (FORMAT PARQUET, COMPRESSION ZSTD, ROW_GROUP_SIZE 65536)
     """)
-    con.execute("DROP VIEW IF EXISTS _ring1_closure_links")
-    con.execute("DROP VIEW IF EXISTS _ring1_seed")
+    con.execute("DROP TABLE IF EXISTS _ring1_closure_extra")
+    con.execute("DROP TABLE IF EXISTS _ring1_closure_links")
+    seed_pq.unlink(missing_ok=True)
     con.execute(f"CREATE OR REPLACE VIEW ring1_ids AS SELECT id FROM read_parquet({ring1_sql})")
     return ring1_pq
 
 
-def _compute_authority_ranks(
+def _compute_authority_counts(
     con: duckdb.DuckDBPyConnection,
     *,
     day: str,
     has_projected: bool,
     work_dir: Path,
 ) -> Path:
-    """Compute spam-immune static authority_rank = ln(1 + distinct_corroborating_source_families(e))."""
+    """Compute spam-immune static authority_count = distinct_corroborating_source_families(e) for Ring-1 entities."""
     con.execute("SET VARIABLE day = CAST(? AS DATE)", [day])
     current = (
         "(valid_from IS NULL OR valid_from<=getvariable('day')) "
@@ -405,15 +419,17 @@ def _compute_authority_ranks(
             con.executemany("INSERT INTO _rel_family_map VALUES (?, ?)", fam_rows)
         rel_fam_cte = """
             , rel_families AS (
-                SELECT subject_entity_id AS eid, m.family AS fam
+                SELECT p.subject_entity_id AS eid, m.family AS fam
                 FROM projected_relationships p
                 JOIN _rel_family_map m ON m.relationship_type = p.relationship_type
-                WHERE subject_entity_id IS NOT NULL
+                SEMI JOIN ring1_ids r ON r.id = p.subject_entity_id
+                WHERE p.subject_entity_id IS NOT NULL
                 UNION
-                SELECT object_entity_id AS eid, m.family AS fam
+                SELECT p.object_entity_id AS eid, m.family AS fam
                 FROM projected_relationships p
                 JOIN _rel_family_map m ON m.relationship_type = p.relationship_type
-                WHERE object_entity_id IS NOT NULL
+                SEMI JOIN ring1_ids r ON r.id = p.object_entity_id
+                WHERE p.object_entity_id IS NOT NULL
             )
             , rel_counts AS (
                 SELECT eid, COUNT(DISTINCT fam) AS n_rel_fams
@@ -421,14 +437,14 @@ def _compute_authority_ranks(
                 GROUP BY eid
             )
         """
-        rel_join = "LEFT JOIN rel_counts rc ON rc.eid = o.id"
+        rel_join = "LEFT JOIN rel_counts rc ON rc.eid = r.id"
         rel_col = "COALESCE(rc.n_rel_fams, 0)"
     else:
         rel_fam_cte = ""
         rel_join = ""
         rel_col = "0"
 
-    auth_pq = work_dir / "authority_ranks.parquet"
+    auth_pq = work_dir / "authority_counts.parquet"
     auth_sql = _sql_quote(auth_pq.as_posix())
     con.execute(f"""
         COPY (
@@ -438,11 +454,15 @@ def _compute_authority_ranks(
                          WHEN i.person_id IS NULL THEN i.org_id END AS eid,
                     i.source_system AS sys
                 FROM entity_identifiers i
+                SEMI JOIN ring1_ids r
+                  ON r.id = CASE WHEN i.org_id IS NULL THEN i.person_id
+                                 WHEN i.person_id IS NULL THEN i.org_id END
                 WHERE {current}
                   AND i.source_system IS NOT NULL
                 UNION
                 SELECT c.gov_unit_id AS eid, c.source_system AS sys
                 FROM government_unit_codes c
+                SEMI JOIN ring1_ids r ON r.id = c.gov_unit_id
                 WHERE {current}
                   AND c.source_system IS NOT NULL
             ),
@@ -454,14 +474,14 @@ def _compute_authority_ranks(
             )
             {rel_fam_cte}
             SELECT
-                o.num,
-                ln(1.0 + CAST(COALESCE(sc.n_sys, 0) + {rel_col} AS DOUBLE)) AS authority_rank
-            FROM owners o
-            LEFT JOIN sys_counts sc ON sc.eid = o.id
+                r.id,
+                CAST(COALESCE(sc.n_sys, 0) + {rel_col} AS BIGINT) AS authority_count
+            FROM ring1_ids r
+            LEFT JOIN sys_counts sc ON sc.eid = r.id
             {rel_join}
         ) TO {auth_sql} (FORMAT PARQUET, COMPRESSION ZSTD, ROW_GROUP_SIZE 65536)
     """)
-    con.execute(f"CREATE OR REPLACE VIEW authority_ranks AS SELECT num, authority_rank FROM read_parquet({auth_sql})")
+    con.execute(f"CREATE OR REPLACE VIEW authority_counts AS SELECT id, authority_count FROM read_parquet({auth_sql})")
     return auth_pq
 
 
@@ -593,7 +613,7 @@ def _populate_v2(
     government: bool,
     has_projected: bool,
     work_dir: Path,
-) -> tuple[dict[str, int], dict[str, int]]:
+) -> tuple[dict[str, int], dict[str, int], dict[str, int]]:
     """Populate compact Ring-1 FORMAT_V2 schema with dictionary tables, 9-byte IDs, and deduplicated WITHOUT ROWID labels."""
     # 1. Validate FULL universe (Ring 1 + Ring 2) BEFORE Ring-1 slicing.
     full_owners_pq = _prepare_and_validate_full_owners(
@@ -636,19 +656,26 @@ def _populate_v2(
     """).fetchone():
         raise ValueError("NULL label or label_kind in entity_labels")
 
-    # 2. Compute Ring-1 membership closed under entity_resolution / entity_redirects, then assign dense rowids 1..N_ring1.
+    # 2. Compute Ring-1 membership + static authority_count, then assign dense rowids 1..N_ring1
+    #    ordered by (authority_count DESC, id ASC) so bounded unordered FTS5 LIMIT scans visit
+    #    the highest-corroborated entities first!
     ring1_pq = _build_ring1_ids(con, has_projected=has_projected, work_dir=work_dir)
+    auth_pq = _compute_authority_counts(con, day=day, has_projected=has_projected, work_dir=work_dir)
     ring1_owners_pq = work_dir / "ring1_owners.parquet"
     ring1_owners_sql = _sql_quote(ring1_owners_pq.as_posix())
     con.execute(f"""
         COPY (
-            SELECT o.id, o.canonical_name, o.kind, o.role, o.state, o.status, o.current_id, o.successors
+            SELECT
+                o.id, o.canonical_name, o.kind, o.role, o.state, o.status, o.current_id, o.successors,
+                COALESCE(a.authority_count, 0)::BIGINT AS authority_count
             FROM full_owners o
             SEMI JOIN ring1_ids r ON r.id = o.id
-            ORDER BY o.id
+            LEFT JOIN authority_counts a ON a.id = o.id
+            ORDER BY COALESCE(a.authority_count, 0) DESC, o.id ASC
         ) TO {ring1_owners_sql} (FORMAT PARQUET, COMPRESSION ZSTD, ROW_GROUP_SIZE 65536)
     """)
     full_owners_pq.unlink(missing_ok=True)
+    auth_pq.unlink(missing_ok=True)
     ring1_pq.unlink(missing_ok=True)
     con.execute(f"""
         CREATE OR REPLACE VIEW owners AS
@@ -656,10 +683,7 @@ def _populate_v2(
         FROM read_parquet({ring1_owners_sql}, file_row_number=true)
     """)
 
-    # 3. Compute spam-immune static authority_rank per Ring-1 entity.
-    auth_pq = _compute_authority_ranks(con, day=day, has_projected=has_projected, work_dir=work_dir)
-
-    # 4. Create v2 tables & populate deterministic sorted dictionary tables.
+    # 3. Create v2 tables & populate deterministic sorted dictionary tables.
     db.executescript("""
         BEGIN;
         CREATE TABLE kind_dict(id INTEGER PRIMARY KEY, name TEXT UNIQUE NOT NULL);
@@ -677,7 +701,7 @@ def _populate_v2(
             status_id INTEGER NOT NULL,
             current_id BLOB,
             successors TEXT,
-            authority_rank REAL NOT NULL
+            authority_count INTEGER NOT NULL
         );
 
         CREATE TABLE identifier(
@@ -789,10 +813,11 @@ def _populate_v2(
     db.executemany("INSERT INTO role_dict(id, name) VALUES(?, ?)", ((i, n) for n, i in role_map.items()))
     db.executemany("INSERT INTO label_kind_dict(id, name) VALUES(?, ?)", ((i, n) for n, i in label_kind_map.items()))
 
-    # 5. Stream entities into `entity` in dense 1..N_ring1 rowid order.
+    # 5. Stream entities into `entity` in dense 1..N_ring1 rowid order (authority_count DESC, id ASC).
+    #    3-state current_id encoding: NULL = self-current, b"" (X'') = split/withdrawn (NULL), BLOB = redirect.
     con.execute("SET preserve_insertion_order = true")
     db.executemany(
-        """INSERT INTO entity(rowid, id, name, kind_id, role_id, state, status_id, current_id, successors, authority_rank)
+        """INSERT INTO entity(rowid, id, name, kind_id, role_id, state, status_id, current_id, successors, authority_count)
            VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
         (
             (
@@ -803,28 +828,27 @@ def _populate_v2(
                 None if role is None else role_map[role],
                 state,
                 status_map[status],
-                None if cur_id == eid else pack_entity_id(cur_id),
+                None if cur_id == eid else (b"" if cur_id is None else pack_entity_id(cur_id)),
                 succ,
-                float(auth_rank if auth_rank is not None and math.isfinite(auth_rank) else 0.0),
+                int(auth_cnt if auth_cnt is not None and auth_cnt > 0 else 0),
             )
-            for num, eid, cname, kind, role, state, status, cur_id, succ, auth_rank in _rows(
+            for num, eid, cname, kind, role, state, status, cur_id, succ, auth_cnt in _rows(
                 con,
                 """SELECT o.num, o.id, o.canonical_name, o.kind, o.role, o.state, o.status,
-                          o.current_id, o.successors, COALESCE(a.authority_rank, 0.0)
+                          o.current_id, o.successors, o.authority_count
                    FROM owners o
-                   LEFT JOIN authority_ranks a ON a.num = o.num
                    ORDER BY o.num""",
             )
         ),
     )
     con.execute("SET preserve_insertion_order = false")
-    auth_pq.unlink(missing_ok=True)
     ring1_owners_pq.unlink(missing_ok=True)
 
-    # Verify Ring-1 redirect closure inside SQLite as well (fail closed).
+    # Verify Ring-1 redirect closure inside SQLite as well (fail closed, preserving 3-state X'' split/withdrawn).
     if db.execute("""
         SELECT 1 FROM entity e LEFT JOIN entity p ON p.id = e.current_id
-        WHERE e.current_id IS NOT NULL AND (p.id IS NULL OR p.current_id IS NOT NULL) LIMIT 1
+        WHERE e.current_id IS NOT NULL AND e.current_id <> X''
+          AND (p.id IS NULL OR p.current_id IS NOT NULL) LIMIT 1
     """).fetchone():
         raise ValueError("Dangling or multi-hop resolution")
 
@@ -1007,7 +1031,7 @@ def _populate_v2(
     con.execute("SET preserve_insertion_order = false")
     dedup_stage_pq.unlink(missing_ok=True)
 
-    return kind_map, system_map
+    return kind_map, system_map, label_kind_map
 
 
 def _finalize_indexes_v2(
@@ -1015,6 +1039,7 @@ def _finalize_indexes_v2(
     *,
     kind_map: Mapping[str, int],
     system_map: Mapping[str, int],
+    label_kind_map: Mapping[str, int],
 ) -> None:
     chamber_ids = sorted(system_map[s] for s in ("lis", "house_history") if s in system_map)
     if chamber_ids:
@@ -1048,9 +1073,18 @@ def _finalize_indexes_v2(
         if fts_batch:
             db.executemany("INSERT INTO person_name(rowid, k) VALUES(?, ?)", fts_batch)
 
-    # Real-BM25 Org FTS5 keyed on entity.rowid: MUST use `content='', detail=full`!
-    # NEVER `detail=column` or `columnsize=0` (breaks bm25() in SQLite FTS5).
-    db.execute("CREATE VIRTUAL TABLE org_name USING fts5(k, content='', detail=full)")
+    # Compact Cached-DF Okapi BM25 Org FTS5 (`detail=none, columnsize=0`) + `org_alias_name` + `term_df`:
+    # Eliminates SQLite FTS5's O(DF) posting-list scan in `fts5Bm25GetData()` AND drops `org_name_docsize`
+    # (~78 MiB saved), while indexing all Ring-1 publishable non-canonical org aliases (dba/former/alias/short).
+    db.execute("CREATE VIRTUAL TABLE org_name USING fts5(k, content='', detail=none, columnsize=0)")
+    db.execute("CREATE TABLE org_alias_map(rowid INTEGER PRIMARY KEY, owner INTEGER NOT NULL, label TEXT NOT NULL)")
+    db.execute("CREATE VIRTUAL TABLE org_alias_name USING fts5(k, content='', detail=none, columnsize=0)")
+    db.execute("CREATE TABLE term_df(term TEXT PRIMARY KEY, df INTEGER NOT NULL) WITHOUT ROWID")
+    db.execute("CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT NOT NULL) WITHOUT ROWID")
+
+    term_counts: Counter[str] = Counter()
+    org_doc_count = 0
+    org_total_tokens = 0
     org_kind_id = kind_map.get("organization")
     if org_kind_id is not None:
         org_batch: list[tuple[int, str]] = []
@@ -1059,6 +1093,11 @@ def _finalize_indexes_v2(
         ):
             k_val = label_key(cname)
             if k_val:
+                toks = k_val.split()
+                org_doc_count += 1
+                org_total_tokens += len(toks)
+                for tok in set(toks):
+                    term_counts[tok] += 1
                 org_batch.append((int(rowid), k_val))
                 if len(org_batch) >= 8192:
                     db.executemany("INSERT INTO org_name(rowid, k) VALUES(?, ?)", org_batch)
@@ -1066,11 +1105,103 @@ def _finalize_indexes_v2(
         if org_batch:
             db.executemany("INSERT INTO org_name(rowid, k) VALUES(?, ?)", org_batch)
 
+        # Index distinct non-canonical, non-matching_alias Ring-1 org aliases ordered by owner
+        # (`entity.rowid`, which is already ordered by authority_count DESC, id ASC).
+        canon_lk_id = label_kind_map.get("canonical")
+        if canon_lk_id is not None:
+            alias_sql = """
+                SELECT l.owner, l.k, COALESCE(l.label, e.name) AS raw_label, e.name AS canonical_name
+                FROM label l
+                JOIN entity e ON e.rowid = l.owner
+                WHERE e.kind_id = ?
+                  AND l.label_kind_id != ?
+                ORDER BY l.owner, l.k, raw_label
+            """
+            alias_params: tuple[Any, ...] = (org_kind_id, canon_lk_id)
+        else:
+            alias_sql = """
+                SELECT l.owner, l.k, COALESCE(l.label, e.name) AS raw_label, e.name AS canonical_name
+                FROM label l
+                JOIN entity e ON e.rowid = l.owner
+                WHERE e.kind_id = ?
+                ORDER BY l.owner, l.k, raw_label
+            """
+            alias_params = (org_kind_id,)
+
+        alias_rowid = 0
+        cur_alias_owner: int | None = None
+        cur_canon_key = ""
+        seen_owner_keys: set[str] = set()
+        alias_map_batch: list[tuple[int, int, str]] = []
+        alias_fts_batch: list[tuple[int, str]] = []
+        for owner, k_val, raw_label, cname in db.execute(alias_sql, alias_params):
+            if not k_val:
+                continue
+            owner_int = int(owner)
+            if owner_int != cur_alias_owner:
+                cur_alias_owner = owner_int
+                cur_canon_key = label_key(cname)
+                seen_owner_keys.clear()
+            if k_val == cur_canon_key or k_val in seen_owner_keys:
+                continue
+            seen_owner_keys.add(k_val)
+            alias_rowid += 1
+            toks = k_val.split()
+            org_doc_count += 1
+            org_total_tokens += len(toks)
+            for tok in set(toks):
+                term_counts[tok] += 1
+            alias_map_batch.append((alias_rowid, owner_int, raw_label))
+            alias_fts_batch.append((alias_rowid, k_val))
+            if len(alias_map_batch) >= 8192:
+                db.executemany(
+                    "INSERT INTO org_alias_map(rowid, owner, label) VALUES(?, ?, ?)",
+                    alias_map_batch,
+                )
+                db.executemany(
+                    "INSERT INTO org_alias_name(rowid, k) VALUES(?, ?)",
+                    alias_fts_batch,
+                )
+                alias_map_batch.clear()
+                alias_fts_batch.clear()
+        if alias_map_batch:
+            db.executemany(
+                "INSERT INTO org_alias_map(rowid, owner, label) VALUES(?, ?, ?)",
+                alias_map_batch,
+            )
+            db.executemany(
+                "INSERT INTO org_alias_name(rowid, k) VALUES(?, ?)",
+                alias_fts_batch,
+            )
+
+    if term_counts:
+        df_batch: list[tuple[str, int]] = []
+        for term in sorted(term_counts):
+            df_val = term_counts[term]
+            if df_val >= 2:
+                df_batch.append((term, df_val))
+                if len(df_batch) >= 16384:
+                    db.executemany("INSERT INTO term_df(term, df) VALUES(?, ?)", df_batch)
+                    df_batch.clear()
+        if df_batch:
+            db.executemany("INSERT INTO term_df(term, df) VALUES(?, ?)", df_batch)
+
+    org_avgdl = (org_total_tokens / org_doc_count) if org_doc_count > 0 else 1.0
+    db.executemany(
+        "INSERT INTO meta(key, value) VALUES(?, ?)",
+        [
+            ("org_avgdl", repr(org_avgdl)),
+            ("org_doc_count", str(org_doc_count)),
+        ],
+    )
+
     db.executescript("""
         INSERT INTO person_name(person_name) VALUES('optimize');
         INSERT INTO person_name(person_name) VALUES('integrity-check');
         INSERT INTO org_name(org_name) VALUES('optimize');
         INSERT INTO org_name(org_name) VALUES('integrity-check');
+        INSERT INTO org_alias_name(org_alias_name) VALUES('optimize');
+        INSERT INTO org_alias_name(org_alias_name) VALUES('integrity-check');
     """)
 
 
@@ -1199,6 +1330,8 @@ def build(
         work_dir = Path(tmp)
         kind_map: dict[str, int] = {}
         system_map: dict[str, int] = {}
+        label_kind_map: dict[str, int] = {}
+        page_size = 8192 if format_version == FORMAT_V2 else 4096
         with closing(sqlite3.connect(path)) as db:
             with db:
                 with duckdb.connect(
@@ -1212,8 +1345,8 @@ def build(
                     },
                 ) as con:
                     publication, day, has_projected = _inputs(con, export_resolved, publication_sha256)
-                    db.executescript("""
-                        PRAGMA page_size=4096;
+                    db.executescript(f"""
+                        PRAGMA page_size={page_size};
                         PRAGMA cache_size=-65536;
                         PRAGMA journal_mode=OFF;
                         PRAGMA synchronous=OFF;
@@ -1230,7 +1363,7 @@ def build(
                     if format_version == FORMAT_V1:
                         _populate_v1(con, db, day, government=government, work_dir=work_dir)
                     else:
-                        kind_map, system_map = _populate_v2(
+                        kind_map, system_map, label_kind_map = _populate_v2(
                             con,
                             db,
                             day,
@@ -1245,7 +1378,16 @@ def build(
                 if format_version == FORMAT_V1:
                     _finalize_indexes_v1(db)
                 else:
-                    _finalize_indexes_v2(db, kind_map=kind_map, system_map=system_map)
+                    _finalize_indexes_v2(
+                        db,
+                        kind_map=kind_map,
+                        system_map=system_map,
+                        label_kind_map=label_kind_map,
+                    )
+            if format_version == FORMAT_V2:
+                # Reclaim FTS5 optimize freelist & B-tree split slack into dense 8K pages before SHA-256 seal.
+                db.isolation_level = None
+                db.execute("VACUUM")
 
         meta: dict[str, Any] = {
             "format": format_version,

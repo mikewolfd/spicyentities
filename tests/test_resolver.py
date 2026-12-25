@@ -8,7 +8,7 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
 
-from spicyentities.resolver import DATABASE, Resolver, digest
+from spicyentities.resolver import DATABASE, PackError, Resolver, digest
 from spicyentities.resolver_pack import build, challenge
 
 DAY = date(2026, 12, 1)
@@ -137,18 +137,18 @@ def test_reproducible_seal_and_mutation_refusal(packed, tmp_path):
     assert build(root, second, publication_sha256=digest(root / "publication.v1.json"))["sealSha256"] == seal
     with pytest.raises(FileExistsError):
         build(root, path, publication_sha256="0"*64)
-    with pytest.raises(ValueError, match="seal"):
+    with pytest.raises(PackError, match="seal"):
         Resolver(path, seal_sha256="0"*64)
     with Resolver(path, seal_sha256=seal) as r:
         (path / "extra").touch()
-        with pytest.raises(ValueError, match="closed"):
+        with pytest.raises(PackError, match="closed"):
             r.resolve("Hart InterCivic")
         (path / "extra").unlink()
         with (path / DATABASE).open("ab") as f:
             f.write(b"changed")
-        with pytest.raises(ValueError, match="changed"):
+        with pytest.raises(PackError, match="changed"):
             r.resolve("Hart InterCivic")
-    with pytest.raises(ValueError, match="disagree"):
+    with pytest.raises(PackError, match="disagree"):
         Resolver(path, seal_sha256=seal)
 
 

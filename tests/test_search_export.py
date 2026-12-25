@@ -1365,6 +1365,118 @@ def test_ring1_entity_centric_search_export_single_and_sharded_parity(tmp_path: 
         se.write_search_entities_duckdb(orgs, labels, people, tmp_path / "bad_src", sources=["bogus"])
 
 
+def test_ring1_3hop_redirect_chain_cycle_and_disconnected_ring2_exclusion(tmp_path: Path) -> None:
+    """KILL-3 tiny-graph redirect closure captures 3-hop chains + cycles touching Ring-1,
+    excludes disconnected Ring-2 redirect components, and preserves 0 matching_alias leaks."""
+    orgs = pa.table(
+        {
+            "org_id": [
+                "org:0000000000000001",      # Ring-1 seed (org:*)
+                "ref_org:3000000000000001",  # Hop 1 -> org:1
+                "ref_org:3000000000000002",  # Hop 2 -> ref_org:3001
+                "ref_org:3000000000000003",  # Hop 3 -> ref_org:3002 (3-hop chain!)
+                "ref_org:3000000000000004",  # Cycle member touching ref_org:3002
+                "ref_org:4000000000000001",  # Disconnected Ring-2 redirect pair -> MUST stay excluded!
+                "ref_org:4000000000000002",  # Disconnected Ring-2 redirect pair -> MUST stay excluded!
+            ],
+            "canonical_name": [
+                "Root Anchor Corp",
+                "Hop One LLC",
+                "Hop Two LLC",
+                "Hop Three LLC",
+                "Cycle Peer LLC",
+                "Isolated Cold A LLC",
+                "Isolated Cold B LLC",
+            ],
+            "org_kind": ["corporation"] + ["state_registered_entity"] * 6,
+            "state": ["DE"] * 7,
+            "country": ["US"] * 7,
+            "status": ["active"] * 7,
+            "audience": ["publishable"] * 7,
+        }
+    )
+    people = pa.table(
+        {
+            "person_id": ["person:0000000000000001"],
+            "canonical_name": ["Smith, Alex"],
+            "primary_role": ["witness"],
+            "status": ["active"],
+            "audience": ["publishable"],
+        }
+    )
+    labels = pa.table(
+        {
+            "entity_id": [
+                "ref_org:3000000000000003",
+                "ref_org:3000000000000003",
+                "ref_org:4000000000000001",
+            ],
+            "label_kind": ["former", "matching_alias", "dba"],
+            "label": [
+                "Hop Three Original Name",
+                "NEVER_LEAK_MATCHING_ALIAS",
+                "Isolated Cold Alias",
+            ],
+            "tenure": pa.array([0, 0, 0], type=pa.int64()),
+            "entity_kind": ["organization", "organization", "organization"],
+        }
+    )
+    redirects = pa.table(
+        {
+            "superseded_id": [
+                "ref_org:3000000000000003",
+                "ref_org:3000000000000002",
+                "ref_org:3000000000000001",
+                "ref_org:3000000000000004",
+                "ref_org:4000000000000001",
+            ],
+            "entity_kind": ["organization"] * 5,
+            "current_id": [
+                "ref_org:3000000000000002",
+                "ref_org:3000000000000001",
+                "org:0000000000000001",
+                "ref_org:3000000000000003",
+                "ref_org:4000000000000002",
+            ],
+            "reason": ["merged"] * 5,
+            "since": pa.array([date(2026, 1, 1)] * 5, type=pa.date32()),
+        }
+    )
+
+    res_single = se.write_search_entities_duckdb(
+        orgs,
+        labels,
+        people,
+        tmp_path / "r1_3hop_single",
+        entity_redirects=redirects,
+        ring1_only=True,
+    )
+    res_sharded = se.write_search_entities_sharded(
+        orgs,
+        labels,
+        people,
+        tmp_path / "r1_3hop_sharded",
+        entity_redirects=redirects,
+        ring1_only=True,
+    )
+    assert res_single["rows"] == res_sharded["rows"] == 6  # 5 closed Ring-1 orgs + 1 person (2 cold excluded!)
+    tbl_single = pq.read_table(res_single["path"])
+    tbl_sharded = pa.concat_tables([pq.read_table(s["path"]) for s in res_sharded["shards"]])
+    assert tbl_single.equals(tbl_sharded)
+
+    by_id = {r["entity_id"]: r for r in tbl_single.to_pylist()}
+    assert set(by_id) == {
+        "org:0000000000000001",
+        "ref_org:3000000000000001",
+        "ref_org:3000000000000002",
+        "ref_org:3000000000000003",
+        "ref_org:3000000000000004",
+        "person:0000000000000001",
+    }
+    assert "Hop Three Original Name" in by_id["ref_org:3000000000000003"]["body"]
+    assert "NEVER_LEAK_MATCHING_ALIAS" not in by_id["ref_org:3000000000000003"]["body"]
+
+
 def test_live_release_parity_if_env_configured(tmp_path: Path) -> None:
     """Optional live-release parity smoke check enabled via SPICYENTITIES_LIVE_RELEASE_DIR."""
     live_env = os.environ.get("SPICYENTITIES_LIVE_RELEASE_DIR")

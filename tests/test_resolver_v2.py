@@ -19,6 +19,7 @@ from spicyentities.resolver import (
     FORMAT_V2,
     SEAL,
     SUPPORTED_FORMATS,
+    PackError,
     ParquetRing2ExactIdLookup,
     Resolver,
     digest,
@@ -416,9 +417,13 @@ def test_v2_schema_ring1_split_dedup_labels_and_authority_rank(tmp_path: Path) -
     # Inspect raw SQLite v2 DDL & contents
     con = sqlite3.connect((pack_dir / DATABASE).as_uri() + "?mode=ro", uri=True)
     try:
+        assert con.execute("PRAGMA page_size").fetchone()[0] == 8192
+        assert con.execute("PRAGMA freelist_count").fetchone()[0] == 0
         tables = {r[0]: r[1] for r in con.execute("SELECT name, sql FROM sqlite_master WHERE type='table'").fetchall()}
         for required in (
             "snapshot",
+            "meta",
+            "term_df",
             "kind_dict",
             "status_dict",
             "system_dict",
@@ -430,17 +435,35 @@ def test_v2_schema_ring1_split_dedup_labels_and_authority_rank(tmp_path: Path) -
             "person_label",
             "person_name",
             "org_name",
+            "org_alias_map",
+            "org_alias_name",
         ):
             assert required in tables, f"Missing v2 table: {required}"
         assert "WITHOUT ROWID" in tables["label"].upper()
         assert "WITHOUT ROWID" in tables["person_label"].upper()
         assert "WITHOUT ROWID" in tables["identifier"].upper()
-        assert "detail=full" in tables["org_name"]
-        assert "detail=column" not in tables["org_name"]
-        assert "columnsize=0" not in tables["org_name"]
+        assert "WITHOUT ROWID" in tables["term_df"].upper()
+        assert "WITHOUT ROWID" in tables["meta"].upper()
+        assert "authority_count INTEGER NOT NULL" in tables["entity"]
+        assert "detail=none" in tables["org_name"]
+        assert "columnsize=0" in tables["org_name"]
+        assert "org_name_docsize" not in tables
+        assert "detail=none" in tables["org_alias_name"]
+        assert "columnsize=0" in tables["org_alias_name"]
+        assert "org_alias_name_docsize" not in tables
+
+        # Verify entity.rowid is ordered by (authority_count DESC, id ASC)
+        ordered_entities = [
+            (int(r[0]), int(r[1]), unpack_entity_id(r[2]))
+            for r in con.execute("SELECT rowid, authority_count, id FROM entity ORDER BY rowid").fetchall()
+        ]
+        assert [row[1:] for row in ordered_entities] == sorted(
+            (row[1:] for row in ordered_entities),
+            key=lambda item: (-item[0], item[1]),
+        )
 
         # Verify Ring-1 entity membership: cold state_charter-only degree==0 ref_orgs are excluded!
-        stored_ids = {unpack_entity_id(r[0]) for r in con.execute("SELECT id FROM entity").fetchall()}
+        stored_ids = {eid for _, _, eid in ordered_entities}
         assert "ref_org:1000000000000001" in stored_ids  # EIN -> Ring 1
         assert "ref_org:1000000000000002" in stored_ids  # projected_relationships degree>=1 -> Ring 1
         assert "ref_org:1000000000000003" in stored_ids  # redirect closure -> Ring 1
@@ -456,15 +479,20 @@ def test_v2_schema_ring1_split_dedup_labels_and_authority_rank(tmp_path: Path) -
         lk_names = {r[0] for r in con.execute("SELECT name FROM label_kind_dict").fetchall()}
         assert "matching_alias" not in lk_names
 
-        # Verify spam-immune authority_rank: org:5 (3 systems + 3 families = 6 -> ln(7))
-        # strictly beats org:6 (0 systems + 50 edges in 1 family = 1 -> ln(2))!
-        auth_by_id = {
-            unpack_entity_id(r[0]): float(r[1])
-            for r in con.execute("SELECT id, authority_rank FROM entity").fetchall()
-        }
-        assert math.isclose(auth_by_id["org:0000000000000005"], math.log(1 + 6), rel_tol=1e-6)
-        assert math.isclose(auth_by_id["org:0000000000000006"], math.log(1 + 1), rel_tol=1e-6)
-        assert auth_by_id["org:0000000000000005"] > auth_by_id["org:0000000000000006"]
+        # Verify spam-immune authority_count: org:5 (3 systems + 3 families = 6 -> log1p(6))
+        # strictly beats org:6 (0 systems + 50 edges in 1 family = 1 -> log1p(1))!
+        auth_cnt_by_id = {eid: cnt for _, cnt, eid in ordered_entities}
+        assert auth_cnt_by_id["org:0000000000000005"] == 6
+        assert auth_cnt_by_id["org:0000000000000006"] == 1
+        assert math.isclose(math.log1p(auth_cnt_by_id["org:0000000000000005"]), math.log(1 + 6), rel_tol=1e-9)
+        assert math.isclose(math.log1p(auth_cnt_by_id["org:0000000000000006"]), math.log(1 + 1), rel_tol=1e-9)
+
+        # Verify meta + term_df populated cleanly (df >= 2 only)
+        meta_map = dict(con.execute("SELECT key, value FROM meta").fetchall())
+        assert int(meta_map["org_doc_count"]) >= 45
+        assert float(meta_map["org_avgdl"]) > 1.0
+        min_df_row = con.execute("SELECT MIN(df) FROM term_df").fetchone()
+        assert min_df_row is not None and int(min_df_row[0]) >= 2
     finally:
         con.close()
 
@@ -935,9 +963,9 @@ def test_p0_zst_reproducible_seal_and_symlink_closed_dir_guard(tmp_path: Path) -
     with pytest.raises(ValueError, match="emit_zst must be a bool"):
         build(pub_dir, tmp_path / "pack_bad_bool", publication_sha256=pin, emit_zst="false")  # type: ignore[arg-type]
 
-    # Tightened _validate_compressed_meta rejects bad paths
+    # Tightened _validate_compressed_meta rejects bad paths with PackError
     for bad_path in ("resolver.sqlite3", "resolver.sqlite3.zst ", "bad\nname.zst", "../a.zst", ".hidden.zst"):
-        with pytest.raises(ValueError, match="Invalid compressed metadata"):
+        with pytest.raises(PackError, match="Invalid compressed metadata"):
             _validate_compressed_meta({"codec": "zstd", "path": bad_path, "bytes": 10, "sha256": "a" * 64})
 
 
@@ -947,7 +975,7 @@ def test_p1_ring2_default_verify_files_lazy_toctou_and_null_label_guard(tmp_path
     pub_dir = tmp_path / "pub_v2"
     pin = _write_publication(pub_dir, _rich_v2_tables(), version=2, partition_identifiers_by_kind=True)
 
-    # Rejects non-bool verify_files
+    # Rejects non-bool verify_files with ValueError (caller input error, NOT PackError)
     with pytest.raises(ValueError, match="verify_files must be a bool"):
         ParquetRing2ExactIdLookup(pub_dir, publication_sha256=pin, verify_files="false")  # type: ignore[arg-type]
 
@@ -958,25 +986,25 @@ def test_p1_ring2_default_verify_files_lazy_toctou_and_null_label_guard(tmp_path
             source_system="state_charter", source_identifier="US-CT|0009001", entity_kind="organization"
         )
         assert ok["verdict"] == "MATCH" and ok["entity_id"] == "ref_org:2000000000000001"
-        # Tamper with already-cached shard after first query -> TOCTOU check MUST catch it on next call!
+        # Tamper with already-cached shard after first query -> TOCTOU check MUST catch it with PackError!
         ident_org_part.write_bytes(ident_org_part.read_bytes() + b"tampered")
-        with pytest.raises(ValueError, match="Checksum mismatch"):
+        with pytest.raises(PackError, match="Checksum mismatch"):
             ring2.resolve_exact_id(
                 source_system="state_charter", source_identifier="US-CT|0009001", entity_kind="organization"
             )
 
     # Fresh default instance also refuses already-tampered shard on first access
     with ParquetRing2ExactIdLookup(pub_dir, publication_sha256=pin) as ring2_fresh:
-        with pytest.raises(ValueError, match="Checksum mismatch"):
+        with pytest.raises(PackError, match="Checksum mismatch"):
             ring2_fresh.resolve_exact_id(
                 source_system="state_charter", source_identifier="US-CT|0009001", entity_kind="organization"
             )
 
-    # Manifest filename-to-schemaVersion mismatch fails closed
+    # Manifest filename-to-schemaVersion mismatch fails closed with PackError
     bad_schema_dir = tmp_path / "bad_schema"
     _write_publication(bad_schema_dir, _rich_v2_tables(), version=1)
     (bad_schema_dir / "publication.v2.json").write_bytes((bad_schema_dir / "publication.v1.json").read_bytes())
-    with pytest.raises(ValueError, match="schemaVersion mismatch"):
+    with pytest.raises(PackError, match="schemaVersion mismatch"):
         ParquetRing2ExactIdLookup(bad_schema_dir)
 
     # NULL label_kind in entity_labels fails closed in v2 build()
@@ -997,3 +1025,380 @@ def test_p1_ring2_default_verify_files_lazy_toctou_and_null_label_guard(tmp_path
     with pytest.raises(ValueError, match="NULL label or label_kind"):
         build(null_lk_pub, tmp_path / "pack_null_lk", publication_sha256=null_lk_pin)
     assert not (tmp_path / "pack_null_lk").exists()
+
+
+def test_p0_3state_split_and_withdrawn_entities_with_null_current_id(tmp_path: Path) -> None:
+    """P0 3-state current_id: split/withdrawn orgs & gov_units with current_entity_id=None build cleanly,
+    store X'' (0-byte BLOB) in SQLite v2, hydrate current_entity_id=None with successors intact, and
+    abstain on retired IDs while resolving active successors cleanly."""
+    tables = _rich_v2_tables()
+    # Add split org with current_entity_id=None + 2 active successors, and withdrawn gov_unit with current_entity_id=None
+    tables["organizations"].extend(
+        [
+            dict(
+                org_id="org:00000000000000a0",
+                canonical_name="Legacy Split Holding Corp",
+                org_kind="corporation",
+                state="DE",
+                audience="publishable",
+            ),
+            dict(
+                org_id="org:00000000000000a1",
+                canonical_name="Successor North Corp",
+                org_kind="corporation",
+                state="DE",
+                audience="publishable",
+            ),
+            dict(
+                org_id="org:00000000000000a2",
+                canonical_name="Successor South Corp",
+                org_kind="corporation",
+                state="DE",
+                audience="publishable",
+            ),
+        ]
+    )
+    tables["government_units"].append(
+        dict(
+            gov_unit_id="gov_unit:00000000000000a9",
+            canonical_name="Withdrawn Special District",
+            unit_kind="special_district",
+            audience="publishable",
+        )
+    )
+    tables["entity_resolution"].extend(
+        [
+            dict(
+                entity_id="org:00000000000000a0",
+                entity_kind="organization",
+                status="split",
+                audience="publishable",
+                as_of=DAY,
+                current_entity_id=None,
+                current_successor_entity_ids="org:00000000000000a1 org:00000000000000a2",
+            ),
+            dict(
+                entity_id="org:00000000000000a1",
+                entity_kind="organization",
+                status="active",
+                audience="publishable",
+                as_of=DAY,
+                current_entity_id="org:00000000000000a1",
+                current_successor_entity_ids=None,
+            ),
+            dict(
+                entity_id="org:00000000000000a2",
+                entity_kind="organization",
+                status="active",
+                audience="publishable",
+                as_of=DAY,
+                current_entity_id="org:00000000000000a2",
+                current_successor_entity_ids=None,
+            ),
+            dict(
+                entity_id="gov_unit:00000000000000a9",
+                entity_kind="gov_unit",
+                status="withdrawn",
+                audience="publishable",
+                as_of=DAY,
+                current_entity_id=None,
+                current_successor_entity_ids=None,
+            ),
+        ]
+    )
+    tables["entity_labels"].extend(
+        [
+            dict(
+                entity_id="org:00000000000000a0",
+                entity_kind="organization",
+                label="Legacy Split Holding Corp",
+                label_kind="canonical",
+                tenure=0,
+                valid_from=DAY,
+                valid_through=None,
+            ),
+            dict(
+                entity_id="org:00000000000000a1",
+                entity_kind="organization",
+                label="Successor North Corp",
+                label_kind="canonical",
+                tenure=0,
+                valid_from=DAY,
+                valid_through=None,
+            ),
+            dict(
+                entity_id="org:00000000000000a2",
+                entity_kind="organization",
+                label="Successor South Corp",
+                label_kind="canonical",
+                tenure=0,
+                valid_from=DAY,
+                valid_through=None,
+            ),
+        ]
+    )
+
+    pub_dir = tmp_path / "pub_3state"
+    pin = _write_publication(pub_dir, tables, version=2)
+    pack_v2 = tmp_path / "pack_3state_v2"
+    rec_v2 = build(pub_dir, pack_v2, publication_sha256=pin, format_version=FORMAT_V2)
+
+    # Raw SQLite verification of 3-state BLOB encoding:
+    # NULL = self-current, b"" (X'') = split/withdrawn (current_entity_id IS NULL), 9-byte BLOB = redirect.
+    con = sqlite3.connect((pack_v2 / DATABASE).as_uri() + "?mode=ro", uri=True)
+    try:
+        split_row = con.execute(
+            "SELECT current_id, successors FROM entity WHERE id = ?",
+            [pack_entity_id("org:00000000000000a0")],
+        ).fetchone()
+        assert split_row == (b"", "org:00000000000000a1 org:00000000000000a2")
+        withdrawn_row = con.execute(
+            "SELECT current_id, successors FROM entity WHERE id = ?",
+            [pack_entity_id("gov_unit:00000000000000a9")],
+        ).fetchone()
+        assert withdrawn_row == (b"", None)
+        active_row = con.execute(
+            "SELECT current_id FROM entity WHERE id = ?",
+            [pack_entity_id("org:00000000000000a1")],
+        ).fetchone()
+        assert active_row == (None,)
+        redir_row = con.execute(
+            "SELECT current_id FROM entity WHERE id = ?",
+            [pack_entity_id("ref_org:1000000000000003")],
+        ).fetchone()
+        assert redir_row == (pack_entity_id("org:0000000000000001"),)
+    finally:
+        con.close()
+
+    with Resolver(pack_v2, seal_sha256=rec_v2["sealSha256"]) as r:
+        # _hydrate_v2_entity decodes 3 states cleanly
+        raw_split = r._con.execute(
+            "SELECT e.rowid AS owner_rowid, e.id AS id_blob, e.current_id AS current_id_blob, "
+            "e.successors, e.name AS canonical_name, e.kind_id, e.role_id, e.state, e.status_id, e.authority_count "
+            "FROM entity e WHERE e.id = ?",
+            [pack_entity_id("org:00000000000000a0")],
+        ).fetchone()
+        hyd = r._hydrate_v2_entity(raw_split)
+        assert hyd["entity_id"] == "org:00000000000000a0"
+        assert hyd["current_entity_id"] is None
+        assert hyd["entity_status"] == "split"
+        assert hyd["successors"] == "org:00000000000000a1 org:00000000000000a2"
+
+        # Split/withdrawn entities abstain on resolve() & search() while successors resolve cleanly!
+        assert r.resolve(source_system="entity_id", source_identifier="org:00000000000000a0")["verdict"] == "ABSTAIN"
+        assert r.resolve(source_system="entity_id", source_identifier="gov_unit:00000000000000a9")["verdict"] == "ABSTAIN"
+        assert r.resolve("Legacy Split Holding Corp")["verdict"] == "ABSTAIN"
+        assert r.search("Legacy Split Holding", entity_kind="organization")["verdict"] == "ABSTAIN"
+        assert r.resolve("Successor North Corp")["entity_id"] == "org:00000000000000a1"
+        assert r.resolve("Successor South Corp")["entity_id"] == "org:00000000000000a2"
+
+    # Fail-closed check: a merged entity redirecting to a split entity (current_id IS NULL) MUST fail build()!
+    bad_tables = _rich_v2_tables()
+    bad_tables["organizations"].extend(
+        [
+            dict(
+                org_id="org:00000000000000b0",
+                canonical_name="Split Target Corp",
+                org_kind="corporation",
+                state="DE",
+                audience="publishable",
+            ),
+            dict(
+                org_id="org:00000000000000b1",
+                canonical_name="Bad Redirect To Split",
+                org_kind="corporation",
+                state="DE",
+                audience="publishable",
+            ),
+        ]
+    )
+    bad_tables["entity_resolution"].extend(
+        [
+            dict(
+                entity_id="org:00000000000000b0",
+                entity_kind="organization",
+                status="split",
+                audience="publishable",
+                as_of=DAY,
+                current_entity_id=None,
+                current_successor_entity_ids="org:0000000000000001",
+            ),
+            dict(
+                entity_id="org:00000000000000b1",
+                entity_kind="organization",
+                status="merged",
+                audience="publishable",
+                as_of=DAY,
+                current_entity_id="org:00000000000000b0",
+                current_successor_entity_ids="org:00000000000000b0",
+            ),
+        ]
+    )
+    bad_tables["entity_redirects"].append(
+        dict(superseded_id="org:00000000000000b1", current_id="org:00000000000000b0")
+    )
+    bad_pub = tmp_path / "pub_bad_redir_split"
+    bad_pin = _write_publication(bad_pub, bad_tables, version=2)
+    with pytest.raises(ValueError, match="Dangling or multi-hop resolution"):
+        build(bad_pub, tmp_path / "pack_bad_redir_split", publication_sha256=bad_pin)
+
+
+def test_org_alias_fts5_dba_former_stage0_short_circuit_prefix_and_pack_error(tmp_path: Path) -> None:
+    """Verify ss-3c51 org_alias_name DBA/former search hits, Stage-0 short-circuit rules,
+    >=4-char prefix fallback, >=8-token Pigeonhole partial match, and Dead End #18 PackError separation."""
+    assert issubclass(PackError, RuntimeError)
+    assert not issubclass(PackError, ValueError)
+
+    tables = _rich_v2_tables()
+    # Add DBA, former, alias, short org labels with zero token overlap with canonical_name
+    tables["entity_labels"].extend(
+        [
+            dict(
+                entity_id="org:0000000000000001",
+                entity_kind="organization",
+                label="Edenbrook Pine Haven Healthcare",
+                label_kind="dba",
+                tenure=0,
+                valid_from=DAY,
+                valid_through=None,
+            ),
+            dict(
+                entity_id="org:0000000000000005",
+                entity_kind="organization",
+                label="National Ballot Standards Authority",
+                label_kind="former",
+                tenure=0,
+                valid_from=DAY,
+                valid_through=None,
+            ),
+            dict(
+                entity_id="org:0000000000000002",
+                entity_kind="organization",
+                label="West Coast Dental Arts LLC",
+                label_kind="dba",
+                tenure=0,
+                valid_from=DAY,
+                valid_through=None,
+            ),
+        ]
+    )
+    # Add 2-token exact homonym + longer target ("Standing Stone Bank" regression test from KILL-2b!)
+    tables["organizations"].extend(
+        [
+            dict(
+                org_id="org:00000000000000c1",
+                canonical_name="Standing Stone, LLC",
+                org_kind="corporation",
+                state="TX",
+                audience="publishable",
+            ),
+            dict(
+                org_id="org:00000000000000c2",
+                canonical_name="Standing Stone Bank",
+                org_kind="corporation",
+                state="OH",
+                audience="publishable",
+            ),
+            # Long 8-token name for Pigeonhole Stage-1b >=8-token partial test
+            dict(
+                org_id="org:00000000000000c3",
+                canonical_name="Heartland Prosperity Oaks of Palm Beach Gardens Florida",
+                org_kind="nonprofit",
+                state="FL",
+                audience="publishable",
+            ),
+        ]
+    )
+    for eid, name in (
+        ("org:00000000000000c1", "Standing Stone, LLC"),
+        ("org:00000000000000c2", "Standing Stone Bank"),
+        ("org:00000000000000c3", "Heartland Prosperity Oaks of Palm Beach Gardens Florida"),
+    ):
+        tables["entity_resolution"].append(
+            dict(
+                entity_id=eid,
+                entity_kind="organization",
+                status="active",
+                audience="publishable",
+                as_of=DAY,
+                current_entity_id=eid,
+                current_successor_entity_ids=None,
+            )
+        )
+        tables["entity_labels"].append(
+            dict(
+                entity_id=eid,
+                entity_kind="organization",
+                label=name,
+                label_kind="canonical",
+                tenure=0,
+                valid_from=DAY,
+                valid_through=None,
+            )
+        )
+
+    pub_dir = tmp_path / "pub_alias"
+    pin = _write_publication(pub_dir, tables, version=2)
+    pack_dir = tmp_path / "pack_alias"
+    receipt = build(pub_dir, pack_dir, publication_sha256=pin)
+
+    with Resolver(pack_dir, seal_sha256=receipt["sealSha256"]) as r:
+        # 1. Partial DBA query (bypasses Stage-0 exact) hits org_alias_name and exposes matched_label!
+        dba_hit = r.search("edenbrook pine", entity_kind="organization", limit=5)
+        assert dba_hit["verdict"] == "MATCH"
+        assert dba_hit["results"][0]["entity_id"] == "org:0000000000000001"
+        assert dba_hit["results"][0]["match_stage"] == "bm25_and"
+        assert dba_hit["results"][0]["matched_label"] == "Edenbrook Pine Haven Healthcare"
+        assert dba_hit["results"][0]["raw_bm25"] < -0.5
+
+        # 2. Reordered / partial former-name query hits org_alias_name!
+        former_hit = r.search("ballot standards", entity_kind="organization", limit=5)
+        assert former_hit["verdict"] == "MATCH"
+        assert former_hit["results"][0]["entity_id"] == "org:0000000000000005"
+        assert former_hit["results"][0]["matched_label"] == "National Ballot Standards Authority"
+
+        # 3. Legal-form conflict guard holds on alias hits too ("West Coast Dental Arts Corp" must NOT match "... LLC")
+        assert r.search("West Coast Dental Arts Corp", entity_kind="organization")["verdict"] == "ABSTAIN"
+        dba_ok = r.search("West Coast Dental LLC", entity_kind="organization")
+        assert dba_ok["verdict"] == "MATCH" and dba_ok["results"][0]["entity_id"] == "org:0000000000000002"
+
+        # 4. matching_alias is NEVER indexed in org_alias_name either!
+        assert r.search("Secret Internal Matching", entity_kind="organization")["verdict"] == "ABSTAIN"
+
+        # 5. Stage-0 short-circuit: 2-token exact match with < limit STILL runs Stage-1 BM25 so
+        #    "Standing Stone Bank" is found alongside Stage-0 "Standing Stone, LLC"!
+        s_two = r.search("Standing Stone", entity_kind="organization", limit=10)
+        ids_two = [hit["entity_id"] for hit in s_two["results"]]
+        assert ids_two[0] == "org:00000000000000c1"  # Stage-0 exact pinned first
+        assert "org:00000000000000c2" in ids_two  # Stage-1 BM25 finds Standing Stone Bank!
+
+        # 6. Stage-0 short-circuit: >=3-token exact match returns immediately without running Stage-1 BM25!
+        s_three = r.search("Election Assistance Commission", entity_kind="organization", limit=10)
+        assert len(s_three["results"]) == 1
+        assert s_three["results"][0]["match_stage"] == "exact"
+
+        # 7. Stage-1c prefix fallback: >=4-char prefix hits cleanly, while 3-char prefix does NOT fire!
+        pref_hit = r.search("edenbr pine", entity_kind="organization", limit=5)
+        assert pref_hit["verdict"] == "MATCH"
+        assert pref_hit["results"][0]["entity_id"] == "org:0000000000000001"
+        assert pref_hit["results"][0]["match_stage"] == "bm25_prefix"
+        assert pref_hit["results"][0]["raw_bm25"] < -0.5
+        # 3-char token ("ede") skipped by Stage-1c >=4-char guard
+        assert r.search("ede pin", entity_kind="organization", limit=5)["verdict"] == "ABSTAIN"
+
+        # 8. Stage-1b >=8-token Pigeonhole partial match (7 of 8 tokens match -> hits without scanning stopwords!)
+        p8 = r.search(
+            "Heartland Prosperity Oaks of Palm Beach Gardens ExtraToken",
+            entity_kind="organization",
+            limit=5,
+        )
+        assert p8["verdict"] == "MATCH"
+        assert p8["results"][0]["entity_id"] == "org:00000000000000c3"
+        assert p8["results"][0]["match_stage"] == "bm25_partial"
+
+        # 9. State filter with BM25 works cleanly (elevated filtered cap)
+        st_hit = r.search("Standing Stone", entity_kind="organization", state="OH", limit=5)
+        assert st_hit["verdict"] == "ABSTAIN"  # Pre-withholding guard: exact "Standing Stone, LLC" exists in TX!
+        st_bm25 = r.search("Election Assistance", entity_kind="organization", state="WY", limit=5)
+        assert st_bm25["verdict"] == "MATCH"
+        assert [h["entity_id"] for h in st_bm25["results"]] == ["org:0000000000000006"]

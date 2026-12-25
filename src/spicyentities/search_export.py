@@ -328,6 +328,11 @@ class _PreparedSearchContext:
     deduped_rows: int
     valid_ident_count: int
     valid_label_count: int
+    has_raw_labels: bool = False
+    ring1_ids_path: Path | None = None
+    ring1_ids_registered: bool = False
+    active_orgs_path: Path | None = None
+    active_orgs_registered: bool = False
     enrichment_paths: tuple[Path, ...] = ()
     enrichment_registered: bool = False
     enrichment_ready: bool = False
@@ -404,6 +409,7 @@ def _register_parquet_files(
     if any(_has_glob_metachars(p) for p in paths):
         dset = ds.dataset([p.as_posix() for p in paths], format="parquet")
         con.register(raw_reg_name, dset)
+        con.execute("SET disabled_optimizers = 'join_filter_pushdown'")
         con.execute(f"CREATE TEMP VIEW {view_name} AS SELECT * FROM {raw_reg_name}")
         return True
     if len(paths) == 1:
@@ -432,6 +438,7 @@ def _register_source(
         return None
     if isinstance(source, pa.Table):
         con.register(f"__raw_{name}", source)
+        con.execute("SET disabled_optimizers = 'join_filter_pushdown'")
         con.execute(f"CREATE TEMP VIEW __src_{name} AS SELECT * FROM __raw_{name}")
         return source.schema
     path = Path(source).resolve(strict=True)
@@ -610,10 +617,16 @@ def _prepare_search_context(
     dropped_overlong = 0
     deduped_rows = 0
 
-    # 3. entity_identifiers privacy checks + valid view + exact counts
+    # 3. Prepare raw views + run ONE unified privacy check against __pub_entities (builds the 21.48M
+    #    entity hash table ONCE instead of 3-4 separate spilled NOT IN passes at 512MB!).
     id_kept = 0
     valid_ident_count = 0
     id_schema = schemas["entity_identifiers"]
+    lbl_kept = 0
+    lbl_schema = schemas["entity_labels"]
+    rd_kept = 0
+    rd_schema = schemas["entity_redirects"]
+
     if id_schema is not None and n_id_in > 0:
         ek_e = _col_varchar(id_schema, "entity_kind")
         ss_e = _col_varchar(id_schema, "source_system")
@@ -638,6 +651,7 @@ def _prepare_search_context(
             FROM __src_entity_identifiers
             """
         )
+        # Check person_id against tiny __pub_people first (fits in RAM, preserves exact error precedence).
         if "person_id" in id_schema.names:
             bad_p = [
                 r[0]
@@ -653,28 +667,74 @@ def _prepare_search_context(
                 raise _privacy_audit_error(
                     f"search_entities builder refused entity_identifiers referencing non-publishable person_id(s): {bad_p}"
                 )
-        if "org_id" in id_schema.names:
-            bad_o = [
-                r[0]
-                for r in con.execute(
-                    """
-                    SELECT DISTINCT oid FROM __ident_raw
-                    WHERE oid IS NOT NULL AND oid NOT IN (SELECT org_id FROM __pub_orgs)
-                    ORDER BY oid ASC LIMIT 5
-                    """
-                ).fetchall()
-            ]
-            if bad_o:
-                raise _privacy_audit_error(
-                    f"search_entities builder refused entity_identifiers referencing non-publishable org_id(s): {bad_o}"
-                )
-        bad_holder_row = con.execute(
+
+    eid_e = ""
+    if lbl_schema is not None and n_labels_in > 0:
+        _require_columns(lbl_schema, ("entity_id", "label_kind", "label"), "entity_labels")
+        eid_e = _col_varchar(lbl_schema, "entity_id")
+
+    sup_e = ""
+    cur_e = ""
+    if rd_schema is not None and n_rd_in > 0:
+        _require_columns(rd_schema, ("superseded_id", "current_id"), "entity_redirects")
+        _assert_valid_spine_ids_sql(
+            con, "__src_entity_redirects", "superseded_id", "entity_redirects.superseded_id", n_rd_in
+        )
+        sup_e = _col_varchar(rd_schema, "superseded_id")
+        cur_e = _col_varchar(rd_schema, "current_id")
+
+    # Single unified hash-join privacy check across entity_identifiers.org_id, entity_labels.entity_id,
+    # and entity_redirects.(superseded_id, current_id) against __pub_orgs U __pub_people.
+    ref_parts: list[str] = []
+    if id_schema is not None and n_id_in > 0 and "org_id" in id_schema.names:
+        ref_parts.append("SELECT 1 AS src_ord, oid AS ref_id FROM __ident_raw WHERE oid IS NOT NULL")
+    if lbl_schema is not None and n_labels_in > 0:
+        ref_parts.append(f"SELECT 2 AS src_ord, {eid_e} AS ref_id FROM __src_entity_labels WHERE {eid_e} IS NOT NULL")
+    if rd_schema is not None and n_rd_in > 0:
+        ref_parts.append(f"SELECT 3 AS src_ord, {sup_e} AS ref_id FROM __src_entity_redirects")
+        ref_parts.append(f"SELECT 4 AS src_ord, {cur_e} AS ref_id FROM __src_entity_redirects WHERE {cur_e} IS NOT NULL")
+
+    bad_by_src: dict[int, list[str]] = {1: [], 2: [], 3: [], 4: []}
+    if ref_parts:
+        refs_union = " UNION ALL ".join(ref_parts)
+        for src_ord, ref_id in con.execute(
+            f"""
+            WITH pub_ent AS (
+              SELECT org_id AS entity_id, TRUE AS is_org FROM __pub_orgs
+              UNION ALL
+              SELECT person_id AS entity_id, FALSE AS is_org FROM __pub_people
+            ),
+            refs AS ({refs_union})
+            SELECT DISTINCT r.src_ord, r.ref_id
+            FROM refs r
+            LEFT JOIN pub_ent p ON p.entity_id = r.ref_id
+            WHERE p.entity_id IS NULL OR (r.src_ord = 1 AND NOT p.is_org)
+            ORDER BY r.src_ord ASC, r.ref_id ASC
+            LIMIT 20
             """
-            SELECT holder FROM __ident_raw
-            WHERE holder IS NULL OR holder NOT IN (SELECT entity_id FROM __pub_entities)
-            LIMIT 1
-            """
-        ).fetchone()
+        ).fetchall():
+            lst = bad_by_src[int(src_ord)]
+            if len(lst) < 5:
+                lst.append(ref_id)
+
+    # Enforce exact fail-closed error precedence: identifiers -> labels -> redirects.
+    if id_schema is not None and n_id_in > 0:
+        if bad_by_src[1]:
+            raise _privacy_audit_error(
+                f"search_entities builder refused entity_identifiers referencing non-publishable org_id(s): {bad_by_src[1]}"
+            )
+        # Since every non-null pid is in __pub_people and every non-null oid is in __pub_orgs,
+        # holder can only fail when holder IS NULL (when both columns exist) or non-publishable otherwise.
+        if "person_id" in id_schema.names and "org_id" in id_schema.names:
+            bad_holder_row = con.execute("SELECT holder FROM __ident_raw WHERE holder IS NULL LIMIT 1").fetchone()
+        else:
+            bad_holder_row = con.execute(
+                """
+                SELECT holder FROM __ident_raw
+                WHERE holder IS NULL OR holder NOT IN (SELECT entity_id FROM __pub_entities)
+                LIMIT 1
+                """
+            ).fetchone()
         if bad_holder_row is not None:
             raise _privacy_audit_error(
                 f"search_entities builder refused entity_identifiers referencing non-publishable holder: {bad_holder_row[0]!r}"
@@ -696,26 +756,32 @@ def _prepare_search_context(
               AND NOT contains(sv, '@')
             """
         )
-        valid_ident_count, id_kept = (
-            int(v)
-            for v in con.execute(
-                f"""
-                SELECT
-                  COUNT(*),
-                  COUNT(*) FILTER (WHERE length(member_key) BETWEEN 1 AND {SEARCH_MAX_KEY_CHARS})
-                FROM __ident_valid
-                """
-            ).fetchone()
-        )
-        dropped_invalid += n_id_in - valid_ident_count
-        dropped_overlong += valid_ident_count - id_kept
+        if "entity_identifiers" in active_sources or not ring1_only:
+            valid_ident_count, id_kept = (
+                int(v)
+                for v in con.execute(
+                    f"""
+                    SELECT
+                      COUNT(*),
+                      COUNT(*) FILTER (WHERE length(member_key) BETWEEN 1 AND {SEARCH_MAX_KEY_CHARS})
+                    FROM __ident_valid
+                    """
+                ).fetchone()
+            )
+            dropped_invalid += n_id_in - valid_ident_count
+            dropped_overlong += valid_ident_count - id_kept
+        else:
+            # Ring-1 entity-centric mode never emits entity_identifiers rows; exact Ring-1 ident count
+            # is computed directly inside _ensure_ident_enrichment after SEMI JOIN pruning!
+            valid_ident_count = n_id_in
 
-    # 4. entity_labels privacy checks + valid/deduped views + exact counts
-    lbl_kept = 0
-    lbl_schema = schemas["entity_labels"]
+    # 4. entity_labels valid/deduped views + exact counts
+    need_full_labels_dedup = "entity_labels" in active_sources
     if lbl_schema is not None and n_labels_in > 0:
-        _require_columns(lbl_schema, ("entity_id", "label_kind", "label"), "entity_labels")
-        eid_e = _col_varchar(lbl_schema, "entity_id")
+        if bad_by_src[2]:
+            raise _privacy_audit_error(
+                f"search_entities builder refused entity_labels referencing non-publishable entity_id(s): {bad_by_src[2]}"
+            )
         lkind_e = _col_varchar(lbl_schema, "label_kind")
         lbl_e = _col_varchar(lbl_schema, "label")
         if "entity_kind" in lbl_schema.names:
@@ -727,23 +793,6 @@ def _prepare_search_context(
                 "ELSE NULL::VARCHAR END"
             )
         t_is_null_e, t_str_e, t_int_e = _build_tenure_sql(lbl_schema)
-
-        bad_lbl = [
-            r[0]
-            for r in con.execute(
-                f"""
-                SELECT DISTINCT {eid_e} AS eid
-                FROM __src_entity_labels
-                WHERE {eid_e} IS NOT NULL
-                  AND {eid_e} NOT IN (SELECT entity_id FROM __pub_entities)
-                ORDER BY eid ASC LIMIT 5
-                """
-            ).fetchall()
-        ]
-        if bad_lbl:
-            raise _privacy_audit_error(
-                f"search_entities builder refused entity_labels referencing non-publishable entity_id(s): {bad_lbl}"
-            )
 
         con.execute(
             f"""
@@ -759,180 +808,199 @@ def _prepare_search_context(
             FROM __src_entity_labels
             """
         )
-        con.execute(
-            f"""
-            CREATE TEMP VIEW __labels_valid AS
-            SELECT
-              eid, lkind, lbl, ekind, tenure_is_null, tenure_s, tenure_int,
-              (eid || '@' || lkind || '@' || lbl || '@' || tenure_s) AS member_key
-            FROM __labels_base
-            WHERE eid IS NOT NULL
-              AND length(_se_trim(eid)) > 0
-              AND length(eid) <= {SEARCH_MAX_KEY_CHARS}
-              AND lkind IS NOT NULL
-              AND lower(lkind) <> 'matching_alias'
-              AND lbl IS NOT NULL
-            """
-        )
-        con.execute(
-            f"""
-            CREATE TEMP VIEW __labels_len_ok AS
-            SELECT * FROM __labels_valid
-            WHERE length(member_key) BETWEEN 1 AND {SEARCH_MAX_KEY_CHARS}
-            """
-        )
-        lbl_valid_cnt, lbl_len_ok_cnt, lbl_kept = (
-            int(v)
-            for v in con.execute(
+        if need_full_labels_dedup:
+            con.execute(
                 f"""
+                CREATE TEMP VIEW __labels_valid AS
                 SELECT
-                  COUNT(*),
-                  COUNT(*) FILTER (WHERE length(member_key) BETWEEN 1 AND {SEARCH_MAX_KEY_CHARS}),
-                  COUNT(DISTINCT CASE WHEN length(member_key) BETWEEN 1 AND {SEARCH_MAX_KEY_CHARS} THEN member_key END)
-                FROM __labels_valid
-                """
-            ).fetchone()
-        )
-        lbl_deduped = lbl_len_ok_cnt - lbl_kept
-        if lbl_deduped == 0:
-            con.execute(
-                """
-                CREATE TEMP VIEW __labels_deduped AS
-                SELECT member_key, eid, lkind, lbl, ekind, tenure_int
-                FROM __labels_len_ok
+                  eid, lkind, lbl, ekind, tenure_is_null, tenure_s, tenure_int,
+                  (eid || '@' || lkind || '@' || lbl || '@' || tenure_s) AS member_key
+                FROM __labels_base
+                WHERE eid IS NOT NULL
+                  AND length(_se_trim(eid)) > 0
+                  AND length(eid) <= {SEARCH_MAX_KEY_CHARS}
+                  AND lkind IS NOT NULL
+                  AND lower(lkind) <> 'matching_alias'
+                  AND lbl IS NOT NULL
                 """
             )
-        else:
             con.execute(
-                """
-                CREATE TEMP VIEW __labels_deduped AS
-                SELECT member_key, eid, lkind, lbl, ekind, tenure_int
-                FROM __labels_len_ok
-                QUALIFY row_number() OVER (
-                  PARTITION BY member_key
-                  ORDER BY
-                    eid ASC NULLS LAST,
-                    lkind ASC NULLS LAST,
-                    lbl ASC NULLS LAST,
-                    tenure_is_null ASC NULLS LAST,
-                    tenure_s ASC NULLS LAST,
-                    ekind ASC NULLS LAST,
-                    tenure_int ASC NULLS LAST
-                ) = 1
-                """
-            )
-        dropped_invalid += n_labels_in - lbl_valid_cnt
-        dropped_overlong += lbl_valid_cnt - lbl_len_ok_cnt
-        deduped_rows += lbl_deduped
-
-    # 5. entity_redirects privacy checks
-    rd_kept = 0
-    rd_schema = schemas["entity_redirects"]
-    if rd_schema is not None and n_rd_in > 0:
-        _require_columns(rd_schema, ("superseded_id", "current_id"), "entity_redirects")
-        _assert_valid_spine_ids_sql(
-            con, "__src_entity_redirects", "superseded_id", "entity_redirects.superseded_id", n_rd_in
-        )
-        sup_e = _col_varchar(rd_schema, "superseded_id")
-        cur_e = _col_varchar(rd_schema, "current_id")
-        bad_sup = [
-            r[0]
-            for r in con.execute(
                 f"""
-                SELECT DISTINCT {sup_e} AS sid
-                FROM __src_entity_redirects
-                WHERE {sup_e} NOT IN (SELECT entity_id FROM __pub_entities)
-                ORDER BY sid ASC LIMIT 5
+                CREATE TEMP VIEW __labels_len_ok AS
+                SELECT * FROM __labels_valid
+                WHERE length(member_key) BETWEEN 1 AND {SEARCH_MAX_KEY_CHARS}
                 """
-            ).fetchall()
-        ]
-        if bad_sup:
-            raise _privacy_audit_error(
-                f"search_entities builder refused entity_redirects with non-publishable superseded_id(s): {bad_sup}"
             )
-        bad_cur_rows = con.execute(
-            f"""
-            SELECT DISTINCT {cur_e} AS cid
-            FROM __src_entity_redirects
-            WHERE {cur_e} IS NULL OR {cur_e} NOT IN (SELECT entity_id FROM __pub_entities)
-            ORDER BY cid ASC NULLS LAST LIMIT 5
-            """
-        ).fetchall()
-        if bad_cur_rows:
-            bad_cur = [r[0] for r in bad_cur_rows]
+            lbl_valid_cnt, lbl_len_ok_cnt, lbl_kept = (
+                int(v)
+                for v in con.execute(
+                    f"""
+                    SELECT
+                      COUNT(*),
+                      COUNT(*) FILTER (WHERE length(member_key) BETWEEN 1 AND {SEARCH_MAX_KEY_CHARS}),
+                      COUNT(DISTINCT CASE WHEN length(member_key) BETWEEN 1 AND {SEARCH_MAX_KEY_CHARS} THEN member_key END)
+                    FROM __labels_valid
+                    """
+                ).fetchone()
+            )
+            lbl_deduped = lbl_len_ok_cnt - lbl_kept
+            if lbl_deduped == 0:
+                con.execute(
+                    """
+                    CREATE TEMP VIEW __labels_deduped AS
+                    SELECT member_key, eid, lkind, lbl, ekind, tenure_int
+                    FROM __labels_len_ok
+                    """
+                )
+            else:
+                con.execute(
+                    """
+                    CREATE TEMP VIEW __labels_deduped AS
+                    SELECT member_key, eid, lkind, lbl, ekind, tenure_int
+                    FROM __labels_len_ok
+                    QUALIFY row_number() OVER (
+                      PARTITION BY member_key
+                      ORDER BY
+                        eid ASC NULLS LAST,
+                        lkind ASC NULLS LAST,
+                        lbl ASC NULLS LAST,
+                        tenure_is_null ASC NULLS LAST,
+                        tenure_s ASC NULLS LAST,
+                        ekind ASC NULLS LAST,
+                        tenure_int ASC NULLS LAST
+                    ) = 1
+                    """
+                )
+            dropped_invalid += n_labels_in - lbl_valid_cnt
+            dropped_overlong += lbl_valid_cnt - lbl_len_ok_cnt
+            deduped_rows += lbl_deduped
+
+    # 5. entity_redirects privacy error checks
+    if rd_schema is not None and n_rd_in > 0:
+        if bad_by_src[3]:
             raise _privacy_audit_error(
-                f"search_entities builder refused entity_redirects with non-publishable current_id(s): {bad_cur}"
+                f"search_entities builder refused entity_redirects with non-publishable superseded_id(s): {bad_by_src[3]}"
+            )
+        has_null_cur = con.execute(f"SELECT 1 FROM __src_entity_redirects WHERE {cur_e} IS NULL LIMIT 1").fetchone()
+        if has_null_cur is not None or bad_by_src[4]:
+            bad_cur = ([None] if has_null_cur is not None else []) + bad_by_src[4]
+            raise _privacy_audit_error(
+                f"search_entities builder refused entity_redirects with non-publishable current_id(s): {bad_cur[:5]}"
             )
         rd_kept = n_rd_in
 
     # 6. Ring-1 organization filter (when ring1_only=True):
     #    Keep org:* OR orgs with degree >= 1 in projected_relationships OR orgs with any non-state_charter identifier,
-    #    recursively closed under entity_redirects when supplied (parity with resolver_pack.py).
+    #    recursively closed under entity_redirects via tiny-graph closure + spillable materialized Parquet
+    #    (avoids unspillable 5M-row WITH RECURSIVE OOM at 512MB and eliminates view re-evaluation!).
+    ring1_ids_path: Path | None = None
+    ring1_ids_registered = False
+    active_orgs_path: Path | None = None
+    active_orgs_registered = False
     if ring1_only:
-        ring1_clauses = ["starts_with(CAST(org_id AS VARCHAR), 'org:')"]
+        seed_parts = [
+            "SELECT CAST(org_id AS VARCHAR) AS id FROM __src_organizations WHERE starts_with(CAST(org_id AS VARCHAR), 'org:')",
+            "SELECT person_id AS id FROM __pub_people WHERE person_id IS NOT NULL",
+        ]
         if n_proj_in > 0:
             proj_schema = schemas["projected_relationships"]
             _require_columns(proj_schema, ("subject_entity_id", "object_entity_id"), "projected_relationships")
             subj_e = _col_varchar(proj_schema, "subject_entity_id")
             obj_e = _col_varchar(proj_schema, "object_entity_id")
-            ring1_clauses.append(
-                f"""CAST(org_id AS VARCHAR) IN (
-                    SELECT {subj_e} FROM __src_projected_relationships WHERE {subj_e} IS NOT NULL
-                    UNION
-                    SELECT {obj_e} FROM __src_projected_relationships WHERE {obj_e} IS NOT NULL
-                )"""
-            )
+            seed_parts.append(f"SELECT {subj_e} AS id FROM __src_projected_relationships WHERE {subj_e} IS NOT NULL")
+            seed_parts.append(f"SELECT {obj_e} AS id FROM __src_projected_relationships WHERE {obj_e} IS NOT NULL")
         if id_schema is not None and n_id_in > 0:
-            ring1_clauses.append(
-                """CAST(org_id AS VARCHAR) IN (
-                    SELECT oid FROM __ident_raw
-                    WHERE oid IS NOT NULL AND ss IS NOT NULL AND ss <> 'state_charter'
-                )"""
+            seed_parts.append(
+                "SELECT oid AS id FROM __ident_raw WHERE oid IS NOT NULL AND ss IS NOT NULL AND ss <> 'state_charter'"
             )
-        ring1_predicate = " OR ".join(ring1_clauses)
+        seed_union_sql = " UNION ALL ".join(seed_parts)
+        ring1_ids_path = spill_dir / "ring1_closed_ids.parquet"
         if rd_schema is not None and n_rd_in > 0:
             sup_e = _col_varchar(rd_schema, "superseded_id")
             cur_e = _col_varchar(rd_schema, "current_id")
+            seed_pq = spill_dir / "ring1_seed.parquet"
             con.execute(
                 f"""
-                CREATE TEMP VIEW __ring1_org_seed AS
-                SELECT CAST(org_id AS VARCHAR) AS id FROM __src_organizations WHERE {ring1_predicate}
-                UNION
-                SELECT person_id AS id FROM __pub_people
+                COPY (
+                    SELECT DISTINCT id FROM ({seed_union_sql})
+                    WHERE id IS NOT NULL AND id <> ''
+                ) TO {_sql_quote(seed_pq.as_posix())} (FORMAT PARQUET, COMPRESSION LZ4)
                 """
             )
+            seed_reg = _register_parquet_files(con, "__ring1_seed_raw", "__raw_ring1_seed", (seed_pq,))
             con.execute(
                 f"""
-                CREATE TEMP VIEW __ring1_rd_links AS
-                SELECT {sup_e} AS src, {cur_e} AS dst FROM __src_entity_redirects
+                CREATE TEMP TABLE __rd_edges AS
+                SELECT {sup_e} AS src, {cur_e} AS dst
+                FROM __src_entity_redirects
                 WHERE {sup_e} IS NOT NULL AND {cur_e} IS NOT NULL AND {sup_e} <> {cur_e}
                 UNION
-                SELECT {cur_e} AS src, {sup_e} AS dst FROM __src_entity_redirects
+                SELECT {cur_e} AS src, {sup_e} AS dst
+                FROM __src_entity_redirects
                 WHERE {sup_e} IS NOT NULL AND {cur_e} IS NOT NULL AND {sup_e} <> {cur_e}
                 """
             )
+            # Run WITH RECURSIVE strictly on the tiny entity_redirects graph seeded by (seed ∩ V(rd_edges)).
             con.execute(
                 """
-                CREATE TEMP VIEW __ring1_closed_ids AS
+                CREATE TEMP TABLE __rd_closed_ids AS
                 WITH RECURSIVE closed(id) AS (
-                    SELECT id FROM __ring1_org_seed WHERE id IS NOT NULL AND id <> ''
+                    SELECT DISTINCT e.src AS id
+                    FROM __rd_edges e
+                    SEMI JOIN __ring1_seed_raw s ON s.id = e.src
                     UNION
-                    SELECT l.dst FROM closed c JOIN __ring1_rd_links l ON l.src = c.id
+                    SELECT e.dst AS id
+                    FROM closed c
+                    JOIN __rd_edges e ON e.src = c.id
                 )
-                SELECT DISTINCT id FROM closed
+                SELECT DISTINCT id FROM closed WHERE id IS NOT NULL AND id <> ''
                 """
             )
             con.execute(
-                """
-                CREATE TEMP VIEW __active_organizations AS
-                SELECT * FROM __src_organizations
-                WHERE CAST(org_id AS VARCHAR) IN (SELECT id FROM __ring1_closed_ids)
+                f"""
+                COPY (
+                    SELECT id FROM __ring1_seed_raw
+                    UNION
+                    SELECT id FROM __rd_closed_ids
+                ) TO {_sql_quote(ring1_ids_path.as_posix())} (FORMAT PARQUET, COMPRESSION LZ4)
                 """
             )
+            con.execute("DROP TABLE IF EXISTS __rd_closed_ids")
+            con.execute("DROP TABLE IF EXISTS __rd_edges")
+            con.execute("DROP VIEW IF EXISTS __ring1_seed_raw")
+            if seed_reg:
+                con.unregister("__raw_ring1_seed")
+            seed_pq.unlink(missing_ok=True)
         else:
             con.execute(
-                f"CREATE TEMP VIEW __active_organizations AS SELECT * FROM __src_organizations WHERE {ring1_predicate}"
+                f"""
+                COPY (
+                    SELECT DISTINCT id FROM ({seed_union_sql})
+                    WHERE id IS NOT NULL AND id <> ''
+                ) TO {_sql_quote(ring1_ids_path.as_posix())} (FORMAT PARQUET, COMPRESSION LZ4)
+                """
             )
+        ring1_ids_registered = _register_parquet_files(
+            con, "__ring1_closed_ids", "__raw_ring1_closed_ids", (ring1_ids_path,)
+        )
+
+        if n_orgs > 0:
+            active_orgs_path = spill_dir / "active_organizations.parquet"
+            con.execute(
+                f"""
+                COPY (
+                    SELECT o.*
+                    FROM __src_organizations o
+                    SEMI JOIN __ring1_closed_ids r ON r.id = CAST(o.org_id AS VARCHAR)
+                    ORDER BY CAST(o.org_id AS VARCHAR) ASC NULLS LAST
+                ) TO {_sql_quote(active_orgs_path.as_posix())} (FORMAT PARQUET, COMPRESSION LZ4)
+                """
+            )
+            active_orgs_registered = _register_parquet_files(
+                con, "__active_organizations", "__raw_active_organizations", (active_orgs_path,)
+            )
+        else:
+            con.execute("CREATE TEMP VIEW __active_organizations AS SELECT * FROM __src_organizations")
         n_orgs_emitted = int(con.execute("SELECT COUNT(*) FROM __active_organizations").fetchone()[0])
     else:
         con.execute("CREATE TEMP VIEW __active_organizations AS SELECT * FROM __src_organizations")
@@ -959,6 +1027,11 @@ def _prepare_search_context(
         deduped_rows=deduped_rows,
         valid_ident_count=valid_ident_count,
         valid_label_count=lbl_kept,
+        has_raw_labels=bool(lbl_schema is not None and n_labels_in > 0),
+        ring1_ids_path=ring1_ids_path,
+        ring1_ids_registered=ring1_ids_registered,
+        active_orgs_path=active_orgs_path,
+        active_orgs_registered=active_orgs_registered,
     )
 
 
@@ -978,26 +1051,30 @@ def _ensure_ident_enrichment(ctx: _PreparedSearchContext) -> None:
         )
     else:
         max_extra = SEARCH_MAX_LIST_ELEMENTS - 1
-        n_buckets = max(1, (ctx.valid_ident_count + _ENRICHMENT_ROWS_PER_BUCKET - 1) // _ENRICHMENT_ROWS_PER_BUCKET)
-        enr_paths: list[Path] = []
-        for bucket_idx in range(n_buckets):
-            enr_path = ctx.spill_dir / f"ident_enrichment_{bucket_idx:04d}.parquet"
-            bucket_filter = f"WHERE (hash(holder) % {n_buckets}) = {bucket_idx}" if n_buckets > 1 else ""
-            ctx.con.execute(
-                f"""
-                COPY (
-                  WITH grouped AS (
-                    SELECT
-                      holder,
-                      list(struct_pack(ss := ss, sv := sv)) AS raw_pairs
-                    FROM __ident_valid
-                    {bucket_filter}
-                    GROUP BY holder
-                  ),
-                  sorted AS (
-                    SELECT
-                      holder,
-                      _se_clean_tok(holder) AS holder_tok,
+        est_count = (ctx.valid_ident_count + 2) // 3 if ctx.ring1_only else ctx.valid_ident_count
+        n_buckets = max(1, min(16, (est_count + _ENRICHMENT_ROWS_PER_BUCKET - 1) // _ENRICHMENT_ROWS_PER_BUCKET))
+
+        def _agg_ident_sql(src_view: str) -> str:
+            return f"""
+              WITH grouped AS (
+                SELECT
+                  holder,
+                  COUNT(*) AS n_rows,
+                  ANY_VALUE(ss) AS one_ss,
+                  ANY_VALUE(sv) AS one_sv,
+                  list(struct_pack(ss := ss, sv := sv)) AS raw_pairs
+                FROM {src_view}
+                GROUP BY holder
+              ),
+              prepared AS (
+                SELECT
+                  holder,
+                  n_rows,
+                  _se_clean_tok(holder) AS holder_tok,
+                  CASE
+                    WHEN n_rows = 1 THEN
+                      CASE WHEN _se_clean_tok(one_ss) IS NOT NULL THEN [_se_clean_tok(one_ss)] ELSE []::VARCHAR[] END
+                    ELSE
                       list_transform(
                         list_sort(
                           list_distinct(
@@ -1008,55 +1085,158 @@ def _ensure_ident_enrichment(ctx: _PreparedSearchContext) -> None:
                           )
                         ),
                         s -> _se_clean_tok(s)
-                      ) AS schemes_trimmed,
-                      list_sort(raw_pairs) AS pairs_sorted
-                    FROM grouped
-                  ),
-                  flat AS (
-                    SELECT
-                      holder,
-                      holder_tok,
-                      schemes_trimmed,
+                      )
+                  END AS schemes_trimmed,
+                  CASE WHEN n_rows = 1 THEN _se_clean_tok(one_ss || ':' || one_sv) ELSE NULL::VARCHAR END AS one_t1,
+                  CASE WHEN n_rows = 1 THEN _se_clean_tok(one_sv) ELSE NULL::VARCHAR END AS one_t2,
+                  CASE
+                    WHEN n_rows > 1 THEN
                       flatten(
                         list_transform(
-                          pairs_sorted,
+                          list_sort(raw_pairs),
                           p -> [_se_clean_tok(p.ss || ':' || p.sv), _se_clean_tok(p.sv)]
                         )
-                      ) AS raw_toks
-                    FROM sorted
-                  )
-                  SELECT
-                    holder,
-                    list_filter(
-                      schemes_trimmed,
-                      (x, i) -> x IS NOT NULL AND list_position(schemes_trimmed, x) = i
-                    )[:{SEARCH_MAX_LIST_ELEMENTS}] AS identifier_schemes,
-                    list_filter(
-                      raw_toks,
-                      (x, i) -> x IS NOT NULL
-                        AND (holder_tok IS NULL OR x != holder_tok)
-                        AND list_position(raw_toks, x) = i
-                    )[:{max_extra}] AS extra_identifiers
-                  FROM flat
-                ) TO {_sql_quote(enr_path.as_posix())} (FORMAT PARQUET, COMPRESSION ZSTD)
+                      )
+                    ELSE NULL
+                  END AS raw_toks
+                FROM grouped
+              )
+              SELECT
+                holder,
+                CASE
+                  WHEN n_rows = 1 THEN schemes_trimmed
+                  ELSE list_filter(
+                    schemes_trimmed,
+                    (x, i) -> x IS NOT NULL AND list_position(schemes_trimmed, x) = i
+                  )[:{SEARCH_MAX_LIST_ELEMENTS}]
+                END AS identifier_schemes,
+                CASE
+                  WHEN n_rows = 1 THEN
+                    CASE
+                      WHEN one_t1 IS NOT NULL AND (holder_tok IS NULL OR one_t1 != holder_tok)
+                        AND one_t2 IS NOT NULL AND (holder_tok IS NULL OR one_t2 != holder_tok) AND one_t2 != one_t1
+                      THEN [one_t1, one_t2]
+                      WHEN one_t1 IS NOT NULL AND (holder_tok IS NULL OR one_t1 != holder_tok)
+                      THEN [one_t1]
+                      WHEN one_t2 IS NOT NULL AND (holder_tok IS NULL OR one_t2 != holder_tok)
+                      THEN [one_t2]
+                      ELSE []::VARCHAR[]
+                    END
+                  ELSE list_filter(
+                    raw_toks,
+                    (x, i) -> x IS NOT NULL
+                      AND (holder_tok IS NULL OR x != holder_tok)
+                      AND list_position(raw_toks, x) = i
+                  )[:{max_extra}]
+                END AS extra_identifiers
+              FROM prepared
+            """
+
+        enr_paths: list[Path] = []
+        if n_buckets == 1:
+            enr_path = ctx.spill_dir / "ident_enrichment_0000.parquet"
+            if ctx.ring1_only:
+                ctx.con.execute(
+                    """
+                    CREATE OR REPLACE TEMP VIEW __ident_enr_src AS
+                    SELECT i.holder, i.ss, i.sv
+                    FROM __ident_valid i
+                    SEMI JOIN __ring1_closed_ids r ON r.id = i.holder
+                    """
+                )
+                src_view = "__ident_enr_src"
+            else:
+                src_view = "__ident_valid"
+            ctx.con.execute(
+                f"COPY ({_agg_ident_sql(src_view)}) TO {_sql_quote(enr_path.as_posix())} (FORMAT PARQUET, COMPRESSION LZ4)"
+            )
+            if ctx.ring1_only:
+                ctx.con.execute("DROP VIEW IF EXISTS __ident_enr_src")
+            enr_paths.append(enr_path)
+        else:
+            # Single-pass hash partitioning into per-bucket LZ4 Parquet files (scans Ring-1 idents ONCE
+            # instead of n_buckets times -> 16x less scan I/O at 512MB!).
+            buckets_dir = ctx.spill_dir / "ident_buckets"
+            buckets_dir.mkdir(parents=True, exist_ok=True)
+            semi_join = "SEMI JOIN __ring1_closed_ids r ON r.id = i.holder" if ctx.ring1_only else ""
+            try:
+                ctx.con.execute(
+                    f"""
+                    COPY (
+                      SELECT
+                        i.holder,
+                        i.ss,
+                        i.sv,
+                        CAST(hash(i.holder) % {n_buckets} AS INTEGER) AS b
+                      FROM __ident_valid i
+                      {semi_join}
+                    ) TO {_sql_quote(buckets_dir.as_posix())} (FORMAT PARQUET, COMPRESSION LZ4, PARTITION_BY (b))
+                    """
+                )
+                bucket_dirs = sorted(p for p in buckets_dir.glob("b=*") if p.is_dir())
+                for idx, b_dir in enumerate(bucket_dirs):
+                    b_files = sorted(b_dir.glob("*.parquet"))
+                    if not b_files:
+                        continue
+                    enr_path = ctx.spill_dir / f"ident_enrichment_{idx:04d}.parquet"
+                    reg_b = _register_parquet_files(ctx.con, "__ident_bucket_cur", "__raw_ident_bucket_cur", b_files)
+                    try:
+                        ctx.con.execute(
+                            f"COPY ({_agg_ident_sql('__ident_bucket_cur')}) TO {_sql_quote(enr_path.as_posix())} (FORMAT PARQUET, COMPRESSION LZ4)"
+                        )
+                    finally:
+                        ctx.con.execute("DROP VIEW IF EXISTS __ident_bucket_cur")
+                        if reg_b:
+                            ctx.con.unregister("__raw_ident_bucket_cur")
+                        for bf in b_files:
+                            bf.unlink(missing_ok=True)
+                        try:
+                            b_dir.rmdir()
+                        except OSError:
+                            pass
+                    enr_paths.append(enr_path)
+            finally:
+                if buckets_dir.exists():
+                    for leftover in sorted(buckets_dir.rglob("*"), reverse=True):
+                        if leftover.is_file():
+                            leftover.unlink(missing_ok=True)
+                        elif leftover.is_dir():
+                            try:
+                                leftover.rmdir()
+                            except OSError:
+                                pass
+                    try:
+                        buckets_dir.rmdir()
+                    except OSError:
+                        pass
+
+        if not enr_paths:
+            ctx.con.execute(
+                """
+                CREATE TEMP VIEW __entity_ident_enrichment AS
+                SELECT
+                  NULL::VARCHAR AS holder,
+                  []::VARCHAR[] AS identifier_schemes,
+                  []::VARCHAR[] AS extra_identifiers
+                WHERE FALSE
                 """
             )
-            enr_paths.append(enr_path)
-        ctx.enrichment_paths = tuple(enr_paths)
-        ctx.enrichment_registered = _register_parquet_files(
-            ctx.con,
-            "__entity_ident_enrichment",
-            "__raw_ident_enrichment",
-            enr_paths,
-        )
+        else:
+            ctx.enrichment_paths = tuple(enr_paths)
+            ctx.enrichment_registered = _register_parquet_files(
+                ctx.con,
+                "__entity_ident_enrichment",
+                "__raw_ident_enrichment",
+                enr_paths,
+            )
     ctx.enrichment_ready = True
 
 
 def _ensure_alias_enrichment(ctx: _PreparedSearchContext) -> None:
-    """Build per-entity alias text from Ring-1 non-canonical, non-matching_alias labels."""
+    """Build per-entity alias text in a single pass over pre-filtered non-canonical, non-matching_alias labels."""
     if ctx.alias_enrichment_ready:
         return
-    if not ctx.ring1_only or ctx.valid_label_count == 0:
+    if not ctx.ring1_only or not ctx.has_raw_labels:
         ctx.con.execute(
             """
             CREATE TEMP VIEW __entity_alias_enrichment AS
@@ -1071,63 +1251,64 @@ def _ensure_alias_enrichment(ctx: _PreparedSearchContext) -> None:
         ppl_id_e = _col_varchar(ctx.schemas["people"], "person_id")
         org_cname = _col_varchar(ctx.schemas["organizations"], "canonical_name")
         ppl_cname = _col_varchar(ctx.schemas["people"], "canonical_name")
+        alias_path = ctx.spill_dir / "alias_enrichment.parquet"
         ctx.con.execute(
             f"""
-            CREATE OR REPLACE TEMP VIEW __ring1_entity_names AS
-            SELECT {org_id_e} AS eid, lower(_se_clean_text({org_cname})) AS cname_lower
-            FROM __active_organizations
-            UNION ALL
-            SELECT {ppl_id_e} AS eid, lower(_se_clean_text({ppl_cname})) AS cname_lower
-            FROM __src_people
+            COPY (
+              WITH filtered_lbls AS (
+                SELECT
+                  eid,
+                  _se_clean_text(lbl) AS lbl_clean
+                FROM __labels_base
+                WHERE eid IS NOT NULL
+                  AND length(_se_trim(eid)) > 0
+                  AND length(eid) <= {SEARCH_MAX_KEY_CHARS}
+                  AND lkind IS NOT NULL
+                  AND lower(lkind) NOT IN ('matching_alias', 'canonical')
+                  AND lbl IS NOT NULL
+                  AND length(eid || '@' || lkind || '@' || lbl || '@' || tenure_s) BETWEEN 1 AND {SEARCH_MAX_KEY_CHARS}
+              ),
+              ring1_names AS (
+                SELECT {org_id_e} AS eid, lower(_se_clean_text({org_cname})) AS cname_lower
+                FROM __active_organizations
+                UNION ALL
+                SELECT {ppl_id_e} AS eid, lower(_se_clean_text({ppl_cname})) AS cname_lower
+                FROM __src_people
+              ),
+              clean_lbls AS (
+                SELECT DISTINCT
+                  l.eid,
+                  l.lbl_clean
+                FROM filtered_lbls l
+                JOIN ring1_names r ON r.eid = l.eid
+                WHERE l.lbl_clean IS NOT NULL
+                  AND (r.cname_lower IS NULL OR lower(l.lbl_clean) != r.cname_lower)
+              ),
+              ranked AS (
+                SELECT
+                  eid,
+                  lbl_clean,
+                  row_number() OVER (PARTITION BY eid ORDER BY lbl_clean ASC) AS rn
+                FROM clean_lbls
+              )
+              SELECT
+                eid,
+                left(
+                  string_agg(lbl_clean, ' | ' ORDER BY lbl_clean ASC),
+                  {SEARCH_RING1_ALIAS_MAX_CHARS}
+                ) AS alias_text
+              FROM ranked
+              WHERE rn <= {SEARCH_RING1_ALIAS_MAX_COUNT}
+              GROUP BY eid
+            ) TO {_sql_quote(alias_path.as_posix())} (FORMAT PARQUET, COMPRESSION LZ4)
             """
         )
-        n_buckets = max(
-            1, (ctx.valid_label_count + _ENRICHMENT_ROWS_PER_BUCKET - 1) // _ENRICHMENT_ROWS_PER_BUCKET
-        )
-        alias_paths: list[Path] = []
-        for bucket_idx in range(n_buckets):
-            alias_path = ctx.spill_dir / f"alias_enrichment_{bucket_idx:04d}.parquet"
-            bucket_filter = f"AND (hash(l.eid) % {n_buckets}) = {bucket_idx}" if n_buckets > 1 else ""
-            ctx.con.execute(
-                f"""
-                COPY (
-                  WITH clean_lbls AS (
-                    SELECT DISTINCT
-                      l.eid,
-                      _se_clean_text(l.lbl) AS lbl_clean
-                    FROM __labels_deduped l
-                    JOIN __ring1_entity_names r ON r.eid = l.eid
-                    WHERE _se_clean_text(l.lbl) IS NOT NULL
-                      AND lower(l.lkind) NOT IN ('matching_alias', 'canonical')
-                      AND (r.cname_lower IS NULL OR lower(_se_clean_text(l.lbl)) != r.cname_lower)
-                      {bucket_filter}
-                  ),
-                  ranked AS (
-                    SELECT
-                      eid,
-                      lbl_clean,
-                      row_number() OVER (PARTITION BY eid ORDER BY lbl_clean ASC) AS rn
-                    FROM clean_lbls
-                  )
-                  SELECT
-                    eid,
-                    left(
-                      string_agg(lbl_clean, ' | ' ORDER BY lbl_clean ASC),
-                      {SEARCH_RING1_ALIAS_MAX_CHARS}
-                    ) AS alias_text
-                  FROM ranked
-                  WHERE rn <= {SEARCH_RING1_ALIAS_MAX_COUNT}
-                  GROUP BY eid
-                ) TO {_sql_quote(alias_path.as_posix())} (FORMAT PARQUET, COMPRESSION ZSTD)
-                """
-            )
-            alias_paths.append(alias_path)
-        ctx.alias_enrichment_paths = tuple(alias_paths)
+        ctx.alias_enrichment_paths = (alias_path,)
         ctx.alias_enrichment_registered = _register_parquet_files(
             ctx.con,
             "__entity_alias_enrichment",
             "__raw_alias_enrichment",
-            alias_paths,
+            (alias_path,),
         )
     ctx.alias_enrichment_ready = True
 
@@ -1151,9 +1332,29 @@ def _drop_ident_enrichment(ctx: _PreparedSearchContext) -> None:
             alias_path.unlink(missing_ok=True)
         ctx.alias_enrichment_paths = ()
         ctx.alias_enrichment_ready = False
+    if ctx.active_orgs_path is not None:
+        ctx.con.execute("DROP VIEW IF EXISTS __active_organizations")
+        if ctx.active_orgs_registered:
+            ctx.con.unregister("__raw_active_organizations")
+            ctx.active_orgs_registered = False
+        ctx.active_orgs_path.unlink(missing_ok=True)
+        ctx.active_orgs_path = None
+    if ctx.ring1_ids_path is not None:
+        ctx.con.execute("DROP VIEW IF EXISTS __ring1_closed_ids")
+        if ctx.ring1_ids_registered:
+            ctx.con.unregister("__raw_ring1_closed_ids")
+            ctx.ring1_ids_registered = False
+        ctx.ring1_ids_path.unlink(missing_ok=True)
+        ctx.ring1_ids_path = None
 
 
-def _source_query_sql(ctx: _PreparedSearchContext, source_id: str) -> str:
+def _source_query_sql(
+    ctx: _PreparedSearchContext,
+    source_id: str,
+    *,
+    key_lo: str | None = None,
+    key_hi: str | None = None,
+) -> str:
     """Return the exact `SEARCH_ENTITIES_SCHEMA`-ordered SQL query for one `source_id`."""
     if source_id == "entity_identifiers":
         return f"""
@@ -1312,26 +1513,52 @@ def _source_query_sql(ctx: _PreparedSearchContext, source_id: str) -> str:
 
     if source_id == "organizations":
         org_schema = ctx.schemas["organizations"]
+        org_id_expr = _col_varchar(org_schema, "org_id")
+        org_range_preds: list[str] = []
+        enr_range_preds: list[str] = []
+        alias_range_preds: list[str] = []
+        if key_lo is not None:
+            q_lo = _sql_quote(key_lo)
+            org_range_preds.append(f"{org_id_expr} >= {q_lo}")
+            enr_range_preds.append(f"holder >= {q_lo}")
+            alias_range_preds.append(f"eid >= {q_lo}")
+        if key_hi is not None:
+            q_hi = _sql_quote(key_hi)
+            org_range_preds.append(f"{org_id_expr} < {q_hi}")
+            enr_range_preds.append(f"holder < {q_hi}")
+            alias_range_preds.append(f"eid < {q_hi}")
+        org_where = ("WHERE " + " AND ".join(org_range_preds)) if org_range_preds else ""
+        enr_sub = (
+            f"(SELECT * FROM __entity_ident_enrichment WHERE {' AND '.join(enr_range_preds)})"
+            if enr_range_preds
+            else "__entity_ident_enrichment"
+        )
+        alias_sub = (
+            f"(SELECT * FROM __entity_alias_enrichment WHERE {' AND '.join(alias_range_preds)})"
+            if alias_range_preds
+            else "__entity_alias_enrichment"
+        )
         if ctx.ring1_only:
             body_expr = (
                 "NULLIF(concat_ws(' ', c.c_clean, c.ok_clean, c.st_clean, c.ctry_clean, c.stat_clean, "
                 "CASE WHEN a.alias_text IS NOT NULL AND (c.c_clean IS NULL OR lower(a.alias_text) != lower(c.c_clean)) "
                 "THEN a.alias_text ELSE NULL::VARCHAR END), '')"
             )
-            alias_join = "LEFT JOIN __entity_alias_enrichment a ON c.oid = a.eid"
+            alias_join = f"LEFT JOIN {alias_sub} a ON c.oid = a.eid"
         else:
             body_expr = "NULLIF(concat_ws(' ', c.c_clean, c.ok_clean, c.st_clean, c.ctry_clean, c.stat_clean), '')"
             alias_join = ""
         return f"""
         WITH base AS (
           SELECT
-            {_col_varchar(org_schema, 'org_id')} AS oid,
+            {org_id_expr} AS oid,
             {_col_varchar(org_schema, 'canonical_name')} AS cname,
             {_col_varchar(org_schema, 'org_kind')} AS okind,
             {_col_varchar(org_schema, 'state')} AS st,
             {_col_varchar(org_schema, 'country')} AS ctry,
             {_col_varchar(org_schema, 'status')} AS stat
           FROM __active_organizations
+          {org_where}
         ),
         clean AS (
           SELECT
@@ -1377,7 +1604,7 @@ def _source_query_sql(ctx: _PreparedSearchContext, source_id: str) -> str:
           NULL::VARCHAR AS current_id,
           NULL::VARCHAR AS reason
         FROM clean c
-        LEFT JOIN __entity_ident_enrichment e ON c.oid = e.holder
+        LEFT JOIN {enr_sub} e ON c.oid = e.holder
         {alias_join}
         ORDER BY member_key ASC NULLS LAST
         """
@@ -1555,23 +1782,20 @@ def _select_dictionary_columns_sql(
             f"SELECT _se_clean_tok(ss) AS v FROM __ident_valid "
             f"WHERE length(member_key) BETWEEN 1 AND {SEARCH_MAX_KEY_CHARS}"
         )
-    if "organizations" in active and ctx.valid_ident_count > 0:
-        scheme_parts.append(
-            "SELECT DISTINCT holder, _se_clean_tok(ss) AS v FROM __ident_valid "
-            "WHERE holder IN (SELECT CAST(org_id AS VARCHAR) FROM __active_organizations)"
-        )
-    if "people" in active and ctx.valid_ident_count > 0:
-        scheme_parts.append(
-            "SELECT DISTINCT holder, _se_clean_tok(ss) AS v FROM __ident_valid "
-            "WHERE holder IN (SELECT person_id FROM __pub_people)"
-        )
+    if ("organizations" in active or "people" in active) and ctx.valid_ident_count > 0:
+        _ensure_ident_enrichment(ctx)
+        if "organizations" in active:
+            scheme_parts.append(
+                "SELECT unnest(identifier_schemes) AS v FROM __entity_ident_enrichment e "
+                "SEMI JOIN __active_organizations o ON CAST(o.org_id AS VARCHAR) = e.holder"
+            )
+        if "people" in active:
+            scheme_parts.append(
+                "SELECT unnest(identifier_schemes) AS v FROM __entity_ident_enrichment e "
+                "SEMI JOIN __pub_people p ON p.person_id = e.holder"
+            )
     if scheme_parts:
-        # Normalize each subquery to single column `v`
-        norm_scheme_parts = [
-            f"SELECT v FROM ({p})" if "DISTINCT holder," in p else p
-            for p in scheme_parts
-        ]
-        if _dict_eligible(*_query_str_col_stats(con, norm_scheme_parts)):
+        if _dict_eligible(*_query_str_col_stats(con, scheme_parts)):
             selected.append("identifier_schemes.list.element")
 
     # 6. Scalar low-cardinality columns
@@ -1808,27 +2032,46 @@ def _iter_source_batches(
     stream_batch_rows: int = DEFAULT_DUCKDB_STREAM_BATCH_ROWS,
 ) -> Iterator[pa.RecordBatch]:
     """Stream validated, schema-normalized Arrow RecordBatches for one `source_id`."""
-    if ctx.rows_by_source.get(source_id, 0) == 0:
+    row_cnt = ctx.rows_by_source.get(source_id, 0)
+    if row_cnt == 0:
         return
     if source_id in ("organizations", "people"):
         _ensure_ident_enrichment(ctx)
         if ctx.ring1_only:
             _ensure_alias_enrichment(ctx)
 
-    sql = _source_query_sql(ctx, source_id)
-    rel = ctx.con.sql(sql)
-    reader = rel.to_arrow_reader(batch_size=stream_batch_rows)
+    # For large organizations exports (>1M rows), stream in contiguous ascending org_id quantile ranges
+    # so LEFT JOIN + ORDER BY stays well inside the default 512MB DuckDB memory budget without heavy spill.
+    ranges: list[tuple[str | None, str | None]] = [(None, None)]
+    if source_id == "organizations" and row_cnt > 1_000_000:
+        n_chunks = max(2, min(16, (row_cnt + 750_000 - 1) // 750_000))
+        probs = ", ".join(f"{i / n_chunks:.6f}" for i in range(1, n_chunks))
+        org_id_expr = _col_varchar(ctx.schemas["organizations"], "org_id")
+        raw_cuts = ctx.con.execute(
+            f"SELECT quantile_disc({org_id_expr}, [{probs}]) FROM __active_organizations"
+        ).fetchone()[0]
+        cuts = sorted({str(c) for c in (raw_cuts or []) if c is not None})
+        if cuts:
+            ranges = [(None, cuts[0])]
+            for idx in range(len(cuts) - 1):
+                ranges.append((cuts[idx], cuts[idx + 1]))
+            ranges.append((cuts[-1], None))
+
     prev_mk: str | None = None
-    try:
-        for raw_batch in reader:
-            if raw_batch.num_rows == 0:
-                continue
-            batch = _normalize_batch(raw_batch)
-            prev_mk = _validate_stream_batch(batch, source_id, prev_mk)
-            yield batch
-    finally:
-        del reader, rel
-        pa.default_memory_pool().release_unused()
+    for key_lo, key_hi in ranges:
+        sql = _source_query_sql(ctx, source_id, key_lo=key_lo, key_hi=key_hi)
+        rel = ctx.con.sql(sql)
+        reader = rel.to_arrow_reader(batch_size=stream_batch_rows)
+        try:
+            for raw_batch in reader:
+                if raw_batch.num_rows == 0:
+                    continue
+                batch = _normalize_batch(raw_batch)
+                prev_mk = _validate_stream_batch(batch, source_id, prev_mk)
+                yield batch
+        finally:
+            del reader, rel
+            pa.default_memory_pool().release_unused()
 
 
 def _configure_duckdb_connection(

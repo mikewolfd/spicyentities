@@ -361,7 +361,7 @@ def test_validate_csr_directory_fail_closed_dead_end_33_corruptions(tmp_path: Pa
         graph.validate_csr_directory(act_nodes, bad_meta_topo)
 
     # 6. Missing v2 metadata fails when require_v2_metadata=True
-    with pytest.raises(ValueError, match="csr_version"):
+    with pytest.raises(ValueError, match="graph_schema_version"):
         graph.validate_csr_directory(act_nodes.replace_schema_metadata({}), act_topo.replace_schema_metadata({}))
 
     # 7. current_out_degree > out_degree
@@ -418,6 +418,109 @@ def test_validate_csr_directory_fail_closed_dead_end_33_corruptions(tmp_path: Pa
     )
     with pytest.raises(ValueError, match="reserved bit7"):
         graph.validate_csr_directory(act_nodes, bad_bit7)
+
+    # 13. P1-1: Missing/altered graph_schema_version, csr_version, csr_ordering, or csr_scope under require_v2_metadata=True
+    for bad_key, bad_val, match in (
+        (b"spicyentities.graph_schema_version", None, "graph_schema_version"),
+        (b"spicyentities.graph_schema_version", b"1", "graph_schema_version"),
+        (b"spicyentities.csr_version", None, "csr_version"),
+        (b"spicyentities.csr_version", b"1", "csr_version"),
+        (b"spicyentities.csr_ordering", None, "csr_ordering"),
+        (b"spicyentities.csr_ordering", b"unsorted", "csr_ordering"),
+        (b"spicyentities.csr_scope", None, "csr_scope"),
+        (b"spicyentities.csr_scope", b"active", "csr_scope"),  # mismatched on full schema!
+    ):
+        fm = dict(full_topo.schema.metadata or {})
+        nm = dict(full_nodes.schema.metadata or {})
+        if bad_val is None:
+            fm.pop(bad_key, None)
+            nm.pop(bad_key, None)
+        else:
+            fm[bad_key] = bad_val
+            nm[bad_key] = bad_val
+        with pytest.raises(ValueError, match=match):
+            graph.validate_csr_directory(
+                full_nodes.replace_schema_metadata(nm),
+                full_topo.replace_schema_metadata(fm),
+                require_v2_metadata=True,
+            )
+
+    # 14. P1-1: Inverted [historical, active] edge order on v2 full topology MUST still fail
+    # even when spicyentities.csr_ordering is stripped and require_v2_metadata=False!
+    fm_no_ord = dict(full_topo.schema.metadata or {})
+    nm_no_ord = dict(full_nodes.schema.metadata or {})
+    fm_no_ord.pop(b"spicyentities.csr_ordering", None)
+    nm_no_ord.pop(b"spicyentities.csr_ordering", None)
+    with pytest.raises(ValueError, match="current_first"):
+        graph.validate_csr_directory(
+            full_nodes.replace_schema_metadata(nm_no_ord),
+            bad_order_topo.replace_schema_metadata(fm_no_ord),
+            require_v2_metadata=False,
+        )
+
+    # 15. P2-3: Active CSR with an isolated link_degree == 0 node fails closed!
+    iso_row = {
+        "node_idx": act_nodes.num_rows,
+        "entity_id": f"org:{999:016x}",
+        "entity_kind": 1,
+        "out_offset": act_topo.num_rows,
+        "current_out_degree": 0,
+        "out_degree": 0,
+        "in_degree": 0,
+        "link_degree": 0,
+        "strict_degree": 0,
+        "hub_class": "none",
+        "canonical_name": "Isolated Org",
+    }
+    bad_iso_nodes = pa.concat_tables(
+        [act_nodes, pa.Table.from_pylist([iso_row], schema=graph.GRAPH_NODES_ACTIVE_SCHEMA)]
+    ).replace_schema_metadata(
+        {**(act_nodes.schema.metadata or {}), b"spicyentities.csr_node_count": str(act_nodes.num_rows + 1).encode()}
+    )
+    bad_iso_topo = act_topo.replace_schema_metadata(
+        {**(act_topo.schema.metadata or {}), b"spicyentities.csr_node_count": str(act_nodes.num_rows + 1).encode()}
+    )
+    with pytest.raises(ValueError, match="link_degree > 0"):
+        graph.validate_csr_directory(bad_iso_nodes, bad_iso_topo)
+
+    # 16. P1-2: CLI shortest-path validates CSR directory on load (refuses bit-7 AND corrupt sentinel!)
+    bad_cli_dir = tmp_path / "bad_cli_bit7"
+    bad_cli_dir.mkdir()
+    pq.write_table(act_nodes, bad_cli_dir / "graph_nodes_active.parquet")
+    pq.write_table(bad_bit7, bad_cli_dir / "graph_topology_active.parquet")
+    for extra_args in ([], ["--use-sql"]):
+        with pytest.raises(ValueError, match="reserved bit7"):
+            graph.main(
+                [
+                    "shortest-path",
+                    "--csr-dir",
+                    str(bad_cli_dir),
+                    "--active",
+                    "--src",
+                    f"org:{1:016x}",
+                    "--dst",
+                    f"org:{2:016x}",
+                    *extra_args,
+                ]
+            )
+
+    bad_cli_sent = tmp_path / "bad_cli_sentinel"
+    bad_cli_sent.mkdir()
+    pq.write_table(bad_term.replace_schema_metadata({}), bad_cli_sent / "graph_nodes_active.parquet")
+    pq.write_table(act_topo.replace_schema_metadata({}), bad_cli_sent / "graph_topology_active.parquet")
+    with pytest.raises(ValueError, match="terminal sentinel"):
+        graph.main(
+            [
+                "shortest-path",
+                "--csr-dir",
+                str(bad_cli_sent),
+                "--active",
+                "--src",
+                f"org:{1:016x}",
+                "--dst",
+                f"org:{2:016x}",
+            ]
+        )
 
 
 def test_classify_hub_class_rules_boundaries_and_priority_order() -> None:

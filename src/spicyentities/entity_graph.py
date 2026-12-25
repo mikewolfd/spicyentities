@@ -20,7 +20,7 @@ from pathlib import Path
 import re
 import sys
 import tempfile
-from hashlib import sha256
+from hashlib import file_digest, sha256
 from typing import Any, Literal
 import weakref
 
@@ -993,6 +993,14 @@ def _validate_topology_flags(flags_col: pa.ChunkedArray | pa.Array) -> None:
         )
 
 
+def _sha256_file_and_size(path: Path) -> tuple[str, int]:
+    """Stream-hash a file on disk (no full-file byte copy in RAM) and return ``(sha256_hex, size_bytes)``."""
+    size = path.stat().st_size
+    with path.open("rb") as fh:
+        digest = file_digest(fh, "sha256").hexdigest()
+    return digest, size
+
+
 def _open_non_symlink_parquet(path: Path | str, *, label: str) -> pa.Table:
     """Read a Parquet file while failing closed if the target path is a symlink."""
     raw_path = Path(path)
@@ -1064,15 +1072,25 @@ def validate_csr_directory(
         else topo
     )
 
-    if topo_tbl.schema.remove_metadata() != GRAPH_TOPOLOGY_SCHEMA:
+    def _matches_schema(tbl: pa.Table, expected: pa.Schema, *, strict_nullability: bool) -> bool:
+        bare = tbl.schema.remove_metadata()
+        if strict_nullability:
+            return bare == expected
+        if [(f.name, f.type) for f in bare] != [(f.name, f.type) for f in expected]:
+            return False
+        for field_spec in expected:
+            if not field_spec.nullable and tbl[field_spec.name].null_count:
+                raise ValueError(f"CSR column {field_spec.name!r} contains nulls")
+        return True
+
+    if not _matches_schema(topo_tbl, GRAPH_TOPOLOGY_SCHEMA, strict_nullability=require_v2_metadata):
         raise ValueError(f"CSR topology schema mismatch: got {topo_tbl.schema.remove_metadata()}")
-    nodes_bare_schema = nodes_tbl.schema.remove_metadata()
-    if nodes_bare_schema == GRAPH_NODES_ACTIVE_SCHEMA:
+    if _matches_schema(nodes_tbl, GRAPH_NODES_ACTIVE_SCHEMA, strict_nullability=require_v2_metadata):
         schema_kind = "active"
-    elif nodes_bare_schema == GRAPH_NODES_SCHEMA:
+    elif _matches_schema(nodes_tbl, GRAPH_NODES_SCHEMA, strict_nullability=require_v2_metadata):
         schema_kind = "full"
     else:
-        raise ValueError(f"CSR nodes schema mismatch: got {nodes_bare_schema}")
+        raise ValueError(f"CSR nodes schema mismatch: got {nodes_tbl.schema.remove_metadata()}")
 
     _validate_topology_flags(topo_tbl["flags"])
 
@@ -1110,11 +1128,30 @@ def validate_csr_directory(
 
     if require_v2_metadata or has_v2_meta:
         if require_v2_metadata:
+            expected_gsv = GRAPH_SCHEMA_VERSION.encode("utf-8")
+            expected_cv = CSR_VERSION.encode("utf-8")
+            expected_ord = CSR_ORDERING.encode("utf-8")
+            expected_scope = schema_kind.encode("utf-8")
             for label, meta in (("graph_nodes", nodes_meta), ("graph_topology", topo_meta)):
+                raw_gsv = meta.get(b"spicyentities.graph_schema_version")
+                if raw_gsv != expected_gsv:
+                    raise ValueError(
+                        f"{label}: expected spicyentities.graph_schema_version={GRAPH_SCHEMA_VERSION!r}, got {raw_gsv!r}"
+                    )
                 raw_cv = meta.get(b"spicyentities.csr_version")
-                if raw_cv != CSR_VERSION.encode("utf-8"):
+                if raw_cv != expected_cv:
                     raise ValueError(
                         f"{label}: expected spicyentities.csr_version={CSR_VERSION!r}, got {raw_cv!r}"
+                    )
+                raw_ord = meta.get(b"spicyentities.csr_ordering")
+                if raw_ord != expected_ord:
+                    raise ValueError(
+                        f"{label}: expected spicyentities.csr_ordering={CSR_ORDERING!r}, got {raw_ord!r}"
+                    )
+                raw_scope = meta.get(b"spicyentities.csr_scope")
+                if raw_scope != expected_scope:
+                    raise ValueError(
+                        f"{label}: expected spicyentities.csr_scope={schema_kind!r}, got {raw_scope!r}"
                     )
         n_meta_nodes = _parse_nonneg_int_meta(nodes_meta, b"spicyentities.csr_node_count", label="graph_nodes")
         e_meta_nodes = _parse_nonneg_int_meta(nodes_meta, b"spicyentities.csr_edge_count", label="graph_nodes")
@@ -1185,10 +1222,15 @@ def validate_csr_directory(
         if not pc.all(pc.is_in(hub_col, value_set=valid_hubs)).as_py():
             raise ValueError(f"CSR nodes.hub_class contains value outside {HUB_CLASSES!r}")
 
-    # Strict entity_id ASC on active schema / active scope.
-    if (schema_kind == "active" or csr_scope_str == "active") and n_rows > 1:
-        if not pc.all(pc.less(entity_ids.slice(0, n_rows - 1), entity_ids.slice(1))).as_py():
+    # Strict entity_id ASC and active inclusion invariant (link_degree > 0, E > 0) on active scope.
+    if schema_kind == "active" or csr_scope_str == "active":
+        if n_rows > 1 and not pc.all(pc.less(entity_ids.slice(0, n_rows - 1), entity_ids.slice(1))).as_py():
             raise ValueError("Active CSR nodes must be sorted strictly by entity_id ASC")
+        link_deg_col = nodes_tbl["link_degree"].combine_chunks()
+        if link_deg_col.null_count or not pc.all(pc.greater(link_deg_col, 0)).as_py():
+            raise ValueError("Active CSR nodes must all have link_degree > 0")
+        if e_rows == 0:
+            raise ValueError("Active CSR directory with N > 0 nodes cannot have 0 active edges")
 
     # Validate edge arrays and slice ownership.
     if e_rows > 0:
@@ -1247,7 +1289,12 @@ def validate_csr_directory(
                 raise ValueError(
                     "CSR current_out_degree invariant violated: active link edge found inside historical suffix"
                 )
-    elif topo_meta.get(b"spicyentities.csr_ordering") == CSR_ORDERING.encode("utf-8"):
+    elif (
+        require_v2_metadata
+        or csr_version_str == CSR_VERSION
+        or topo_meta.get(b"spicyentities.graph_schema_version") == GRAPH_SCHEMA_VERSION.encode("utf-8")
+        or topo_meta.get(b"spicyentities.csr_ordering") == CSR_ORDERING.encode("utf-8")
+    ):
         _validate_current_first_ordering(topo_tbl, label="graph_topology")
 
     return {
@@ -1755,33 +1802,17 @@ def export_csr_parquet(
             write_page_index=True,
         )
 
-    family_tables: dict[str, pa.Table] = {}
+    family_rel_ids: dict[str, list[int]] = {fam: [] for fam in RELATIONSHIP_FAMILIES}
     if emit_family_shards:
-        family_rel_ids: dict[str, list[int]] = {fam: [] for fam in RELATIONSHIP_FAMILIES}
         for rtid, kind in enumerate(vocab):
             fam = classify_relationship_family(kind)
             if fam is not None:
                 family_rel_ids[fam].append(rtid)
-        for fam in RELATIONSHIP_FAMILIES:
-            rtids = family_rel_ids[fam]
-            if topo_table.num_rows > 0 and rtids:
-                mask = pc.is_in(topo_table["rel_type_id"], value_set=pa.array(rtids, type=pa.int16()))
-                sub = topo_table.filter(mask)
-                if sub.num_rows > 0:
-                    dense_idx = pa.array(range(sub.num_rows), type=pa.int32())
-                    sub = sub.set_column(0, "edge_idx", dense_idx)
-            else:
-                sub = GRAPH_TOPOLOGY_SCHEMA.empty_table()
-            fam_meta = {
-                **topo_meta,
-                b"spicyentities.csr_edge_count": str(sub.num_rows).encode("utf-8"),
-                b"spicyentities.csr_scope": f"family:{fam}".encode("utf-8"),
-                b"spicyentities.relationship_family": fam.encode("utf-8"),
-            }
-            fam_tbl = sub.cast(GRAPH_TOPOLOGY_SCHEMA).replace_schema_metadata(fam_meta)
-            _validate_topology_flags(fam_tbl["flags"])
-            _validate_current_first_ordering(fam_tbl, label=f"graph_topology_{fam}")
-            family_tables[fam] = fam_tbl
+
+    nodes_rows = nodes_table.num_rows
+    topo_rows = topo_table.num_rows
+    act_nodes_rows = act_nodes_table.num_rows if act_nodes_table is not None else 0
+    act_topo_rows = act_topo_table.num_rows if act_topo_table is not None else 0
 
     family_shards_result: dict[str, dict[str, Any]] = {}
     active_result: dict[str, dict[str, Any]] | None = None
@@ -1804,15 +1835,14 @@ def export_csr_parquet(
             write_statistics=True,
             write_page_index=True,
         )
-        topo_bytes = staged_topo.read_bytes()
-        nodes_bytes = staged_nodes.read_bytes()
-        topo_sha = sha256(topo_bytes).hexdigest()
-        nodes_sha = sha256(nodes_bytes).hexdigest()
+        del nodes_table
+        topo_sha, topo_size = _sha256_file_and_size(staged_topo)
+        nodes_sha, nodes_size = _sha256_file_and_size(staged_nodes)
 
         staged_act_topo: Path | None = None
         staged_act_nodes: Path | None = None
-        act_topo_bytes = b""
-        act_nodes_bytes = b""
+        act_topo_size = 0
+        act_nodes_size = 0
         act_topo_sha = ""
         act_nodes_sha = ""
         if emit_active_csr and act_topo_table is not None and act_nodes_table is not None:
@@ -1842,27 +1872,51 @@ def export_csr_parquet(
                 write_statistics=True,
                 write_page_index=True,
             )
-            act_topo_bytes = staged_act_topo.read_bytes()
-            act_nodes_bytes = staged_act_nodes.read_bytes()
-            act_topo_sha = sha256(act_topo_bytes).hexdigest()
-            act_nodes_sha = sha256(act_nodes_bytes).hexdigest()
+            act_topo_table = None
+            act_nodes_table = None
+            act_topo_sha, act_topo_size = _sha256_file_and_size(staged_act_topo)
+            act_nodes_sha, act_nodes_size = _sha256_file_and_size(staged_act_nodes)
 
-        staged_families: list[tuple[str, Path, Path, bytes, str, int]] = []
+        # Build, validate, write, stream-hash, and release each family shard one at a time
+        # to avoid holding all 6 Arrow tables or raw Parquet byte buffers concurrently in RAM.
+        staged_families: list[tuple[str, Path, Path, int, str, int]] = []
         if emit_family_shards:
             shards_dir = resolved_out / GRAPH_FAMILY_SHARDS_DIR
             shards_dir.mkdir(parents=True, exist_ok=True)
-            for fam, fam_tbl in family_tables.items():
+            for fam in RELATIONSHIP_FAMILIES:
+                rtids = family_rel_ids[fam]
+                if topo_table.num_rows > 0 and rtids:
+                    mask = pc.is_in(topo_table["rel_type_id"], value_set=pa.array(rtids, type=pa.int16()))
+                    sub = topo_table.filter(mask)
+                    if sub.num_rows > 0:
+                        dense_idx = pa.array(range(sub.num_rows), type=pa.int32())
+                        sub = sub.set_column(0, "edge_idx", dense_idx)
+                else:
+                    sub = GRAPH_TOPOLOGY_SCHEMA.empty_table()
+                fam_meta = {
+                    **topo_meta,
+                    b"spicyentities.csr_edge_count": str(sub.num_rows).encode("utf-8"),
+                    b"spicyentities.csr_scope": f"family:{fam}".encode("utf-8"),
+                    b"spicyentities.relationship_family": fam.encode("utf-8"),
+                }
+                fam_tbl = sub.cast(GRAPH_TOPOLOGY_SCHEMA).replace_schema_metadata(fam_meta)
+                del sub
+                _validate_topology_flags(fam_tbl["flags"])
+                _validate_current_first_ordering(fam_tbl, label=f"graph_topology_{fam}")
+                f_rows = fam_tbl.num_rows
                 fname = f"graph_topology_{fam}.parquet"
                 staged_f = Path(work) / fname
                 _write_topology_parquet(fam_tbl, staged_f)
-                f_bytes = staged_f.read_bytes()
-                if len(f_bytes) > max_family_shard_bytes:
+                del fam_tbl
+                f_sha, f_size = _sha256_file_and_size(staged_f)
+                if f_size > max_family_shard_bytes:
                     raise ValueError(
-                        f"CSR family shard {fam!r} ({len(f_bytes)} bytes) exceeds "
+                        f"CSR family shard {fam!r} ({f_size} bytes) exceeds "
                         f"max_family_shard_bytes ({max_family_shard_bytes})"
                     )
-                f_sha = sha256(f_bytes).hexdigest()
-                staged_families.append((fam, staged_f, shards_dir / fname, f_bytes, f_sha, fam_tbl.num_rows))
+                staged_families.append((fam, staged_f, shards_dir / fname, f_size, f_sha, f_rows))
+
+        del topo_table
 
         os.replace(staged_topo, topo_path)
         os.replace(staged_nodes, nodes_path)
@@ -1873,25 +1927,25 @@ def export_csr_parquet(
                 "topology": {
                     "path": str(act_topo_path),
                     "rel_path": "graph_topology_active.parquet",
-                    "rows": act_topo_table.num_rows,
-                    "bytes": len(act_topo_bytes),
+                    "rows": act_topo_rows,
+                    "bytes": act_topo_size,
                     "sha256": act_topo_sha,
                 },
                 "nodes": {
                     "path": str(act_nodes_path),
                     "rel_path": "graph_nodes_active.parquet",
-                    "rows": act_nodes_table.num_rows,
-                    "bytes": len(act_nodes_bytes),
+                    "rows": act_nodes_rows,
+                    "bytes": act_nodes_size,
                     "sha256": act_nodes_sha,
                 },
             }
-        for fam, staged_f, final_f, f_bytes, f_sha, f_rows in staged_families:
+        for fam, staged_f, final_f, f_size, f_sha, f_rows in staged_families:
             os.replace(staged_f, final_f)
             family_shards_result[fam] = {
                 "path": str(final_f),
                 "rel_path": f"{GRAPH_FAMILY_SHARDS_DIR}/graph_topology_{fam}.parquet",
                 "rows": f_rows,
-                "bytes": len(f_bytes),
+                "bytes": f_size,
                 "sha256": f_sha,
             }
 
@@ -1906,14 +1960,14 @@ def export_csr_parquet(
         "parent_predicates": list(PARENT_PREDICATES),
         "nodes": {
             "path": str(nodes_path),
-            "rows": nodes_table.num_rows,
-            "bytes": len(nodes_bytes),
+            "rows": nodes_rows,
+            "bytes": nodes_size,
             "sha256": nodes_sha,
         },
         "topology": {
             "path": str(topo_path),
-            "rows": topo_table.num_rows,
-            "bytes": len(topo_bytes),
+            "rows": topo_rows,
+            "bytes": topo_size,
             "sha256": topo_sha,
             "link_edges": int(link_edge_count),
             "strict_link_edges": int(strict_link_edge_count),
@@ -2042,7 +2096,7 @@ def _graph_signature(con: duckdb.DuckDBPyConnection, *, has_hub_class: bool) -> 
         f"""
         SELECT
             n.n_cnt, n.n_xor, n.n_hsum,
-            t.e_cnt, t.e_xor, t.e_hsum
+            t.e_cnt, t.e_xor, t.e_hsum, t.e_bit7
         FROM (
             SELECT
                 count(*)::BIGINT AS n_cnt,
@@ -2058,12 +2112,17 @@ def _graph_signature(con: duckdb.DuckDBPyConnection, *, has_hub_class: bool) -> 
                 coalesce(bit_xor(hash(edge_idx, src_idx, dst_idx, flags)), 0)::UBIGINT AS e_xor,
                 coalesce(
                     sum((hash(edge_idx, src_idx, dst_idx, flags) & 2147483647::UBIGINT)::HUGEINT), 0
-                )::HUGEINT AS e_hsum
+                )::HUGEINT AS e_hsum,
+                coalesce(sum(CASE WHEN flags IS NULL OR (flags & 128) <> 0 THEN 1 ELSE 0 END), 0)::BIGINT AS e_bit7
             FROM graph_topology
         ) t
     """
     ).fetchone()
-    return (1 if has_hub_class else 0, *(int(v) for v in row))
+    if int(row[6]) > 0:
+        raise ValueError(
+            f"graph_topology.flags has NULL or reserved bit7 set on {int(row[6])} row(s)"
+        )
+    return (1 if has_hub_class else 0, *(int(v) for v in row[:6]))
 
 
 def load_csr_index(con: duckdb.DuckDBPyConnection) -> CsrGraphIndex:
@@ -2074,6 +2133,7 @@ def load_csr_index(con: duckdb.DuckDBPyConnection) -> CsrGraphIndex:
     if cached is not None and cached.signature == sig:
         return cached
 
+    # Defense-in-depth: mask out source_conflict|cycle_quarantined|conflict|bit7 (4|8|16|128 = 156).
     adj_table = (
         con.execute(
             """
@@ -2081,11 +2141,11 @@ def load_csr_index(con: duckdb.DuckDBPyConnection) -> CsrGraphIndex:
             FROM (
                 SELECT src_idx AS u, dst_idx AS v, edge_idx, 1::TINYINT AS dir, flags
                 FROM graph_topology
-                WHERE (flags & 32) <> 0 AND src_idx <> dst_idx
+                WHERE (flags & 32) <> 0 AND (flags & 156) = 0 AND src_idx <> dst_idx
                 UNION ALL
                 SELECT dst_idx AS u, src_idx AS v, edge_idx, -1::TINYINT AS dir, flags
                 FROM graph_topology
-                WHERE (flags & 32) <> 0 AND src_idx <> dst_idx
+                WHERE (flags & 32) <> 0 AND (flags & 156) = 0 AND src_idx <> dst_idx
             )
             ORDER BY u ASC, v ASC, edge_idx ASC
         """
@@ -2105,9 +2165,9 @@ def load_csr_index(con: duckdb.DuckDBPyConnection) -> CsrGraphIndex:
             WITH degs AS (
                 SELECT u AS node_idx, count(*)::INT AS adj_deg
                 FROM (
-                    SELECT src_idx AS u FROM graph_topology WHERE (flags & 32) <> 0 AND src_idx <> dst_idx
+                    SELECT src_idx AS u FROM graph_topology WHERE (flags & 32) <> 0 AND (flags & 156) = 0 AND src_idx <> dst_idx
                     UNION ALL
-                    SELECT dst_idx AS u FROM graph_topology WHERE (flags & 32) <> 0 AND src_idx <> dst_idx
+                    SELECT dst_idx AS u FROM graph_topology WHERE (flags & 32) <> 0 AND (flags & 156) = 0 AND src_idx <> dst_idx
                 )
                 GROUP BY u
             )
@@ -2778,6 +2838,7 @@ def _run_shortest_path_cli(args: argparse.Namespace) -> None:
 
     nodes_tbl = _open_non_symlink_parquet(nodes_path, label="CSR nodes Parquet")
     topo_tbl = _open_non_symlink_parquet(topo_path, label="CSR topology Parquet")
+    validate_csr_directory(nodes_tbl, topo_tbl, require_v2_metadata=False)
     hub_penalty_mode = normalize_hub_penalty_mode(getattr(args, "hub_penalty_mode", "log"))
 
     with duckdb.connect(":memory:", config={"threads": 2, "enable_external_access": False}) as con:

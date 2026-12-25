@@ -28,7 +28,7 @@ CREATE OR REPLACE TEMP MACRO six_degrees(
 ) AS TABLE
 WITH RECURSIVE
 mode_check AS (
-    SELECT CASE lower(trim(coalesce(hub_penalty_mode, 'log')))
+    SELECT CASE lower(trim(hub_penalty_mode))
         WHEN '0' THEN '0'
         WHEN 'none' THEN '0'
         WHEN 'log' THEN 'log'
@@ -36,8 +36,16 @@ mode_check AS (
         WHEN 'sqrt' THEN '0.5'
         WHEN '1.0' THEN '1.0'
         WHEN 'ra' THEN '1.0'
-        ELSE error('Unsupported hub_penalty_mode: ' || coalesce(hub_penalty_mode, 'NULL'))
+        ELSE error('Unsupported hub_penalty_mode: ' || coalesce(CAST(hub_penalty_mode AS VARCHAR), 'NULL'))
     END AS mode
+),
+flag_check AS (
+    SELECT CASE
+        WHEN coalesce(sum(CASE WHEN flags IS NULL OR (flags & 128) <> 0 THEN 1 ELSE 0 END), 0) > 0
+        THEN error('graph_topology.flags has NULL or reserved bit7 set')
+        ELSE 0
+    END AS ok
+    FROM graph_topology
 ),
 endpoints AS (
     SELECT
@@ -74,10 +82,12 @@ undirected AS (
         SELECT src_idx AS u, dst_idx AS v, edge_idx, rel_type_id, 1::TINYINT AS dir
         FROM graph_topology
         WHERE (CASE WHEN include_assumed_open THEN (flags & 32) <> 0 ELSE (flags & 64) <> 0 END)
+          AND (flags & 156) = 0
         UNION ALL
         SELECT dst_idx AS u, src_idx AS v, edge_idx, rel_type_id, -1::TINYINT AS dir
         FROM graph_topology
         WHERE (CASE WHEN include_assumed_open THEN (flags & 32) <> 0 ELSE (flags & 64) <> 0 END)
+          AND (flags & 156) = 0
     )
     WHERE u <> v
     QUALIFY row_number() OVER (PARTITION BY u, v ORDER BY edge_idx ASC) = 1
@@ -100,6 +110,7 @@ fwd(tier, hub_cap, node, target_node, depth, path_nodes, path_edges, path_dirs, 
     FROM endpoints e
     CROSS JOIN tiers t
     CROSS JOIN mode_check
+    CROSS JOIN flag_check
     WHERE e.s_idx IS NOT NULL AND e.t_idx IS NOT NULL AND max_hops >= 0 AND max_paths > 0
     UNION ALL
     SELECT

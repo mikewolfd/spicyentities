@@ -648,13 +648,43 @@ def test_parameterized_hub_penalty_modes_and_aliases_exact_sql_python_parity() -
             assert math.isclose(res[0]["path_weight"], 32.0, rel_tol=1e-12)
             assert math.isclose(res[1]["path_weight"], 104.0, rel_tol=1e-12)
 
-        # Invalid mode raises cleanly in both Python and SQL.
+        # Invalid mode AND NULL mode raise cleanly in both Python and SQL.
         with pytest.raises(ValueError, match="Unsupported hub_penalty_mode"):
             eg.find_shortest_paths(con, f"org:{0:016x}", f"org:{6:016x}", hub_penalty_mode="bogus")  # type: ignore[arg-type]
+        with pytest.raises(ValueError, match="Unsupported hub_penalty_mode"):
+            eg.find_shortest_paths(con, f"org:{0:016x}", f"org:{6:016x}", hub_penalty_mode=None)  # type: ignore[arg-type]
         with pytest.raises(duckdb.Error, match="Unsupported hub_penalty_mode"):
             con.execute(
                 "SELECT * FROM six_degrees(?, ?, hub_penalty_mode := 'bogus')",
                 [f"org:{0:016x}", f"org:{6:016x}"],
+            ).fetchall()
+        with pytest.raises(duckdb.Error, match="Unsupported hub_penalty_mode"):
+            con.execute(
+                "SELECT * FROM six_degrees(?, ?, hub_penalty_mode := NULL)",
+                [f"org:{0:016x}", f"org:{6:016x}"],
+            ).fetchall()
+
+
+def test_load_csr_index_and_sql_fail_closed_on_bit7_and_defense_in_depth_conflict_mask() -> None:
+    """P1-2: load_csr_index and sql/six_degrees.sql both fail closed on reserved bit 7 (128)
+    and never traverse edges carrying conflict/quarantine bits (4|8|16) even if link bits are forged."""
+    edges = [(0, 1, 0, STRICT), (1, 2, 0, STRICT)]
+    with _build_csr_con(3, edges) as con:
+        # 1. Defense-in-depth (flags & 156) = 0: forged link+conflict edge (97 | 16 = 113) is NEVER traversed!
+        con.execute("UPDATE graph_topology SET flags = 113::UTINYINT WHERE src_idx = 0 AND dst_idx = 1")
+        assert _run_both(con, 0, 2, include_assumed_open=False) == []
+        assert _run_both(con, 0, 2, include_assumed_open=True) == []
+
+        # 2. Reserved bit 7 (128 | 97 = 225) fails closed in BOTH load_csr_index AND six_degrees SQL!
+        con.execute("UPDATE graph_topology SET flags = 225::UTINYINT WHERE src_idx = 0 AND dst_idx = 1")
+        with pytest.raises(ValueError, match="reserved bit7"):
+            eg.load_csr_index(con)
+        with pytest.raises(ValueError, match="reserved bit7"):
+            eg.find_shortest_paths(con, f"org:{0:016x}", f"org:{2:016x}")
+        with pytest.raises(duckdb.Error, match="reserved bit7"):
+            con.execute(
+                "SELECT * FROM six_degrees(?, ?)",
+                [f"org:{0:016x}", f"org:{2:016x}"],
             ).fetchall()
 
 

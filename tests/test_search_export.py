@@ -1155,6 +1155,165 @@ def test_missing_required_columns_fail_closed(tmp_path: Path) -> None:
         assert list(out.glob("*")) == []
 
 
+def test_ring1_entity_centric_search_export_single_and_sharded_parity(tmp_path: Path) -> None:
+    """Ring-1 entity-centric mode emits only Ring-1 orgs + all people, folds non-matching_alias aliases into body,
+    preserves exact 27-column SEARCH_ENTITIES_SCHEMA, and matches single vs sharded 100%."""
+    orgs = pa.table(
+        {
+            "org_id": [
+                "org:0000000000000001",      # Ring 1: Tier-1 org:*
+                "ref_org:1000000000000001",  # Ring 1: ref_org with non-state_charter (EIN)
+                "ref_org:1000000000000002",  # Ring 1: ref_org with state_charter only, but degree>=1 in projected_relationships
+                "ref_org:2000000000000001",  # Ring 2: cold state_charter-only degree==0 -> EXCLUDED
+                "ref_org:2000000000000002",  # Ring 2: no identifiers, degree==0 -> EXCLUDED
+            ],
+            "canonical_name": [
+                "Alpha Holdings Corp",
+                "Beacon Research Institute",
+                "Graph Linked Charter LLC",
+                "Cold Charter One LLC",
+                "Cold Unlinked Ref Org",
+            ],
+            "org_kind": [
+                "corporation",
+                "nonprofit",
+                "state_registered_entity",
+                "state_registered_entity",
+                "state_registered_entity",
+            ],
+            "state": ["DE", "MA", "CT", "CT", "WY"],
+            "country": ["US"] * 5,
+            "status": ["active"] * 5,
+            "audience": ["publishable"] * 5,
+        }
+    )
+    people = pa.table(
+        {
+            "person_id": ["person:0000000000000001"],
+            "canonical_name": ["Doe, Jane"],
+            "normalized_name": ["jane doe"],
+            "primary_role": ["legislator"],
+            "status": ["active"],
+            "audience": ["publishable"],
+        }
+    )
+    labels = pa.table(
+        {
+            "entity_id": [
+                "org:0000000000000001",
+                "org:0000000000000001",
+                "org:0000000000000001",
+                "person:0000000000000001",
+                "person:0000000000000001",
+            ],
+            "label_kind": ["dba", "former", "matching_alias", "alias", "matching_alias"],
+            "label": [
+                "Alpha Global Ventures",
+                "Old Alpha Systems",
+                "SECRET_MATCHING_ALIAS_ORG",
+                "J. Q. Doe",
+                "SECRET_MATCHING_ALIAS_PERSON",
+            ],
+            "tenure": pa.array([0, 1, 0, 0, 0], type=pa.int64()),
+            "entity_kind": ["organization", "organization", "organization", "person", "person"],
+        }
+    )
+    identifiers = pa.table(
+        {
+            "entity_kind": ["organization", "organization", "organization", "organization", "person"],
+            "source_system": ["sam", "ein", "state_charter", "state_charter", "bioguide"],
+            "source_identifier": ["SAM0001", "123456789", "US-CT|7777", "US-CT|9999", "D000001"],
+            "person_id": [None, None, None, None, "person:0000000000000001"],
+            "org_id": [
+                "org:0000000000000001",
+                "ref_org:1000000000000001",
+                "ref_org:1000000000000002",
+                "ref_org:2000000000000001",
+                None,
+            ],
+            "audience": ["publishable"] * 5,
+        }
+    )
+    projected = pa.table(
+        {
+            "subject_entity_id": ["ref_org:1000000000000002"],
+            "object_entity_id": ["org:0000000000000001"],
+            "relationship_type": ["subsidiary_of"],
+            "audience": ["publishable"],
+        }
+    )
+
+    # Test both ring1_entity_centric=True and ring1_only=True + sources=SEARCH_ENTITIES_RING1_SOURCES
+    single = se.write_search_entities_duckdb(
+        orgs,
+        labels,
+        people,
+        tmp_path / "ring1_single",
+        entity_identifiers=identifiers,
+        projected_relationships=projected,
+        ring1_entity_centric=True,
+    )
+    sharded = se.write_search_entities_sharded(
+        orgs,
+        labels,
+        people,
+        tmp_path / "ring1_sharded",
+        entity_identifiers=identifiers,
+        projected_relationships=projected,
+        sources=se.SEARCH_ENTITIES_RING1_SOURCES,
+        ring1_only=True,
+    )
+
+    assert single["ring1Only"] is True
+    assert sharded["ring1Only"] is True
+    assert single["sources"] == ["organizations", "people"]
+    assert sharded["sources"] == ["organizations", "people"]
+    assert single["keyEncoding"] == {"organizations": "raw", "people": "raw"}
+    assert sharded["keyEncoding"] == {"organizations": "raw", "people": "raw"}
+    assert single["rows"] == sharded["rows"] == 4  # 3 Ring-1 orgs + 1 person
+    assert single["rowsBySource"] == {
+        "entity_identifiers": 0,
+        "entity_labels": 0,
+        "entity_redirects": 0,
+        "organizations": 3,
+        "people": 1,
+    }
+    assert sharded["rowsBySource"] == single["rowsBySource"]
+
+    tbl_single = pq.read_table(single["path"])
+    tbl_sharded = pa.concat_tables([pq.read_table(s["path"]) for s in sharded["shards"]])
+    assert tbl_single.schema == pp.SEARCH_ENTITIES_SCHEMA
+    assert tbl_sharded.schema == pp.SEARCH_ENTITIES_SCHEMA
+    assert tbl_single.equals(tbl_sharded)
+
+    rows_by_id = {r["entity_id"]: r for r in tbl_single.to_pylist()}
+    assert set(rows_by_id) == {
+        "org:0000000000000001",
+        "ref_org:1000000000000001",
+        "ref_org:1000000000000002",
+        "person:0000000000000001",
+    }
+    # Aliases folded into body; matching_alias strictly excluded; identifiers preserved!
+    org1 = rows_by_id["org:0000000000000001"]
+    assert "Alpha Global Ventures" in org1["body"]
+    assert "Old Alpha Systems" in org1["body"]
+    assert "SECRET_MATCHING_ALIAS_ORG" not in org1["body"]
+    assert org1["identifier_schemes"] == ["sam"]
+    assert "sam:SAM0001" in org1["identifiers"]
+
+    p1 = rows_by_id["person:0000000000000001"]
+    assert "J. Q. Doe" in p1["body"]
+    assert "SECRET_MATCHING_ALIAS_PERSON" not in p1["body"]
+    assert p1["identifier_schemes"] == ["bioguide"]
+    assert "bioguide:D000001" in p1["identifiers"]
+
+    # Invalid sources validation fails closed
+    with pytest.raises(ValueError, match="non-empty"):
+        se.write_search_entities_duckdb(orgs, labels, people, tmp_path / "bad_empty", sources=[])
+    with pytest.raises(ValueError, match="Unknown search_entities source"):
+        se.write_search_entities_duckdb(orgs, labels, people, tmp_path / "bad_src", sources=["bogus"])
+
+
 def test_live_release_parity_if_env_configured(tmp_path: Path) -> None:
     """Optional live-release parity smoke check enabled via SPICYENTITIES_LIVE_RELEASE_DIR."""
     live_env = os.environ.get("SPICYENTITIES_LIVE_RELEASE_DIR")

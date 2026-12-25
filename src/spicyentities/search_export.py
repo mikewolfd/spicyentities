@@ -45,6 +45,7 @@ SEARCH_ENTITIES_SOURCES_ORDERED: tuple[str, ...] = (
     "people",
 )
 SEARCH_ENTITIES_SOURCES: frozenset[str] = frozenset(SEARCH_ENTITIES_SOURCES_ORDERED)
+SEARCH_ENTITIES_RING1_SOURCES: tuple[str, ...] = ("organizations", "people")
 SEARCH_ENTITIES_KEY_ENCODING: Mapping[str, str] = {
     "organizations": "raw",
     "people": "raw",
@@ -52,6 +53,9 @@ SEARCH_ENTITIES_KEY_ENCODING: Mapping[str, str] = {
     "entity_identifiers": "at",
     "entity_redirects": "raw",
 }
+
+SEARCH_RING1_ALIAS_MAX_COUNT = 32
+SEARCH_RING1_ALIAS_MAX_CHARS = 4_096
 
 SEARCH_PARQUET_COMPRESSION = "zstd"
 SEARCH_PARQUET_COMPRESSION_LEVEL = 3
@@ -316,14 +320,20 @@ class _PreparedSearchContext:
     con: duckdb.DuckDBPyConnection
     spill_dir: Path
     schemas: dict[str, pa.Schema | None]
+    active_sources: tuple[str, ...]
+    ring1_only: bool
     rows_by_source: dict[str, int]
     dropped_overlong: int
     dropped_invalid: int
     deduped_rows: int
     valid_ident_count: int
+    valid_label_count: int
     enrichment_paths: tuple[Path, ...] = ()
     enrichment_registered: bool = False
     enrichment_ready: bool = False
+    alias_enrichment_paths: tuple[Path, ...] = ()
+    alias_enrichment_registered: bool = False
+    alias_enrichment_ready: bool = False
 
     @property
     def rows_total(self) -> int:
@@ -337,6 +347,31 @@ class _PreparedSearchContext:
             "droppedInvalidRows": self.dropped_invalid,
             "dedupedRows": self.deduped_rows,
         }
+
+
+def _resolve_active_sources(
+    sources: Sequence[str] | None,
+    *,
+    ring1_only: bool,
+    ring1_entity_centric: bool,
+) -> tuple[tuple[str, ...], bool]:
+    effective_ring1 = bool(ring1_only or ring1_entity_centric)
+    if sources is None:
+        raw_sources: Sequence[str] = (
+            SEARCH_ENTITIES_RING1_SOURCES if effective_ring1 else SEARCH_ENTITIES_SOURCES_ORDERED
+        )
+    else:
+        raw_sources = sources
+    if isinstance(raw_sources, str):
+        raise ValueError("sources must be a sequence of source_id strings, not a bare string")
+    unique_sources = sorted(set(raw_sources))
+    if not unique_sources:
+        raise ValueError("sources must be a non-empty subset of SEARCH_ENTITIES_SOURCES")
+    invalid = [s for s in unique_sources if s not in SEARCH_ENTITIES_SOURCES]
+    if invalid:
+        raise ValueError(f"Unknown search_entities source(s): {invalid}")
+    ordered = tuple(s for s in SEARCH_ENTITIES_SOURCES_ORDERED if s in unique_sources)
+    return ordered, effective_ring1
 
 
 _GLOB_METACHARS = frozenset("*?[]")
@@ -491,6 +526,10 @@ def _prepare_search_context(
     people: TableInput,
     entity_identifiers: TableInput | None,
     entity_redirects: TableInput | None,
+    *,
+    active_sources: tuple[str, ...] = SEARCH_ENTITIES_SOURCES_ORDERED,
+    ring1_only: bool = False,
+    projected_relationships: TableInput | None = None,
 ) -> _PreparedSearchContext:
     # Register pure-ASCII Unicode-exact whitespace trim macros matching Python str.strip() & PyArrow.
     # Printable ASCII boundaries (33..126) bypass the 29-char Unicode loop (~14x faster, 100% equivalent).
@@ -529,6 +568,7 @@ def _prepare_search_context(
         "people": _register_source(con, "people", people),
         "entity_identifiers": _register_source(con, "entity_identifiers", entity_identifiers),
         "entity_redirects": _register_source(con, "entity_redirects", entity_redirects),
+        "projected_relationships": _register_source(con, "projected_relationships", projected_relationships),
     }
 
     # 1. Fail-closed audience checks (exact precedence matching build_search_entities_table)
@@ -537,6 +577,9 @@ def _prepare_search_context(
     n_people = _assert_publishable_sql(con, "people", schemas["people"], require_column=True)
     n_id_in = _assert_publishable_sql(con, "entity_identifiers", schemas["entity_identifiers"], require_column=False)
     n_rd_in = _assert_publishable_sql(con, "entity_redirects", schemas["entity_redirects"], require_column=False)
+    n_proj_in = _assert_publishable_sql(
+        con, "projected_relationships", schemas["projected_relationships"], require_column=False
+    )
 
     # 2. Required column & spine ID validation
     if n_orgs > 0:
@@ -818,22 +861,58 @@ def _prepare_search_context(
             )
         rd_kept = n_rd_in
 
-    rows_by_source = {
+    # 6. Ring-1 organization filter (when ring1_only=True):
+    #    Keep org:* OR orgs with degree >= 1 in projected_relationships OR orgs with any non-state_charter identifier.
+    if ring1_only:
+        ring1_clauses = ["starts_with(CAST(org_id AS VARCHAR), 'org:')"]
+        if n_proj_in > 0:
+            proj_schema = schemas["projected_relationships"]
+            subj_e = _col_varchar(proj_schema, "subject_entity_id")
+            obj_e = _col_varchar(proj_schema, "object_entity_id")
+            ring1_clauses.append(
+                f"""CAST(org_id AS VARCHAR) IN (
+                    SELECT {subj_e} FROM __src_projected_relationships WHERE {subj_e} IS NOT NULL
+                    UNION
+                    SELECT {obj_e} FROM __src_projected_relationships WHERE {obj_e} IS NOT NULL
+                )"""
+            )
+        if id_schema is not None and n_id_in > 0:
+            ring1_clauses.append(
+                """CAST(org_id AS VARCHAR) IN (
+                    SELECT oid FROM __ident_raw
+                    WHERE oid IS NOT NULL AND ss IS NOT NULL AND ss <> 'state_charter'
+                )"""
+            )
+        ring1_predicate = " OR ".join(ring1_clauses)
+        con.execute(
+            f"CREATE TEMP VIEW __active_organizations AS SELECT * FROM __src_organizations WHERE {ring1_predicate}"
+        )
+        n_orgs_emitted = int(con.execute("SELECT COUNT(*) FROM __active_organizations").fetchone()[0])
+    else:
+        con.execute("CREATE TEMP VIEW __active_organizations AS SELECT * FROM __src_organizations")
+        n_orgs_emitted = n_orgs
+
+    active_set = set(active_sources)
+    all_counts = {
         "entity_identifiers": id_kept,
         "entity_labels": lbl_kept,
         "entity_redirects": rd_kept,
-        "organizations": n_orgs,
+        "organizations": n_orgs_emitted,
         "people": n_people,
     }
+    rows_by_source = {s: (all_counts[s] if s in active_set else 0) for s in SEARCH_ENTITIES_SOURCES_ORDERED}
     return _PreparedSearchContext(
         con=con,
         spill_dir=spill_dir,
         schemas=schemas,
+        active_sources=active_sources,
+        ring1_only=ring1_only,
         rows_by_source=rows_by_source,
         dropped_overlong=dropped_overlong,
         dropped_invalid=dropped_invalid,
         deduped_rows=deduped_rows,
         valid_ident_count=valid_ident_count,
+        valid_label_count=lbl_kept,
     )
 
 
@@ -927,6 +1006,70 @@ def _ensure_ident_enrichment(ctx: _PreparedSearchContext) -> None:
     ctx.enrichment_ready = True
 
 
+def _ensure_alias_enrichment(ctx: _PreparedSearchContext) -> None:
+    """Build per-entity alias text from non-matching_alias labels for Ring-1 entity-centric docs."""
+    if ctx.alias_enrichment_ready:
+        return
+    if not ctx.ring1_only or ctx.valid_label_count == 0:
+        ctx.con.execute(
+            """
+            CREATE TEMP VIEW __entity_alias_enrichment AS
+            SELECT
+              NULL::VARCHAR AS eid,
+              NULL::VARCHAR AS alias_text
+            WHERE FALSE
+            """
+        )
+    else:
+        n_buckets = max(
+            1, (ctx.valid_label_count + _ENRICHMENT_ROWS_PER_BUCKET - 1) // _ENRICHMENT_ROWS_PER_BUCKET
+        )
+        alias_paths: list[Path] = []
+        for bucket_idx in range(n_buckets):
+            alias_path = ctx.spill_dir / f"alias_enrichment_{bucket_idx:04d}.parquet"
+            bucket_filter = f"AND (hash(eid) % {n_buckets}) = {bucket_idx}" if n_buckets > 1 else ""
+            ctx.con.execute(
+                f"""
+                COPY (
+                  WITH clean_lbls AS (
+                    SELECT DISTINCT
+                      eid,
+                      _se_clean_text(lbl) AS lbl_clean
+                    FROM __labels_deduped
+                    WHERE _se_clean_text(lbl) IS NOT NULL
+                      AND lower(lkind) <> 'matching_alias'
+                      {bucket_filter}
+                  ),
+                  ranked AS (
+                    SELECT
+                      eid,
+                      lbl_clean,
+                      row_number() OVER (PARTITION BY eid ORDER BY lbl_clean ASC) AS rn
+                    FROM clean_lbls
+                  )
+                  SELECT
+                    eid,
+                    left(
+                      string_agg(lbl_clean, ' | ' ORDER BY lbl_clean ASC),
+                      {SEARCH_RING1_ALIAS_MAX_CHARS}
+                    ) AS alias_text
+                  FROM ranked
+                  WHERE rn <= {SEARCH_RING1_ALIAS_MAX_COUNT}
+                  GROUP BY eid
+                ) TO {_sql_quote(alias_path.as_posix())} (FORMAT PARQUET, COMPRESSION ZSTD)
+                """
+            )
+            alias_paths.append(alias_path)
+        ctx.alias_enrichment_paths = tuple(alias_paths)
+        ctx.alias_enrichment_registered = _register_parquet_files(
+            ctx.con,
+            "__entity_alias_enrichment",
+            "__raw_alias_enrichment",
+            alias_paths,
+        )
+    ctx.alias_enrichment_ready = True
+
+
 def _drop_ident_enrichment(ctx: _PreparedSearchContext) -> None:
     if ctx.enrichment_ready:
         ctx.con.execute("DROP VIEW IF EXISTS __entity_ident_enrichment")
@@ -937,6 +1080,15 @@ def _drop_ident_enrichment(ctx: _PreparedSearchContext) -> None:
             enr_path.unlink(missing_ok=True)
         ctx.enrichment_paths = ()
         ctx.enrichment_ready = False
+    if ctx.alias_enrichment_ready:
+        ctx.con.execute("DROP VIEW IF EXISTS __entity_alias_enrichment")
+        if ctx.alias_enrichment_registered:
+            ctx.con.unregister("__raw_alias_enrichment")
+            ctx.alias_enrichment_registered = False
+        for alias_path in ctx.alias_enrichment_paths:
+            alias_path.unlink(missing_ok=True)
+        ctx.alias_enrichment_paths = ()
+        ctx.alias_enrichment_ready = False
 
 
 def _source_query_sql(ctx: _PreparedSearchContext, source_id: str) -> str:
@@ -1098,6 +1250,16 @@ def _source_query_sql(ctx: _PreparedSearchContext, source_id: str) -> str:
 
     if source_id == "organizations":
         org_schema = ctx.schemas["organizations"]
+        if ctx.ring1_only:
+            body_expr = (
+                "NULLIF(concat_ws(' ', c.c_clean, c.ok_clean, c.st_clean, c.ctry_clean, c.stat_clean, "
+                "CASE WHEN a.alias_text IS NOT NULL AND (c.c_clean IS NULL OR lower(a.alias_text) != lower(c.c_clean)) "
+                "THEN a.alias_text ELSE NULL::VARCHAR END), '')"
+            )
+            alias_join = "LEFT JOIN __entity_alias_enrichment a ON c.oid = a.eid"
+        else:
+            body_expr = "NULLIF(concat_ws(' ', c.c_clean, c.ok_clean, c.st_clean, c.ctry_clean, c.stat_clean), '')"
+            alias_join = ""
         return f"""
         WITH base AS (
           SELECT
@@ -1107,7 +1269,7 @@ def _source_query_sql(ctx: _PreparedSearchContext, source_id: str) -> str:
             {_col_varchar(org_schema, 'state')} AS st,
             {_col_varchar(org_schema, 'country')} AS ctry,
             {_col_varchar(org_schema, 'status')} AS stat
-          FROM __src_organizations
+          FROM __active_organizations
         ),
         clean AS (
           SELECT
@@ -1129,7 +1291,7 @@ def _source_query_sql(ctx: _PreparedSearchContext, source_id: str) -> str:
             WHEN c.c_clean IS NOT NULL THEN c.c_clean
             ELSE c.meta_parts
           END AS summary,
-          NULLIF(concat_ws(' ', c.c_clean, c.ok_clean, c.st_clean, c.ctry_clean, c.stat_clean), '') AS body,
+          {body_expr} AS body,
           ['organization']::VARCHAR[] AS entity_kinds,
           _se_singleton_list(c.okind) AS org_kinds,
           _se_singleton_list(c.st) AS states,
@@ -1154,11 +1316,21 @@ def _source_query_sql(ctx: _PreparedSearchContext, source_id: str) -> str:
           NULL::VARCHAR AS reason
         FROM clean c
         LEFT JOIN __entity_ident_enrichment e ON c.oid = e.holder
+        {alias_join}
         ORDER BY member_key ASC NULLS LAST
         """
 
     if source_id == "people":
         ppl_schema = ctx.schemas["people"]
+        if ctx.ring1_only:
+            alias_arg = (
+                ", CASE WHEN a.alias_text IS NOT NULL AND (c.c_clean IS NULL OR lower(a.alias_text) != lower(c.c_clean)) "
+                "THEN a.alias_text ELSE NULL::VARCHAR END"
+            )
+            alias_join = "LEFT JOIN __entity_alias_enrichment a ON c.pid = a.eid"
+        else:
+            alias_arg = ""
+            alias_join = ""
         return f"""
         WITH base AS (
           SELECT
@@ -1197,7 +1369,7 @@ def _source_query_sql(ctx: _PreparedSearchContext, source_id: str) -> str:
                 ELSE NULL::VARCHAR
               END,
               c.r_clean,
-              c.stat_clean
+              c.stat_clean{alias_arg}
             ),
             ''
           ) AS body,
@@ -1225,6 +1397,7 @@ def _source_query_sql(ctx: _PreparedSearchContext, source_id: str) -> str:
           NULL::VARCHAR AS reason
         FROM clean c
         LEFT JOIN __entity_ident_enrichment e ON c.pid = e.holder
+        {alias_join}
         ORDER BY member_key ASC NULLS LAST
         """
 
@@ -1284,7 +1457,7 @@ def _select_dictionary_columns_sql(
     org_kinds_parts: list[str] = []
     if "organizations" in active and ctx.schemas["organizations"] is not None and "org_kind" in ctx.schemas["organizations"].names:
         org_kinds_parts.append(
-            f"SELECT CAST(org_kind AS VARCHAR) AS v FROM __src_organizations "
+            f"SELECT CAST(org_kind AS VARCHAR) AS v FROM __active_organizations "
             f"WHERE org_kind IS NOT NULL AND length(_se_trim(CAST(org_kind AS VARCHAR))) > 0 "
             f"AND length(CAST(org_kind AS VARCHAR)) <= {SEARCH_MAX_KEY_CHARS}"
         )
@@ -1306,7 +1479,7 @@ def _select_dictionary_columns_sql(
     states_parts: list[str] = []
     if "organizations" in active and ctx.schemas["organizations"] is not None and "state" in ctx.schemas["organizations"].names:
         states_parts.append(
-            f"SELECT CAST(state AS VARCHAR) AS v FROM __src_organizations "
+            f"SELECT CAST(state AS VARCHAR) AS v FROM __active_organizations "
             f"WHERE state IS NOT NULL AND length(_se_trim(CAST(state AS VARCHAR))) > 0 "
             f"AND length(CAST(state AS VARCHAR)) <= {SEARCH_MAX_KEY_CHARS}"
         )
@@ -1323,7 +1496,7 @@ def _select_dictionary_columns_sql(
     if "organizations" in active and ctx.valid_ident_count > 0:
         scheme_parts.append(
             "SELECT DISTINCT holder, _se_clean_tok(ss) AS v FROM __ident_valid "
-            "WHERE holder IN (SELECT org_id FROM __pub_orgs)"
+            "WHERE holder IN (SELECT CAST(org_id AS VARCHAR) FROM __active_organizations)"
         )
     if "people" in active and ctx.valid_ident_count > 0:
         scheme_parts.append(
@@ -1343,12 +1516,12 @@ def _select_dictionary_columns_sql(
     if "organizations" in active and ctx.schemas["organizations"] is not None:
         if "org_kind" in ctx.schemas["organizations"].names:
             if _dict_eligible(
-                *_query_str_col_stats(con, ["SELECT CAST(org_kind AS VARCHAR) AS v FROM __src_organizations"])
+                *_query_str_col_stats(con, ["SELECT CAST(org_kind AS VARCHAR) AS v FROM __active_organizations"])
             ):
                 selected.append("org_kind")
         if "state" in ctx.schemas["organizations"].names:
             if _dict_eligible(
-                *_query_str_col_stats(con, ["SELECT CAST(state AS VARCHAR) AS v FROM __src_organizations"])
+                *_query_str_col_stats(con, ["SELECT CAST(state AS VARCHAR) AS v FROM __active_organizations"])
             ):
                 selected.append("state")
 
@@ -1360,7 +1533,7 @@ def _select_dictionary_columns_sql(
 
     status_parts: list[str] = []
     if "organizations" in active and ctx.schemas["organizations"] is not None and "status" in ctx.schemas["organizations"].names:
-        status_parts.append("SELECT CAST(status AS VARCHAR) AS v FROM __src_organizations")
+        status_parts.append("SELECT CAST(status AS VARCHAR) AS v FROM __active_organizations")
     if "people" in active and ctx.schemas["people"] is not None and "status" in ctx.schemas["people"].names:
         status_parts.append("SELECT CAST(status AS VARCHAR) AS v FROM __src_people")
     if _dict_eligible(*_query_str_col_stats(con, status_parts)):
@@ -1577,6 +1750,8 @@ def _iter_source_batches(
         return
     if source_id in ("organizations", "people"):
         _ensure_ident_enrichment(ctx)
+        if ctx.ring1_only:
+            _ensure_alias_enrichment(ctx)
 
     sql = _source_query_sql(ctx, source_id)
     rel = ctx.con.sql(sql)
@@ -1629,6 +1804,10 @@ def write_search_entities_duckdb(
     *,
     entity_identifiers: TableInput | None = None,
     entity_redirects: TableInput | None = None,
+    projected_relationships: TableInput | None = None,
+    sources: Sequence[str] | None = None,
+    ring1_only: bool = False,
+    ring1_entity_centric: bool = False,
     max_row_group_rows: int = SEARCH_PARQUET_ROW_GROUP_SIZE,
     max_row_group_bytes: int = SEARCH_PARQUET_ROW_GROUP_MAX_BYTES,
     write_batch_size: int = SEARCH_PARQUET_WRITE_BATCH_SIZE,
@@ -1637,14 +1816,22 @@ def write_search_entities_duckdb(
     threads: int | None = None,
     temp_directory: Path | str | None = None,
 ) -> dict[str, Any]:
-    """Stream-build unified 5-source `search_entities/part-<sha12>.parquet` via DuckDB + PyArrow.
+    """Stream-build unified `search_entities/part-<sha12>.parquet` via DuckDB + PyArrow.
 
     Accepts either Parquet file paths or in-memory `pyarrow.Table` objects, enforces every
     fail-closed privacy/key/text invariant from `publish_public.build_search_entities_table()`,
     streams one `source_id` at a time in deterministic `(source_id, member_key)` order into a
     single bounded-RG ZSTD-3 Parquet file with selective dictionaries and page indexes, and
-    returns the exact metadata dictionary expected by `publish_public.export_public_release()`.
+    returns the metadata dictionary expected by `publish_public.export_public_release()`.
+
+    When `ring1_only=True` or `ring1_entity_centric=True`, restricts `organizations` to Ring-1
+    entities (all `org:*`, projected graph endpoints, and orgs with any non-`state_charter`
+    identifier), keeps all `people`, folds non-`matching_alias` aliases into `body`, and
+    defaults `sources` to `SEARCH_ENTITIES_RING1_SOURCES = ("organizations", "people")`.
     """
+    active_sources, effective_ring1 = _resolve_active_sources(
+        sources, ring1_only=ring1_only, ring1_entity_centric=ring1_entity_centric
+    )
     out_dir = Path(search_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     staged = out_dir / ".part.parquet.tmp"
@@ -1667,8 +1854,11 @@ def write_search_entities_duckdb(
                 people,
                 entity_identifiers,
                 entity_redirects,
+                active_sources=active_sources,
+                ring1_only=effective_ring1,
+                projected_relationships=projected_relationships,
             )
-            dict_cols = _select_dictionary_columns_sql(ctx)
+            dict_cols = _select_dictionary_columns_sql(ctx, sources=active_sources)
             writer = _StreamingBoundedParquetWriter(
                 staged,
                 dict_cols=dict_cols,
@@ -1677,7 +1867,7 @@ def write_search_entities_duckdb(
                 write_batch_size=write_batch_size,
             )
 
-            for source_id in SEARCH_ENTITIES_SOURCES_ORDERED:
+            for source_id in active_sources:
                 for batch in _iter_source_batches(ctx, source_id, stream_batch_rows=stream_batch_rows):
                     writer.append_batch(batch)
 
@@ -1704,6 +1894,9 @@ def write_search_entities_duckdb(
                 "maxRowGroupRows": max_rg_rows,
                 "maxRowGroupUncompressedBytes": max_rg_uncompressed,
                 "sortKey": list(SEARCH_ENTITIES_SORT_KEYS),
+                "sources": list(active_sources),
+                "keyEncoding": {s: SEARCH_ENTITIES_KEY_ENCODING[s] for s in active_sources},
+                "ring1Only": effective_ring1,
                 "rowsBySource": dict(stats["rowsBySource"]),
                 "buildStats": {
                     "droppedOverlongKeys": stats["droppedOverlongKeys"],
@@ -1878,6 +2071,10 @@ def write_search_entities_sharded(
     *,
     entity_identifiers: TableInput | None = None,
     entity_redirects: TableInput | None = None,
+    projected_relationships: TableInput | None = None,
+    sources: Sequence[str] | None = None,
+    ring1_only: bool = False,
+    ring1_entity_centric: bool = False,
     max_shard_bytes: int = SEARCH_SHARD_MAX_BYTES,
     max_row_group_rows: int = SEARCH_PARQUET_ROW_GROUP_SIZE,
     max_row_group_bytes: int = SEARCH_PARQUET_ROW_GROUP_MAX_BYTES,
@@ -1898,6 +2095,9 @@ def write_search_entities_sharded(
     `write_batch_size=128`, ZSTD-3, and lossless union parity with
     `write_search_entities_duckdb()`.
     """
+    active_sources, effective_ring1 = _resolve_active_sources(
+        sources, ring1_only=ring1_only, ring1_entity_centric=ring1_entity_centric
+    )
     if max_shard_bytes < 1:
         raise ValueError("max_shard_bytes must be >= 1")
     if max_row_group_rows < 1:
@@ -1934,11 +2134,14 @@ def write_search_entities_sharded(
                 people,
                 entity_identifiers,
                 entity_redirects,
+                active_sources=active_sources,
+                ring1_only=effective_ring1,
+                projected_relationships=projected_relationships,
             )
 
             split_seq = [0]
             raw_shard_seq = 0
-            for source_id in SEARCH_ENTITIES_SOURCES_ORDERED:
+            for source_id in active_sources:
                 if ctx.rows_by_source.get(source_id, 0) == 0:
                     continue
 
@@ -2107,6 +2310,9 @@ def write_search_entities_sharded(
                 "searchDir": out_dir.resolve(),
                 "partitionKeys": ["source_id", "shard_bucket"],
                 "sortKey": list(SEARCH_ENTITIES_SORT_KEYS),
+                "sources": list(active_sources),
+                "keyEncoding": {s: SEARCH_ENTITIES_KEY_ENCODING[s] for s in active_sources},
+                "ring1Only": effective_ring1,
                 "maxShardBytes": max_shard_bytes,
                 "shardCount": len(shard_entries),
                 "rows": sum(s["rows"] for s in shard_entries),

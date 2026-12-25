@@ -343,6 +343,23 @@ SYSTEM_DEFINITIONS: Mapping[str, str | None] = {
     "state_legislature": None,
     # LegiScan state bills & legislator crosswalk (ss-ckyg; multiplicity=multiple across chamber/state->federal tenures).
     "legiscan_person": None,
+    # Wave 2 / seed-v73 RefSpec organization identifier systems (RefSpec 980afa7a, 14 schemes; all organization kind).
+    # 6 once_per_entity (fed_rssd, permid, pcaob_firm_id, faca_committee_id, ncua_charter, ferc_cid) and
+    # 8 multiple / NON_MERGE_KEY_SYSTEMS (cage, duns, qcc, nrc_docket, faa_n_number, fcc_facility_id, olms_file_num, dol_ebsa_ein_pn).
+    "cage": "cage",
+    "duns": "duns",
+    "fed_rssd": "fed-rssd",
+    "permid": "permid",
+    "qcc": "qcc",
+    "nrc_docket": "nrc-docket",
+    "faa_n_number": "faa-n-number",
+    "fcc_facility_id": "fcc-facility-id",
+    "pcaob_firm_id": "pcaob-firm-id",
+    "olms_file_num": "olms-file-num",
+    "faca_committee_id": "faca-committee-id",
+    "ncua_charter": "ncua-charter",
+    "ferc_cid": "ferc-cid",
+    "dol_ebsa_ein_pn": "dol-ebsa-ein-pn",
 }
 # Grammars for registered systems with no RefSpec definition; the landing,
 # the relationship extraction and guard:relationship-endpoint-registered read them with the definitions'.
@@ -456,7 +473,23 @@ def _grade_rank_sql(alias: str) -> str:
 # The EIN definition's usageNote: shared across related filers (a sponsor and its
 # PAC); a crosswalk attribute, never a merge key. Wave 3 adds facility/domain keys
 # (cms_ccn, dotgov_domain, epa_frs, epa_tri_facility) that never merge legal operators.
-NON_MERGE_KEY_SYSTEMS = ("ein", "cms_ccn", "dotgov_domain", "epa_frs", "epa_tri_facility")
+# Wave 2 / seed-v73 adds site/branch/filing/plan/facility codes (cage, duns, qcc,
+# nrc_docket, faa_n_number, fcc_facility_id, olms_file_num, dol_ebsa_ein_pn).
+NON_MERGE_KEY_SYSTEMS = (
+    "ein",
+    "cms_ccn",
+    "dotgov_domain",
+    "epa_frs",
+    "epa_tri_facility",
+    "cage",
+    "duns",
+    "qcc",
+    "nrc_docket",
+    "faa_n_number",
+    "fcc_facility_id",
+    "olms_file_num",
+    "dol_ebsa_ein_pn",
+)
 
 
 # Owner contract changes (E3, queue-pass/SHEETS.md sections 6 and 14, approved 2026-12-05;
@@ -2292,6 +2325,73 @@ RELATIONSHIP_TYPES: Mapping[str, tuple[tuple[str, ...], tuple[str, ...]]] = {
         ("sam", "sec", "ipeds_unitid", "ror", "org_mention"),
         ("bioguide", "congressional_institution"),
     ),
+    # Wave 2 / seed-v73 institutional, regulatory, oversight, and enforcement predicates (12 predicates).
+    # bank_holding_parent_of & telecom_holding_parent_of strictly orient (subject = child, object = parent)
+    # to match entity_graph.PARENT_PREDICATES and cross-source SCC cycle detection.
+    "bank_holding_parent_of": (
+        ("fed_rssd", "fdic_cert", "lei", "sec", "sam", "ncua_charter", "org_mention"),
+        ("fed_rssd", "fdic_cert", "lei", "sec", "sam", "org_mention"),
+    ),
+    "telecom_holding_parent_of": (
+        ("fcc_frn", "sam", "sec", "lei"),
+        ("fcc_frn", "sam", "sec", "lei", "org_mention"),
+    ),
+    "broadcast_licensee_of": (
+        ("fcc_frn", "sam", "sec", "lei", "state_charter", "org_mention"),
+        ("fcc_facility_id", "fcc_frn", "org_mention"),
+    ),
+    "nuclear_licensee_of": (
+        ("sam", "sec", "lei", "ferc_cid", "org_mention"),
+        ("nrc_docket", "org_mention"),
+    ),
+    "utility_interlock_director_of": (
+        ("person_mention", "sec_person", "bioguide", "lda_lobbyist", "ct_witness_appearance", "opm_plum_appointee"),
+        ("ferc_cid", "sec", "sam", "lei", "org_mention"),
+    ),
+    "fed_reserve_director_of": (
+        ("person_mention", "sec_person", "bioguide", "senate_nomination", "ct_witness_appearance", "opm_plum_appointee"),
+        ("federal_agencies", "fed_rssd", "org_mention"),
+    ),
+    "university_president_of": (
+        ("person_mention", "ct_witness_appearance", "bioguide", "senate_nomination", "opm_plum_appointee"),
+        ("ipeds_unitid", "ipeds_system", "ror"),
+    ),
+    "audited_by": (
+        ("sec", "lei", "sam"),
+        ("pcaob_firm_id", "sec", "lei", "sam", "org_mention"),
+    ),
+    "plan_service_provider_for": (
+        ("ein", "sec", "sec_crd", "lei", "sam", "org_mention"),
+        ("dol_ebsa_ein_pn", "ein", "sec", "sam", "org_mention"),
+    ),
+    "union_persuader_for": (
+        ("olms_file_num", "sam", "sec", "state_charter", "org_mention"),
+        ("olms_file_num", "ein", "sam", "sec", "state_charter", "org_mention"),
+    ),
+    "faca_committee_member_of": (
+        ("person_mention", "ct_witness_appearance", "bioguide", "senate_nomination", "lda_lobbyist", "opm_plum_appointee", "sec_person"),
+        ("faca_committee_id", "federal_agencies", "org_mention"),
+    ),
+    "enforcement_action_against": (
+        ("federal_agencies", "ocd_organization", "org_mention"),
+        (
+            "sam",
+            "sec",
+            "lei",
+            "ein",
+            "fdic_cert",
+            "fed_rssd",
+            "ncua_charter",
+            "cms_ccn",
+            "cms_pac_id",
+            "npi",
+            "epa_frs",
+            "pcaob_firm_id",
+            "fcc_frn",
+            "state_charter",
+            "org_mention",
+        ),
+    ),
 }
 # Owner audience-rule records (ss-abet): relationship_type -> the owner decision that lets edges of that
 # type be publishable when both endpoints resolve to publishable entities at as_of (guard:relationship-audience).
@@ -2399,6 +2499,19 @@ RELATIONSHIP_AUDIENCE_RULES: Mapping[str, str] = {
     "lobbied_bill_sponsored_by": PUBLIC_FEDERAL_RECORDS,
     "state_official_dual_employment": PUBLIC_FEDERAL_RECORDS,
     "sponsored_official_travel": PUBLIC_FEDERAL_RECORDS,
+    # Wave 2 / seed-v73 public regulatory, oversight, and enforcement records (12 predicates)
+    "bank_holding_parent_of": PUBLIC_FEDERAL_RECORDS,
+    "telecom_holding_parent_of": PUBLIC_FEDERAL_RECORDS,
+    "broadcast_licensee_of": PUBLIC_FEDERAL_RECORDS,
+    "nuclear_licensee_of": PUBLIC_FEDERAL_RECORDS,
+    "utility_interlock_director_of": PUBLIC_FEDERAL_RECORDS,
+    "fed_reserve_director_of": PUBLIC_FEDERAL_RECORDS,
+    "university_president_of": PUBLIC_FEDERAL_RECORDS,
+    "audited_by": PUBLIC_FEDERAL_RECORDS,
+    "plan_service_provider_for": PUBLIC_FEDERAL_RECORDS,
+    "union_persuader_for": PUBLIC_FEDERAL_RECORDS,
+    "faca_committee_member_of": PUBLIC_FEDERAL_RECORDS,
+    "enforcement_action_against": PUBLIC_FEDERAL_RECORDS,
 }
 VALIDITY_BASES = ("stated", "observed_span", "cycle", "congress", "filing_period", "tax_year", "snapshot")
 EPISODE_END_KINDS = ("exact", "open_as_of", "unknown", "point_event", "assumed_open_rule")
@@ -2491,6 +2604,19 @@ RELATIONSHIP_ASSERTERS: Mapping[str, str | None] = {
     "state-lobbying:filings": "state_lobbying",
     "senate:gift-rule-travel": "senate_travel",
     "legiscan:state-bills": "legiscan_state_bills",
+    # Wave 2 / seed-v73 regulatory, oversight, and enforcement asserters (12 asserters)
+    "fed:nic-relationships": "fed_nic_relationships",
+    "fcc:bdc-provider-ids": "fcc_bdc_providers",
+    "fcc:form323-ownership": "fcc_form323_ownership",
+    "nrc:operating-reactors": "nrc_operating_reactors",
+    "ferc:form561-interlocks": "ferc_form561_interlocks",
+    "fed:reserve-bank-directors": "fed_reserve_directors",
+    "nces:ipeds-hd": "ipeds_directory",
+    "pcaob:form-ap": "pcaob_form_ap",
+    "dol:ebsa-form5500-sch-c": "dol_form5500_schedule_c",
+    "dol:olms-persuaders": "dol_olms_persuaders",
+    "gsa:faca-members": "gsa_faca_members",
+    "federal:agency-enforcement": "agency_enforcement_actions",
     "seed:constructed": None,  # the constructed fixtures; locator `seed:<dataset>#<key>`
 }
 # Owner rule E5 (R12): asserters whose standing roles carry no stated end, and the years past the last-seen filing
@@ -2512,6 +2638,19 @@ LOCATOR_NAMESPACES: Mapping[str, str] = {
     "gleif:rr-cdf": "gleif",
     "eavs-clc:election-vendor-checkbooks": "eavs-clc",
     "legiscan:state-bills": "legiscan",
+    # Wave 2 / seed-v73 publisher namespaces
+    "fed:nic-relationships": "fed-nic",
+    "fcc:bdc-provider-ids": "fcc",
+    "fcc:form323-ownership": "fcc",
+    "nrc:operating-reactors": "nrc",
+    "ferc:form561-interlocks": "ferc",
+    "fed:reserve-bank-directors": "fed",
+    "nces:ipeds-hd": "ipeds",
+    "pcaob:form-ap": "pcaob",
+    "dol:ebsa-form5500-sch-c": "dol-ebsa",
+    "dol:olms-persuaders": "dol-olms",
+    "gsa:faca-members": "gsa-faca",
+    "federal:agency-enforcement": "agency-enforcement",
 }
 DEFAULT_LOCATOR_NAMESPACE = "spicy-regs"
 

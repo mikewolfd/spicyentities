@@ -815,6 +815,8 @@ def test_entity_graph_joint_parent_predicates_cycle_detection_and_derived_isolat
         "gleif_ultimate_parent",
         "ror_parent_of",
         "pudl_ex21_subsidiary_of",
+        "bank_holding_parent_of",
+        "telecom_holding_parent_of",
     )
 
     # Cross-predicate parent cycle: 0 --gleif_direct_parent--> 1 --pudl_ex21_subsidiary_of--> 2 --ultimate_parent--> 0

@@ -117,6 +117,16 @@ def test_wavec_predicates_and_asserters_clear_engine_forbidden_patterns() -> Non
     subfamily_preds = [p for preds in WAVEC_CANONICAL_SUBFAMILIES.values() for p in preds]
     assert sorted(subfamily_preds) == sorted(WAVEC_RELATIONSHIP_TYPES)
 
+    # Wave 2 6-family split: the 5 grant/payment predicates map to grants_payments (not ownership_control).
+    for gp_pred in (
+        "granted_to",
+        "paid_vendor",
+        "pharma_payment_to_hospital",
+        "manufactures_covered_drug",
+        "election_vendor_paid_by",
+    ):
+        assert WAVEC_RELATIONSHIP_FAMILY_MAP[gp_pred] == "grants_payments"
+
 
 def test_wavec_refspec_schemes_grammars_multiplicity_and_non_merge_keys() -> None:
     # P2-1: Synthetic bills are NEVER minted as organization entities.

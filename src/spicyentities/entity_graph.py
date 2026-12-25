@@ -21,7 +21,7 @@ import re
 import sys
 import tempfile
 from hashlib import sha256
-from typing import Any
+from typing import Any, Literal
 import weakref
 
 import duckdb
@@ -32,6 +32,7 @@ import pyarrow.parquet as pq
 from . import ddk_sidecar, publish_public
 from .guards import _sql_key
 from .paths import REPO_ROOT
+from .statutory_agent_stoplist import matches_seed_agent_name
 
 # Child -> parent. Register new ownership predicates here so cycles spanning
 # multiple sources are caught together. Other relationships can be reciprocal.
@@ -44,6 +45,8 @@ PARENT_PREDICATES = (
     "gleif_ultimate_parent",
     "ror_parent_of",
     "pudl_ex21_subsidiary_of",
+    "bank_holding_parent_of",
+    "telecom_holding_parent_of",
 )
 
 RELATIONSHIP_FAMILIES: tuple[str, ...] = (
@@ -52,9 +55,10 @@ RELATIONSHIP_FAMILIES: tuple[str, ...] = (
     "ownership_control",
     "sanctions_exclusions",
     "revolving_door_hearings",
+    "grants_payments",
 )
 GRAPH_FAMILY_SHARDS_DIR = "graph"
-FAMILY_SHARD_MAX_BYTES = 64 * 1024 * 1024  # Aligned with 64 MiB v2 shard cap (Wave C ownership_control ~18 MiB)
+FAMILY_SHARD_MAX_BYTES = 64 * 1024 * 1024  # Aligned with 64 MiB v2 shard cap
 
 _FAMILY_PREDICATES: Mapping[str, frozenset[str]] = {
     "lobbying_fara": frozenset(
@@ -84,6 +88,8 @@ _FAMILY_PREDICATES: Mapping[str, frozenset[str]] = {
             "state_lobbied_bill",
             "lobbied_bill_sponsored_by",
             "sponsored_official_travel",
+            # Wave 2 / seed-v73 lobbying_fara predicate
+            "union_persuader_for",
         }
     ),
     "boards_leadership": frozenset(
@@ -116,6 +122,12 @@ _FAMILY_PREDICATES: Mapping[str, frozenset[str]] = {
             "supports_candidate",
             "opposes_candidate",
             "electioneering_about_candidate",
+            # Wave 2 / seed-v73 boards_leadership predicates
+            "utility_interlock_director_of",
+            "fed_reserve_director_of",
+            "university_president_of",
+            "audited_by",
+            "plan_service_provider_for",
         }
     ),
     "ownership_control": frozenset(
@@ -146,12 +158,11 @@ _FAMILY_PREDICATES: Mapping[str, frozenset[str]] = {
             "sec_adv_indirect_owner_of",
             "epa_tri_parent_of",
             "state_charter_merged_into",
-            # Wave C ownership_control predicates
-            "granted_to",
-            "pharma_payment_to_hospital",
-            "manufactures_covered_drug",
-            "paid_vendor",
-            "election_vendor_paid_by",
+            # Wave 2 / seed-v73 ownership_control predicates
+            "bank_holding_parent_of",
+            "telecom_holding_parent_of",
+            "broadcast_licensee_of",
+            "nuclear_licensee_of",
         }
     ),
     "sanctions_exclusions": frozenset(
@@ -168,6 +179,8 @@ _FAMILY_PREDICATES: Mapping[str, frozenset[str]] = {
             # Wave C sanctions_exclusions predicates
             "fec_enforcement_respondent",
             "protested_procurement_at",
+            # Wave 2 / seed-v73 sanctions_exclusions predicate
+            "enforcement_action_against",
         }
     ),
     "revolving_door_hearings": frozenset(
@@ -188,15 +201,28 @@ _FAMILY_PREDICATES: Mapping[str, frozenset[str]] = {
             "litigated_in_court",
             "law_firm_appeared_in_court",
             "state_official_dual_employment",
+            # Wave 2 / seed-v73 revolving_door_hearings predicate
+            "faca_committee_member_of",
+        }
+    ),
+    "grants_payments": frozenset(
+        {
+            "granted_to",
+            "paid_vendor",
+            "pharma_payment_to_hospital",
+            "manufactures_covered_drug",
+            "election_vendor_paid_by",
         }
     ),
 }
 
 
 def classify_relationship_family(rel_type: str) -> str | None:
-    """Classify a standing ``relationship_type`` into one of the 5 canonical CSR families (or ``None``).
+    """Classify a standing ``relationship_type`` into one of the 6 canonical CSR families (or ``None``).
 
-    Aligned 57/57 with ``spicy_regs.spicyentities_power_tools.RELATIONSHIP_FAMILY_PREDICATES``.
+    Explicit ``_FAMILY_PREDICATES`` membership is authoritative across 100% of
+    ``guards.RELATIONSHIP_TYPES``; ambiguous substrings like ``grant``, ``payment``,
+    or ``vendor`` are never guessed by fallback.
     """
     norm = rel_type.strip().lower()
     for family in RELATIONSHIP_FAMILIES:
@@ -212,9 +238,128 @@ def classify_relationship_family(rel_type: str) -> str | None:
         return "boards_leadership"
     return None
 
+
 PUBLICATION_V2_SCHEMA_VERSION = "spicyentities.publication.v2"
-GRAPH_SCHEMA_VERSION = "1"
+GRAPH_SCHEMA_VERSION = "2"
+SUPPORTED_GRAPH_SCHEMA_VERSIONS: frozenset[str] = frozenset({"1", "2"})
+CSR_VERSION = "2"
+CSR_ORDERING = "current_first"
 SIX_DEGREES_SQL_PATH = REPO_ROOT / "sql" / "six_degrees.sql"
+
+HUB_CLASSES: tuple[str, ...] = (
+    "none",
+    "daf_conduit",
+    "gov_chamber",
+    "registered_agent",
+    "fund_custodian",
+)
+CONDUIT_HUB_CLASSES: frozenset[str] = frozenset(
+    {"daf_conduit", "gov_chamber", "registered_agent", "fund_custodian"}
+)
+
+HUB_PENALTY_MODES: tuple[str, ...] = ("0", "log", "0.5", "1.0")
+HubPenaltyMode = Literal["log", "0", "0.5", "1.0", "none", "sqrt", "ra"]
+_HUB_PENALTY_ALIASES: Mapping[str, str] = {
+    "0": "0",
+    "none": "0",
+    "log": "log",
+    "0.5": "0.5",
+    "sqrt": "0.5",
+    "1.0": "1.0",
+    "ra": "1.0",
+}
+
+_GOV_CHAMBER_ORG_KINDS: frozenset[str] = frozenset(
+    {
+        "legislative_body",
+        "state_legislative_body",
+        "federal_agency",
+        "court",
+        "congressional_committee",
+        "state_legislative_committee",
+    }
+)
+_DAF_ORG_KINDS: frozenset[str] = frozenset(
+    {"irs990_grantor", "irs990_grant_recipient", "irs_exempt_organization"}
+)
+_DAF_NAME_RE = re.compile(
+    r"\b(charitable\s+(gift\s+)?fund|charitable\s+endowment|giving\s+fund|giving\s+foundation|"
+    r"philanthropic\s+trust|endowment\s+foundation|donor\s+advised|network\s+for\s+good|"
+    r"charities\s+aid\s+foundation)\b",
+    re.IGNORECASE,
+)
+
+
+def normalize_hub_penalty_mode(mode: str) -> str:
+    """Normalize a ``hub_penalty_mode`` (canonical ``'0'|'log'|'0.5'|'1.0'`` or alias ``'none'|'sqrt'|'ra'``)."""
+    if not isinstance(mode, str):
+        raise ValueError(f"Unsupported hub_penalty_mode {mode!r}; expected a string")
+    canonical = _HUB_PENALTY_ALIASES.get(mode.strip().lower())
+    if canonical is None:
+        raise ValueError(
+            f"Unsupported hub_penalty_mode {mode!r}; expected one of {sorted(_HUB_PENALTY_ALIASES)}"
+        )
+    return canonical
+
+
+def _node_hub_cost(deg: int, canonical_mode: str) -> float:
+    """Return intermediate-node additive cost for canonical ``hub_penalty_mode``."""
+    if canonical_mode == "0":
+        return 0.0
+    if canonical_mode == "log":
+        return math.log2(max(deg, 2))
+    if canonical_mode == "0.5":
+        return math.sqrt(1.0 + max(deg, 1))
+    if canonical_mode == "1.0":
+        return float(1 + max(deg, 1))
+    raise ValueError(f"Unsupported canonical hub_penalty_mode {canonical_mode!r}")
+
+
+def classify_hub_class(
+    *,
+    entity_kind: int,
+    org_kind: str | None,
+    canonical_name: str,
+    total_degree: int,
+    link_degree: int,
+    granted_to_degree: int = 0,
+    gleif_fund_active_degree: int = 0,
+    state_corp_mgr_degree: int = 0,
+) -> str:
+    """Classify an entity's conduit ``hub_class`` deterministically in priority order.
+
+    Natural persons (``entity_kind == 0``) always classify as ``"none"``.
+    Priority order:
+      1. ``"gov_chamber"``
+      2. ``"daf_conduit"``
+      3. ``"fund_custodian"``
+      4. ``"registered_agent"``
+      5. ``"none"``
+    """
+    if entity_kind == 0:
+        return "none"
+    ok = (org_kind or "").strip().lower()
+    if ok in _GOV_CHAMBER_ORG_KINDS and max(total_degree, link_degree) >= 500:
+        return "gov_chamber"
+    if ok in _DAF_ORG_KINDS and (
+        (
+            granted_to_degree >= 500
+            and (granted_to_degree / max(total_degree, 1)) >= 0.80
+            and bool(_DAF_NAME_RE.search(canonical_name or ""))
+        )
+        or granted_to_degree >= 5_000
+    ):
+        return "daf_conduit"
+    if gleif_fund_active_degree >= 250 and (gleif_fund_active_degree / max(link_degree, 1)) >= 0.75:
+        return "fund_custodian"
+    if (state_corp_mgr_degree >= 100 and matches_seed_agent_name(canonical_name)) or (
+        ok == "state_registered_entity"
+        and total_degree >= 500
+        and matches_seed_agent_name(canonical_name)
+    ):
+        return "registered_agent"
+    return "none"
+
 
 # Edge flags bitmask (graph_topology.parquet `flags: uint8`)
 FLAG_IS_CURRENT = 1          # bit0
@@ -253,6 +398,22 @@ GRAPH_NODES_SCHEMA = pa.schema(
         pa.field("in_degree", pa.int32(), nullable=False),
         pa.field("link_degree", pa.int32(), nullable=False),
         pa.field("strict_degree", pa.int32(), nullable=False),
+        pa.field("canonical_name", pa.string(), nullable=False),
+    ]
+)
+
+GRAPH_NODES_ACTIVE_SCHEMA = pa.schema(
+    [
+        pa.field("node_idx", pa.int32(), nullable=False),
+        pa.field("entity_id", pa.string(), nullable=False),
+        pa.field("entity_kind", pa.int8(), nullable=False),
+        pa.field("out_offset", pa.int32(), nullable=False),
+        pa.field("current_out_degree", pa.int32(), nullable=False),
+        pa.field("out_degree", pa.int32(), nullable=False),
+        pa.field("in_degree", pa.int32(), nullable=False),
+        pa.field("link_degree", pa.int32(), nullable=False),
+        pa.field("strict_degree", pa.int32(), nullable=False),
+        pa.field("hub_class", pa.string(), nullable=False),
         pa.field("canonical_name", pa.string(), nullable=False),
     ]
 )
@@ -552,18 +713,26 @@ def _read_verified_parquet_part(
     expected_sha256: str,
     expected_rows: int,
     columns: list[str] | None,
+    optional_columns: Sequence[str] = (),
 ) -> pa.Table:
     if local_path is None or not local_path.is_file():
         raise FileNotFoundError(f"Missing local public table {table_name}")
     data = local_path.read_bytes()
     if len(data) != expected_size or sha256(data).hexdigest() != expected_sha256:
         raise ValueError(f"{table_name}: public file does not match its pin")
+    pf = pq.ParquetFile(pa.BufferReader(data))
+    avail = set(pf.schema_arrow.names)
     read_cols = columns
     drop_audience = False
-    if columns is not None and "audience" not in columns:
-        read_cols = [*columns, "audience"]
-        drop_audience = True
-    table = pq.ParquetFile(pa.BufferReader(data)).read(columns=read_cols)
+    missing_opt: list[str] = []
+    if columns is not None:
+        present_opt = [c for c in optional_columns if c in avail and c not in columns]
+        missing_opt = [c for c in optional_columns if c not in avail and c not in columns]
+        read_cols = [*columns, *present_opt]
+        if "audience" not in read_cols:
+            read_cols = [*read_cols, "audience"]
+            drop_audience = True
+    table = pf.read(columns=read_cols)
     if table.num_rows != expected_rows:
         raise ValueError(f"{table_name}: row count differs from publication")
     if "audience" not in table.column_names:
@@ -572,12 +741,16 @@ def _read_verified_parquet_part(
         raise ValueError(f"{table_name}: non-publishable row")
     if drop_audience:
         table = table.drop(["audience"])
+    for opt_col in missing_opt:
+        table = table.append_column(opt_col, pa.nulls(table.num_rows, type=pa.string()))
     return table
 
 
 def _public_table(
     entry: ddk_sidecar.ValidatedPublicTable | _GraphTablePin,
     columns: list[str] | None = None,
+    *,
+    optional_columns: Sequence[str] = (),
 ) -> pa.Table:
     """Verify only the public inputs we consume, decoding the same bytes we hash."""
     if isinstance(entry, ddk_sidecar.ValidatedPublicTable):
@@ -588,6 +761,7 @@ def _public_table(
             expected_sha256=entry.sha256,
             expected_rows=entry.rows,
             columns=columns,
+            optional_columns=optional_columns,
         )
     if entry.audience != "publishable":
         raise ValueError(f"{entry.table_name}: non-publishable table audience {entry.audience!r}")
@@ -606,6 +780,7 @@ def _public_table(
             expected_sha256=part.sha256,
             expected_rows=part.rows,
             columns=columns,
+            optional_columns=optional_columns,
         )
         for part in entry.parts
     ]
@@ -678,9 +853,13 @@ def _write_graph(
             raise ValueError(f"Expected explicit boolean {flag} on every relationship")
     people_cols = ["person_id", "canonical_name", "audience"] if include_names else ["person_id", "audience"]
     org_cols = ["org_id", "canonical_name", "audience"] if include_names else ["org_id", "audience"]
+    org_opt_cols = ("org_kind",) if include_names else ()
     con.register("projected", facts)
     con.register("people", _public_table(publication.tables["people"], people_cols))
-    con.register("organizations", _public_table(publication.tables["organizations"], org_cols))
+    con.register(
+        "organizations",
+        _public_table(publication.tables["organizations"], org_cols, optional_columns=org_opt_cols),
+    )
     if con.execute(
         """
         SELECT count(DISTINCT relationship_key) <> count(*) OR count(as_of) <> count(*)
@@ -814,17 +993,287 @@ def _validate_topology_flags(flags_col: pa.ChunkedArray | pa.Array) -> None:
         )
 
 
+def _open_non_symlink_parquet(path: Path | str, *, label: str) -> pa.Table:
+    """Read a Parquet file while failing closed if the target path is a symlink."""
+    raw_path = Path(path)
+    if raw_path.is_symlink():
+        raise ValueError(f"Refusing symlink {label}: {raw_path}")
+    if not raw_path.is_file():
+        raise FileNotFoundError(f"Missing {label}: {raw_path}")
+    return pq.read_table(raw_path)
+
+
+def _parse_nonneg_int_meta(meta: Mapping[bytes, bytes], key: bytes, *, label: str) -> int:
+    raw = meta.get(key)
+    if raw is None:
+        raise ValueError(f"{label}: missing required Parquet metadata {key.decode('utf-8')!r}")
+    text = raw.decode("utf-8", errors="strict").strip()
+    if not text or not text.isdigit():
+        raise ValueError(f"{label}: invalid integer metadata {key.decode('utf-8')!r}={text!r}")
+    return int(text)
+
+
+def _validate_current_first_ordering(
+    topo: pa.Table,
+    *,
+    label: str = "graph_topology",
+) -> None:
+    """Verify within every ``src_idx`` slice that active links ``(flags & 32) != 0`` precede historical edges."""
+    if topo.num_rows <= 1:
+        return
+    src = topo["src_idx"].combine_chunks()
+    flags = topo["flags"].combine_chunks().cast(pa.uint8())
+    is_link = pc.not_equal(pc.bit_wise_and(flags, pa.scalar(FLAG_IS_LINK, type=pa.uint8())), 0)
+    same_src = pc.equal(src.slice(1), src.slice(0, topo.num_rows - 1))
+    bad_transition = pc.and_(
+        same_src,
+        pc.and_(pc.invert(is_link.slice(0, topo.num_rows - 1)), is_link.slice(1)),
+    )
+    if pc.any(bad_transition).as_py():
+        raise ValueError(f"{label}: violates csr-v2 current_first ordering (active link after non-link)")
+
+
+def validate_csr_directory(
+    nodes: pa.Table | Path | str,
+    topo: pa.Table | Path | str,
+    *,
+    require_v2_metadata: bool = True,
+) -> dict[str, Any]:
+    """Fail-closed CSR directory & sentinel invariant verifier (Dead-End #33).
+
+    Enforces:
+      1. Symlink refusal when given filesystem paths.
+      2. Exact schema match (`GRAPH_NODES_SCHEMA` or `GRAPH_NODES_ACTIVE_SCHEMA`, `GRAPH_TOPOLOGY_SCHEMA`)
+         and valid `flags` bitmask (bit 7 strictly 0).
+      3. Metadata pin agreement (`spicyentities.csr_node_count == N`, `spicyentities.csr_edge_count == E`).
+      4. Dense `node_idx == 0..N-1`, non-blank `entity_id` (no fake blank sentinel row!),
+         contiguous `out_offset[0] == 0`, `out_offset[i] + out_degree[i] == out_offset[i + 1]`,
+         and terminal sentinel `out_offset[N - 1] + out_degree[N - 1] == E`.
+      5. Dense `edge_idx == 0..E-1`, in-range `src_idx`/`dst_idx`, exact slice ownership `src_idx == i`,
+         `current_out_degree` prefix/suffix current-first split (or `current_first` ordering check),
+         strict `entity_id ASC` + active-only edges on active scope, and closed `HUB_CLASSES` values.
+    """
+    nodes_tbl = (
+        _open_non_symlink_parquet(nodes, label="CSR nodes Parquet")
+        if isinstance(nodes, (str, Path))
+        else nodes
+    )
+    topo_tbl = (
+        _open_non_symlink_parquet(topo, label="CSR topology Parquet")
+        if isinstance(topo, (str, Path))
+        else topo
+    )
+
+    if topo_tbl.schema.remove_metadata() != GRAPH_TOPOLOGY_SCHEMA:
+        raise ValueError(f"CSR topology schema mismatch: got {topo_tbl.schema.remove_metadata()}")
+    nodes_bare_schema = nodes_tbl.schema.remove_metadata()
+    if nodes_bare_schema == GRAPH_NODES_ACTIVE_SCHEMA:
+        schema_kind = "active"
+    elif nodes_bare_schema == GRAPH_NODES_SCHEMA:
+        schema_kind = "full"
+    else:
+        raise ValueError(f"CSR nodes schema mismatch: got {nodes_bare_schema}")
+
+    _validate_topology_flags(topo_tbl["flags"])
+
+    nodes_meta = nodes_tbl.schema.metadata or {}
+    topo_meta = topo_tbl.schema.metadata or {}
+    for label, meta in (("graph_nodes", nodes_meta), ("graph_topology", topo_meta)):
+        raw_gsv = meta.get(b"spicyentities.graph_schema_version")
+        if raw_gsv is not None:
+            gsv = raw_gsv.decode("utf-8", errors="strict")
+            if gsv not in SUPPORTED_GRAPH_SCHEMA_VERSIONS:
+                raise ValueError(f"{label}: unsupported graph_schema_version {gsv!r}")
+
+    has_v2_meta = any(
+        k in nodes_meta or k in topo_meta
+        for k in (
+            b"spicyentities.csr_version",
+            b"spicyentities.csr_node_count",
+            b"spicyentities.csr_edge_count",
+        )
+    )
+    n_rows = nodes_tbl.num_rows
+    e_rows = topo_tbl.num_rows
+    csr_version_str = (
+        topo_meta.get(b"spicyentities.csr_version")
+        or nodes_meta.get(b"spicyentities.csr_version")
+        or b"1"
+    ).decode("utf-8", errors="strict")
+    nodes_scope = nodes_meta.get(b"spicyentities.csr_scope")
+    topo_scope = topo_meta.get(b"spicyentities.csr_scope")
+    if nodes_scope is not None and topo_scope is not None and nodes_scope != topo_scope:
+        raise ValueError(
+            f"CSR scope mismatch between nodes ({nodes_scope!r}) and topology ({topo_scope!r})"
+        )
+    csr_scope_str = (topo_scope or nodes_scope or schema_kind.encode("utf-8")).decode("utf-8", errors="strict")
+
+    if require_v2_metadata or has_v2_meta:
+        if require_v2_metadata:
+            for label, meta in (("graph_nodes", nodes_meta), ("graph_topology", topo_meta)):
+                raw_cv = meta.get(b"spicyentities.csr_version")
+                if raw_cv != CSR_VERSION.encode("utf-8"):
+                    raise ValueError(
+                        f"{label}: expected spicyentities.csr_version={CSR_VERSION!r}, got {raw_cv!r}"
+                    )
+        n_meta_nodes = _parse_nonneg_int_meta(nodes_meta, b"spicyentities.csr_node_count", label="graph_nodes")
+        e_meta_nodes = _parse_nonneg_int_meta(nodes_meta, b"spicyentities.csr_edge_count", label="graph_nodes")
+        n_meta_topo = _parse_nonneg_int_meta(topo_meta, b"spicyentities.csr_node_count", label="graph_topology")
+        e_meta_topo = _parse_nonneg_int_meta(topo_meta, b"spicyentities.csr_edge_count", label="graph_topology")
+        if n_rows != n_meta_nodes or n_rows != n_meta_topo:
+            raise ValueError(
+                f"CSR node count mismatch: table={n_rows}, nodes_meta={n_meta_nodes}, topo_meta={n_meta_topo}"
+            )
+        if e_rows != e_meta_nodes or e_rows != e_meta_topo:
+            raise ValueError(
+                f"CSR edge count mismatch: table={e_rows}, nodes_meta={e_meta_nodes}, topo_meta={e_meta_topo}"
+            )
+
+    if n_rows == 0:
+        if e_rows != 0:
+            raise ValueError(f"CSR sentinel invariant violated: 0 nodes cannot own {e_rows} edges")
+        return {
+            "nodes": 0,
+            "edges": 0,
+            "schema": schema_kind,
+            "csr_version": csr_version_str,
+            "csr_scope": csr_scope_str,
+        }
+
+    # Check non-null, non-blank entity_id on every row (strictly refuses fake blank sentinel rows!).
+    entity_ids = nodes_tbl["entity_id"].combine_chunks()
+    if entity_ids.null_count:
+        raise ValueError("CSR nodes.entity_id contains nulls")
+    if not pc.all(pc.greater(pc.utf8_length(pc.utf8_trim_whitespace(entity_ids)), 0)).as_py():
+        raise ValueError("CSR nodes.entity_id contains blank or fake sentinel row")
+
+    # Dense node_idx == 0..N-1.
+    node_idx = nodes_tbl["node_idx"].combine_chunks()
+    if node_idx.null_count:
+        raise ValueError("CSR nodes.node_idx contains nulls")
+    expected_node_idx = pa.array(range(n_rows), type=pa.int32())
+    if not node_idx.equals(expected_node_idx):
+        raise ValueError("CSR nodes.node_idx must be strictly dense 0..N-1")
+
+    # Contiguous out_offset / out_degree tiling + terminal sentinel out_offset[N-1] + out_degree[N-1] == E.
+    out_offset = nodes_tbl["out_offset"].combine_chunks()
+    out_degree = nodes_tbl["out_degree"].combine_chunks()
+    if out_offset.null_count or out_degree.null_count:
+        raise ValueError("CSR nodes.out_offset/out_degree contains nulls")
+    if pc.any(pc.less(out_degree, 0)).as_py():
+        raise ValueError("CSR nodes.out_degree contains negative values")
+    if out_offset[0].as_py() != 0:
+        raise ValueError(f"CSR out_offset[0] must be 0, got {out_offset[0].as_py()}")
+    off64 = out_offset.cast(pa.int64())
+    deg64 = out_degree.cast(pa.int64())
+    ends64 = pc.add(off64, deg64)
+    if n_rows > 1 and not ends64.slice(0, n_rows - 1).equals(off64.slice(1)):
+        raise ValueError("CSR out_offset[i] + out_degree[i] != out_offset[i + 1]")
+    terminal_sentinel = ends64[n_rows - 1].as_py()
+    if terminal_sentinel != e_rows:
+        raise ValueError(
+            f"CSR terminal sentinel invariant violated: out_offset[N-1] + out_degree[N-1] = "
+            f"{terminal_sentinel} != E ({e_rows})"
+        )
+
+    # Validate hub_class closed enum when present.
+    if "hub_class" in nodes_tbl.column_names:
+        hub_col = nodes_tbl["hub_class"].combine_chunks()
+        if hub_col.null_count:
+            raise ValueError("CSR nodes.hub_class contains nulls")
+        valid_hubs = pa.array(HUB_CLASSES, type=pa.string())
+        if not pc.all(pc.is_in(hub_col, value_set=valid_hubs)).as_py():
+            raise ValueError(f"CSR nodes.hub_class contains value outside {HUB_CLASSES!r}")
+
+    # Strict entity_id ASC on active schema / active scope.
+    if (schema_kind == "active" or csr_scope_str == "active") and n_rows > 1:
+        if not pc.all(pc.less(entity_ids.slice(0, n_rows - 1), entity_ids.slice(1))).as_py():
+            raise ValueError("Active CSR nodes must be sorted strictly by entity_id ASC")
+
+    # Validate edge arrays and slice ownership.
+    if e_rows > 0:
+        edge_idx = topo_tbl["edge_idx"].combine_chunks()
+        src_idx = topo_tbl["src_idx"].combine_chunks()
+        dst_idx = topo_tbl["dst_idx"].combine_chunks()
+        if edge_idx.null_count or src_idx.null_count or dst_idx.null_count:
+            raise ValueError("CSR topology edge_idx/src_idx/dst_idx contains nulls")
+        if not edge_idx.equals(pa.array(range(e_rows), type=pa.int32())):
+            raise ValueError("CSR topology.edge_idx must be strictly dense 0..E-1")
+        if (
+            pc.any(pc.less(src_idx, 0)).as_py()
+            or pc.any(pc.greater_equal(src_idx, n_rows)).as_py()
+            or pc.any(pc.less(dst_idx, 0)).as_py()
+            or pc.any(pc.greater_equal(dst_idx, n_rows)).as_py()
+        ):
+            raise ValueError("CSR topology src_idx/dst_idx out of bounds [0, N-1]")
+        if e_rows > 1 and pc.any(pc.greater(src_idx.slice(0, e_rows - 1), src_idx.slice(1))).as_py():
+            raise ValueError("CSR topology.src_idx must be non-decreasing")
+        non_empty_mask = pc.greater(deg64, 0)
+        nz_nodes = pc.filter(node_idx, non_empty_mask)
+        if len(nz_nodes) > 0:
+            nz_starts = pc.filter(off64, non_empty_mask)
+            nz_last = pc.subtract(pc.filter(ends64, non_empty_mask), 1)
+            if not pc.take(src_idx, nz_starts).equals(nz_nodes) or not pc.take(src_idx, nz_last).equals(nz_nodes):
+                raise ValueError("CSR topology src_idx disagrees with nodes out_offset/out_degree slices")
+
+        flags_u8 = topo_tbl["flags"].combine_chunks().cast(pa.uint8())
+        is_link_bool = pc.not_equal(pc.bit_wise_and(flags_u8, pa.scalar(FLAG_IS_LINK, type=pa.uint8())), 0)
+        if csr_scope_str == "active" and not pc.all(is_link_bool).as_py():
+            raise ValueError("Active CSR topology contains non-link edge ((flags & 32) == 0)")
+
+    # Validate current_out_degree prefix/suffix current-first split when present.
+    if "current_out_degree" in nodes_tbl.column_names:
+        cur_out = nodes_tbl["current_out_degree"].combine_chunks()
+        if cur_out.null_count:
+            raise ValueError("CSR nodes.current_out_degree contains nulls")
+        cur64 = cur_out.cast(pa.int64())
+        if pc.any(pc.less(cur64, 0)).as_py() or pc.any(pc.greater(cur64, deg64)).as_py():
+            raise ValueError("CSR nodes.current_out_degree must satisfy 0 <= current_out_degree <= out_degree")
+        if e_rows > 0:
+            flags_u8 = topo_tbl["flags"].combine_chunks().cast(pa.uint8())
+            is_link_i64 = pc.not_equal(
+                pc.bit_wise_and(flags_u8, pa.scalar(FLAG_IS_LINK, type=pa.uint8())), 0
+            ).cast(pa.int64())
+            pref = pa.concat_arrays([pa.array([0], type=pa.int64()), pc.cumulative_sum(is_link_i64)])
+            mid64 = pc.add(off64, cur64)
+            pref_start = pc.take(pref, off64)
+            pref_mid = pc.take(pref, mid64)
+            pref_end = pc.take(pref, ends64)
+            if not pc.subtract(pref_mid, pref_start).equals(cur64):
+                raise ValueError(
+                    "CSR current_out_degree invariant violated: non-link edge found inside current prefix"
+                )
+            if pc.any(pc.not_equal(pc.subtract(pref_end, pref_mid), 0)).as_py():
+                raise ValueError(
+                    "CSR current_out_degree invariant violated: active link edge found inside historical suffix"
+                )
+    elif topo_meta.get(b"spicyentities.csr_ordering") == CSR_ORDERING.encode("utf-8"):
+        _validate_current_first_ordering(topo_tbl, label="graph_topology")
+
+    return {
+        "nodes": n_rows,
+        "edges": e_rows,
+        "schema": schema_kind,
+        "csr_version": csr_version_str,
+        "csr_scope": csr_scope_str,
+    }
+
+
 def export_csr_parquet(
     public_dir: Path,
     output_dir: Path,
     *,
     emit_family_shards: bool = True,
+    emit_active_csr: bool = True,
     max_family_shard_bytes: int = FAMILY_SHARD_MAX_BYTES,
 ) -> dict[str, Any]:
-    """Export compact CSR `graph_topology.parquet`, `graph_nodes.parquet`, and optional family-pruned CSR shards.
+    """Export compact ``csr-v2`` CSR Parquet files: full, lean active, and 6 family-pruned shards.
 
     Shares `_write_graph()` and `_cycle_edges()` so Tarjan SCC quarantine, `source_conflict`,
     `assumed_open`, `links`, and `strict_links` semantics are guaranteed identical to DuckDB builds.
+    Orders adjacency slices current-first (`(flags & 32) != 0` before historical/conflicted edges),
+    computes deterministic `hub_class` tags on active nodes, and verifies Dead-End `#33` directory
+    sentinels fail-closed prior to atomic file install.
     """
     resolved_out = Path(output_dir).resolve()
     if resolved_out.is_relative_to(REPO_ROOT):
@@ -861,29 +1310,49 @@ def export_csr_parquet(
         )
         con.register("rel_type_vocab", vocab_table)
 
+        # csr-v2 current-first edge ordering within each src_idx: active links ((flags & 32) != 0) first.
         con.execute(
             """
             CREATE TEMP TABLE csr_topology AS
+            WITH raw_edges AS (
+                SELECT
+                    e.edge_index::INT AS orig_edge_idx,
+                    e.src_index::INT AS src_idx,
+                    e.dst_index::INT AS dst_idx,
+                    v.rel_type_id::SMALLINT AS rel_type_id,
+                    (
+                        (CASE WHEN e.is_current THEN 1 ELSE 0 END)
+                        | (CASE WHEN e.assumed_open THEN 2 ELSE 0 END)
+                        | (CASE WHEN e.source_conflict THEN 4 ELSE 0 END)
+                        | (CASE WHEN e.cycle_quarantined THEN 8 ELSE 0 END)
+                        | (CASE WHEN e.conflict THEN 16 ELSE 0 END)
+                        | (CASE WHEN e.is_current AND NOT e.conflict THEN 32 ELSE 0 END)
+                        | (CASE WHEN e.is_current AND NOT e.conflict AND NOT e.assumed_open THEN 64 ELSE 0 END)
+                    )::UTINYINT AS flags,
+                    e.valid_from::DATE AS valid_from,
+                    e.valid_through::DATE AS valid_through,
+                    e.episode_count::INT AS episode_count
+                FROM csr_edges e
+                JOIN rel_type_vocab v ON v.kind = e.kind
+            )
             SELECT
-                e.edge_index::INT AS edge_idx,
-                e.src_index::INT AS src_idx,
-                e.dst_index::INT AS dst_idx,
-                v.rel_type_id::SMALLINT AS rel_type_id,
-                (
-                    (CASE WHEN e.is_current THEN 1 ELSE 0 END)
-                    | (CASE WHEN e.assumed_open THEN 2 ELSE 0 END)
-                    | (CASE WHEN e.source_conflict THEN 4 ELSE 0 END)
-                    | (CASE WHEN e.cycle_quarantined THEN 8 ELSE 0 END)
-                    | (CASE WHEN e.conflict THEN 16 ELSE 0 END)
-                    | (CASE WHEN e.is_current AND NOT e.conflict THEN 32 ELSE 0 END)
-                    | (CASE WHEN e.is_current AND NOT e.conflict AND NOT e.assumed_open THEN 64 ELSE 0 END)
-                )::UTINYINT AS flags,
-                e.valid_from::DATE AS valid_from,
-                e.valid_through::DATE AS valid_through,
-                e.episode_count::INT AS episode_count
-            FROM csr_edges e
-            JOIN rel_type_vocab v ON v.kind = e.kind
-            ORDER BY src_idx ASC, dst_idx ASC, rel_type_id ASC, edge_idx ASC
+                (row_number() OVER (
+                    ORDER BY
+                        src_idx ASC,
+                        CASE WHEN (flags & 32) <> 0 THEN 0 ELSE 1 END ASC,
+                        dst_idx ASC,
+                        rel_type_id ASC,
+                        orig_edge_idx ASC
+                ) - 1)::INT AS edge_idx,
+                src_idx,
+                dst_idx,
+                rel_type_id,
+                flags,
+                valid_from,
+                valid_through,
+                episode_count
+            FROM raw_edges
+            ORDER BY edge_idx ASC
         """
         )
 
@@ -897,17 +1366,46 @@ def export_csr_parquet(
         ).fetchone()[0]:
             raise ValueError("CSR topology ordering disagreed with dense edge_idx 0..E-1")
 
-        topo_meta = {
+        base_meta = {
             b"spicyentities.graph_schema_version": GRAPH_SCHEMA_VERSION.encode("utf-8"),
+            b"spicyentities.csr_version": CSR_VERSION.encode("utf-8"),
+            b"spicyentities.csr_ordering": CSR_ORDERING.encode("utf-8"),
             b"spicyentities.release_id": release.release_id.encode("utf-8"),
             b"spicyentities.lock_sha256": release.lock_sha256.encode("utf-8"),
             b"spicyentities.as_of": as_of_str.encode("utf-8"),
+        }
+        topo_meta = {
+            **base_meta,
+            b"spicyentities.csr_node_count": str(node_count).encode("utf-8"),
+            b"spicyentities.csr_edge_count": str(edge_count).encode("utf-8"),
+            b"spicyentities.csr_scope": b"full",
             b"spicyentities.rel_type_vocab": json.dumps(vocab).encode("utf-8"),
             b"spicyentities.parent_predicates": json.dumps(list(PARENT_PREDICATES)).encode("utf-8"),
         }
         topo_raw = con.execute("SELECT * FROM csr_topology").to_arrow_table()
         topo_table = topo_raw.cast(GRAPH_TOPOLOGY_SCHEMA).replace_schema_metadata(topo_meta)
         _validate_topology_flags(topo_table["flags"])
+
+        con.execute(
+            """
+            CREATE TEMP TABLE entity_names AS
+            SELECT
+                'person:' || person_id AS node,
+                person_id AS entity_id,
+                0::TINYINT AS entity_kind,
+                NULL::VARCHAR AS org_kind,
+                coalesce(canonical_name, '') AS canonical_name
+            FROM people
+            UNION ALL
+            SELECT
+                'organization:' || org_id AS node,
+                org_id AS entity_id,
+                1::TINYINT AS entity_kind,
+                org_kind::VARCHAR AS org_kind,
+                coalesce(canonical_name, '') AS canonical_name
+            FROM organizations
+        """
+        )
 
         nodes_raw = con.execute(
             """
@@ -933,21 +1431,6 @@ def export_csr_parquet(
                     SELECT dst_idx AS u FROM csr_topology WHERE (flags & 64) <> 0
                 )
                 GROUP BY u
-            ),
-            entity_names AS (
-                SELECT
-                    'person:' || person_id AS node,
-                    person_id AS entity_id,
-                    0::TINYINT AS entity_kind,
-                    coalesce(canonical_name, '') AS canonical_name
-                FROM people
-                UNION ALL
-                SELECT
-                    'organization:' || org_id AS node,
-                    org_id AS entity_id,
-                    1::TINYINT AS entity_kind,
-                    coalesce(canonical_name, '') AS canonical_name
-                FROM organizations
             )
             SELECT
                 n.node_index::INT AS node_idx,
@@ -973,12 +1456,267 @@ def export_csr_parquet(
                 f"CSR node join mismatch: expected {node_count} nodes, got {nodes_raw.num_rows}"
             )
         nodes_meta = {
-            b"spicyentities.graph_schema_version": GRAPH_SCHEMA_VERSION.encode("utf-8"),
-            b"spicyentities.release_id": release.release_id.encode("utf-8"),
-            b"spicyentities.lock_sha256": release.lock_sha256.encode("utf-8"),
-            b"spicyentities.as_of": as_of_str.encode("utf-8"),
+            **base_meta,
+            b"spicyentities.csr_node_count": str(node_count).encode("utf-8"),
+            b"spicyentities.csr_edge_count": str(edge_count).encode("utf-8"),
+            b"spicyentities.csr_scope": b"full",
         }
         nodes_table = nodes_raw.cast(GRAPH_NODES_SCHEMA).replace_schema_metadata(nodes_meta)
+        validate_csr_directory(nodes_table, topo_table)
+
+        act_topo_table: pa.Table | None = None
+        act_nodes_table: pa.Table | None = None
+        if emit_active_csr:
+            con.execute(
+                """
+                CREATE TEMP TABLE active_node_map AS
+                WITH active_full_ids AS (
+                    SELECT DISTINCT u AS old_node_idx
+                    FROM (
+                        SELECT src_idx AS u FROM csr_topology WHERE (flags & 32) <> 0
+                        UNION ALL
+                        SELECT dst_idx AS u FROM csr_topology WHERE (flags & 32) <> 0
+                    )
+                )
+                SELECT
+                    (row_number() OVER (ORDER BY en.entity_id ASC, en.entity_kind ASC) - 1)::INT AS act_node_idx,
+                    a.old_node_idx::INT AS old_node_idx,
+                    en.entity_id::VARCHAR AS entity_id,
+                    en.entity_kind::TINYINT AS entity_kind,
+                    en.org_kind::VARCHAR AS org_kind,
+                    en.canonical_name::VARCHAR AS canonical_name
+                FROM active_full_ids a
+                JOIN csr_nodes n ON n.node_index = a.old_node_idx
+                JOIN entity_names en ON en.node = n.node
+                ORDER BY act_node_idx ASC
+            """
+            )
+            con.execute(
+                """
+                CREATE TEMP TABLE csr_topology_active AS
+                SELECT
+                    (row_number() OVER (
+                        ORDER BY
+                            ms.act_node_idx ASC,
+                            md.act_node_idx ASC,
+                            t.rel_type_id ASC,
+                            t.edge_idx ASC
+                    ) - 1)::INT AS edge_idx,
+                    ms.act_node_idx::INT AS src_idx,
+                    md.act_node_idx::INT AS dst_idx,
+                    t.rel_type_id::SMALLINT AS rel_type_id,
+                    t.flags::UTINYINT AS flags,
+                    t.valid_from::DATE AS valid_from,
+                    t.valid_through::DATE AS valid_through,
+                    t.episode_count::INT AS episode_count
+                FROM csr_topology t
+                JOIN active_node_map ms ON ms.old_node_idx = t.src_idx
+                JOIN active_node_map md ON md.old_node_idx = t.dst_idx
+                WHERE (t.flags & 32) <> 0
+                ORDER BY edge_idx ASC
+            """
+            )
+            act_node_count, act_edge_count = con.execute(
+                "SELECT (SELECT count(*) FROM active_node_map), (SELECT count(*) FROM csr_topology_active)"
+            ).fetchone()
+
+            act_topo_meta = {
+                **base_meta,
+                b"spicyentities.csr_node_count": str(act_node_count).encode("utf-8"),
+                b"spicyentities.csr_edge_count": str(act_edge_count).encode("utf-8"),
+                b"spicyentities.csr_scope": b"active",
+                b"spicyentities.rel_type_vocab": json.dumps(vocab).encode("utf-8"),
+                b"spicyentities.parent_predicates": json.dumps(list(PARENT_PREDICATES)).encode("utf-8"),
+            }
+            act_topo_raw = con.execute("SELECT * FROM csr_topology_active").to_arrow_table()
+            act_topo_table = act_topo_raw.cast(GRAPH_TOPOLOGY_SCHEMA).replace_schema_metadata(act_topo_meta)
+            _validate_topology_flags(act_topo_table["flags"])
+
+            # Compute active node stats + hub_class feature degrees (full total_deg + predicate degrees).
+            granted_rtid = vocab.index("granted_to") if "granted_to" in vocab else -1
+            gleif_fund_rtids = [
+                rtid for rtid, kind in enumerate(vocab) if kind in ("gleif_subfund_of", "gleif_fund_managed_by")
+            ]
+            state_mgr_rtid = (
+                vocab.index("state_corporate_manager_of") if "state_corporate_manager_of" in vocab else -1
+            )
+
+            act_nodes_base = con.execute(
+                """
+                WITH act_out AS (
+                    SELECT
+                        src_idx AS node_idx,
+                        count(*)::INT AS out_degree,
+                        coalesce(sum(CASE WHEN (flags & 32) <> 0 THEN 1 ELSE 0 END), 0)::INT AS current_out_degree
+                    FROM csr_topology_active
+                    GROUP BY src_idx
+                ),
+                act_in AS (
+                    SELECT dst_idx AS node_idx, count(*)::INT AS in_degree
+                    FROM csr_topology_active
+                    GROUP BY dst_idx
+                ),
+                act_link AS (
+                    SELECT u AS node_idx, count(*)::INT AS link_degree
+                    FROM (
+                        SELECT src_idx AS u FROM csr_topology_active WHERE (flags & 32) <> 0
+                        UNION ALL
+                        SELECT dst_idx AS u FROM csr_topology_active WHERE (flags & 32) <> 0
+                    )
+                    GROUP BY u
+                ),
+                act_strict AS (
+                    SELECT u AS node_idx, count(*)::INT AS strict_degree
+                    FROM (
+                        SELECT src_idx AS u FROM csr_topology_active WHERE (flags & 64) <> 0
+                        UNION ALL
+                        SELECT dst_idx AS u FROM csr_topology_active WHERE (flags & 64) <> 0
+                    )
+                    GROUP BY u
+                ),
+                full_tot AS (
+                    SELECT u AS old_node_idx, count(*)::INT AS total_degree
+                    FROM (
+                        SELECT src_idx AS u FROM csr_topology
+                        UNION ALL
+                        SELECT dst_idx AS u FROM csr_topology
+                    )
+                    GROUP BY u
+                ),
+                granted_deg AS (
+                    SELECT u AS old_node_idx, count(*)::INT AS granted_to_degree
+                    FROM (
+                        SELECT src_idx AS u FROM csr_topology WHERE rel_type_id = ?
+                        UNION ALL
+                        SELECT dst_idx AS u FROM csr_topology WHERE rel_type_id = ?
+                    )
+                    GROUP BY u
+                ),
+                gleif_fund_deg AS (
+                    SELECT u AS old_node_idx, count(*)::INT AS gleif_fund_active_degree
+                    FROM (
+                        SELECT src_idx AS u FROM csr_topology
+                        WHERE (flags & 32) <> 0 AND rel_type_id IN (SELECT unnest(?)::SMALLINT)
+                        UNION ALL
+                        SELECT dst_idx AS u FROM csr_topology
+                        WHERE (flags & 32) <> 0 AND rel_type_id IN (SELECT unnest(?)::SMALLINT)
+                    )
+                    GROUP BY u
+                ),
+                state_mgr_deg AS (
+                    SELECT u AS old_node_idx, count(*)::INT AS state_corp_mgr_degree
+                    FROM (
+                        SELECT src_idx AS u FROM csr_topology WHERE rel_type_id = ?
+                        UNION ALL
+                        SELECT dst_idx AS u FROM csr_topology WHERE rel_type_id = ?
+                    )
+                    GROUP BY u
+                ),
+                assembled AS (
+                    SELECT
+                        m.act_node_idx::INT AS node_idx,
+                        m.entity_id::VARCHAR AS entity_id,
+                        m.entity_kind::TINYINT AS entity_kind,
+                        coalesce(ao.out_degree, 0)::INT AS out_degree,
+                        coalesce(ao.current_out_degree, 0)::INT AS current_out_degree,
+                        coalesce(ai.in_degree, 0)::INT AS in_degree,
+                        coalesce(al.link_degree, 0)::INT AS link_degree,
+                        coalesce(ast.strict_degree, 0)::INT AS strict_degree,
+                        m.org_kind::VARCHAR AS org_kind,
+                        m.canonical_name::VARCHAR AS canonical_name,
+                        coalesce(ft.total_degree, 0)::INT AS total_degree,
+                        coalesce(gd.granted_to_degree, 0)::INT AS granted_to_degree,
+                        coalesce(gfd.gleif_fund_active_degree, 0)::INT AS gleif_fund_active_degree,
+                        coalesce(smd.state_corp_mgr_degree, 0)::INT AS state_corp_mgr_degree
+                    FROM active_node_map m
+                    LEFT JOIN act_out ao ON ao.node_idx = m.act_node_idx
+                    LEFT JOIN act_in ai ON ai.node_idx = m.act_node_idx
+                    LEFT JOIN act_link al ON al.node_idx = m.act_node_idx
+                    LEFT JOIN act_strict ast ON ast.node_idx = m.act_node_idx
+                    LEFT JOIN full_tot ft ON ft.old_node_idx = m.old_node_idx
+                    LEFT JOIN granted_deg gd ON gd.old_node_idx = m.old_node_idx
+                    LEFT JOIN gleif_fund_deg gfd ON gfd.old_node_idx = m.old_node_idx
+                    LEFT JOIN state_mgr_deg smd ON smd.old_node_idx = m.old_node_idx
+                )
+                SELECT
+                    node_idx,
+                    entity_id,
+                    entity_kind,
+                    (coalesce(sum(out_degree) OVER (ORDER BY node_idx), 0) - out_degree)::INT AS out_offset,
+                    current_out_degree,
+                    out_degree,
+                    in_degree,
+                    link_degree,
+                    strict_degree,
+                    org_kind,
+                    canonical_name,
+                    total_degree,
+                    granted_to_degree,
+                    gleif_fund_active_degree,
+                    state_corp_mgr_degree
+                FROM assembled
+                ORDER BY node_idx ASC
+            """,
+                [
+                    granted_rtid,
+                    granted_rtid,
+                    gleif_fund_rtids,
+                    gleif_fund_rtids,
+                    state_mgr_rtid,
+                    state_mgr_rtid,
+                ],
+            ).to_arrow_table()
+
+            # Compute hub_class vector cleanly (fast short-circuit for persons and low-degree orgs).
+            e_kinds = act_nodes_base["entity_kind"].to_pylist()
+            o_kinds = act_nodes_base["org_kind"].to_pylist()
+            c_names = act_nodes_base["canonical_name"].to_pylist()
+            t_degs = act_nodes_base["total_degree"].to_pylist()
+            l_degs = act_nodes_base["link_degree"].to_pylist()
+            g_degs = act_nodes_base["granted_to_degree"].to_pylist()
+            gf_degs = act_nodes_base["gleif_fund_active_degree"].to_pylist()
+            sm_degs = act_nodes_base["state_corp_mgr_degree"].to_pylist()
+            hub_class_vals = [
+                "none"
+                if (ek == 0 or (td < 100 and ld < 250))
+                else classify_hub_class(
+                    entity_kind=ek,
+                    org_kind=ok,
+                    canonical_name=cn,
+                    total_degree=td,
+                    link_degree=ld,
+                    granted_to_degree=gd,
+                    gleif_fund_active_degree=gfd,
+                    state_corp_mgr_degree=smd,
+                )
+                for ek, ok, cn, td, ld, gd, gfd, smd in zip(
+                    e_kinds, o_kinds, c_names, t_degs, l_degs, g_degs, gf_degs, sm_degs, strict=True
+                )
+            ]
+
+            act_nodes_meta = {
+                **base_meta,
+                b"spicyentities.csr_node_count": str(act_node_count).encode("utf-8"),
+                b"spicyentities.csr_edge_count": str(act_edge_count).encode("utf-8"),
+                b"spicyentities.csr_scope": b"active",
+            }
+            act_nodes_table = pa.table(
+                {
+                    "node_idx": act_nodes_base["node_idx"],
+                    "entity_id": act_nodes_base["entity_id"],
+                    "entity_kind": act_nodes_base["entity_kind"],
+                    "out_offset": act_nodes_base["out_offset"],
+                    "current_out_degree": act_nodes_base["current_out_degree"],
+                    "out_degree": act_nodes_base["out_degree"],
+                    "in_degree": act_nodes_base["in_degree"],
+                    "link_degree": act_nodes_base["link_degree"],
+                    "strict_degree": act_nodes_base["strict_degree"],
+                    "hub_class": pa.array(hub_class_vals, type=pa.string()),
+                    "canonical_name": act_nodes_base["canonical_name"],
+                },
+                schema=GRAPH_NODES_ACTIVE_SCHEMA,
+            ).replace_schema_metadata(act_nodes_meta)
+            validate_csr_directory(act_nodes_table, act_topo_table)
 
         link_edge_count, strict_link_edge_count, conflict_edge_count, cycle_quarantined_count = (
             con.execute(
@@ -996,6 +1734,8 @@ def export_csr_parquet(
     resolved_out.mkdir(parents=True, exist_ok=True)
     topo_path = resolved_out / "graph_topology.parquet"
     nodes_path = resolved_out / "graph_nodes.parquet"
+    act_topo_path = resolved_out / "graph_topology_active.parquet"
+    act_nodes_path = resolved_out / "graph_nodes_active.parquet"
 
     def _write_topology_parquet(tbl: pa.Table, dest: Path) -> None:
         pq.write_table(
@@ -1034,13 +1774,17 @@ def export_csr_parquet(
                 sub = GRAPH_TOPOLOGY_SCHEMA.empty_table()
             fam_meta = {
                 **topo_meta,
+                b"spicyentities.csr_edge_count": str(sub.num_rows).encode("utf-8"),
+                b"spicyentities.csr_scope": f"family:{fam}".encode("utf-8"),
                 b"spicyentities.relationship_family": fam.encode("utf-8"),
             }
             fam_tbl = sub.cast(GRAPH_TOPOLOGY_SCHEMA).replace_schema_metadata(fam_meta)
             _validate_topology_flags(fam_tbl["flags"])
+            _validate_current_first_ordering(fam_tbl, label=f"graph_topology_{fam}")
             family_tables[fam] = fam_tbl
 
     family_shards_result: dict[str, dict[str, Any]] = {}
+    active_result: dict[str, dict[str, Any]] | None = None
     with tempfile.TemporaryDirectory(dir=resolved_out) as work:
         staged_topo = Path(work) / "graph_topology.parquet"
         staged_nodes = Path(work) / "graph_nodes.parquet"
@@ -1065,6 +1809,44 @@ def export_csr_parquet(
         topo_sha = sha256(topo_bytes).hexdigest()
         nodes_sha = sha256(nodes_bytes).hexdigest()
 
+        staged_act_topo: Path | None = None
+        staged_act_nodes: Path | None = None
+        act_topo_bytes = b""
+        act_nodes_bytes = b""
+        act_topo_sha = ""
+        act_nodes_sha = ""
+        if emit_active_csr and act_topo_table is not None and act_nodes_table is not None:
+            staged_act_topo = Path(work) / "graph_topology_active.parquet"
+            staged_act_nodes = Path(work) / "graph_nodes_active.parquet"
+            _write_topology_parquet(act_topo_table, staged_act_topo)
+            pq.write_table(
+                act_nodes_table,
+                staged_act_nodes,
+                compression="zstd",
+                compression_level=_CSR_ZSTD_LEVEL,
+                row_group_size=_CSR_ROW_GROUP_SIZE,
+                data_page_version="1.0",
+                use_dictionary=[
+                    "entity_kind",
+                    "current_out_degree",
+                    "out_degree",
+                    "in_degree",
+                    "link_degree",
+                    "strict_degree",
+                    "hub_class",
+                ],
+                column_encoding={
+                    "node_idx": "DELTA_BINARY_PACKED",
+                    "out_offset": "DELTA_BINARY_PACKED",
+                },
+                write_statistics=True,
+                write_page_index=True,
+            )
+            act_topo_bytes = staged_act_topo.read_bytes()
+            act_nodes_bytes = staged_act_nodes.read_bytes()
+            act_topo_sha = sha256(act_topo_bytes).hexdigest()
+            act_nodes_sha = sha256(act_nodes_bytes).hexdigest()
+
         staged_families: list[tuple[str, Path, Path, bytes, str, int]] = []
         if emit_family_shards:
             shards_dir = resolved_out / GRAPH_FAMILY_SHARDS_DIR
@@ -1084,6 +1866,25 @@ def export_csr_parquet(
 
         os.replace(staged_topo, topo_path)
         os.replace(staged_nodes, nodes_path)
+        if staged_act_topo is not None and staged_act_nodes is not None:
+            os.replace(staged_act_topo, act_topo_path)
+            os.replace(staged_act_nodes, act_nodes_path)
+            active_result = {
+                "topology": {
+                    "path": str(act_topo_path),
+                    "rel_path": "graph_topology_active.parquet",
+                    "rows": act_topo_table.num_rows,
+                    "bytes": len(act_topo_bytes),
+                    "sha256": act_topo_sha,
+                },
+                "nodes": {
+                    "path": str(act_nodes_path),
+                    "rel_path": "graph_nodes_active.parquet",
+                    "rows": act_nodes_table.num_rows,
+                    "bytes": len(act_nodes_bytes),
+                    "sha256": act_nodes_sha,
+                },
+            }
         for fam, staged_f, final_f, f_bytes, f_sha, f_rows in staged_families:
             os.replace(staged_f, final_f)
             family_shards_result[fam] = {
@@ -1096,6 +1897,8 @@ def export_csr_parquet(
 
     return {
         "schema_version": GRAPH_SCHEMA_VERSION,
+        "csr_version": CSR_VERSION,
+        "csr_ordering": CSR_ORDERING,
         "release_id": release.release_id,
         "lock_sha256": release.lock_sha256,
         "as_of": as_of_str,
@@ -1118,6 +1921,7 @@ def export_csr_parquet(
             "cycle_quarantined_edges": int(cycle_quarantined_count),
         },
         **({"family_shards": family_shards_result} if emit_family_shards else {}),
+        **({"active": active_result} if active_result is not None else {}),
     }
 
 
@@ -1137,11 +1941,14 @@ class CsrGraphIndex:
     __slots__ = (
         "_adj_table",
         "_off_table",
+        "_is_conduit_arr",
         "dir_mv",
         "edge_mv",
         "entity_to_idx",
         "flag_mv",
+        "hub_classes",
         "idx_to_entity",
+        "is_conduit_mv",
         "link_deg_mv",
         "num_edges",
         "num_nodes",
@@ -1174,6 +1981,20 @@ class CsrGraphIndex:
         self.adj_deg_mv = _col_memoryview(off_table["adj_deg"], "i")
         self.strict_deg_mv = _col_memoryview(off_table["strict_degree"], "i")
         self.link_deg_mv = _col_memoryview(off_table["link_degree"], "i")
+        if "hub_class" in off_table.column_names:
+            raw_hc = off_table["hub_class"].to_pylist()
+            self.hub_classes: list[str] = [str(hc) if hc is not None else "none" for hc in raw_hc]
+        else:
+            self.hub_classes = ["none"] * num_nodes
+        self._is_conduit_arr = pa.array(
+            [1 if hc in CONDUIT_HUB_CLASSES else 0 for hc in self.hub_classes],
+            type=pa.uint8(),
+        )
+        self.is_conduit_mv = (
+            memoryview(self._is_conduit_arr.buffers()[1]).cast("B")[: len(self._is_conduit_arr)]
+            if len(self._is_conduit_arr) > 0
+            else memoryview(b"").cast("B")
+        )
         if "entity_id" in off_table.column_names:
             eids = off_table["entity_id"].to_pylist()
             self.idx_to_entity: list[str] | None = eids
@@ -1206,18 +2027,28 @@ _CSR_INDEX_CACHE: weakref.WeakKeyDictionary[duckdb.DuckDBPyConnection, CsrGraphI
 )
 
 
-def _graph_signature(con: duckdb.DuckDBPyConnection) -> tuple[int, ...]:
+def _graph_nodes_has_hub_class(con: duckdb.DuckDBPyConnection) -> bool:
+    cols = {str(row[0]).lower() for row in con.execute("DESCRIBE graph_nodes").fetchall()}
+    return "hub_class" in cols
+
+
+def _graph_signature(con: duckdb.DuckDBPyConnection, *, has_hub_class: bool) -> tuple[int, ...]:
+    hash_expr = (
+        "hash(node_idx, entity_id, strict_degree, link_degree, coalesce(hub_class, 'none'))"
+        if has_hub_class
+        else "hash(node_idx, entity_id, strict_degree, link_degree)"
+    )
     row = con.execute(
-        """
+        f"""
         SELECT
             n.n_cnt, n.n_xor, n.n_hsum,
             t.e_cnt, t.e_xor, t.e_hsum
         FROM (
             SELECT
                 count(*)::BIGINT AS n_cnt,
-                coalesce(bit_xor(hash(node_idx, entity_id, strict_degree, link_degree)), 0)::UBIGINT AS n_xor,
+                coalesce(bit_xor({hash_expr}), 0)::UBIGINT AS n_xor,
                 coalesce(
-                    sum((hash(node_idx, entity_id, strict_degree, link_degree) & 2147483647::UBIGINT)::HUGEINT), 0
+                    sum(({hash_expr} & 2147483647::UBIGINT)::HUGEINT), 0
                 )::HUGEINT AS n_hsum
             FROM graph_nodes
         ) n,
@@ -1232,12 +2063,13 @@ def _graph_signature(con: duckdb.DuckDBPyConnection) -> tuple[int, ...]:
         ) t
     """
     ).fetchone()
-    return tuple(int(v) for v in row)
+    return (1 if has_hub_class else 0, *(int(v) for v in row))
 
 
 def load_csr_index(con: duckdb.DuckDBPyConnection) -> CsrGraphIndex:
     """Load or retrieve a cached zero-copy undirected CSR index for `graph_nodes`/`graph_topology`."""
-    sig = _graph_signature(con)
+    has_hub_class = _graph_nodes_has_hub_class(con)
+    sig = _graph_signature(con, has_hub_class=has_hub_class)
     cached = _CSR_INDEX_CACHE.get(con)
     if cached is not None and cached.signature == sig:
         return cached
@@ -1262,9 +2094,14 @@ def load_csr_index(con: duckdb.DuckDBPyConnection) -> CsrGraphIndex:
         .combine_chunks()
     )
 
+    hub_select = (
+        "coalesce(n.hub_class, 'none')::VARCHAR AS hub_class"
+        if has_hub_class
+        else "'none'::VARCHAR AS hub_class"
+    )
     off_table = (
         con.execute(
-            """
+            f"""
             WITH degs AS (
                 SELECT u AS node_idx, count(*)::INT AS adj_deg
                 FROM (
@@ -1280,7 +2117,8 @@ def load_csr_index(con: duckdb.DuckDBPyConnection) -> CsrGraphIndex:
                 (coalesce(sum(d.adj_deg) OVER (ORDER BY n.node_idx), 0) - coalesce(d.adj_deg, 0))::INT AS off,
                 coalesce(d.adj_deg, 0)::INT AS adj_deg,
                 n.strict_degree::INT AS strict_degree,
-                n.link_degree::INT AS link_degree
+                n.link_degree::INT AS link_degree,
+                {hub_select}
             FROM graph_nodes n
             LEFT JOIN degs d ON d.node_idx = n.node_idx
             ORDER BY n.node_idx ASC
@@ -1293,8 +2131,8 @@ def load_csr_index(con: duckdb.DuckDBPyConnection) -> CsrGraphIndex:
     index = CsrGraphIndex(
         adj_table=adj_table,
         off_table=off_table,
-        num_nodes=sig[0],
-        num_edges=sig[3],
+        num_nodes=sig[1],
+        num_edges=sig[4],
         signature=sig,
     )
     _CSR_INDEX_CACHE[con] = index
@@ -1317,6 +2155,7 @@ def _reconstruct_shortest_dag_paths(
     bwd_parents: list[dict[int, list[tuple[int, int, int]]]],
     node_deg: memoryview,
     max_paths: int,
+    penalty_mode: str,
 ) -> dict[tuple[int, ...], tuple[int, float, tuple[int, ...], tuple[int, ...]]]:
     """Extract top `max_paths` shortest paths of exact length `L = d_f + d_b` via exact A* over the DAG."""
     total_hops = d_f + d_b
@@ -1357,23 +2196,26 @@ def _reconstruct_shortest_dag_paths(
         cur_rem = min_rem[k]
         for u, edges in dag_out[k].items():
             best_child = min(nxt_rem[v] for v, _, _ in edges if v in nxt_rem)
-            node_w = math.log2(max(node_deg[u], 2)) if 0 < k < total_hops else 0.0
+            node_w = _node_hub_cost(node_deg[u], penalty_mode) if 0 < k < total_hops else 0.0
             cur_rem[u] = node_w + best_child
 
     if s_idx not in min_rem[0]:
         return {}
 
     # Exact A* search: f = g_so_far + min_rem[k][u] where g_so_far excludes current node u's weight.
-    # Pop complete paths in strictly non-decreasing exact path_weight order.
-    heap: list[tuple[float, int, tuple[int, ...], tuple[int, ...], tuple[int, ...], float]] = [
-        (min_rem[0][s_idx], 0, (s_idx,), (), (), 0.0)
+    # Ordering by (f_est, nodes, ...) lets unweighted mode ("0") terminate early in exact node_indices order.
+    heap: list[tuple[float, tuple[int, ...], tuple[int, ...], int, tuple[int, ...], float]] = [
+        (min_rem[0][s_idx], (s_idx,), (), 0, (), 0.0)
     ]
     found: dict[tuple[int, ...], tuple[int, float, tuple[int, ...], tuple[int, ...]]] = {}
     cutoff_weight: float | None = None
+    cutoff_nodes: tuple[int, ...] | None = None
 
     while heap:
-        f_est, depth, nodes, edges, dirs, g_before = heapq.heappop(heap)
+        f_est, nodes, edges, depth, dirs, g_before = heapq.heappop(heap)
         if cutoff_weight is not None and f_est > cutoff_weight + 1e-9:
+            break
+        if penalty_mode == "0" and cutoff_nodes is not None and nodes > cutoff_nodes:
             break
         u = nodes[-1]
         if depth == total_hops:
@@ -1385,9 +2227,11 @@ def _reconstruct_shortest_dag_paths(
                     # Set cutoff at the max_paths-th distinct path's exact weight (keep ties!).
                     weights = sorted(v[1] for v in found.values())
                     cutoff_weight = weights[max_paths - 1]
+                    if penalty_mode == "0":
+                        cutoff_nodes = sorted(found)[max_paths - 1]
             continue
 
-        node_w = math.log2(max(node_deg[u], 2)) if depth > 0 else 0.0
+        node_w = _node_hub_cost(node_deg[u], penalty_mode) if depth > 0 else 0.0
         g_next = g_before + node_w
         nxt_rem = min_rem[depth + 1]
         for v, e_idx, direction in dag_out[depth].get(u, ()):
@@ -1395,7 +2239,7 @@ def _reconstruct_shortest_dag_paths(
                 continue
             heapq.heappush(
                 heap,
-                (g_next + nxt_rem[v], depth + 1, (*nodes, v), (*edges, e_idx), (*dirs, direction), g_next),
+                (g_next + nxt_rem[v], (*nodes, v), (*edges, e_idx), depth + 1, (*dirs, direction), g_next),
             )
     return found
 
@@ -1408,11 +2252,13 @@ def _enumerate_longer_length_paths(
     target_len: int,
     flag_mask: int,
     hub_cap: int,
+    block_conduits: bool,
     node_deg: memoryview,
+    penalty_mode: str,
     found: dict[tuple[int, ...], tuple[int, float, tuple[int, ...], tuple[int, ...]]],
 ) -> None:
-    """Enumerate all valid simple paths of exact length `target_len` using smaller-frontier reach pruning."""
-    adj_deg = index.adj_deg_mv
+    """Enumerate all valid simple paths of exact length `target_len` using edge-balanced frontier pruning."""
+    is_conduit = index.is_conduit_mv
     fwd_reach: list[set[int]] = [{s_idx}]
     bwd_reach: list[set[int]] = [{t_idx}]
     # Store reverse reach maps (child -> set of parents in previous layer) for O(|useful|) pruning.
@@ -1422,12 +2268,21 @@ def _enumerate_longer_length_paths(
     d_f = 0
     d_b = 0
     while d_f + d_b < target_len:
-        f_exp = [u for u in fwd_reach[d_f] if u != t_idx and (d_f == 0 or node_deg[u] <= hub_cap)]
-        b_exp = [u for u in bwd_reach[d_b] if u != s_idx and (d_b == 0 or node_deg[u] <= hub_cap)]
+        f_exp = [
+            u
+            for u in fwd_reach[d_f]
+            if u != t_idx and (d_f == 0 or (node_deg[u] <= hub_cap and (not block_conduits or is_conduit[u] == 0)))
+        ]
+        b_exp = [
+            u
+            for u in bwd_reach[d_b]
+            if u != s_idx and (d_b == 0 or (node_deg[u] <= hub_cap and (not block_conduits or is_conduit[u] == 0)))
+        ]
         if not f_exp or not b_exp:
             return
-        f_work = sum(adj_deg[u] for u in f_exp)
-        b_work = sum(adj_deg[u] for u in b_exp)
+        # Edge-Balanced frontier choice using effective traversable degree (strict_deg or link_deg).
+        f_work = sum(node_deg[u] for u in f_exp)
+        b_work = sum(node_deg[u] for u in b_exp)
         if f_work <= b_work:
             nxt: set[int] = set()
             rev_map: dict[int, list[tuple[int, int, int]]] = defaultdict(list)
@@ -1461,7 +2316,7 @@ def _enumerate_longer_length_paths(
     can_meet = {
         m
         for m in (fwd_reach[d_f] & bwd_reach[d_b])
-        if d_f == 0 or d_b == 0 or node_deg[m] <= hub_cap
+        if d_f == 0 or d_b == 0 or (node_deg[m] <= hub_cap and (not block_conduits or is_conduit[m] == 0))
     }
     if not can_meet:
         return
@@ -1504,7 +2359,7 @@ def _enumerate_longer_length_paths(
         out_k = fwd_out[k]
         for nodes, edges, dirs, cost in f_walks:
             u = nodes[-1]
-            step_w = math.log2(max(node_deg[u], 2)) if k > 0 else 0.0
+            step_w = _node_hub_cost(node_deg[u], penalty_mode) if k > 0 else 0.0
             for v, e_idx, direction in out_k.get(u, ()):
                 if v in nodes:
                     continue
@@ -1521,7 +2376,7 @@ def _enumerate_longer_length_paths(
         out_k = bwd_out[k]
         for nodes, edges, dirs, cost in b_walks:
             u = nodes[-1]
-            step_w = math.log2(max(node_deg[u], 2)) if k > 0 else 0.0
+            step_w = _node_hub_cost(node_deg[u], penalty_mode) if k > 0 else 0.0
             for v, e_idx, direction in out_k.get(u, ()):
                 if v in nodes:
                     continue
@@ -1543,7 +2398,7 @@ def _enumerate_longer_length_paths(
         blist = b_by_m.get(m)
         if not flist or not blist:
             continue
-        meet_w = math.log2(max(node_deg[m], 2)) if (d_f > 0 and d_b > 0) else 0.0
+        meet_w = _node_hub_cost(node_deg[m], penalty_mode) if (d_f > 0 and d_b > 0) else 0.0
         for fn, fe, fd, fc in flist:
             f_prefix = set(fn[:-1])
             for bn, be, bd, bc in blist:
@@ -1565,20 +2420,23 @@ def _search_single_tier(
     t_idx: int,
     tier: int,
     hub_cap: int,
+    block_conduits: bool,
     max_hops: int,
     flag_mask: int,
     node_deg: memoryview,
+    penalty_mode: str,
     max_paths: int,
 ) -> list[tuple[int, int, float, list[int], list[int], list[int]]]:
-    """Run dynamic smaller-frontier BiBFS for one tier (`hub_cap`)."""
+    """Run Edge-Balanced BiBFS for one tier (`hub_cap` + optional conduit exclusion)."""
     adj_deg = index.adj_deg_mv
     off_mv = index.off_mv
     v_mv = index.v_mv
     e_mv = index.edge_mv
     d_mv = index.dir_mv
     f_mv = index.flag_mv
+    is_conduit = index.is_conduit_mv
 
-    # Stage 1: Visited-pruned node-only dynamic smaller-frontier BiBFS to find shortest distance L*.
+    # Stage 1: Visited-pruned node-only Edge-Balanced BiBFS to find shortest distance L*.
     fwd_dist: dict[int, int] = {s_idx: 0}
     bwd_dist: dict[int, int] = {t_idx: 0}
     fwd_layers: list[set[int]] = [{s_idx}]
@@ -1591,12 +2449,22 @@ def _search_single_tier(
     meet_nodes: set[int] = set()
 
     while d_f + d_b < max_hops:
-        f_exp = [u for u in fwd_layers[d_f] if u != t_idx and (d_f == 0 or node_deg[u] <= hub_cap)]
-        b_exp = [u for u in bwd_layers[d_b] if u != s_idx and (d_b == 0 or node_deg[u] <= hub_cap)]
+        f_exp = [
+            u
+            for u in fwd_layers[d_f]
+            if u != t_idx and (d_f == 0 or (node_deg[u] <= hub_cap and (not block_conduits or is_conduit[u] == 0)))
+        ]
+        b_exp = [
+            u
+            for u in bwd_layers[d_b]
+            if u != s_idx and (d_b == 0 or (node_deg[u] <= hub_cap and (not block_conduits or is_conduit[u] == 0)))
+        ]
         if not f_exp or not b_exp:
             return []
-        f_work = sum(adj_deg[u] for u in f_exp)
-        b_work = sum(adj_deg[u] for u in b_exp)
+        # Edge-Balanced frontier choice (Cerf et al. 2410.22186v1): expand smaller cumulative
+        # effective traversable degree (strict_deg or link_deg).
+        f_work = sum(node_deg[u] for u in f_exp)
+        b_work = sum(node_deg[u] for u in b_exp)
 
         if f_work <= b_work:
             next_depth = d_f + 1
@@ -1626,7 +2494,9 @@ def _search_single_tier(
             d_f = next_depth
             b_front = bwd_layers[d_b]
             meets = {
-                m for m in (nxt_layer & b_front) if d_f == 0 or d_b == 0 or node_deg[m] <= hub_cap
+                m
+                for m in (nxt_layer & b_front)
+                if d_f == 0 or d_b == 0 or (node_deg[m] <= hub_cap and (not block_conduits or is_conduit[m] == 0))
             }
             if meets:
                 meet_nodes = meets
@@ -1660,7 +2530,9 @@ def _search_single_tier(
             d_b = next_depth
             f_front = fwd_layers[d_f]
             meets = {
-                m for m in (f_front & nxt_layer) if d_f == 0 or d_b == 0 or node_deg[m] <= hub_cap
+                m
+                for m in (f_front & nxt_layer)
+                if d_f == 0 or d_b == 0 or (node_deg[m] <= hub_cap and (not block_conduits or is_conduit[m] == 0))
             }
             if meets:
                 meet_nodes = meets
@@ -1680,6 +2552,7 @@ def _search_single_tier(
         bwd_parents=bwd_parents,
         node_deg=node_deg,
         max_paths=max_paths,
+        penalty_mode=penalty_mode,
     )
 
     # Stage 2: Only if fewer than max_paths shortest paths exist AND shorter than max_hops.
@@ -1692,7 +2565,9 @@ def _search_single_tier(
                 target_len=target_len,
                 flag_mask=flag_mask,
                 hub_cap=hub_cap,
+                block_conduits=block_conduits,
                 node_deg=node_deg,
+                penalty_mode=penalty_mode,
                 found=found,
             )
             if len(found) >= max_paths:
@@ -1708,6 +2583,12 @@ def _search_single_tier(
     ]
 
 
+def _path_conduit_telemetry(nodes: Sequence[int], hub_classes: Sequence[str]) -> tuple[int, list[str]]:
+    """Return ``(conduit_hop_count, conduit_hub_classes)`` for intermediate nodes ``nodes[1:-1]``."""
+    conduits = [hub_classes[n] for n in nodes[1:-1] if hub_classes[n] in CONDUIT_HUB_CLASSES]
+    return len(conduits), conduits
+
+
 def find_shortest_paths(
     con: duckdb.DuckDBPyConnection,
     src_entity_id: str,
@@ -1718,14 +2599,18 @@ def find_shortest_paths(
     tier1_hub_cap: int = 250,
     tier2_hub_cap: int = 5000,
     max_paths: int = 5,
+    hub_penalty_mode: HubPenaltyMode = "log",
     index: CsrGraphIndex | None = None,
 ) -> list[dict[str, Any]]:
-    """Two-Tier Progressive Hub-Capped Dynamic Smaller-Frontier BiBFS over `graph_nodes`/`graph_topology`.
+    """Two-Tier Edge-Balanced Hub-Capped BiBFS over `graph_nodes`/`graph_topology`.
 
     Guarantees exact parity with `sql/six_degrees.sql` (`strict_links` default `(flags & 64) <> 0`,
     opt-in `include_assumed_open` `(flags & 32) <> 0`, never traversing `conflict` or
-    `cycle_quarantined` edges, allowing arrival at hubs while blocking expansion through hubs).
+    `cycle_quarantined` edges, allowing arrival/departure at hubs and conduits while blocking
+    Tier-1 expansion through hubs `> tier1_hub_cap` or tagged conduits `hub_class != 'none'`,
+    and supporting parameterized intermediate-node hub penalty `hub_penalty_mode`).
     """
+    canonical_mode = normalize_hub_penalty_mode(hub_penalty_mode)
     if max_hops < 0 or max_paths <= 0:
         return []
     csr = index if index is not None else load_csr_index(con)
@@ -1756,6 +2641,8 @@ def find_shortest_paths(
                 "edge_indices": [],
                 "edge_dirs": [],
                 "entity_ids": [src_entity_id],
+                "conduit_hop_count": 0,
+                "conduit_hub_classes": [],
             }
         ]
     if max_hops == 0:
@@ -1770,9 +2657,11 @@ def find_shortest_paths(
         t_idx=t_idx,
         tier=1,
         hub_cap=tier1_hub_cap,
+        block_conduits=True,
         max_hops=max_hops,
         flag_mask=flag_mask,
         node_deg=node_deg,
+        penalty_mode=canonical_mode,
         max_paths=max_paths,
     )
     if not results:
@@ -1782,28 +2671,36 @@ def find_shortest_paths(
             t_idx=t_idx,
             tier=2,
             hub_cap=tier2_hub_cap,
+            block_conduits=False,
             max_hops=max_hops,
             flag_mask=flag_mask,
             node_deg=node_deg,
+            penalty_mode=canonical_mode,
             max_paths=max_paths,
         )
     if not results:
         return []
 
+    hub_classes = csr.hub_classes
     if csr.idx_to_entity is not None:
         idx_to_entity = csr.idx_to_entity
-        return [
-            {
-                "tier": tier,
-                "hops": hops,
-                "path_weight": weight,
-                "node_indices": nodes,
-                "edge_indices": edges,
-                "edge_dirs": dirs,
-                "entity_ids": [idx_to_entity[n] for n in nodes],
-            }
-            for tier, hops, weight, nodes, edges, dirs in results
-        ]
+        out: list[dict[str, Any]] = []
+        for tier, hops, weight, nodes, edges, dirs in results:
+            c_cnt, c_classes = _path_conduit_telemetry(nodes, hub_classes)
+            out.append(
+                {
+                    "tier": tier,
+                    "hops": hops,
+                    "path_weight": weight,
+                    "node_indices": nodes,
+                    "edge_indices": edges,
+                    "edge_dirs": dirs,
+                    "entity_ids": [idx_to_entity[n] for n in nodes],
+                    "conduit_hop_count": c_cnt,
+                    "conduit_hub_classes": c_classes,
+                }
+            )
+        return out
 
     unique_nodes = sorted({n for _, _, _, nodes, _, _ in results for n in nodes})
     id_rows = con.execute(
@@ -1812,18 +2709,23 @@ def find_shortest_paths(
     ).fetchall()
     node_to_entity = {int(nidx): str(eid) for nidx, eid in id_rows}
 
-    return [
-        {
-            "tier": tier,
-            "hops": hops,
-            "path_weight": weight,
-            "node_indices": nodes,
-            "edge_indices": edges,
-            "edge_dirs": dirs,
-            "entity_ids": [node_to_entity[n] for n in nodes],
-        }
-        for tier, hops, weight, nodes, edges, dirs in results
-    ]
+    out = []
+    for tier, hops, weight, nodes, edges, dirs in results:
+        c_cnt, c_classes = _path_conduit_telemetry(nodes, hub_classes)
+        out.append(
+            {
+                "tier": tier,
+                "hops": hops,
+                "path_weight": weight,
+                "node_indices": nodes,
+                "edge_indices": edges,
+                "edge_dirs": dirs,
+                "entity_ids": [node_to_entity[n] for n in nodes],
+                "conduit_hop_count": c_cnt,
+                "conduit_hub_classes": c_classes,
+            }
+        )
+    return out
 
 
 def query_links(
@@ -1862,25 +2764,36 @@ def build_graph(public_dir: Path, output: Path) -> None:
 
 def _run_shortest_path_cli(args: argparse.Namespace) -> None:
     if args.csr_dir is not None:
-        nodes_path = (args.csr_dir / "graph_nodes.parquet").resolve(strict=True)
-        topo_path = (args.csr_dir / "graph_topology.parquet").resolve(strict=True)
+        if args.active:
+            nodes_path = args.csr_dir / "graph_nodes_active.parquet"
+            topo_path = args.csr_dir / "graph_topology_active.parquet"
+        else:
+            nodes_path = args.csr_dir / "graph_nodes.parquet"
+            topo_path = args.csr_dir / "graph_topology.parquet"
     elif args.nodes is not None and args.topology is not None:
-        nodes_path = args.nodes.resolve(strict=True)
-        topo_path = args.topology.resolve(strict=True)
+        nodes_path = args.nodes
+        topo_path = args.topology
     else:
         raise ValueError("Provide either --csr-dir or both --nodes and --topology")
 
+    nodes_tbl = _open_non_symlink_parquet(nodes_path, label="CSR nodes Parquet")
+    topo_tbl = _open_non_symlink_parquet(topo_path, label="CSR topology Parquet")
+    hub_penalty_mode = normalize_hub_penalty_mode(getattr(args, "hub_penalty_mode", "log"))
+
     with duckdb.connect(":memory:", config={"threads": 2, "enable_external_access": False}) as con:
-        con.register("graph_nodes", pq.read_table(nodes_path))
-        con.register("graph_topology", pq.read_table(topo_path))
+        con.register("graph_nodes", nodes_tbl)
+        con.register("graph_topology", topo_tbl)
         if args.use_sql:
             register_six_degrees_macro(con)
             rows = con.execute(
                 """
-                SELECT tier, hops, path_weight, node_indices, edge_indices, edge_dirs
+                SELECT
+                    tier, hops, path_weight, node_indices, edge_indices, edge_dirs,
+                    conduit_hop_count, conduit_hub_classes
                 FROM six_degrees(
                     ?, ?, max_hops := ?, include_assumed_open := ?,
-                    tier1_hub_cap := ?, tier2_hub_cap := ?, max_paths := ?
+                    tier1_hub_cap := ?, tier2_hub_cap := ?, max_paths := ?,
+                    hub_penalty_mode := ?
                 )
             """,
                 [
@@ -1891,6 +2804,7 @@ def _run_shortest_path_cli(args: argparse.Namespace) -> None:
                     args.tier1_hub_cap,
                     args.tier2_hub_cap,
                     args.max_paths,
+                    hub_penalty_mode,
                 ],
             ).fetchall()
             unique_nodes = sorted({int(n) for r in rows for n in r[3]})
@@ -1910,6 +2824,8 @@ def _run_shortest_path_cli(args: argparse.Namespace) -> None:
                     "edge_indices": [int(e) for e in r[4]],
                     "edge_dirs": [int(d) for d in r[5]],
                     "entity_ids": [node_to_entity[int(n)] for n in r[3]],
+                    "conduit_hop_count": int(r[6]),
+                    "conduit_hub_classes": [str(c) for c in r[7]],
                 }
                 for r in rows
             ]
@@ -1923,6 +2839,7 @@ def _run_shortest_path_cli(args: argparse.Namespace) -> None:
                 tier1_hub_cap=args.tier1_hub_cap,
                 tier2_hub_cap=args.tier2_hub_cap,
                 max_paths=args.max_paths,
+                hub_penalty_mode=hub_penalty_mode,
             )
     print(json.dumps({"src": args.src, "dst": args.dst, "paths": paths}, indent=2))
 
@@ -1952,6 +2869,7 @@ def main(argv: Sequence[str] | None = None) -> None:
 
     p_path = sub.add_parser("shortest-path", help="Find Six-Degrees shortest paths over CSR Parquet.")
     p_path.add_argument("--csr-dir", type=Path, default=None)
+    p_path.add_argument("--active", action="store_true", help="Load graph_nodes_active/graph_topology_active from --csr-dir.")
     p_path.add_argument("--nodes", type=Path, default=None)
     p_path.add_argument("--topology", type=Path, default=None)
     p_path.add_argument("--src", required=True, type=str)
@@ -1961,6 +2879,7 @@ def main(argv: Sequence[str] | None = None) -> None:
     p_path.add_argument("--tier1-hub-cap", type=int, default=250)
     p_path.add_argument("--tier2-hub-cap", type=int, default=5000)
     p_path.add_argument("--max-paths", type=int, default=5)
+    p_path.add_argument("--hub-penalty-mode", type=str, default="log")
     p_path.add_argument("--use-sql", action="store_true")
 
     args = parser.parse_args(raw_argv)

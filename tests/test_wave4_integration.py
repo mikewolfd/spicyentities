@@ -1364,13 +1364,13 @@ def test_wave4_relationship_family_57_of_57_parity() -> None:
         "state_legislator_in": "revolving_door_hearings",
         "testified_representing": "revolving_door_hearings",
     }
-    assert len(guards.RELATIONSHIP_TYPES) == 87
+    assert len(guards.RELATIONSHIP_TYPES) == 99
     assert set(expected_families).issubset(set(guards.RELATIONSHIP_TYPES))
     for rel_type, expected_fam in sorted(expected_families.items()):
         got = entity_graph.classify_relationship_family(rel_type)
         assert got == expected_fam, f"{rel_type!r}: expected {expected_fam!r}, got {got!r}"
         assert got in entity_graph.RELATIONSHIP_FAMILIES
-    # Full 87-of-87 parity across Wave 4 + J0-6/J0-7 (3 predicates) + Wave C (26 predicates) + LegiScan (1 predicate)
+    # Full 99-of-99 parity across Wave 4 + J0-6/J0-7 (3) + Wave C (26) + LegiScan (1) + Wave 2 v73 (12)
     for rel_type in sorted(guards.RELATIONSHIP_TYPES):
         got = entity_graph.classify_relationship_family(rel_type)
         assert got in entity_graph.RELATIONSHIP_FAMILIES, f"Unmapped predicate: {rel_type!r}"

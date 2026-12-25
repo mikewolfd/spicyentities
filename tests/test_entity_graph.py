@@ -350,7 +350,12 @@ def test_export_csr_parquet_schema_bitmask_metadata_and_degrees(tmp_path: Path) 
     assert nodes_schema.remove_metadata() == graph.GRAPH_NODES_SCHEMA
 
     meta = {k.decode(): v.decode() for k, v in topo_schema.metadata.items()}
-    assert meta["spicyentities.graph_schema_version"] == "1"
+    assert meta["spicyentities.graph_schema_version"] == "2"
+    assert meta["spicyentities.csr_version"] == "2"
+    assert meta["spicyentities.csr_ordering"] == "current_first"
+    assert meta["spicyentities.csr_scope"] == "full"
+    assert meta["spicyentities.csr_node_count"] == "7"
+    assert meta["spicyentities.csr_edge_count"] == str(len(edges))
     assert meta["spicyentities.release_id"] == manifest["releaseId"]
     assert meta["spicyentities.lock_sha256"] == manifest["lockSha256"]
     assert meta["spicyentities.as_of"] == "2026-12-07"
@@ -366,6 +371,8 @@ def test_export_csr_parquet_schema_bitmask_metadata_and_degrees(tmp_path: Path) 
         "gleif_ultimate_parent",
         "ror_parent_of",
         "pudl_ex21_subsidiary_of",
+        "bank_holding_parent_of",
+        "telecom_holding_parent_of",
     ]
 
     topo = pq.read_table(topo_path)
@@ -739,4 +746,71 @@ def test_csr_cache_invalidates_when_graph_nodes_entity_id_changes(tmp_path: Path
         assert len(paths2) == 1 and paths2[0]["entity_ids"][0] == src_new and paths2[0]["entity_ids"][-1] == dst_new
     finally:
         con.close()
+
+
+def test_ci_invariant_every_guard_relationship_type_maps_to_explicit_disjoint_6_family() -> None:
+    """CI gate: 100% of guards.RELATIONSHIP_TYPES (all 99) explicitly map into one of 6 pairwise-disjoint families."""
+    from spicyentities import guards
+
+    assert graph.RELATIONSHIP_FAMILIES == (
+        "lobbying_fara",
+        "boards_leadership",
+        "ownership_control",
+        "sanctions_exclusions",
+        "revolving_door_hearings",
+        "grants_payments",
+    )
+    assert set(graph._FAMILY_PREDICATES) == set(graph.RELATIONSHIP_FAMILIES)
+
+    # All 6 family predicate sets must be strictly pairwise disjoint.
+    seen: dict[str, str] = {}
+    for fam in graph.RELATIONSHIP_FAMILIES:
+        for pred in graph._FAMILY_PREDICATES[fam]:
+            assert pred not in seen, f"Duplicate predicate {pred!r} in {seen[pred]!r} and {fam!r}"
+            seen[pred] = fam
+
+    # Every single registered guards.RELATIONSHIP_TYPES predicate must be explicitly listed.
+    assert len(guards.RELATIONSHIP_TYPES) == 99
+    for pred in sorted(guards.RELATIONSHIP_TYPES):
+        fam = graph.classify_relationship_family(pred)
+        assert fam is not None, f"Unmapped guards.RELATIONSHIP_TYPES predicate: {pred!r}"
+        assert fam in graph.RELATIONSHIP_FAMILIES
+        assert pred in graph._FAMILY_PREDICATES[fam], (
+            f"Predicate {pred!r} relied on substring fallback instead of explicit _FAMILY_PREDICATES[{fam!r}]"
+        )
+
+    # Verify exact 5 grant/payment predicates moved OUT of ownership_control INTO grants_payments.
+    moved = (
+        "granted_to",
+        "paid_vendor",
+        "pharma_payment_to_hospital",
+        "manufactures_covered_drug",
+        "election_vendor_paid_by",
+    )
+    for pred in moved:
+        assert graph.classify_relationship_family(pred) == "grants_payments"
+        assert pred not in graph._FAMILY_PREDICATES["ownership_control"]
+
+    # Verify all 12 locked seed-v73 predicates.
+    expected_v73 = {
+        "bank_holding_parent_of": "ownership_control",
+        "telecom_holding_parent_of": "ownership_control",
+        "broadcast_licensee_of": "ownership_control",
+        "nuclear_licensee_of": "ownership_control",
+        "utility_interlock_director_of": "boards_leadership",
+        "fed_reserve_director_of": "boards_leadership",
+        "university_president_of": "boards_leadership",
+        "audited_by": "boards_leadership",
+        "plan_service_provider_for": "boards_leadership",
+        "union_persuader_for": "lobbying_fara",
+        "faca_committee_member_of": "revolving_door_hearings",
+        "enforcement_action_against": "sanctions_exclusions",
+    }
+    for pred, expected_fam in expected_v73.items():
+        assert graph.classify_relationship_family(pred) == expected_fam
+
+    # No ambiguous 'grant'/'payment'/'vendor' substring fallback!
+    for ambiguous in ("custom_grant_award", "mystery_payment_link", "other_vendor_contract"):
+        assert graph.classify_relationship_family(ambiguous) is None
+
 

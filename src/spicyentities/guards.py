@@ -2326,13 +2326,13 @@ RELATIONSHIP_TYPES: Mapping[str, tuple[tuple[str, ...], tuple[str, ...]]] = {
         ("bioguide", "congressional_institution"),
     ),
     # Wave 2 / seed-v73 institutional, regulatory, oversight, and enforcement predicates (12 predicates).
-    # bank_holding_parent_of & telecom_holding_parent_of strictly orient (subject = child, object = parent)
+    # bank_holding_subsidiary_of & telecom_holding_subsidiary_of strictly orient (subject = child, object = parent)
     # to match entity_graph.PARENT_PREDICATES and cross-source SCC cycle detection.
-    "bank_holding_parent_of": (
+    "bank_holding_subsidiary_of": (
         ("fed_rssd", "fdic_cert", "lei", "sec", "sam", "ncua_charter", "org_mention"),
         ("fed_rssd", "fdic_cert", "lei", "sec", "sam", "org_mention"),
     ),
-    "telecom_holding_parent_of": (
+    "telecom_holding_subsidiary_of": (
         ("fcc_frn", "sam", "sec", "lei"),
         ("fcc_frn", "sam", "sec", "lei", "org_mention"),
     ),
@@ -2500,8 +2500,8 @@ RELATIONSHIP_AUDIENCE_RULES: Mapping[str, str] = {
     "state_official_dual_employment": PUBLIC_FEDERAL_RECORDS,
     "sponsored_official_travel": PUBLIC_FEDERAL_RECORDS,
     # Wave 2 / seed-v73 public regulatory, oversight, and enforcement records (12 predicates)
-    "bank_holding_parent_of": PUBLIC_FEDERAL_RECORDS,
-    "telecom_holding_parent_of": PUBLIC_FEDERAL_RECORDS,
+    "bank_holding_subsidiary_of": PUBLIC_FEDERAL_RECORDS,
+    "telecom_holding_subsidiary_of": PUBLIC_FEDERAL_RECORDS,
     "broadcast_licensee_of": PUBLIC_FEDERAL_RECORDS,
     "nuclear_licensee_of": PUBLIC_FEDERAL_RECORDS,
     "utility_interlock_director_of": PUBLIC_FEDERAL_RECORDS,
@@ -3366,7 +3366,9 @@ SELECT
             'pudl_ex21_subsidiary_of',
             'cms_direct_owner_of',
             'sec_adv_direct_owner_of',
-            'controlled_by_exempt_org'
+            'controlled_by_exempt_org',
+            'bank_holding_subsidiary_of',
+            'telecom_holding_subsidiary_of'
           )))
   + (SELECT COUNT(*) FROM ${object}
      WHERE relationship_type = 'ultimate_controller'

@@ -11,6 +11,9 @@ requires only a concise merge hook with zero conflicts.
 from __future__ import annotations
 
 from collections.abc import Mapping
+from types import MappingProxyType
+
+from spicyentities import schema_contract as _schema_contract
 
 from spicyentities.connector_spec import (
     CONNECTOR_NAME_RE,
@@ -325,34 +328,11 @@ WAVEC_RELATIONSHIP_TYPES: Mapping[str, tuple[tuple[str, ...], tuple[str, ...]]] 
     ),
 }
 
-WAVEC_RELATIONSHIP_FAMILY_MAP: Mapping[str, str] = {
-    "lobbied_agency": "lobbying_fara",
-    "lobbyist_conviction_recorded": "lobbying_fara",
-    "commented_on_agency": "lobbying_fara",
-    "represented_commenter": "lobbying_fara",
-    "filed_at_fcc": "lobbying_fara",
-    "represented_before_fcc": "lobbying_fara",
-    "lobbyist_connected_pac": "lobbying_fara",
-    "state_lobbies_for": "lobbying_fara",
-    "state_lobbyist_at": "lobbying_fara",
-    "state_lobbied_bill": "lobbying_fara",
-    "sponsored_official_travel": "lobbying_fara",
-    "granted_to": "grants_payments",
-    "pharma_payment_to_hospital": "grants_payments",
-    "manufactures_covered_drug": "grants_payments",
-    "paid_vendor": "grants_payments",
-    "election_vendor_paid_by": "grants_payments",
-    "supports_candidate": "boards_leadership",
-    "opposes_candidate": "boards_leadership",
-    "electioneering_about_candidate": "boards_leadership",
-    "fec_enforcement_respondent": "sanctions_exclusions",
-    "protested_procurement_at": "sanctions_exclusions",
-    "educated_at": "revolving_door_hearings",
-    "panel_colleague_of": "revolving_door_hearings",
-    "litigated_in_court": "revolving_door_hearings",
-    "law_firm_appeared_in_court": "revolving_door_hearings",
-    "state_official_dual_employment": "revolving_door_hearings",
-}
+_CONTRACT_PREDICATE_FAMILIES = _schema_contract.predicate_to_family()
+
+WAVEC_RELATIONSHIP_FAMILY_MAP: Mapping[str, str] = MappingProxyType(
+    {pred: _CONTRACT_PREDICATE_FAMILIES[pred] for pred in WAVEC_RELATIONSHIP_TYPES}
+)
 
 WAVEC_CANONICAL_SUBFAMILIES: Mapping[str, tuple[str, ...]] = {
     "philanthropy_grants": ("granted_to",),

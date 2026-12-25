@@ -551,18 +551,28 @@ def test_all_15_wave3_sql_guards_catch_violations_and_pass_on_clean_tables() -> 
         con.register(
             "entity_relationships",
             pa.table({
-                "relationship_type": ["ultimate_controller", "gleif_direct_parent"],
-                "method_version": ["alpha-icon@v1", "test@1"],
-                "asserted_by": ["alpha-icon", "gleif:rr-cdf"],
-                "evidence_locator": ["derived_ultimate_controllers#1", "gleif:rr-cdf#2"],
-                "assertion_basis": ["derived", "derived"],
+                "relationship_type": [
+                    "ultimate_controller",
+                    "gleif_direct_parent",
+                    "bank_holding_subsidiary_of",
+                    "telecom_holding_subsidiary_of",
+                ],
+                "method_version": ["alpha-icon@v1", "test@1", "test@1", "test@1"],
+                "asserted_by": ["alpha-icon", "gleif:rr-cdf", "fed:nic-relationships", "fcc:bdc-provider-ids"],
+                "evidence_locator": [
+                    "derived_ultimate_controllers#1",
+                    "gleif:rr-cdf#2",
+                    "fed-nic:test#3",
+                    "fcc:test#4",
+                ],
+                "assertion_basis": ["derived", "derived", "derived", "derived"],
             }),
         )
         con.register(
             "projected_relationships",
             pa.table({"relationship_type": ["ultimate_controller"], "asserted_by": ["alpha-icon@v1"]}),
         )
-        assert con.execute(q).fetchone()[0] == 3
+        assert con.execute(q).fetchone()[0] == 5
 
         # 9. guard:sec-adv-individuals-internal
         q = _df_to_duckdb(rel_rules["guard:sec-adv-individuals-internal"], "projected_relationships")
@@ -809,15 +819,21 @@ def test_all_15_wave3_sql_guards_catch_violations_and_pass_on_clean_tables() -> 
 def test_entity_graph_joint_parent_predicates_cycle_detection_and_derived_isolation(
     tmp_path: Path,
 ) -> None:
-    assert entity_graph.PARENT_PREDICATES == (
-        "ultimate_parent",
+    assert set(entity_graph.PARENT_PREDICATES) == {
+        "bank_holding_subsidiary_of",
+        "cms_ma_parent_of",
+        "controlled_by_exempt_org",
+        "epa_tri_parent_of",
         "gleif_direct_parent",
+        "gleif_subfund_of",
         "gleif_ultimate_parent",
-        "ror_parent_of",
         "pudl_ex21_subsidiary_of",
-        "bank_holding_parent_of",
-        "telecom_holding_parent_of",
-    )
+        "ror_parent_of",
+        "telecom_holding_subsidiary_of",
+        "ultimate_parent",
+    }
+    assert len(entity_graph.OWNERSHIP_SCC_PREDICATES) == 15
+    assert set(entity_graph.OWNERSHIP_SCC_ORIENTATION) == set(entity_graph.OWNERSHIP_SCC_PREDICATES)
 
     # Cross-predicate parent cycle: 0 --gleif_direct_parent--> 1 --pudl_ex21_subsidiary_of--> 2 --ultimate_parent--> 0
     # Plus an acyclic chain: 3 --gleif_direct_parent--> 4

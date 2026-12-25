@@ -365,15 +365,14 @@ def test_export_csr_parquet_schema_bitmask_metadata_and_degrees(tmp_path: Path) 
         "director_of",
         "ultimate_parent",
     ]
-    assert json.loads(meta["spicyentities.parent_predicates"]) == [
-        "ultimate_parent",
-        "gleif_direct_parent",
-        "gleif_ultimate_parent",
-        "ror_parent_of",
-        "pudl_ex21_subsidiary_of",
-        "bank_holding_parent_of",
-        "telecom_holding_parent_of",
-    ]
+    assert json.loads(meta["spicyentities.parent_predicates"]) == list(graph.PARENT_PREDICATES)
+    assert json.loads(meta["spicyentities.ownership_scc_predicates"]) == list(graph.OWNERSHIP_SCC_PREDICATES)
+    assert len(graph.PARENT_PREDICATES) == 11
+    assert len(graph.OWNERSHIP_SCC_PREDICATES) == 15
+    assert "bank_holding_subsidiary_of" in graph.PARENT_PREDICATES
+    assert "telecom_holding_subsidiary_of" in graph.PARENT_PREDICATES
+    assert "bank_holding_parent_of" not in graph.PARENT_PREDICATES
+    assert "telecom_holding_parent_of" not in graph.PARENT_PREDICATES
 
     topo = pq.read_table(topo_path)
     nodes = pq.read_table(nodes_path)
@@ -756,9 +755,9 @@ def test_ci_invariant_every_guard_relationship_type_maps_to_explicit_disjoint_6_
         "lobbying_fara",
         "boards_leadership",
         "ownership_control",
+        "grants_payments",
         "sanctions_exclusions",
         "revolving_door_hearings",
-        "grants_payments",
     )
     assert set(graph._FAMILY_PREDICATES) == set(graph.RELATIONSHIP_FAMILIES)
 
@@ -791,10 +790,10 @@ def test_ci_invariant_every_guard_relationship_type_maps_to_explicit_disjoint_6_
         assert graph.classify_relationship_family(pred) == "grants_payments"
         assert pred not in graph._FAMILY_PREDICATES["ownership_control"]
 
-    # Verify all 12 locked seed-v73 predicates.
+    # Verify all 12 locked seed-v73 predicates (with user-approved *_subsidiary_of renames).
     expected_v73 = {
-        "bank_holding_parent_of": "ownership_control",
-        "telecom_holding_parent_of": "ownership_control",
+        "bank_holding_subsidiary_of": "ownership_control",
+        "telecom_holding_subsidiary_of": "ownership_control",
         "broadcast_licensee_of": "ownership_control",
         "nuclear_licensee_of": "ownership_control",
         "utility_interlock_director_of": "boards_leadership",

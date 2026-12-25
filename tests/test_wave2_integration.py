@@ -1311,7 +1311,7 @@ def test_wave2_multi_connector_end_to_end_engine_guards_spine_brake_v2_csr_and_i
     assert churn_report["addedCount"] >= 5  # Congress anchors + SEC person + OFAC orgs
 
     # 6. Export publication.v2 (sharded) + CSR graph_topology.parquet + verify_export_dir!
-    release_id = "urn:spicyentities:release:seed-v69:wave2e2e0001"
+    release_id = "urn:spicyentities:release:seed-v72:wave2e2e0001"
     compiled_cat = tmp_path / "wave2-compiled-cat"
     compiled_cat.mkdir()
     versions = []

@@ -179,13 +179,15 @@ def _build_synthetic_calibrator() -> Any:
 
 
 # ---------------------------------------------------------------------------
-# 1. Wave 4 Connector Registry (32 total), RefSpec (84), Multiplicity & Enclave
+# 1. Wave 4 Connector Registry (32 total), RefSpec (113), Multiplicity & Enclave
 # ---------------------------------------------------------------------------
 
 
 def test_wave4_connectors_refspec_multiplicity_enclave_and_lineage() -> None:
-    assert len(EXPECTED_DEFINITION_NAMES) == 84
+    assert len(EXPECTED_DEFINITION_NAMES) == 113
     assert "state-charter-id" in EXPECTED_DEFINITION_NAMES
+    required_defs = {stem for stem in guards.SYSTEM_DEFINITIONS.values() if stem is not None}
+    assert required_defs <= set(EXPECTED_DEFINITION_NAMES)
 
     w4 = get_wave4_connectors()
     all_c = get_all_connectors()

@@ -269,6 +269,10 @@ def test_audience_policy_constants_and_discovery_classification() -> None:
     assert {"witness_public_mint_admissions", "witness-public-mint-admissions"} <= ddk_sidecar.FORBIDDEN_SIDECAR_NAMES
     assert ANCHORED["sam"] == ("sam_registrant", "publishable")
     assert ANCHORED["fec_committee"] == ("political_committee", "publishable")
+    internal_only_types = {
+        "insider_other_role_of",
+        "former_insider_role_of",
+    }
     expected_types = {
         "committee_member",
         "judge_of",
@@ -320,6 +324,8 @@ def test_audience_policy_constants_and_discovery_classification() -> None:
         # Wave 3B
         "gleif_direct_parent",
         "gleif_ultimate_parent",
+        "gleif_fund_managed_by",
+        "gleif_subfund_of",
         "pudl_ex21_subsidiary_of",
         # Wave 3C
         "sec_adv_direct_owner_of",
@@ -333,9 +339,39 @@ def test_audience_policy_constants_and_discovery_classification() -> None:
         "epa_tri_parent_of",
         # Wave 4A
         "state_corporate_manager_of",
+        "state_charter_merged_into",
+        # Wave C Dark-R2 institutional predicates
+        "granted_to",
+        "lobbied_agency",
+        "lobbyist_conviction_recorded",
+        "commented_on_agency",
+        "represented_commenter",
+        "pharma_payment_to_hospital",
+        "manufactures_covered_drug",
+        "supports_candidate",
+        "opposes_candidate",
+        "electioneering_about_candidate",
+        "fec_enforcement_respondent",
+        "lobbyist_connected_pac",
+        "paid_vendor",
+        "educated_at",
+        "panel_colleague_of",
+        "litigated_in_court",
+        "law_firm_appeared_in_court",
+        "filed_at_fcc",
+        "represented_before_fcc",
+        "protested_procurement_at",
+        "election_vendor_paid_by",
+        "state_lobbies_for",
+        "state_lobbyist_at",
+        "state_lobbied_bill",
+        "lobbied_bill_sponsored_by",
+        "state_official_dual_employment",
+        "sponsored_official_travel",
     }
     assert set(RELATIONSHIP_AUDIENCE_RULES) == expected_types
     assert set(RELATIONSHIP_AUDIENCE_RULES) <= set(RELATIONSHIP_TYPES)
+    assert set(RELATIONSHIP_TYPES) - set(RELATIONSHIP_AUDIENCE_RULES) == internal_only_types
     assert "insider_other_role_of" not in RELATIONSHIP_AUDIENCE_RULES
     assert "former_insider_role_of" not in RELATIONSHIP_AUDIENCE_RULES
     assert all(ruling == PUBLIC_FEDERAL_RECORDS for ruling in RELATIONSHIP_AUDIENCE_RULES.values())

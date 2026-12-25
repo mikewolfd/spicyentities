@@ -23,6 +23,34 @@ def test_icpsr_crosswalk_is_text_dated_and_additive():
           'publishable' AS audience, DATE '2020-12-31' AS as_of;
     """)
     sql = (REPO_ROOT / "datamap/answers/sql/person_crosswalk.sql").read_text()
+    expected_cols = [
+        "person_id",
+        "as_of",
+        "canonical_name",
+        "primary_role",
+        "birth_year",
+        "status",
+        "audience",
+        "bioguide_id",
+        "fjc_nid",
+        "courtlistener_person_id",
+        "scdb_justice_id",
+        "fec_candidate_id",
+        "npi",
+        "identifier_count",
+        "affiliation_count",
+        "icpsr_id",
+        "fec_candidate_ids",
+        "has_multiple_fec_candidates",
+        "icpsr_ids",
+        "ct_witness_appearance_key",
+        "lda_lobbyist_id",
+        "sec_person_cik",
+        "ocd_person_id",
+        "wikidata_id",
+        "senate_nomination_id",
+        "opm_plum_appointee_id",
+    ]
     for when, code, count, codes in [
         (date(2019, 1, 1), None, 0, None),
         (date(2020, 12, 31), "1234", 2, ["1234", "3456"]),
@@ -30,6 +58,18 @@ def test_icpsr_crosswalk_is_text_dated_and_additive():
     ]:
         result = con.execute(sql, {"as_of": when})
         cols = [d[0] for d in result.description]
-        assert cols[-4:] == ["icpsr_id", "fec_candidate_ids", "has_multiple_fec_candidates", "icpsr_ids"]
-        row = result.fetchone()
-        assert row[-6:] == (count, 1 if when == date(2020, 12, 31) else None, code, None, False, codes)
+        assert cols == expected_cols
+        assert cols[15:19] == ["icpsr_id", "fec_candidate_ids", "has_multiple_fec_candidates", "icpsr_ids"]
+        row = dict(zip(cols, result.fetchone(), strict=True))
+        assert row["identifier_count"] == count
+        assert row["affiliation_count"] == (1 if when == date(2020, 12, 31) else None)
+        assert row["icpsr_id"] == code
+        if code is not None:
+            assert isinstance(row["icpsr_id"], str)
+        assert row["fec_candidate_ids"] is None
+        assert row["has_multiple_fec_candidates"] is False
+        assert row["icpsr_ids"] == codes
+        if codes is not None:
+            assert all(isinstance(v, str) for v in row["icpsr_ids"])
+        for ext_col in expected_cols[19:]:
+            assert row[ext_col] is None

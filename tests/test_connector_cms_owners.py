@@ -125,10 +125,33 @@ def _pin_parquet(path: Path, table: pa.Table, *, system: str) -> ConnectorInputP
 
 def _apply_stream_3a_fragment_in_memory(
     monkeypatch: pytest.MonkeyPatch,
+    *,
+    npi_multiplicity: str | None = None,
 ) -> dict[str, Any]:
-    """Simulate 3-INT wiring of stream_3a.json in-memory without editing any shared file."""
+    """Simulate 3-INT wiring of stream_3a.json in-memory without editing any shared file.
+
+    When ``npi_multiplicity`` is omitted, keeps ``guards.MULTIPLICITY_OVERRIDES`` (production
+    ``npi="multiple"``) so ``cms_owners.py`` and ``connector_engine.py`` stay 100% consistent.
+    Pass ``npi_multiplicity="once_per_entity"`` to test legacy single-NPI holding consistently
+    across both ``guards.MULTIPLICITY_OVERRIDES`` and ``connector_engine.once_per_entity_systems``.
+    """
     frag = json.loads(FRAGMENT_PATH.read_text(encoding="utf-8"))
     g = frag["guards"]
+
+    if npi_multiplicity is not None:
+        if npi_multiplicity not in ("once_per_entity", "multiple"):
+            raise ValueError(f"Unsupported npi_multiplicity={npi_multiplicity!r}")
+        monkeypatch.setattr(
+            guards,
+            "MULTIPLICITY_OVERRIDES",
+            {**guards.MULTIPLICITY_OVERRIDES, "npi": npi_multiplicity},
+        )
+
+    effective_npi_mult = (
+        npi_multiplicity
+        if npi_multiplicity is not None
+        else guards.system_multiplicity("npi")
+    )
 
     new_sys_defs = {**guards.SYSTEM_DEFINITIONS, **g["system_definitions"]}
     new_sys_kinds = {
@@ -171,7 +194,12 @@ def _apply_stream_3a_fragment_in_memory(
         return orig_system_pattern(sys_name)
 
     def _patched_once() -> tuple[str, ...]:
-        return tuple(sorted({*orig_once(), "cms_pac_id", "npi"}))
+        once = {*orig_once(), "cms_pac_id"}
+        if effective_npi_mult == "once_per_entity":
+            once.add("npi")
+        else:
+            once.discard("npi")
+        return tuple(sorted(once))
 
     for mod in (connector_spec, connector_engine):
         if hasattr(mod, "SYSTEM_DEFINITIONS"):
@@ -947,11 +975,26 @@ def test_cms_owners_full_stage1_to_stage4_run_connectors_integration(
         con.close()
 
 
+@pytest.mark.parametrize("npi_mode", ["once_per_entity", "multiple"])
 def test_multi_npi_hospital_subparts_stage1_to_stage4_zero_identifier_conflicts(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, npi_mode: str
 ) -> None:
-    """Finding 2 regression: multi-NPI hospital (MULTIPLE NPI FLAG='Y') produces ZERO identifier-conflict rows."""
-    _apply_stream_3a_fragment_in_memory(monkeypatch)
+    """Finding 2 / J0-8 regression: multi-NPI hospital subparts produce ZERO identifier-conflict rows
+    in both legacy single-NPI mode (held on cms-npi-multi-pac) and production multi-NPI mode
+    (both Type-2 subpart NPIs admitted cleanly while clinician nppes remains once_per_entity)."""
+    if npi_mode == "once_per_entity":
+        _apply_stream_3a_fragment_in_memory(
+            monkeypatch, npi_multiplicity="once_per_entity"
+        )
+        assert guards.system_multiplicity("npi") == "once_per_entity"
+        assert "npi" in connector_engine.once_per_entity_systems()
+    else:
+        _apply_stream_3a_fragment_in_memory(monkeypatch)
+        assert guards.MULTIPLICITY_OVERRIDES["npi"] == "multiple"
+        assert guards.system_multiplicity("npi") == "multiple"
+        assert "npi" not in connector_engine.once_per_entity_systems()
+    assert guards.system_multiplicity("nppes") == "once_per_entity"
+    assert "nppes" in connector_engine.once_per_entity_systems()
     base, ledger_path = _build_frozen_base(tmp_path)
 
     enr_tbl = pa.Table.from_pylist(
@@ -1030,26 +1073,13 @@ def test_multi_npi_hospital_subparts_stage1_to_stage4_zero_identifier_conflicts(
             ),
         )
 
-        # ZERO Stage 4A identifier-conflict rows!
+        # ZERO Stage 4A identifier-conflict rows in either mode!
         assert (
             con.execute(
                 "SELECT COUNT(*) FROM review_queue WHERE category = 'identifier-conflict'"
             ).fetchone()[0]
             == 0
         )
-        # Both subpart NPIs held strictly on npi with right_source_system IS NULL!
-        held_npis = con.execute(
-            """
-            SELECT left_source_identifier, right_source_system, ruling
-            FROM review_queue
-            WHERE category = 'cms-npi-multi-pac'
-            ORDER BY left_source_identifier
-            """
-        ).fetchall()
-        assert held_npis == [
-            ("1111111111", None, CMS_RULING_NPI_MULTI_PAC),
-            ("2222222222", None, CMS_RULING_NPI_MULTI_PAC),
-        ]
         # Hospital PAC minted cleanly with its CCN and BOTH DBA labels intact!
         hosp_org = con.execute(
             "SELECT org_id FROM entity_identifiers WHERE source_system = 'cms_pac_id' AND source_identifier = '7777888899'"
@@ -1060,6 +1090,37 @@ def test_multi_npi_hospital_subparts_stage1_to_stage4_zero_identifier_conflicts(
             ).fetchone()[0]
             == hosp_org
         )
+        held_npis = con.execute(
+            """
+            SELECT left_source_identifier, right_source_system, ruling
+            FROM review_queue
+            WHERE category = 'cms-npi-multi-pac'
+            ORDER BY left_source_identifier
+            """
+        ).fetchall()
+        indexed_npis = [
+            r[0]
+            for r in con.execute(
+                """
+                SELECT source_identifier
+                FROM entity_identifiers
+                WHERE source_system = 'npi' AND org_id = ?
+                ORDER BY source_identifier
+                """,
+                [hosp_org],
+            ).fetchall()
+        ]
+        if npi_mode == "once_per_entity":
+            # Legacy single-NPI mode: both subpart NPIs held strictly on npi with right_source_system IS NULL!
+            assert held_npis == [
+                ("1111111111", None, CMS_RULING_NPI_MULTI_PAC),
+                ("2222222222", None, CMS_RULING_NPI_MULTI_PAC),
+            ]
+            assert indexed_npis == []
+        else:
+            # Production J0-8 multi-NPI mode: both Type-2 subpart NPIs admitted cleanly onto the same hospital PAC!
+            assert held_npis == []
+            assert indexed_npis == ["1111111111", "2222222222"]
         dbas = {
             r[0]
             for r in con.execute(

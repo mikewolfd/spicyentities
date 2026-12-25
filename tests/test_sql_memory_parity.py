@@ -34,6 +34,20 @@ AS_OF = SEED_PARAMETERS["as_of"]
 AS_OF_DATE = date.fromisoformat(AS_OF)
 
 
+_EXPECTED_ORG_CROSSWALK_COLS = [
+    "org_id", "as_of", "canonical_name", "org_kind", "parent_org_id", "status", "audience",
+    "agency_id", "agency_code", "uei", "ein", "sec_cik", "fec_committee_id",
+    "lda_registrant_id", "lda_client_id", "state", "country",
+    "identifier_count", "affiliated_person_count", "regulations_gov_agency_codes",
+    # J1-4 Wave 3/4 trailing identifier columns
+    "state_charter_id", "fcc_frn", "lei", "cms_pac_id", "gleif_ra_entity",
+    "cms_ccn", "sec_crd", "sec_adv_file", "org_npi", "bic",
+    "dotgov_domain", "ofac_uid", "ipeds_unitid", "opeid", "fara_reg",
+    "ror_id", "fdic_cert", "ocd_organization_id", "epa_tri_facility_id",
+    "epa_frs_id", "mic",
+]
+
+
 def _read_sql(filename: str, *, as_of: str = AS_OF) -> str:
     return (DATAMAP_ROOT / "answers/sql" / filename).read_text(encoding="utf-8").replace("$as_of", f"'{as_of}'")
 
@@ -79,7 +93,8 @@ def test_organization_crosswalk_sql_compact_fixture_parity() -> None:
         pa.table(
             {
                 "entity_kind": [
-                    "organization",  # org:0001 current SAM UEI
+                    "organization",  # org:0001 current publishable SAM UEI
+                    "organization",  # org:0001 internal-only LEI (excluded on publishable org)
                     "organization",  # org:0002 current FEC committee
                     "organization",  # org:0003 federal_agencies (min picks 'alpha-agency')
                     "organization",  # org:0003 federal_agencies second current slug
@@ -88,7 +103,9 @@ def test_organization_crosswalk_sql_compact_fixture_parity() -> None:
                     "organization",  # org:0003 sec
                     "organization",  # org:0003 lda_registrant
                     "organization",  # org:0003 lda_client
-                    "organization",  # org:0003 unprojected system (ror) still counts in identifier_count
+                    "organization",  # org:0003 ror (projected as ror_id)
+                    "organization",  # org:0003 state_charter (Wave 4A trailing column)
+                    "organization",  # org:0003 unprojected system (sec_series) still counts in identifier_count
                     "organization",  # org:0003 expired federal_agencies (excluded)
                     "organization",  # org:0003 future ein (excluded)
                     "organization",  # org:0004 expired only -> 0 current identifiers
@@ -98,6 +115,7 @@ def test_organization_crosswalk_sql_compact_fixture_parity() -> None:
                 ],
                 "source_system": [
                     "sam",
+                    "lei",
                     "fec_committee",
                     "federal_agencies",
                     "federal_agencies",
@@ -107,6 +125,8 @@ def test_organization_crosswalk_sql_compact_fixture_parity() -> None:
                     "lda_registrant",
                     "lda_client",
                     "ror",
+                    "state_charter",
+                    "sec_series",
                     "federal_agencies",
                     "ein",
                     "sam",
@@ -116,6 +136,7 @@ def test_organization_crosswalk_sql_compact_fixture_parity() -> None:
                 ],
                 "source_identifier": [
                     "UEI000000001",
+                    "549300INTERNAL000001",
                     "C00000002",
                     "zulu-agency",
                     "alpha-agency",
@@ -125,6 +146,8 @@ def test_organization_crosswalk_sql_compact_fixture_parity() -> None:
                     "10001",
                     "20001",
                     "012345678",
+                    "US-DE|1234567",
+                    "S000000003",
                     "000-expired-agency",
                     "000000000",
                     "UEI000000004",
@@ -132,10 +155,13 @@ def test_organization_crosswalk_sql_compact_fixture_parity() -> None:
                     "0000000012",
                     "0000000013",
                 ],
-                "person_id": [None] * 13 + ["person:0001", "person:0002", "person:0003"],
+                "person_id": [None] * 16 + ["person:0001", "person:0002", "person:0003"],
                 "org_id": [
                     "org:0001",
+                    "org:0001",
                     "org:0002",
+                    "org:0003",
+                    "org:0003",
                     "org:0003",
                     "org:0003",
                     "org:0003",
@@ -153,9 +179,12 @@ def test_organization_crosswalk_sql_compact_fixture_parity() -> None:
                 ],
                 "valid_from": [
                     None,
+                    None,
                     date(2020, 1, 1),
                     None,
                     AS_OF_DATE,       # inclusive lower bound
+                    None,
+                    None,
                     None,
                     None,
                     None,
@@ -171,7 +200,10 @@ def test_organization_crosswalk_sql_compact_fixture_parity() -> None:
                 ],
                 "valid_through": [
                     None,
+                    None,
                     AS_OF_DATE,        # inclusive upper bound
+                    None,
+                    None,
                     None,
                     None,
                     None,
@@ -187,6 +219,27 @@ def test_organization_crosswalk_sql_compact_fixture_parity() -> None:
                     None,
                     date(2025, 1, 1),    # before as_of
                 ],
+                "audience": [
+                    "publishable",
+                    "internal_evidence_only",
+                    "publishable",
+                    "publishable",
+                    "publishable",
+                    "publishable",
+                    "publishable",
+                    "publishable",
+                    "publishable",
+                    "publishable",
+                    "publishable",
+                    "publishable",
+                    "publishable",
+                    "publishable",
+                    "publishable",
+                    "internal_evidence_only",
+                    "publishable",
+                    "internal_evidence_only",
+                    "internal_evidence_only",
+                ],
             },
             schema=pa.schema([
                 ("entity_kind", pa.string()),
@@ -196,6 +249,7 @@ def test_organization_crosswalk_sql_compact_fixture_parity() -> None:
                 ("org_id", pa.string()),
                 ("valid_from", pa.date32()),
                 ("valid_through", pa.date32()),
+                ("audience", pa.string()),
             ]),
         ),
     )
@@ -211,15 +265,11 @@ def test_organization_crosswalk_sql_compact_fixture_parity() -> None:
 
     rel = con.execute(_read_sql("organization_crosswalk.sql"))
     cols = [desc[0] for desc in rel.description]
-    assert cols == [
-        "org_id", "as_of", "canonical_name", "org_kind", "parent_org_id", "status", "audience",
-        "agency_id", "agency_code", "uei", "ein", "sec_cik", "fec_committee_id",
-        "lda_registrant_id", "lda_client_id", "state", "country",
-        "identifier_count", "affiliated_person_count", "regulations_gov_agency_codes",
-    ]
+    assert cols == _EXPECTED_ORG_CROSSWALK_COLS
     rows = {row["org_id"]: row for row in (dict(zip(cols, rec, strict=True)) for rec in rel.fetchall())}
     assert set(rows) == {"org:0001", "org:0002", "org:0003", "org:0004"}
 
+    empty_wave34 = {col: None for col in _EXPECTED_ORG_CROSSWALK_COLS[20:]}
     assert rows["org:0001"] == {
         "org_id": "org:0001", "as_of": AS_OF_DATE, "canonical_name": "SAM Corp", "org_kind": "business",
         "parent_org_id": None, "status": "active", "audience": "publishable",
@@ -227,6 +277,7 @@ def test_organization_crosswalk_sql_compact_fixture_parity() -> None:
         "fec_committee_id": None, "lda_registrant_id": None, "lda_client_id": None,
         "state": "VA", "country": "US", "identifier_count": 1, "affiliated_person_count": 0,
         "regulations_gov_agency_codes": None,
+        **empty_wave34,
     }
     assert rows["org:0002"]["fec_committee_id"] == "C00000002"
     assert rows["org:0002"]["identifier_count"] == 1
@@ -237,8 +288,11 @@ def test_organization_crosswalk_sql_compact_fixture_parity() -> None:
         "parent_org_id": None, "status": "active", "audience": "publishable",
         "agency_id": "alpha-agency", "agency_code": "AGY", "uei": None, "ein": "123456789",
         "sec_cik": "0000000003", "fec_committee_id": None, "lda_registrant_id": "10001", "lda_client_id": "20001",
-        "state": "DC", "country": "US", "identifier_count": 8, "affiliated_person_count": 1,
+        "state": "DC", "country": "US", "identifier_count": 10, "affiliated_person_count": 1,
         "regulations_gov_agency_codes": ["AGY"],
+        **empty_wave34,
+        "state_charter_id": "US-DE|1234567",
+        "ror_id": "012345678",
     }
     assert rows["org:0004"]["identifier_count"] == 0
     assert rows["org:0004"]["uei"] is None
@@ -305,21 +359,35 @@ def test_person_crosswalk_sql_trailing_arrays_and_audience_scoped_identifier_cou
                'k1' AS relationship_key, 'publishable' AS audience, DATE '{AS_OF}' AS as_of""")
     rel = con.execute(_read_sql("person_crosswalk.sql"))
     cols = [d[0] for d in rel.description]
-    assert cols[-4:] == ["icpsr_id", "fec_candidate_ids", "has_multiple_fec_candidates", "icpsr_ids"]
+    expected_person_cols = [
+        "person_id", "as_of", "canonical_name", "primary_role", "birth_year", "status", "audience",
+        "bioguide_id", "fjc_nid", "courtlistener_person_id", "scdb_justice_id", "fec_candidate_id", "npi",
+        "identifier_count", "affiliation_count",
+        "icpsr_id", "fec_candidate_ids", "has_multiple_fec_candidates", "icpsr_ids",
+        # J1-4 trailing identifier columns
+        "ct_witness_appearance_key", "lda_lobbyist_id", "sec_person_cik",
+        "ocd_person_id", "wikidata_id", "senate_nomination_id", "opm_plum_appointee_id",
+    ]
+    assert cols == expected_person_cols
+    assert cols[15:19] == ["icpsr_id", "fec_candidate_ids", "has_multiple_fec_candidates", "icpsr_ids"]
     rows = {r["person_id"]: r for r in (dict(zip(cols, rec, strict=True)) for rec in rel.fetchall())}
-    # person:0001 has 4 publishable IDs + 1 internal held witness ID -> identifier_count == 4 (public count).
+    # person:0001 has 4 publishable IDs + 1 internal held witness ID -> identifier_count == 4 (public count),
+    # and internal ct_witness_appearance must NOT leak into ct_witness_appearance_key.
     assert rows["person:0001"]["identifier_count"] == 4
     assert rows["person:0001"]["fec_candidate_id"] == "H0CA00001"
     assert rows["person:0001"]["fec_candidate_ids"] == ["H0CA00001", "S0CA00001"]
     assert rows["person:0001"]["has_multiple_fec_candidates"] is True
     assert rows["person:0001"]["icpsr_ids"] == ["12345"]
-    # person:0002 is internal -> counts all valid identifiers (1).
+    assert rows["person:0001"]["ct_witness_appearance_key"] is None
+    # person:0002 is internal -> counts and projects all valid identifiers (1).
     assert rows["person:0002"]["identifier_count"] == 1
     assert rows["person:0002"]["fec_candidate_ids"] is None
     assert rows["person:0002"]["has_multiple_fec_candidates"] is False
+    assert rows["person:0002"]["ct_witness_appearance_key"] == "01bf15bf4423cf7b"
     # person:0003 has 1 FEC candidate -> has_multiple_fec_candidates is False.
     assert rows["person:0003"]["fec_candidate_ids"] == ["H0NY00003"]
     assert rows["person:0003"]["has_multiple_fec_candidates"] is False
+    assert rows["person:0003"]["ct_witness_appearance_key"] is None
 
 
 def test_entity_resolution_sql_compact_fixture_parity() -> None:
@@ -657,7 +725,8 @@ def test_certified_organization_crosswalk_zero_row_diff() -> None:
 
     rewritten_cols = [c[0] for c in con.execute("DESCRIBE rewritten").fetchall()]
     certified_cols = [c[0] for c in con.execute("DESCRIBE certified").fetchall()]
-    assert rewritten_cols[-1] == "regulations_gov_agency_codes"
+    assert rewritten_cols == _EXPECTED_ORG_CROSSWALK_COLS
+    assert rewritten_cols[19] == "regulations_gov_agency_codes"
     shared_cols = certified_cols if rewritten_cols[: len(certified_cols)] == certified_cols else rewritten_cols
     assert rewritten_cols[: len(shared_cols)] == shared_cols
     col_list = ", ".join(shared_cols)

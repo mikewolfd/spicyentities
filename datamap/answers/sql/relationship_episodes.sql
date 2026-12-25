@@ -1,6 +1,10 @@
--- Coalesced relationship assertion episodes projected to current entities at $as_of.
--- One row per (relationship_key, asserted_by, episode_ordinal): endpoints resolve through an identifier
--- current at $as_of (one redirect hop) or, for a mention, through a current positive judgement.
+-- Coalesced relationship assertion episodes projected to entities at $as_of.
+-- One row per (relationship_key, asserted_by, episode_ordinal): current endpoints resolve through an
+-- identifier current at $as_of (one redirect hop) or, for a mention, through a current positive judgement;
+-- historical dated edges (valid_from IS NOT NULL and date_precision <> 'unknown') also resolve against
+-- expired identifiers whose [valid_from, valid_through] overlaps the edge interval (or via 1-hop merged
+-- entity_redirects when the identifier started on or before the edge ended), while strict $as_of checks
+-- remain enforced on is_current and assumed_open in answers/projected-relationships.
 -- Projection-only committee_member deduplication collapses org_mention and house_committee assertions for
 -- the same (subject_entity_id, object_entity_id) onto a single canonical key (preferring house_committee),
 -- leaving linked/entity-relationships and all mention judgements untouched.
@@ -12,18 +16,23 @@ WITH obj_keys AS (
   FROM entity_relationships
   WHERE object_system NOT IN ('org_mention', 'person_mention')
 ),
--- Keep entity_identifiers (11M+ rows) on the streaming probe side by comparing valid_from/valid_through
+-- Keep entity_identifiers (11M+ rows) on the streaming probe side by comparing valid_from
 -- against k.cutoff instead of a pre-join FilterExec whose default selectivity estimate makes DataFusion 53
 -- swap the entire entity_identifiers table onto the CollectLeft hash-join build side.
 obj_idx AS (
   SELECT k.source_system, k.source_identifier,
     COALESCE(r.current_id, COALESCE(i.person_id, i.org_id)) AS entity_id,
-    CASE WHEN i.audience = 'publishable' THEN 1 ELSE 0 END AS id_pub
+    CASE WHEN i.audience = 'publishable' THEN 1 ELSE 0 END AS id_pub,
+    i.valid_from AS id_valid_from,
+    i.valid_through AS id_valid_through,
+    CASE WHEN (i.valid_from IS NULL OR i.valid_from <= k.cutoff)
+          AND (i.valid_through IS NULL OR i.valid_through >= k.cutoff)
+         THEN 1 ELSE 0 END AS is_current_id,
+    CASE WHEN r.current_id IS NOT NULL THEN 1 ELSE 0 END AS is_redirected
   FROM obj_keys AS k
   JOIN entity_identifiers AS i ON i.source_system = k.source_system AND i.source_identifier = k.source_identifier
   LEFT JOIN entity_redirects AS r ON r.superseded_id = COALESCE(i.person_id, i.org_id)
-  WHERE (i.valid_from IS NULL OR i.valid_from <= k.cutoff)
-    AND (i.valid_through IS NULL OR i.valid_through >= k.cutoff)
+  WHERE i.valid_from IS NULL OR i.valid_from <= k.cutoff
 ),
 mention_judgement AS (
   SELECT j.right_source_system AS source_system, j.right_source_identifier AS source_identifier,
@@ -41,12 +50,19 @@ mention_judgement AS (
 mention AS (
   SELECT m.source_system, m.source_identifier,
     COALESCE(r.current_id, COALESCE(i.person_id, i.org_id)) AS entity_id,
-    MIN(CASE WHEN i.audience = 'publishable' THEN 1 ELSE 0 END) AS id_pub
+    MIN(CASE WHEN i.audience = 'publishable' THEN 1 ELSE 0 END) AS id_pub,
+    CASE WHEN MIN(CASE WHEN i.valid_from IS NULL THEN 0 ELSE 1 END) = 0
+         THEN CAST(NULL AS DATE) ELSE MIN(i.valid_from) END AS id_valid_from,
+    CASE WHEN MAX(CASE WHEN i.valid_through IS NULL THEN 1 ELSE 0 END) = 1
+         THEN CAST(NULL AS DATE) ELSE MAX(i.valid_through) END AS id_valid_through,
+    MAX(CASE WHEN (i.valid_from IS NULL OR i.valid_from <= m.cutoff)
+              AND (i.valid_through IS NULL OR i.valid_through >= m.cutoff)
+             THEN 1 ELSE 0 END) AS is_current_id,
+    MAX(CASE WHEN r.current_id IS NOT NULL THEN 1 ELSE 0 END) AS is_redirected
   FROM mention_judgement AS m
   JOIN entity_identifiers AS i ON i.source_system = m.other_system AND i.source_identifier = m.other_identifier
   LEFT JOIN entity_redirects AS r ON r.superseded_id = COALESCE(i.person_id, i.org_id)
-  WHERE (i.valid_from IS NULL OR i.valid_from <= m.cutoff)
-    AND (i.valid_through IS NULL OR i.valid_through >= m.cutoff)
+  WHERE i.valid_from IS NULL OR i.valid_from <= m.cutoff
   GROUP BY m.source_system, m.source_identifier, COALESCE(r.current_id, COALESCE(i.person_id, i.org_id))
 ),
 -- Keep spine_audience unfiltered so DataFusion 53 preserves exact Parquet row counts (10.9M+ rows)
@@ -57,18 +73,32 @@ spine_audience AS (
   SELECT org_id AS entity_id, audience FROM organizations
 ),
 obj_endpoint_raw AS (
-  SELECT source_system, source_identifier, MIN(entity_id) AS entity_id, MIN(id_pub) AS id_pub
+  SELECT source_system, source_identifier,
+    MIN(entity_id) AS entity_id,
+    MIN(id_pub) AS id_pub,
+    CASE WHEN MIN(CASE WHEN id_valid_from IS NULL THEN 0 ELSE 1 END) = 0
+         THEN CAST(NULL AS DATE) ELSE MIN(id_valid_from) END AS id_valid_from,
+    CASE WHEN MAX(CASE WHEN id_valid_through IS NULL THEN 1 ELSE 0 END) = 1
+         THEN CAST(NULL AS DATE) ELSE MAX(id_valid_through) END AS id_valid_through,
+    MAX(is_current_id) AS is_current_id,
+    MAX(is_redirected) AS is_redirected
   FROM (
-    SELECT source_system, source_identifier, entity_id, id_pub FROM obj_idx
+    SELECT source_system, source_identifier, entity_id, id_pub, id_valid_from, id_valid_through, is_current_id, is_redirected FROM obj_idx
     UNION ALL
-    SELECT source_system, source_identifier, entity_id, id_pub FROM mention
+    SELECT source_system, source_identifier, entity_id, id_pub, id_valid_from, id_valid_through, is_current_id, is_redirected FROM mention
   ) AS u
   GROUP BY source_system, source_identifier
 ),
 obj_endpoint AS (
   SELECT o.source_system, o.source_identifier,
     MIN(o.entity_id) AS entity_id,
-    MIN(CASE WHEN a.audience = 'publishable' AND o.id_pub = 1 THEN 1 ELSE 0 END) AS is_pub
+    MIN(CASE WHEN a.audience = 'publishable' AND o.id_pub = 1 THEN 1 ELSE 0 END) AS is_pub,
+    CASE WHEN MIN(CASE WHEN o.id_valid_from IS NULL THEN 0 ELSE 1 END) = 0
+         THEN CAST(NULL AS DATE) ELSE MIN(o.id_valid_from) END AS id_valid_from,
+    CASE WHEN MAX(CASE WHEN o.id_valid_through IS NULL THEN 1 ELSE 0 END) = 1
+         THEN CAST(NULL AS DATE) ELSE MAX(o.id_valid_through) END AS id_valid_through,
+    MAX(o.is_current_id) AS is_current_id,
+    MAX(o.is_redirected) AS is_redirected
   FROM obj_endpoint_raw AS o
   LEFT JOIN spine_audience AS a ON a.entity_id = o.entity_id
   GROUP BY o.source_system, o.source_identifier
@@ -92,66 +122,6 @@ obj_resolved AS (
     e.evidence_locator,
     e.asserted_by,
     e.audience,
-    o.entity_id AS object_entity_id,
-    o.is_pub AS object_pub
-  FROM obj_endpoint AS o
-  JOIN entity_relationships AS e ON e.object_system = o.source_system AND e.object_identifier = o.source_identifier
-),
-subj_keys AS (
-  SELECT DISTINCT subject_system AS source_system, subject_identifier AS source_identifier,
-    CAST($as_of AS DATE) AS cutoff
-  FROM entity_relationships
-  WHERE subject_system NOT IN ('org_mention', 'person_mention')
-),
-subj_idx AS (
-  SELECT k.source_system, k.source_identifier,
-    COALESCE(r.current_id, COALESCE(i.person_id, i.org_id)) AS entity_id,
-    CASE WHEN i.audience = 'publishable' THEN 1 ELSE 0 END AS id_pub
-  FROM subj_keys AS k
-  JOIN entity_identifiers AS i ON i.source_system = k.source_system AND i.source_identifier = k.source_identifier
-  LEFT JOIN entity_redirects AS r ON r.superseded_id = COALESCE(i.person_id, i.org_id)
-  WHERE (i.valid_from IS NULL OR i.valid_from <= k.cutoff)
-    AND (i.valid_through IS NULL OR i.valid_through >= k.cutoff)
-),
-subj_endpoint_raw AS (
-  SELECT source_system, source_identifier, MIN(entity_id) AS entity_id, MIN(id_pub) AS id_pub
-  FROM (
-    SELECT source_system, source_identifier, entity_id, id_pub FROM subj_idx
-    UNION ALL
-    SELECT source_system, source_identifier, entity_id, id_pub FROM mention
-  ) AS u
-  GROUP BY source_system, source_identifier
-),
-subj_endpoint AS (
-  SELECT s.source_system, s.source_identifier,
-    MIN(s.entity_id) AS entity_id,
-    MIN(CASE WHEN a.audience = 'publishable' AND s.id_pub = 1 THEN 1 ELSE 0 END) AS is_pub
-  FROM subj_endpoint_raw AS s
-  LEFT JOIN spine_audience AS a ON a.entity_id = s.entity_id
-  GROUP BY s.source_system, s.source_identifier
-),
--- E3 section 2, rule B: a committee naming itself as its connected organization carries no information, so once its
--- mention resolves (another committee named the same organization) that self-reference projects no edge.
-resolved AS (
-  SELECT
-    e.relationship_key,
-    e.relationship_type,
-    e.subject_kind,
-    e.subject_system,
-    e.subject_identifier,
-    s.entity_id AS subject_entity_id,
-    e.object_kind,
-    e.object_system,
-    e.object_identifier,
-    e.object_entity_id,
-    e.valid_from,
-    e.valid_through,
-    e.first_observed_on,
-    e.last_observed_on,
-    e.role_detail,
-    e.validity_basis,
-    e.evidence_locator,
-    e.asserted_by,
     -- Precision describes the recorded interval, not an inferred duration of employment.
     CASE
       WHEN e.valid_from IS NULL THEN CAST(NULL AS VARCHAR)
@@ -173,10 +143,96 @@ resolved AS (
       WHEN e.relationship_type = 'former_official_of' THEN 'year'
       ELSE 'exact_day'
     END AS date_precision,
+    o.entity_id AS object_entity_id,
+    o.is_pub AS object_pub,
+    o.id_valid_from AS object_id_valid_from,
+    o.id_valid_through AS object_id_valid_through,
+    o.is_current_id AS object_current_id,
+    o.is_redirected AS object_is_redirected
+  FROM obj_endpoint AS o
+  JOIN entity_relationships AS e ON e.object_system = o.source_system AND e.object_identifier = o.source_identifier
+),
+subj_keys AS (
+  SELECT DISTINCT subject_system AS source_system, subject_identifier AS source_identifier,
+    CAST($as_of AS DATE) AS cutoff
+  FROM entity_relationships
+  WHERE subject_system NOT IN ('org_mention', 'person_mention')
+),
+subj_idx AS (
+  SELECT k.source_system, k.source_identifier,
+    COALESCE(r.current_id, COALESCE(i.person_id, i.org_id)) AS entity_id,
+    CASE WHEN i.audience = 'publishable' THEN 1 ELSE 0 END AS id_pub,
+    i.valid_from AS id_valid_from,
+    i.valid_through AS id_valid_through,
+    CASE WHEN (i.valid_from IS NULL OR i.valid_from <= k.cutoff)
+          AND (i.valid_through IS NULL OR i.valid_through >= k.cutoff)
+         THEN 1 ELSE 0 END AS is_current_id,
+    CASE WHEN r.current_id IS NOT NULL THEN 1 ELSE 0 END AS is_redirected
+  FROM subj_keys AS k
+  JOIN entity_identifiers AS i ON i.source_system = k.source_system AND i.source_identifier = k.source_identifier
+  LEFT JOIN entity_redirects AS r ON r.superseded_id = COALESCE(i.person_id, i.org_id)
+  WHERE i.valid_from IS NULL OR i.valid_from <= k.cutoff
+),
+subj_endpoint_raw AS (
+  SELECT source_system, source_identifier,
+    MIN(entity_id) AS entity_id,
+    MIN(id_pub) AS id_pub,
+    CASE WHEN MIN(CASE WHEN id_valid_from IS NULL THEN 0 ELSE 1 END) = 0
+         THEN CAST(NULL AS DATE) ELSE MIN(id_valid_from) END AS id_valid_from,
+    CASE WHEN MAX(CASE WHEN id_valid_through IS NULL THEN 1 ELSE 0 END) = 1
+         THEN CAST(NULL AS DATE) ELSE MAX(id_valid_through) END AS id_valid_through,
+    MAX(is_current_id) AS is_current_id,
+    MAX(is_redirected) AS is_redirected
+  FROM (
+    SELECT source_system, source_identifier, entity_id, id_pub, id_valid_from, id_valid_through, is_current_id, is_redirected FROM subj_idx
+    UNION ALL
+    SELECT source_system, source_identifier, entity_id, id_pub, id_valid_from, id_valid_through, is_current_id, is_redirected FROM mention
+  ) AS u
+  GROUP BY source_system, source_identifier
+),
+subj_endpoint AS (
+  SELECT s.source_system, s.source_identifier,
+    MIN(s.entity_id) AS entity_id,
+    MIN(CASE WHEN a.audience = 'publishable' AND s.id_pub = 1 THEN 1 ELSE 0 END) AS is_pub,
+    CASE WHEN MIN(CASE WHEN s.id_valid_from IS NULL THEN 0 ELSE 1 END) = 0
+         THEN CAST(NULL AS DATE) ELSE MIN(s.id_valid_from) END AS id_valid_from,
+    CASE WHEN MAX(CASE WHEN s.id_valid_through IS NULL THEN 1 ELSE 0 END) = 1
+         THEN CAST(NULL AS DATE) ELSE MAX(s.id_valid_through) END AS id_valid_through,
+    MAX(s.is_current_id) AS is_current_id,
+    MAX(s.is_redirected) AS is_redirected
+  FROM subj_endpoint_raw AS s
+  LEFT JOIN spine_audience AS a ON a.entity_id = s.entity_id
+  GROUP BY s.source_system, s.source_identifier
+),
+-- E3 section 2, rule B: a committee naming itself as its connected organization carries no information, so once its
+-- mention resolves (another committee named the same organization) that self-reference projects no edge.
+-- Redirected merged ROR parent/successor edges that collapse onto a single surviving entity are similarly omitted.
+resolved AS (
+  SELECT
+    e.relationship_key,
+    e.relationship_type,
+    e.subject_kind,
+    e.subject_system,
+    e.subject_identifier,
+    s.entity_id AS subject_entity_id,
+    e.object_kind,
+    e.object_system,
+    e.object_identifier,
+    e.object_entity_id,
+    e.valid_from,
+    e.valid_through,
+    e.first_observed_on,
+    e.last_observed_on,
+    e.role_detail,
+    e.validity_basis,
+    e.evidence_locator,
+    e.asserted_by,
+    e.date_precision,
     -- Owner rule E5 (R12): a standing role whose source states no end (SEC Forms 3/4/5) stays current for ten
     -- years past its most recent filing on or before $as_of; closed role types (guards.CLOSED_ROLE_TYPES) are
-    -- never assumed open.
+    -- never assumed open, and expired endpoints (is_current_id = 0) never trigger assumed_open_rule.
     CASE WHEN e.asserted_by IN ('sec:forms345') AND e.relationship_type NOT IN ('former_insider_role_of')
+              AND s.is_current_id = 1 AND e.object_current_id = 1
               AND e.valid_from <= CAST($as_of AS DATE)
               AND COALESCE(e.first_observed_on, e.valid_from) <= CAST($as_of AS DATE)
               AND COALESCE(e.last_observed_on, e.valid_through) >= CAST($as_of AS DATE) - INTERVAL '10 years'
@@ -184,7 +240,28 @@ resolved AS (
     CASE WHEN e.audience = 'publishable' AND s.is_pub = 1 AND e.object_pub = 1 THEN 1 ELSE 0 END AS ep_pub
   FROM subj_endpoint AS s
   JOIN obj_resolved AS e ON e.subject_system = s.source_system AND e.subject_identifier = s.source_identifier
-  WHERE NOT (e.relationship_type = 'connected_organization' AND s.entity_id = e.object_entity_id)
+  WHERE NOT (e.relationship_type IN ('connected_organization', 'ror_parent_of', 'ror_successor_of')
+             AND s.entity_id = e.object_entity_id)
+    -- Fail closed on expired anchors when edge dates are missing/unknown or when the identifier started
+    -- strictly after the historical edge ended; allow interval overlap or 1-hop merged redirect.
+    AND (
+      e.object_current_id = 1
+      OR (
+        e.valid_from IS NOT NULL
+        AND COALESCE(e.date_precision, 'unknown') <> 'unknown'
+        AND (e.object_id_valid_from IS NULL OR COALESCE(e.valid_through, CAST($as_of AS DATE)) >= e.object_id_valid_from)
+        AND (e.object_id_valid_through IS NULL OR e.valid_from <= e.object_id_valid_through OR e.object_is_redirected = 1)
+      )
+    )
+    AND (
+      s.is_current_id = 1
+      OR (
+        e.valid_from IS NOT NULL
+        AND COALESCE(e.date_precision, 'unknown') <> 'unknown'
+        AND (s.id_valid_from IS NULL OR COALESCE(e.valid_through, CAST($as_of AS DATE)) >= s.id_valid_from)
+        AND (s.id_valid_through IS NULL OR e.valid_from <= s.id_valid_through OR s.is_redirected = 1)
+      )
+    )
 ),
 -- Projection-only committee_member deduplication: collapse org_mention and house_committee assertions
 -- for the same (subject_entity_id, object_entity_id) onto one canonical key preferring house_committee.

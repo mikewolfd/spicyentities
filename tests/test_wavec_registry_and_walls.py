@@ -122,7 +122,12 @@ def test_wavec_refspec_schemes_grammars_multiplicity_and_non_merge_keys() -> Non
     # P2-1: Synthetic bills are NEVER minted as organization entities.
     assert "state_bill" not in WAVEC_SYSTEM_DEFINITIONS
     assert "state-bill-id" not in WAVEC_NEW_REFSPEC_SCHEMES
-    assert WAVEC_RELATIONSHIP_TYPES["state_lobbied_bill"][1] == ("ocd_organization", "org_mention")
+    assert WAVEC_RELATIONSHIP_TYPES["state_lobbied_bill"][1] == (
+        "ocd_organization",
+        "cisa_dotgov_org",
+        "state_legislature",
+        "org_mention",
+    )
 
     # P0-2: Hash-keyed Tier-2 local grammars (NEVER bare EIN or bare CMS CCN!).
     assert WAVEC_LOCAL_GRAMMARS["irs990_grant_org"] == r"^irs990-org:[0-9a-f]{16}$"

@@ -131,6 +131,47 @@ preferred AS (
      OR (relationship_type = 'principal_campaign_committee' AND asserted_by = 'fec:candidate-master'
          AND valid_from <= CAST($as_of AS DATE)
          AND (valid_through IS NULL OR valid_through >= CAST($as_of AS DATE)))
+),
+-- Strict $as_of endpoint currency check for is_current / assumed_open (ss-gd8l):
+-- Historical relationships resolved through expired/closed anchors stay in projected_relationships as dated
+-- history, but can NEVER assert is_current = TRUE or assumed_open = TRUE at $as_of.
+-- Track only non-current endpoints (expired/future direct identifiers and mentions with zero current targets)
+-- so the build-side hash table stays tiny (~10K rows on 23M+ entity_identifiers) while per_key streams past.
+expired_direct_ep AS (
+  SELECT source_system, source_identifier
+  FROM entity_identifiers
+  WHERE valid_through < CAST($as_of AS DATE)
+     OR valid_from > CAST($as_of AS DATE)
+),
+mention_j AS (
+  SELECT j.right_source_system AS source_system, j.right_source_identifier AS source_identifier,
+    j.left_source_system AS other_system, j.left_source_identifier AS other_identifier,
+    CAST($as_of AS DATE) AS cutoff
+  FROM entity_judgements AS j
+  WHERE j.retracted_at IS NULL AND j.judgement = 'positive'
+    AND j.right_source_system IN ('org_mention', 'person_mention')
+  UNION ALL
+  SELECT j.left_source_system, j.left_source_identifier,
+    j.right_source_system, j.right_source_identifier,
+    CAST($as_of AS DATE) AS cutoff
+  FROM entity_judgements AS j
+  WHERE j.retracted_at IS NULL AND j.judgement = 'positive'
+    AND j.left_source_system IN ('org_mention', 'person_mention')
+),
+expired_mention_ep AS (
+  SELECT m.source_system, m.source_identifier
+  FROM mention_j AS m
+  JOIN entity_identifiers AS i
+    ON i.source_system = m.other_system AND i.source_identifier = m.other_identifier
+  GROUP BY m.source_system, m.source_identifier
+  HAVING MAX(CASE WHEN (i.valid_from IS NULL OR i.valid_from <= m.cutoff)
+                    AND (i.valid_through IS NULL OR i.valid_through >= m.cutoff)
+                  THEN 1 ELSE 0 END) = 0
+),
+expired_ep AS (
+  SELECT source_system, source_identifier FROM expired_direct_ep
+  UNION
+  SELECT source_system, source_identifier FROM expired_mention_ep
 )
 SELECT
   k.relationship_key,
@@ -147,16 +188,22 @@ SELECT
   k.role_detail,
   k.valid_from,
   k.valid_through,
-  k.is_current AND (
-    pf.subject_identifier IS NULL
-    OR (k.relationship_type = 'ultimate_parent' AND k.asserted_by LIKE '%usaspending:recipient-profile%')
-    OR (k.relationship_type = 'principal_campaign_committee' AND k.asserted_by LIKE '%fec:candidate-master%')
-  ) AS is_current,
-  k.assumed_open AND (
-    pf.subject_identifier IS NULL
-    OR (k.relationship_type = 'ultimate_parent' AND k.asserted_by LIKE '%usaspending:recipient-profile%')
-    OR (k.relationship_type = 'principal_campaign_committee' AND k.asserted_by LIKE '%fec:candidate-master%')
-  ) AS assumed_open,
+  k.is_current
+    AND se.source_identifier IS NULL
+    AND oe.source_identifier IS NULL
+    AND (
+      pf.subject_identifier IS NULL
+      OR (k.relationship_type = 'ultimate_parent' AND k.asserted_by LIKE '%usaspending:recipient-profile%')
+      OR (k.relationship_type = 'principal_campaign_committee' AND k.asserted_by LIKE '%fec:candidate-master%')
+    ) AS is_current,
+  k.assumed_open
+    AND se.source_identifier IS NULL
+    AND oe.source_identifier IS NULL
+    AND (
+      pf.subject_identifier IS NULL
+      OR (k.relationship_type = 'ultimate_parent' AND k.asserted_by LIKE '%usaspending:recipient-profile%')
+      OR (k.relationship_type = 'principal_campaign_committee' AND k.asserted_by LIKE '%fec:candidate-master%')
+    ) AS assumed_open,
   k.asserted_by,
   k.episode_count,
   k.date_precision,
@@ -166,11 +213,17 @@ SELECT
   END AS conflict,
   CASE WHEN k.is_pub = 1 THEN 'publishable' ELSE 'internal_evidence_only' END AS audience,
   k.observation_span_mismatch
--- Pure equi-joins with the small competing_targets and preferred sets on the build (left) side avoid
+-- Pure equi-joins with the small lookup sets on the build (left) side avoid
 -- DataFusion 53's tiny-batch compaction storm from non-equi LIKE filters inside ON while streaming per_key.
-FROM competing_targets AS ct
+FROM expired_ep AS se
 RIGHT JOIN (
-  preferred AS pf
-  RIGHT JOIN per_key AS k ON pf.relationship_type = k.relationship_type
-    AND pf.subject_system = k.subject_system AND pf.subject_identifier = k.subject_identifier
-) ON ct.relationship_key = k.relationship_key
+  expired_ep AS oe
+  RIGHT JOIN (
+    competing_targets AS ct
+    RIGHT JOIN (
+      preferred AS pf
+      RIGHT JOIN per_key AS k ON pf.relationship_type = k.relationship_type
+        AND pf.subject_system = k.subject_system AND pf.subject_identifier = k.subject_identifier
+    ) ON ct.relationship_key = k.relationship_key
+  ) ON oe.source_system = k.object_system AND oe.source_identifier = k.object_identifier
+) ON se.source_system = k.subject_system AND se.source_identifier = k.subject_identifier

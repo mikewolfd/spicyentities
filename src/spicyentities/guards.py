@@ -340,6 +340,7 @@ SYSTEM_DEFINITIONS: Mapping[str, str | None] = {
     "state_lobbying_firm": None,
     "state_lobbying_client": None,
     "state_lobbyist": None,
+    "state_legislature": None,
     # LegiScan state bills & legislator crosswalk (ss-ckyg; multiplicity=multiple across chamber/state->federal tenures).
     "legiscan_person": None,
 }
@@ -372,6 +373,7 @@ LOCAL_GRAMMARS: Mapping[str, str] = {
     "state_lobbying_firm": r"^slob-firm:[a-z]{2}:[a-z0-9_.-]{1,48}$",
     "state_lobbying_client": r"^slob-client:[a-z]{2}:[a-z0-9_.-]{1,48}$",
     "state_lobbyist": r"^slob-person:[a-z]{2}:[a-z0-9_.-]{1,48}$",
+    "state_legislature": r"^state-leg:us-[a-z]{2}$",
     "legiscan_person": r"^ls-person:[1-9][0-9]{0,11}$",
 }
 # The entity kind each system keys (guard:system-single-kind holds the index to one kind).
@@ -2276,7 +2278,7 @@ RELATIONSHIP_TYPES: Mapping[str, tuple[tuple[str, ...], tuple[str, ...]]] = {
     ),
     "state_lobbied_bill": (
         ("state_lobbying_client", "state_lobbying_firm", "state_charter", "sam", "sec"),
-        ("ocd_organization", "org_mention"),
+        ("ocd_organization", "cisa_dotgov_org", "state_legislature", "org_mention"),
     ),
     "lobbied_bill_sponsored_by": (
         ("state_lobbying_client", "state_lobbying_firm", "state_charter", "sam", "sec"),

@@ -86,8 +86,9 @@ from spicyentities.connectors.openstates import (
 )
 from spicyentities.connectors.state_lobbying_and_travel import (
     ALLOWED_STATE_ORG_SPINE_SYSTEMS,
-    _probe_base_state_legislatures,
     _slug_id,
+    resolve_base_state_legislatures,
+    resolve_state_legislature_endpoint,
 )
 from spicyentities.names import normalize_name, normalized_sql
 from spicyentities.relationships import mention_identifier
@@ -869,6 +870,8 @@ class LegiScanStateBillsConnector:
         "legiscan_person",
         "ocd_person",
         "ocd_organization",
+        "cisa_dotgov_org",
+        "state_legislature",
         "bioguide",
         "votesmart",
         "ballotpedia",
@@ -1567,7 +1570,7 @@ class LegiScanStateBillsConnector:
         as_of: date,
         now_utc: datetime,
     ) -> None:
-        base_state_leg = _probe_base_state_legislatures(dict(base_tables))
+        base_state_leg = resolve_base_state_legislatures(base_tables, as_of=as_of)
 
         # Register unified bills view across all pinned bill partitions.
         bill_selects: list[str] = []
@@ -2022,17 +2025,13 @@ class LegiScanStateBillsConnector:
                 comm_flag = 1 if bill_id in bill_has_committee_sponsor else 0
 
                 # (1) state_lobbied_bill: lobbying org -> corroborated state legislature (NEVER synthetic bill org!)
-                if st_c in base_state_leg:
-                    leg_sys = "ocd_organization"
-                    leg_id = base_state_leg[st_c]
-                    leg_mention: str | None = None
-                    leg_basis = "publisher_stated"
-                else:
-                    leg_sys = "org_mention"
-                    leg_label = f"{st_c} State Legislature"
-                    leg_id = mention_identifier("state-legislature", normalize_name(leg_label))
-                    leg_mention = leg_label
-                    leg_basis = "publisher_stated_name_endpoint"
+                leg_sys, leg_id, leg_mention, leg_basis = resolve_state_legislature_endpoint(
+                    st_c,
+                    base_state_legs=base_state_leg,
+                    entity_obs_by_key=entity_obs_by_key,
+                    source_sha256=lpin.sha256,
+                    evidence_locator=ev_org,
+                )
 
                 if actor_anchor != (leg_sys, leg_id):
                     bkey = (actor_anchor[0], actor_anchor[1], leg_sys, leg_id, v_from)

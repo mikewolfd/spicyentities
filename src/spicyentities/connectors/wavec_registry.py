@@ -118,6 +118,7 @@ WAVEC_SYSTEM_DEFINITIONS: Mapping[str, str | None] = {
     "state_lobbying_firm": "state-lobbying-firm-id",
     "state_lobbying_client": "state-lobbying-client-id",
     "state_lobbyist": "state-lobbyist-id",
+    "state_legislature": None,
 }
 
 # P1-5: Non-global publisher/state-scoped org schemes carry `multiplicity: "multiple"` so cross-state
@@ -187,6 +188,7 @@ WAVEC_LOCAL_GRAMMARS: Mapping[str, str] = {
     "irs527_org": r"^irs527-org:[0-9a-f]{16}$",
     "cms_open_payments_hospital": r"^cms-hosp-op:[0-9a-f]{16}$",
     "election_vendor_org": r"^elec-vendor:[a-z0-9][a-z0-9_-]{0,62}$",
+    "state_legislature": r"^state-leg:us-[a-z]{2}$",
 }
 
 WAVEC_PERSON_SYSTEMS: tuple[str, ...] = ("state_lobbyist",)
@@ -311,7 +313,7 @@ WAVEC_RELATIONSHIP_TYPES: Mapping[str, tuple[tuple[str, ...], tuple[str, ...]]] 
     ),
     "state_lobbied_bill": (
         ("state_lobbying_client", "state_lobbying_firm", "state_charter", "sam", "sec"),
-        ("ocd_organization", "org_mention"),
+        ("ocd_organization", "cisa_dotgov_org", "state_legislature", "org_mention"),
     ),
     "state_official_dual_employment": (
         ("ocd_person",),

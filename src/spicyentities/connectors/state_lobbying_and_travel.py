@@ -37,6 +37,7 @@ from __future__ import annotations
 import re
 import xml.etree.ElementTree as ET
 import zipfile
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime
 from decimal import Decimal, InvalidOperation
@@ -405,8 +406,196 @@ def _probe_base_openstates_people(
         con.close()
 
 
-def _probe_base_state_legislatures(base_tables: dict[str, Path]) -> dict[str, str]:
-    """Return ``state_code -> ocd_organization_id`` for active publishable state legislative bodies."""
+# Official constitutional whole-legislature names for all 50 U.S. states, DC, and territories.
+# Used both to validate existing CISA .gov whole-legislature organizations (never conflating single chambers,
+# executive branches, caucuses, or commissions with a bicameral legislature) and to anchor deterministic
+# Tier-2 `state_legislature` (`state-leg:us-<st>`) bodies when base_tables lacks an OpenStates or CISA anchor.
+STATE_LEGISLATURE_OFFICIAL_NAMES: Mapping[str, str] = {
+    "AL": "Alabama Legislature",
+    "AK": "Alaska Legislature",
+    "AZ": "Arizona State Legislature",
+    "AR": "Arkansas General Assembly",
+    "CA": "California State Legislature",
+    "CO": "Colorado General Assembly",
+    "CT": "Connecticut General Assembly",
+    "DE": "Delaware General Assembly",
+    "FL": "Florida Legislature",
+    "GA": "Georgia General Assembly",
+    "HI": "Hawaii State Legislature",
+    "ID": "Idaho Legislature",
+    "IL": "Illinois General Assembly",
+    "IN": "Indiana General Assembly",
+    "IA": "Iowa General Assembly",
+    "KS": "Kansas Legislature",
+    "KY": "Kentucky General Assembly",
+    "LA": "Louisiana State Legislature",
+    "ME": "Maine Legislature",
+    "MD": "Maryland General Assembly",
+    "MA": "General Court of Massachusetts",
+    "MI": "Michigan Legislature",
+    "MN": "Minnesota Legislature",
+    "MS": "Mississippi Legislature",
+    "MO": "Missouri General Assembly",
+    "MT": "Montana Legislature",
+    "NE": "Nebraska Legislature",
+    "NV": "Nevada Legislature",
+    "NH": "New Hampshire General Court",
+    "NJ": "New Jersey Legislature",
+    "NM": "New Mexico Legislature",
+    "NY": "New York State Legislature",
+    "NC": "North Carolina General Assembly",
+    "ND": "North Dakota Legislative Assembly",
+    "OH": "Ohio General Assembly",
+    "OK": "Oklahoma Legislature",
+    "OR": "Oregon Legislative Assembly",
+    "PA": "Pennsylvania General Assembly",
+    "RI": "Rhode Island General Assembly",
+    "SC": "South Carolina General Assembly",
+    "SD": "South Dakota Legislature",
+    "TN": "Tennessee General Assembly",
+    "TX": "Texas Legislature",
+    "UT": "Utah State Legislature",
+    "VT": "Vermont General Assembly",
+    "VA": "Virginia General Assembly",
+    "WA": "Washington State Legislature",
+    "WV": "West Virginia Legislature",
+    "WI": "Wisconsin Legislature",
+    "WY": "Wyoming Legislature",
+    "DC": "Council of the District of Columbia",
+    "PR": "Legislative Assembly of Puerto Rico",
+    "AS": "Legislature of American Samoa",
+    "GU": "Guam Legislature",
+    "MP": "Northern Mariana Islands Commonwealth Legislature",
+    "VI": "Legislature of the Virgin Islands",
+}
+
+_STATE_NAME_BY_CODE: Mapping[str, str] = {
+    "AL": "Alabama",
+    "AK": "Alaska",
+    "AZ": "Arizona",
+    "AR": "Arkansas",
+    "CA": "California",
+    "CO": "Colorado",
+    "CT": "Connecticut",
+    "DE": "Delaware",
+    "FL": "Florida",
+    "GA": "Georgia",
+    "HI": "Hawaii",
+    "ID": "Idaho",
+    "IL": "Illinois",
+    "IN": "Indiana",
+    "IA": "Iowa",
+    "KS": "Kansas",
+    "KY": "Kentucky",
+    "LA": "Louisiana",
+    "ME": "Maine",
+    "MD": "Maryland",
+    "MA": "Massachusetts",
+    "MI": "Michigan",
+    "MN": "Minnesota",
+    "MS": "Mississippi",
+    "MO": "Missouri",
+    "MT": "Montana",
+    "NE": "Nebraska",
+    "NV": "Nevada",
+    "NH": "New Hampshire",
+    "NJ": "New Jersey",
+    "NM": "New Mexico",
+    "NY": "New York",
+    "NC": "North Carolina",
+    "ND": "North Dakota",
+    "OH": "Ohio",
+    "OK": "Oklahoma",
+    "OR": "Oregon",
+    "PA": "Pennsylvania",
+    "RI": "Rhode Island",
+    "SC": "South Carolina",
+    "SD": "South Dakota",
+    "TN": "Tennessee",
+    "TX": "Texas",
+    "UT": "Utah",
+    "VT": "Vermont",
+    "VA": "Virginia",
+    "WA": "Washington",
+    "WV": "West Virginia",
+    "WI": "Wisconsin",
+    "WY": "Wyoming",
+    "DC": "District of Columbia",
+    "PR": "Puerto Rico",
+    "AS": "American Samoa",
+    "GU": "Guam",
+    "MP": "Northern Mariana Islands",
+    "VI": "Virgin Islands",
+}
+
+
+def _accepted_whole_legislature_names(state_code: str) -> frozenset[str]:
+    """Return normalized whole-legislature canonical names accepted for ``state_code``."""
+    st = state_code.upper()
+    official = STATE_LEGISLATURE_OFFICIAL_NAMES.get(st)
+    st_name = _STATE_NAME_BY_CODE.get(st)
+    if not official or not st_name:
+        return frozenset()
+    cands = {
+        official,
+        f"The {official}",
+        f"{st_name} Legislature",
+        f"The {st_name} Legislature",
+        f"{st_name} State Legislature",
+        f"The {st_name} State Legislature",
+        f"{st} Legislature",
+        f"{st} State Legislature",
+    }
+    if st == "MA":
+        cands.add("Massachusetts General Court")
+    elif st == "NH":
+        cands.add("General Court of New Hampshire")
+    return frozenset(normalize_name(c) for c in cands if normalize_name(c))
+
+
+_EXTRA_CISA_LEGISLATURE_PORTALS: Mapping[str, tuple[str, ...]] = {
+    "AL": ("dotgov:alaleg.gov",),
+}
+
+
+def _cisa_legislature_portal_rank(state_code: str, cisa_identifier: str) -> int | None:
+    """Rank official whole-legislature .gov portal identifiers; return ``None`` for non-portal/chamber domains."""
+    st_up = state_code.upper()
+    st_low = st_up.lower()
+    st_name = _STATE_NAME_BY_CODE.get(st_up, "")
+    st_slug = re.sub(r"[^a-z]+", "", st_name.lower())
+    ident = clean_text(cisa_identifier).lower()
+    expected = (
+        f"dotgov:{st_low}leg.gov",
+        f"dotgov:{st_low}legis.gov",
+        f"dotgov:{st_low}legislature.gov",
+        f"dotgov:{st_low}ga.gov",
+        f"dotgov:{st_slug}legislature.gov" if st_slug else "",
+        f"dotgov:{st_slug}generalassembly.gov" if st_slug else "",
+        f"dotgov:legis{st_low}.gov",
+        f"dotgov:leg{st_low}.gov",
+        *_EXTRA_CISA_LEGISLATURE_PORTALS.get(st_up, ()),
+    )
+    for rank, candidate in enumerate(expected):
+        if candidate and ident == candidate:
+            return rank
+    return None
+
+
+def resolve_base_state_legislatures(
+    base_tables: Mapping[str, Path],
+    *,
+    as_of: date | None = None,
+) -> dict[str, tuple[str, str]]:
+    """Return ``state_code -> (source_system, source_identifier)`` for existing canonical state legislatures.
+
+    Precedence per state (fail-closed, zero duplicate minting, zero single-chamber or executive conflation):
+    1. Active publishable OpenStates ``ocd_organization`` with ``org_kind = 'state_legislative_body'``.
+    2. Active publishable ``state_legislature`` (``state-leg:us-<st>``) already present in ``base_tables``.
+    3. Active publishable ``cisa_dotgov_org`` whose canonical name matches the state's exact whole-legislature
+       name allowlist AND whose domain is an official whole-legislature portal (e.g., ``dotgov:coleg.gov``
+       for Colorado General Assembly).
+    """
     orgs_path = base_tables.get("linked/organizations")
     ids_path = base_tables.get("linked/entity-identifiers")
     redir_path = base_tables.get("linked/entity-redirects")
@@ -420,7 +609,7 @@ def _probe_base_state_legislatures(base_tables: dict[str, Path]) -> dict[str, st
     con = open_duckdb()
     try:
         ocols = register_parquet_literal(con, "b_orgs", Path(orgs_path))
-        register_parquet_literal(con, "b_ids", Path(ids_path))
+        icols = register_parquet_literal(con, "b_ids", Path(ids_path))
         if redir_path and Path(redir_path).is_file():
             register_parquet_literal(con, "b_redir", Path(redir_path))
             redir_join = "LEFT JOIN b_redir AS r ON r.superseded_id = i.org_id"
@@ -428,33 +617,146 @@ def _probe_base_state_legislatures(base_tables: dict[str, Path]) -> dict[str, st
         else:
             redir_join = ""
             res_oid = "i.org_id"
-        kind_filter = (
-            "AND COALESCE(o.org_kind, '') = 'state_legislative_body'"
-            if "org_kind" in ocols
-            else ""
-        )
+        date_filter = ""
+        if as_of is not None:
+            as_of_lit = f"DATE '{as_of.isoformat()}'"
+            clauses: list[str] = []
+            if "valid_from" in icols:
+                clauses.append(f"(i.valid_from IS NULL OR i.valid_from <= {as_of_lit})")
+            if "valid_through" in icols:
+                clauses.append(f"(i.valid_through IS NULL OR i.valid_through >= {as_of_lit})")
+            if clauses:
+                date_filter = "AND " + " AND ".join(clauses)
+        org_kind_sel = "COALESCE(o.org_kind, '')" if "org_kind" in ocols else "''"
+        canon_sel = "COALESCE(o.canonical_name, '')" if "canonical_name" in ocols else "''"
         rows = con.execute(
             f"""
-            SELECT UPPER(COALESCE(o.state, '')) AS st, i.source_identifier
+            SELECT UPPER(COALESCE(o.state, '')) AS st,
+                   i.source_system,
+                   i.source_identifier,
+                   {org_kind_sel} AS org_kind,
+                   {canon_sel} AS canonical_name
             FROM b_ids AS i
             {redir_join}
             JOIN b_orgs AS o ON o.org_id = {res_oid}
             WHERE i.entity_kind = 'organization'
-              AND i.source_system = 'ocd_organization'
+              AND i.source_system IN ('ocd_organization', 'state_legislature', 'cisa_dotgov_org')
               AND i.is_primary = TRUE
               AND o.status IN ('active', 'inactive')
               AND o.audience = 'publishable'
-              {kind_filter}
+              {date_filter}
             """
         ).fetchall()
-        by_state: dict[str, list[str]] = {}
-        for st, oid in rows:
-            st_c = clean_text(st).upper()
-            if _STATE_RE.fullmatch(st_c) and oid:
-                by_state.setdefault(st_c, []).append(str(oid))
-        return {st: oids[0] for st, oids in by_state.items() if len(set(oids)) == 1}
+
+        ocd_by_state: dict[str, set[str]] = {}
+        sl_by_state: dict[str, set[str]] = {}
+        cisa_by_state: dict[str, list[tuple[int, str]]] = {}
+
+        for st_raw, sys_raw, ident_raw, kind_raw, cname_raw in rows:
+            st_c = clean_text(st_raw).upper()
+            ident = clean_text(ident_raw)
+            if not _STATE_RE.fullmatch(st_c) or not ident:
+                continue
+            sys_name = str(sys_raw)
+            if sys_name == "ocd_organization":
+                if "org_kind" not in ocols or str(kind_raw) == "state_legislative_body":
+                    ocd_by_state.setdefault(st_c, set()).add(ident)
+            elif sys_name == "state_legislature":
+                if ident == f"state-leg:us-{st_c.lower()}":
+                    sl_by_state.setdefault(st_c, set()).add(ident)
+            elif sys_name == "cisa_dotgov_org":
+                accepted = _accepted_whole_legislature_names(st_c)
+                if not accepted:
+                    continue
+                norm_name = normalize_name(clean_text(cname_raw))
+                norm_no_the = normalize_name(re.sub(r"(?i)^the\s+", "", clean_text(cname_raw)))
+                if norm_name in accepted or norm_no_the in accepted:
+                    rank = _cisa_legislature_portal_rank(st_c, ident)
+                    if rank is not None:
+                        cisa_by_state.setdefault(st_c, []).append((rank, ident))
+
+        resolved: dict[str, tuple[str, str]] = {}
+        all_states = set(ocd_by_state) | set(sl_by_state) | set(cisa_by_state)
+        for st_c in sorted(all_states):
+            ocd_hits = ocd_by_state.get(st_c, set())
+            if len(ocd_hits) == 1:
+                resolved[st_c] = ("ocd_organization", next(iter(ocd_hits)))
+                continue
+            sl_hits = sl_by_state.get(st_c, set())
+            if len(sl_hits) == 1:
+                resolved[st_c] = ("state_legislature", next(iter(sl_hits)))
+                continue
+            cisa_hits = sorted(set(cisa_by_state.get(st_c, [])))
+            if cisa_hits:
+                resolved[st_c] = ("cisa_dotgov_org", cisa_hits[0][1])
+        return resolved
     finally:
         con.close()
+
+
+def resolve_state_legislature_endpoint(
+    state_code: str,
+    *,
+    base_state_legs: Mapping[str, tuple[str, str]],
+    entity_obs_by_key: dict[str, dict[str, Any]],
+    source_sha256: str,
+    evidence_locator: str,
+) -> tuple[str, str, str | None, str]:
+    """Resolve a state legislature endpoint to ``(system, identifier, mention_text, assertion_basis)``.
+
+    Uses an existing ``ocd_organization`` / ``state_legislature`` / whole-legislature ``cisa_dotgov_org``
+    anchor from ``base_state_legs`` when present (zero duplicate minting). Otherwise, for recognized
+    U.S. states/territories in ``STATE_LEGISLATURE_OFFICIAL_NAMES``, mints one deterministic Tier-2
+    ``state_legislature`` (``state-leg:us-<st>``) ``state_legislative_body`` entity so ``state_lobbied_bill``
+    edges project cleanly to L4 without conflating chambers or executive branches. Falls back to
+    ``org_mention`` only for unrecognized jurisdiction codes.
+    """
+    st = clean_text(state_code).upper()
+    if st in base_state_legs:
+        leg_sys, leg_id = base_state_legs[st]
+        return leg_sys, leg_id, None, "publisher_stated"
+
+    official_name = STATE_LEGISLATURE_OFFICIAL_NAMES.get(st)
+    if official_name is not None:
+        anchor_id = f"state-leg:us-{st.lower()}"
+        if anchor_id not in entity_obs_by_key:
+            entity_obs_by_key[anchor_id] = {
+                "obs_key": anchor_id,
+                "entity_kind": "organization",
+                "anchor_system": "state_legislature",
+                "anchor_identifier": anchor_id,
+                "canonical_name": official_name,
+                "normalized_name": normalize_name(official_name) or anchor_id,
+                "role_or_kind": "state_legislative_body",
+                "parent_anchor_system": None,
+                "parent_anchor_identifier": None,
+                "state": st,
+                "country": "US",
+                "birth_year": None,
+                "status": "active",
+                "audience": "publishable",
+                "mint_tier": "tier2_ref",
+                "source_sha256": source_sha256,
+                "evidence_locator": evidence_locator,
+            }
+        return "state_legislature", anchor_id, None, "publisher_stated"
+
+    leg_label = f"{st} State Legislature"
+    return (
+        "org_mention",
+        mention_identifier("state-legislature", normalize_name(leg_label)),
+        leg_label,
+        "publisher_stated_name_endpoint",
+    )
+
+
+def _probe_base_state_legislatures(base_tables: dict[str, Path]) -> dict[str, str]:
+    """Backward-compatible wrapper returning ``state_code -> ocd_organization_id`` for OpenStates bodies."""
+    return {
+        st: ident
+        for st, (sys_name, ident) in resolve_base_state_legislatures(base_tables).items()
+        if sys_name == "ocd_organization"
+    }
 
 
 def _probe_base_senators(base_tables: dict[str, Path]) -> tuple[dict[str, list[str]], set[str]]:
@@ -664,9 +966,11 @@ class StateLobbyingAndTravelConnector:
         "state_lobbying_firm",
         "state_lobbying_client",
         "state_lobbyist",
+        "state_legislature",
         "state_charter",
         "ocd_person",
         "ocd_organization",
+        "cisa_dotgov_org",
         "bioguide",
         "congressional_institution",
         "sam",
@@ -729,7 +1033,7 @@ class StateLobbyingAndTravelConnector:
         base_ocd_by_id, base_ocd_by_name_state = _probe_base_openstates_people(
             base_tables_dict, scratch_dir=ctx.scratch_dir
         )
-        base_state_leg = _probe_base_state_legislatures(base_tables_dict)
+        base_state_leg = resolve_base_state_legislatures(base_tables_dict, as_of=ctx.as_of)
         base_senators_by_name, verified_senator_bioguides = _probe_base_senators(base_tables_dict)
         now_utc = datetime(ctx.as_of.year, ctx.as_of.month, ctx.as_of.day, tzinfo=UTC)
 
@@ -1170,17 +1474,13 @@ class StateLobbyingAndTravelConnector:
                     if bill_actor is None:
                         continue
                     st_str = str(st)
-                    if st_str in base_state_leg:
-                        leg_sys = "ocd_organization"
-                        leg_id = base_state_leg[st_str]
-                        leg_mention: str | None = None
-                        leg_basis = "publisher_stated"
-                    else:
-                        leg_sys = "org_mention"
-                        leg_label = f"{st_str} State Legislature"
-                        leg_id = mention_identifier("state-legislature", normalize_name(leg_label))
-                        leg_mention = leg_label
-                        leg_basis = "publisher_stated_name_endpoint"
+                    leg_sys, leg_id, leg_mention, leg_basis = resolve_state_legislature_endpoint(
+                        st_str,
+                        base_state_legs=base_state_leg,
+                        entity_obs_by_key=entity_obs_by_key,
+                        source_sha256=spin.sha256,
+                        evidence_locator=ev_base,
+                    )
                     if bill_actor == (leg_sys, leg_id):
                         continue
                     b_set = {str(b) for b in (bills_list or ()) if b}

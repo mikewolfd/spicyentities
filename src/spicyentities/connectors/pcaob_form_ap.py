@@ -28,7 +28,6 @@ from __future__ import annotations
 import csv
 import io
 import re
-import zipfile
 from collections.abc import Iterator, Mapping
 from dataclasses import dataclass, field
 from datetime import date
@@ -59,6 +58,12 @@ from spicyentities.connectors._io import (
     parse_iso_date,
     register_parquet_view,
     table_from_rows,
+)
+from spicyentities.connectors._wave3a_zip import (
+    DEFAULT_MAX_STREAM_MEMBER_BYTES,
+    DEFAULT_MAX_TOTAL_BYTES,
+    open_bounded_zip_member,
+    open_safe_zip,
 )
 from spicyentities.names import normalize_name
 
@@ -103,6 +108,70 @@ _US_STATE_NAME_TO_ABBR: Mapping[str, str] = {
     "WASHINGTON": "WA", "WEST VIRGINIA": "WV", "WISCONSIN": "WI", "WYOMING": "WY",
 }
 
+_COUNTRY_TO_ISO2: Mapping[str, str] = {
+    "UNITED STATES": "US", "UNITED STATES OF AMERICA": "US", "USA": "US",
+    "UNITED KINGDOM": "GB", "GREAT BRITAIN": "GB", "UK": "GB", "GBR": "GB",
+    "CANADA": "CA", "CAN": "CA",
+    "AUSTRALIA": "AU", "AUS": "AU",
+    "AUSTRIA": "AT", "AUT": "AT",
+    "BELGIUM": "BE", "BEL": "BE",
+    "BERMUDA": "BM", "BMU": "BM",
+    "BRAZIL": "BR", "BRA": "BR",
+    "BRITISH VIRGIN ISLANDS": "VG", "VGB": "VG",
+    "CAYMAN ISLANDS": "KY", "CYM": "KY",
+    "CHILE": "CL", "CHL": "CL",
+    "CHINA": "CN", "PEOPLES REPUBLIC OF CHINA": "CN", "CHN": "CN",
+    "COLOMBIA": "CO", "COL": "CO",
+    "CYPRUS": "CY", "CYP": "CY",
+    "CZECH REPUBLIC": "CZ", "CZECHIA": "CZ", "CZE": "CZ",
+    "DENMARK": "DK", "DNK": "DK",
+    "FINLAND": "FI", "FIN": "FI",
+    "FRANCE": "FR", "FRA": "FR",
+    "GERMANY": "DE", "DEU": "DE",
+    "GIBRALTAR": "GI", "GIB": "GI",
+    "GREECE": "GR", "GRC": "GR",
+    "GUERNSEY": "GG", "GGY": "GG",
+    "HONG KONG": "HK", "HKG": "HK",
+    "HUNGARY": "HU", "HUN": "HU",
+    "ICELAND": "IS", "ISL": "IS",
+    "INDIA": "IN", "IND": "IN",
+    "INDONESIA": "ID", "IDN": "ID",
+    "IRELAND": "IE", "IRL": "IE",
+    "ISLE OF MAN": "IM", "IMN": "IM",
+    "ISRAEL": "IL", "ISR": "IL",
+    "ITALY": "IT", "ITA": "IT",
+    "JAPAN": "JP", "JPN": "JP",
+    "JERSEY": "JE", "JEY": "JE",
+    "SOUTH KOREA": "KR", "REPUBLIC OF KOREA": "KR", "KOREA, SOUTH": "KR", "KOR": "KR",
+    "LUXEMBOURG": "LU", "LUX": "LU",
+    "MALAYSIA": "MY", "MYS": "MY",
+    "MALTA": "MT", "MLT": "MT",
+    "MEXICO": "MX", "MEX": "MX",
+    "NETHERLANDS": "NL", "THE NETHERLANDS": "NL", "NLD": "NL",
+    "NEW ZEALAND": "NZ", "NZL": "NZ",
+    "NORWAY": "NO", "NOR": "NO",
+    "PANAMA": "PA", "PAN": "PA",
+    "PERU": "PE", "PER": "PE",
+    "PHILIPPINES": "PH", "PHL": "PH",
+    "POLAND": "PL", "POL": "PL",
+    "PORTUGAL": "PT", "PRT": "PT",
+    "PUERTO RICO": "PR", "PRI": "PR",
+    "ROMANIA": "RO", "ROU": "RO",
+    "SAUDI ARABIA": "SA", "SAU": "SA",
+    "SINGAPORE": "SG", "SGP": "SG",
+    "SOUTH AFRICA": "ZA", "ZAF": "ZA",
+    "SPAIN": "ES", "ESP": "ES",
+    "SWEDEN": "SE", "SWE": "SE",
+    "SWITZERLAND": "CH", "CHE": "CH",
+    "TAIWAN": "TW", "TWN": "TW",
+    "THAILAND": "TH", "THA": "TH",
+    "TURKEY": "TR", "TURKIYE": "TR", "TUR": "TR",
+    "UNITED ARAB EMIRATES": "AE", "ARE": "AE",
+    "VIETNAM": "VN", "VNM": "VN",
+    "ARGENTINA": "AR", "ARG": "AR",
+    "BAHAMAS": "BS", "BHS": "BS",
+}
+
 _ALLOWED_PIN_KEYS: frozenset[str] = frozenset({"pcaob_form_ap"})
 
 
@@ -124,13 +193,19 @@ def _assert_safe_local_pin(pin_key: str, pin: ConnectorInputPin) -> Path:
 
 def _iter_pcaob_rows(path: Path) -> Iterator[tuple[int, dict[str, str]]]:
     if path.suffix.lower() == ".zip":
-        with zipfile.ZipFile(path) as zf:
+        with open_safe_zip(
+            path,
+            max_member_bytes=DEFAULT_MAX_STREAM_MEMBER_BYTES,
+            max_total_bytes=DEFAULT_MAX_TOTAL_BYTES,
+        ) as zf:
             members = sorted(
                 m for m in zf.namelist() if m.lower().endswith(".csv") and not m.startswith("__MACOSX/")
             )
             if not members:
                 raise ValueError(f"PCAOB Form AP ZIP contains no CSV member: {path.name}")
-            with zf.open(members[0]) as fh:
+            with open_bounded_zip_member(
+                zf, members[0], max_bytes=DEFAULT_MAX_STREAM_MEMBER_BYTES
+            ) as fh:
                 yield from _yield_pcaob_reader(
                     io.TextIOWrapper(fh, encoding="utf-8-sig", errors="replace", newline="")
                 )
@@ -173,12 +248,10 @@ def _normalize_country_state(country_raw: str | None, state_raw: str | None) -> 
     ctry = clean_text(country_raw).upper()
     st = clean_text(state_raw).upper()
     country: str | None = None
-    if ctry in {"UNITED STATES", "UNITED STATES OF AMERICA", "USA", "US"}:
-        country = "US"
+    if ctry in _COUNTRY_TO_ISO2:
+        country = _COUNTRY_TO_ISO2[ctry]
     elif len(ctry) == 2 and ctry.isalpha():
         country = ctry
-    elif ctry:
-        country = ctry[:2] if len(ctry) >= 2 and ctry[:2].isalpha() else None
 
     state: str | None = None
     if st in _US_STATE_NAME_TO_ABBR:

@@ -28,7 +28,6 @@ import csv
 import io
 import re
 import tempfile
-import zipfile
 from collections.abc import Iterator, Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime
@@ -58,6 +57,15 @@ from spicyentities.connectors._io import (
     open_bounded_duckdb,
     register_parquet_view,
     table_from_rows,
+)
+from spicyentities.connectors._wave3a_zip import (
+    DEFAULT_MAX_STREAM_MEMBER_BYTES,
+    DEFAULT_MAX_TOTAL_BYTES,
+    DEFAULT_MAX_ZENODO_MEMBER_BYTES,
+    DEFAULT_MAX_ZENODO_TOTAL_BYTES,
+    extract_zip_member_to_file,
+    open_bounded_zip_member,
+    open_safe_zip,
 )
 from spicyentities.relationships import mention_identifier
 
@@ -107,13 +115,19 @@ def _assert_safe_local_pin(pin_key: str, pin: ConnectorInputPin) -> Path:
 
 def _iter_csv_from_pin(path: Path) -> Iterator[tuple[int, dict[str, str]]]:
     if path.suffix.lower() == ".zip":
-        with zipfile.ZipFile(path) as zf:
+        with open_safe_zip(
+            path,
+            max_member_bytes=DEFAULT_MAX_STREAM_MEMBER_BYTES,
+            max_total_bytes=DEFAULT_MAX_TOTAL_BYTES,
+        ) as zf:
             csv_members = sorted(
                 m for m in zf.namelist() if m.lower().endswith(".csv") and not m.startswith("__MACOSX/")
             )
             if not csv_members:
                 raise ValueError(f"GLEIF ZIP archive contains no CSV member: {path.name}")
-            with zf.open(csv_members[0]) as fh:
+            with open_bounded_zip_member(
+                zf, csv_members[0], max_bytes=DEFAULT_MAX_STREAM_MEMBER_BYTES
+            ) as fh:
                 yield from _iter_dict_rows(io.TextIOWrapper(fh, encoding="utf-8-sig", errors="replace", newline=""))
     else:
         with path.open("r", encoding="utf-8-sig", errors="replace", newline="") as fh:
@@ -136,16 +150,31 @@ def _iter_dict_rows(fh: io.TextIOBase) -> Iterator[tuple[int, dict[str, str]]]:
 def _read_zenodo_firm_directory(path: Path) -> list[dict[str, str]]:
     """Read Zenodo 25470584 ``01_firm_directory`` from its ``.zip``, ``.parquet``, or ``.csv`` file."""
     if path.suffix.lower() == ".zip":
-        with zipfile.ZipFile(path) as zf:
-            pq_members = [m for m in zf.namelist() if m.endswith("01_firm_directory.parquet")]
-            csv_members = [m for m in zf.namelist() if m.endswith("01_firm_directory.csv")]
+        with open_safe_zip(
+            path,
+            max_member_bytes=DEFAULT_MAX_ZENODO_MEMBER_BYTES,
+            max_total_bytes=DEFAULT_MAX_ZENODO_TOTAL_BYTES,
+        ) as zf:
+            pq_members = sorted(
+                m for m in zf.namelist() if m.endswith("01_firm_directory.parquet") and not m.startswith("__MACOSX/")
+            )
+            csv_members = sorted(
+                m for m in zf.namelist() if m.endswith("01_firm_directory.csv") and not m.startswith("__MACOSX/")
+            )
             if pq_members:
                 with tempfile.TemporaryDirectory() as td:
                     extracted = Path(td) / "01_firm_directory.parquet"
-                    extracted.write_bytes(zf.read(pq_members[0]))
+                    extract_zip_member_to_file(
+                        zf,
+                        pq_members[0],
+                        extracted,
+                        max_bytes=DEFAULT_MAX_ZENODO_MEMBER_BYTES,
+                    )
                     return _read_zenodo_parquet(extracted)
             if csv_members:
-                with zf.open(csv_members[0]) as fh:
+                with open_bounded_zip_member(
+                    zf, csv_members[0], max_bytes=DEFAULT_MAX_ZENODO_MEMBER_BYTES
+                ) as fh:
                     return [
                         row
                         for _, row in _iter_dict_rows(
@@ -195,9 +224,9 @@ def _probe_base_lei_sec(
     dict[str, tuple[str, str, str]],
     dict[str, tuple[str, str, str]],
     dict[str, dict[str, set[str]]],
-    dict[str, str],
+    dict[tuple[str, str], set[str]],
 ]:
-    """Index active publishable base ``lei`` and ``sec`` organizations plus existing ``permid`` values."""
+    """Index active publishable base ``lei``/``sec`` organizations plus ALL crosswalk ID owners."""
     orgs_path = base_tables.get("linked/organizations")
     ids_path = base_tables.get("linked/entity-identifiers")
     redir_path = base_tables.get("linked/entity-redirects")
@@ -257,27 +286,29 @@ def _probe_base_lei_sec(
             SELECT r.source_system, r.source_identifier, r.org_id, p.anchor_sys, p.anchor_id
             FROM resolved_ids AS r
             JOIN prim AS p ON p.org_id = r.org_id
-            WHERE r.source_system IN ('lei', 'sec', 'permid')
+            WHERE r.source_system IN (
+                'lei', 'sec', 'permid', 'bic', 'gem_entity_id',
+                'isin', 'mic', 'opencorporates_id', 'qcc'
+            )
             """
         ).fetchall()
 
         lei_to_anchor: dict[str, tuple[str, str, str]] = {}
         sec_to_anchor: dict[str, tuple[str, str, str]] = {}
         org_once_ids: dict[str, dict[str, set[str]]] = {}
-        permid_to_org: dict[str, str] = {}
+        base_id_owners: dict[tuple[str, str], set[str]] = {}
         for ssys, sid, oid, asys, aid in rows:
             ss = str(ssys)
             si = str(sid)
             oid_s = str(oid)
             triple = (oid_s, str(asys), str(aid))
             org_once_ids.setdefault(oid_s, {}).setdefault(ss, set()).add(si)
+            base_id_owners.setdefault((ss, si), set()).add(oid_s)
             if ss == "lei":
                 lei_to_anchor[si] = triple
             elif ss == "sec":
                 sec_to_anchor[si] = triple
-            elif ss == "permid":
-                permid_to_org[si] = oid_s
-        return lei_to_anchor, sec_to_anchor, org_once_ids, permid_to_org
+        return lei_to_anchor, sec_to_anchor, org_once_ids, base_id_owners
     finally:
         con.close()
 
@@ -371,7 +402,7 @@ class GleifCrosswalkConnector:
             pin_shas[pin_key] = sha
             used_pins.append(pin)
 
-        lei_to_anchor, sec_to_anchor, org_once_ids, permid_to_org = _probe_base_lei_sec(
+        lei_to_anchor, sec_to_anchor, org_once_ids, base_id_owners = _probe_base_lei_sec(
             ctx.base_tables, as_of=ctx.as_of
         )
         now_utc = datetime(ctx.as_of.year, ctx.as_of.month, ctx.as_of.day, tzinfo=UTC)
@@ -379,7 +410,7 @@ class GleifCrosswalkConnector:
         id_claim_rows: list[dict[str, Any]] = []
         jq_rows: list[dict[str, Any]] = []
         seen_id_claims: set[tuple[str, str, str, str]] = set()
-        seen_judgements: set[tuple[str, str, str, str]] = set()
+        seen_merge_proposals: set[tuple[str, str]] = set()
         once_systems = set(guards.once_per_entity_systems())
 
         # 1. Process GLEIF 8/8 crosswalk files.
@@ -397,7 +428,7 @@ class GleifCrosswalkConnector:
             is_once = target_sys in once_systems
             # Collect candidate pairs filtered to active base LEIs first (bounded memory).
             pairs_by_lei: dict[str, set[str]] = {}
-            pairs_by_val: dict[str, set[str]] = {}
+            pairs_by_val_orgs: dict[str, set[str]] = {}
             first_row_for_pair: dict[tuple[str, str], int] = {}
             for row_num, rec in _iter_csv_from_pin(Path(pin.path)):
                 lei = rec.get("LEI", "").upper()
@@ -411,8 +442,9 @@ class GleifCrosswalkConnector:
                 val = _normalize_target_value(target_sys, raw_val)
                 if not val:
                     continue
+                oid = lei_to_anchor[lei][0]
                 pairs_by_lei.setdefault(lei, set()).add(val)
-                pairs_by_val.setdefault(val, set()).add(lei)
+                pairs_by_val_orgs.setdefault(val, set()).add(oid)
                 first_row_for_pair.setdefault((lei, val), row_num)
 
             for lei in sorted(pairs_by_lei):
@@ -450,16 +482,13 @@ class GleifCrosswalkConnector:
                 for val in vals:
                     row_num = first_row_for_pair[(lei, val)]
                     loc = f"gleif:{pin_key}@sha256:{sha}#{compact_json({'lei': lei, target_sys: val, 'row': row_num})}"
+                    # Stage 4A enforces 1-entity ownership across ALL secondary systems (not only once_per_entity!).
+                    other_orgs = pairs_by_val_orgs.get(val, set())
+                    existing_owners = base_id_owners.get((target_sys, val), set())
+                    has_multi_holder = len(other_orgs) > 1 or bool(existing_owners - {oid})
                     if is_once:
-                        # Check 1:1 uniqueness across LEIs and against base orgs.
-                        other_leis = pairs_by_val.get(val, set())
                         existing_org_vals = org_once_ids.get(oid, {}).get(target_sys, set())
-                        existing_owner = permid_to_org.get(val) if target_sys == "permid" else None
-                        if (
-                            len(other_leis) > 1
-                            or (existing_org_vals and val not in existing_org_vals)
-                            or (existing_owner is not None and existing_owner != oid)
-                        ):
+                        if has_multi_holder or (existing_org_vals and val not in existing_org_vals):
                             handle = mention_identifier(f"gleif-{target_sys}-clash", f"{lei}|{val}")
                             jq_rows.append(
                                 {
@@ -488,6 +517,9 @@ class GleifCrosswalkConnector:
                                 }
                             )
                             continue
+                    elif has_multi_holder:
+                        # Skip shared non-once secondary IDs (e.g. shared BIC/QCC/ISIN/MIC/OC/GEM) so Stage 4A never poisons open_held_keys!
+                        continue
                     ckey = (anchor_sys, anchor_id, target_sys, val)
                     if ckey in seen_id_claims:
                         continue
@@ -577,7 +609,8 @@ class GleifCrosswalkConnector:
                 if sec_hit is not None and lei_hit is None:
                     oid, asys, aid = sec_hit
                     existing_leis = org_once_ids.get(oid, {}).get("lei", set())
-                    if existing_leis and lei not in existing_leis:
+                    existing_lei_owners = base_id_owners.get(("lei", lei), set())
+                    if (existing_leis and lei not in existing_leis) or bool(existing_lei_owners - {oid}):
                         handle = mention_identifier("zenodo-cik-lei-clash", f"{cik}|{lei}")
                         jq_rows.append(
                             {
@@ -629,7 +662,8 @@ class GleifCrosswalkConnector:
                 elif lei_hit is not None and sec_hit is None:
                     oid, asys, aid = lei_hit
                     existing_secs = org_once_ids.get(oid, {}).get("sec", set())
-                    if existing_secs and cik not in existing_secs:
+                    existing_sec_owners = base_id_owners.get(("sec", cik), set())
+                    if (existing_secs and cik not in existing_secs) or bool(existing_sec_owners - {oid}):
                         handle = mention_identifier("zenodo-lei-cik-clash", f"{lei}|{cik}")
                         jq_rows.append(
                             {
@@ -712,34 +746,38 @@ class GleifCrosswalkConnector:
                             }
                         )
                         continue
-                    # Ordered pair: ('lei', lei) < ('sec', cik)
-                    jkey = ("lei", lei, "sec", cik)
-                    if jkey not in seen_judgements:
-                        seen_judgements.add(jkey)
+                    # Route verified cross-entity CIK <-> LEI merge candidates to non-poisoning org_mention
+                    # review_queue proposals so Stage 4C emits 0 quarantines and 0 open_held_keys poisoning!
+                    mkey = (lei, cik)
+                    if mkey not in seen_merge_proposals:
+                        seen_merge_proposals.add(mkey)
+                        handle = mention_identifier("zenodo-cik-lei-merge", f"{lei}|{cik}")
                         jq_rows.append(
                             {
-                                "record_kind": "judgement",
+                                "record_kind": "review_queue",
                                 "entity_kind": "organization",
-                                "left_source_system": "lei",
-                                "left_source_identifier": lei,
-                                "right_source_system": "sec",
-                                "right_source_identifier": cik,
+                                "left_source_system": "org_mention",
+                                "left_source_identifier": handle,
+                                "right_source_system": None,
+                                "right_source_identifier": None,
                                 "verdict_or_proposed": "positive",
-                                "evidence_grade": "E3",
+                                "evidence_grade": None,
                                 "method_version": GLEIF_CROSSWALK_METHOD_VERSION,
                                 "actor": GLEIF_CROSSWALK_ACTOR,
                                 "created_at": now_utc,
                                 "retracted_at": None,
                                 "rationale_or_detail": (
-                                    f"Zenodo 25470584 exact 1:1 CIK<->LEI firm_id={firm_id} "
-                                    f"edgar_tier={rec.get('EDGAR_MATCH_TIER')} gleif_tier={rec.get('GLEIF_MATCH_TIER')}"
+                                    f"Zenodo 25470584 exact 1:1 CIK<->LEI merge candidate: "
+                                    f"lei={lei}; cik={cik}; lei_org_id={lei_oid}; sec_org_id={sec_oid}; "
+                                    f"firm_id={firm_id}; edgar_tier={rec.get('EDGAR_MATCH_TIER')}; "
+                                    f"gleif_tier={rec.get('GLEIF_MATCH_TIER')}"
                                 ),
-                                "audience": "publishable",
-                                "category": None,
-                                "reason": None,
+                                "audience": "internal_evidence_only",
+                                "category": "zenodo-cik-lei-merge-proposal",
+                                "reason": "Zenodo 25470584 exact 1:1 CIK<->LEI cross-entity merge candidate held for adjudication",
                                 "locator": loc,
-                                "disposition": None,
-                                "ruling": None,
+                                "disposition": "held",
+                                "ruling": GLEIF_CROSSWALK_RULING_CONFLICT,
                                 "source_sha256": z_sha,
                             }
                         )

@@ -159,6 +159,7 @@ _EXTRA_PLACEHOLDER_STRINGS: frozenset[str] = frozenset(
         "anonymous",
         "redacted",
         "withheld",
+        "multiple nonprofits",
     }
 )
 _CO_PREFIX_RE = re.compile(r"(?i)^(?:c/o|care\s+of|attn\s*:?)")
@@ -205,11 +206,12 @@ def _assert_safe_local_pin(pin_key: str, pin: ConnectorInputPin) -> Path:
             f"allowed={sorted(_ALLOWED_EXACT_PINS)} or prefixes={_ALLOWED_PIN_PREFIXES}"
         )
     # Refuse Schedule R Part V dollar transaction tables & Part VII individual compensation tables.
-    low_name = Path(raw).name.lower()
-    if "sr-p05" in low_name or "transactions-rltd" in low_name:
-        raise ValueError(
-            f"NccsDarkMoneyConnector refuses Schedule R Part V transaction flow table: {Path(raw).name!r}"
-        )
+    for probe in (pin_key, Path(raw).name, pin.scope, pin.source_url or ""):
+        low_probe = probe.lower()
+        if "sr-p05" in low_probe or "transactions-rltd" in low_probe:
+            raise ValueError(
+                f"NccsDarkMoneyConnector refuses Schedule R Part V transaction flow table: {probe!r}"
+            )
     path = Path(raw)
     if path.is_symlink():
         raise ValueError(f"NccsDarkMoneyConnector refuses symlink input on {pin_key!r}: {path}")
@@ -297,8 +299,10 @@ def _probe_base_nccs_orgs(
     dict[tuple[str, str], list[tuple[str, str, str]]],
     dict[tuple[str, str], list[tuple[str, str, str]]],
     dict[str, set[str]],
+    dict[str, tuple[str, str, str]],
 ]:
-    """Index active publishable base organizations by ``(ein, corp_match_key)`` and ``(corp_match_key, state)``.
+    """Index active publishable base organizations by ``(ein, corp_match_key)``, ``(corp_match_key, state)``,
+    and direct ``irs_eo_bmf`` registry anchors.
 
     NEVER returns bare-EIN lookup maps so bare-EIN merges are structurally impossible.
     """
@@ -311,7 +315,7 @@ def _probe_base_nccs_orgs(
         or not Path(orgs_path).is_file()
         or not Path(ids_path).is_file()
     ):
-        return {}, {}, {}
+        return {}, {}, {}, {}
 
     con = open_bounded_duckdb()
     try:
@@ -374,11 +378,42 @@ def _probe_base_nccs_orgs(
             """
         ).fetchall()
 
+        bmf_rows = con.execute(
+            f"""
+            WITH resolved_ids AS (
+                SELECT {resolved_org} AS org_id, i.source_system, i.source_identifier, i.is_primary
+                FROM b_ids AS i
+                {redir_join}
+                JOIN b_orgs AS o ON o.org_id = {resolved_org}
+                WHERE i.entity_kind = 'organization'
+                  AND o.status IN ('active', 'inactive')
+                  AND o.audience = 'publishable'
+                  {aud_sql}
+                  {vf_sql}
+                  {vt_sql}
+            ),
+            prim AS (
+                SELECT org_id, source_system AS anchor_sys, source_identifier AS anchor_id
+                FROM resolved_ids
+                WHERE is_primary = TRUE AND source_system IN ({allowed_sql})
+            )
+            SELECT b.source_identifier, p.anchor_sys, p.anchor_id, o.canonical_name
+            FROM resolved_ids AS b
+            JOIN prim AS p ON p.org_id = b.org_id
+            JOIN b_orgs AS o ON o.org_id = b.org_id
+            WHERE b.source_system = 'irs_eo_bmf'
+            """
+        ).fetchall()
+
         by_ein_name: dict[tuple[str, str], list[tuple[str, str, str]]] = {}
         by_name_state: dict[tuple[str, str], list[tuple[str, str, str]]] = {}
         base_ein_holders: dict[str, set[str]] = {}
+        base_irs_eo_bmf: dict[str, tuple[str, str, str]] = {}
         seen_en: set[tuple[str, str, str]] = set()
         seen_ns: set[tuple[str, str, str]] = set()
+
+        for bmf_ein, asys_r, aid_r, cname_r in bmf_rows:
+            base_irs_eo_bmf[str(bmf_ein)] = (str(asys_r), str(aid_r), str(cname_r or ""))
 
         for oid_r, asys_r, aid_r, cname_r, st_r, ein_r in rows:
             oid, asys, aid = str(oid_r), str(asys_r), str(aid_r)
@@ -396,7 +431,7 @@ def _probe_base_nccs_orgs(
                 seen_ns.add((ckey, st, oid))
                 by_name_state.setdefault((ckey, st), []).append((oid, asys, aid))
 
-        return by_ein_name, by_name_state, base_ein_holders
+        return by_ein_name, by_name_state, base_ein_holders, base_irs_eo_bmf
     finally:
         con.close()
 
@@ -460,7 +495,7 @@ class NccsDarkMoneyConnector:
                 "SR-P01..P04, SC-P01/P02, SD-P01, and MATCHDB (2.18M ein_relation, 4.24M entity); verified 2025 29-col "
                 "drift (dropped PF_15_G_PAID_RECIP_STAT), ORG_NAME_L2 C/O PII, and RECIP_NAME_PERS filtering."
             ),
-            disposition="valid",
+            disposition="corrected",
         )
     )
     lineage_entry_ref: str = "evaluation/lineage.md#nccs-dark-money"
@@ -471,6 +506,7 @@ class NccsDarkMoneyConnector:
         "sam",
         "sec",
         "ipeds_unitid",
+        "ipeds_system",
         "ror",
         "fec_committee",
     )
@@ -501,7 +537,7 @@ class NccsDarkMoneyConnector:
             pin_shas[pin_key] = sha
             used_pins.append(pin)
 
-        by_ein_name, by_name_state, base_ein_holders = _probe_base_nccs_orgs(
+        by_ein_name, by_name_state, base_ein_holders, base_irs_eo_bmf = _probe_base_nccs_orgs(
             ctx.base_tables, as_of=ctx.as_of
         )
         now_utc = datetime(ctx.as_of.year, ctx.as_of.month, ctx.as_of.day, tzinfo=UTC)
@@ -511,6 +547,7 @@ class NccsDarkMoneyConnector:
         seen_id_claims: set[tuple[str, str, str, str]] = set()
         pending_ein_claims: list[tuple[str, str, str, str, str]] = []
         batch_ein_anchors: dict[str, set[tuple[str, str]]] = {}
+        batch_ein_names: dict[str, tuple[str, str | None]] = {}
         rel_agg: dict[tuple[str, str, str, str, str, str], dict[str, Any]] = {}
         jq_rows: list[dict[str, Any]] = []
         queued_keys: set[str] = set()
@@ -656,8 +693,14 @@ class NccsDarkMoneyConnector:
                 view = f"pf_p15_{idx}"
                 register_parquet_view(con, view, Path(pin.path), reject_symlinks=True)
                 cols = {str(r[0]).upper(): str(r[0]) for r in con.execute(f"DESCRIBE {view}").fetchall()}
+                if not {"ORG_EIN", "ORG_NAME_L1", "PF_15_G_PAID_RECIP_NAME_ORG_L1"}.issubset(cols):
+                    continue
                 pers_col = cols.get("PF_15_G_PAID_RECIP_NAME_PERS")
                 pers_filter = f"AND TRIM(COALESCE(CAST(\"{pers_col}\" AS VARCHAR), '')) = ''" if pers_col else ""
+                yr_col = cols.get("TAX_YEAR")
+                yr_expr = f'CAST("{yr_col}" AS VARCHAR)' if yr_col else "CAST(NULL AS VARCHAR)"
+                st_col = cols.get("PF_15_G_PAID_RECIP_ADDR_STATE")
+                st_expr = f'CAST("{st_col}" AS VARCHAR)' if st_col else "CAST(NULL AS VARCHAR)"
                 stat_col = cols.get("PF_15_G_PAID_RECIP_STAT")
                 stat_expr = f'CAST("{stat_col}" AS VARCHAR)' if stat_col else "CAST(NULL AS VARCHAR)"
                 # Explicit column allowlist — NEVER selects ORG_NAME_L2 or PF_15_G_PAID_RECIP_NAME_ORG_L2!
@@ -666,9 +709,9 @@ class NccsDarkMoneyConnector:
                     SELECT
                         CAST("{cols['ORG_EIN']}" AS VARCHAR) AS org_ein,
                         CAST("{cols['ORG_NAME_L1']}" AS VARCHAR) AS org_name_l1,
-                        CAST("{cols['TAX_YEAR']}" AS VARCHAR) AS tax_year,
+                        {yr_expr} AS tax_year,
                         CAST("{cols['PF_15_G_PAID_RECIP_NAME_ORG_L1']}" AS VARCHAR) AS recip_name_l1,
-                        CAST("{cols['PF_15_G_PAID_RECIP_ADDR_STATE']}" AS VARCHAR) AS recip_state,
+                        {st_expr} AS recip_state,
                         {stat_expr} AS recip_stat,
                         COUNT(*) AS n_rows
                     FROM {view}
@@ -679,11 +722,12 @@ class NccsDarkMoneyConnector:
                 ).fetchall()
 
                 for g_ein_raw, g_name_raw, yr_raw, r_name_raw, r_st_raw, r_stat_raw, _n_rows in rows:
-                    g_ein, g_stat = _normalize_nccs_ein(g_ein_raw)
+                    g_ein, _g_stat = _normalize_nccs_ein(g_ein_raw)
                     g_name = _is_valid_org_name(g_name_raw)
                     r_name = _is_valid_org_name(r_name_raw)
                     if not g_ein or not g_name or not r_name:
                         continue
+                    batch_ein_names.setdefault(g_ein, (g_name, None))
                     tax_year = _parse_tax_year(yr_raw, ctx.as_of.year)
                     st_raw = clean_text(r_st_raw).upper()
                     r_state = st_raw if _STATE_US_RE.fullmatch(st_raw) else None
@@ -757,15 +801,21 @@ class NccsDarkMoneyConnector:
                 view = f"si_p02_{idx}"
                 register_parquet_view(con, view, Path(pin.path), reject_symlinks=True)
                 cols = {str(r[0]).upper(): str(r[0]) for r in con.execute(f"DESCRIBE {view}").fetchall()}
+                if not {"ORG_EIN", "ORG_NAME_L1", "SI_02_GRANT_US_ORG_EIN", "SI_02_GRANT_US_ORG_NAME_L1"}.issubset(cols):
+                    continue
+                yr_col = cols.get("TAX_YEAR")
+                yr_expr = f'CAST("{yr_col}" AS VARCHAR)' if yr_col else "CAST(NULL AS VARCHAR)"
+                st_col = cols.get("SI_02_GRANT_US_ORG_ADDR_STATE")
+                st_expr = f'CAST("{st_col}" AS VARCHAR)' if st_col else "CAST(NULL AS VARCHAR)"
                 rows = con.execute(
                     f"""
                     SELECT
                         CAST("{cols['ORG_EIN']}" AS VARCHAR) AS org_ein,
                         CAST("{cols['ORG_NAME_L1']}" AS VARCHAR) AS org_name_l1,
-                        CAST("{cols['TAX_YEAR']}" AS VARCHAR) AS tax_year,
+                        {yr_expr} AS tax_year,
                         CAST("{cols['SI_02_GRANT_US_ORG_EIN']}" AS VARCHAR) AS recip_ein,
                         CAST("{cols['SI_02_GRANT_US_ORG_NAME_L1']}" AS VARCHAR) AS recip_name_l1,
-                        CAST("{cols['SI_02_GRANT_US_ORG_ADDR_STATE']}" AS VARCHAR) AS recip_state
+                        {st_expr} AS recip_state
                     FROM {view}
                     WHERE TRIM(COALESCE(CAST("{cols['SI_02_GRANT_US_ORG_NAME_L1']}" AS VARCHAR), '')) <> ''
                     GROUP BY 1, 2, 3, 4, 5, 6
@@ -779,6 +829,10 @@ class NccsDarkMoneyConnector:
                     r_name = _is_valid_org_name(r_name_raw)
                     if not g_ein or not r_ein or not g_name or not r_name:
                         continue
+                    st_raw = clean_text(r_st_raw).upper()
+                    r_state = st_raw if _STATE_US_RE.fullmatch(st_raw) else None
+                    batch_ein_names.setdefault(g_ein, (g_name, None))
+                    batch_ein_names.setdefault(r_ein, (r_name, r_state))
                     tax_year = _parse_tax_year(yr_raw, ctx.as_of.year)
                     loc = (
                         f"spicy-regs:irs990_grants@sha256:{sha}"
@@ -795,8 +849,6 @@ class NccsDarkMoneyConnector:
                             sha,
                         )
                         continue
-                    st_raw = clean_text(r_st_raw).upper()
-                    r_state = st_raw if _STATE_US_RE.fullmatch(st_raw) else None
                     g_norm = normalize_name(g_name)
                     r_norm = normalize_name(r_name)
 
@@ -870,6 +922,8 @@ class NccsDarkMoneyConnector:
                     cols = {str(r[0]).upper(): str(r[0]) for r in con.execute(f"DESCRIBE {view}").fetchall()}
                     if name_c not in cols or "ORG_EIN" not in cols or "ORG_NAME_L1" not in cols:
                         continue
+                    yr_col = cols.get("TAX_YEAR")
+                    yr_expr = f'CAST("{yr_col}" AS VARCHAR)' if yr_col else "CAST(NULL AS VARCHAR)"
                     ein_expr = f'CAST("{cols[ein_c]}" AS VARCHAR)' if ein_c in cols else "CAST(NULL AS VARCHAR)"
                     st_expr = f'CAST("{cols[st_c]}" AS VARCHAR)' if st_c in cols else "CAST(NULL AS VARCHAR)"
                     ctrl_expr = f'CAST("{cols[ctrl_c]}" AS VARCHAR)' if (ctrl_c and ctrl_c in cols) else "CAST(NULL AS VARCHAR)"
@@ -878,7 +932,7 @@ class NccsDarkMoneyConnector:
                         SELECT
                             CAST("{cols['ORG_EIN']}" AS VARCHAR) AS org_ein,
                             CAST("{cols['ORG_NAME_L1']}" AS VARCHAR) AS org_name_l1,
-                            CAST("{cols['TAX_YEAR']}" AS VARCHAR) AS tax_year,
+                            {yr_expr} AS tax_year,
                             {ein_expr} AS rltd_ein,
                             CAST("{cols[name_c]}" AS VARCHAR) AS rltd_name_l1,
                             {st_expr} AS rltd_state,
@@ -895,6 +949,7 @@ class NccsDarkMoneyConnector:
                         r_name = _is_valid_org_name(r_name_raw)
                         if not f_ein or not f_name or not r_name:
                             continue
+                        batch_ein_names.setdefault(f_ein, (f_name, None))
                         r_ein, r_ein_status = _normalize_nccs_ein(r_ein_raw)
                         tax_year = _parse_tax_year(yr_raw, ctx.as_of.year)
                         loc = (
@@ -1026,6 +1081,7 @@ class NccsDarkMoneyConnector:
                     f_name = _is_valid_org_name(f_name_raw)
                     if not f_ein or not f_name:
                         continue
+                    batch_ein_names.setdefault(f_ein, (f_name, None))
                     matched = _match_corroborated_base(
                         f_name,
                         ein=f_ein,
@@ -1048,7 +1104,46 @@ class NccsDarkMoneyConnector:
                         )
 
             # --------------------------------------------------------------
-            # 4. NCCS MATCHDB ein_relation.parquet (historical Sched R / group exemption relations)
+            # 4a. Optional NCCS MATCHDB entity.parquet (wire real names/states/active metadata cleanly)
+            # --------------------------------------------------------------
+            matchdb_entity_meta: dict[str, tuple[str | None, str | None]] = {}
+            mdb_ent_pin = ctx.input_pins.get("nccs_matchdb_entity")
+            if mdb_ent_pin is not None:
+                register_parquet_view(con, "mdb_ent", Path(mdb_ent_pin.path), reject_symlinks=True)
+                ent_cols = {str(r[0]).upper(): str(r[0]) for r in con.execute("DESCRIBE mdb_ent").fetchall()}
+                ein_col = ent_cols.get("EIN") or ent_cols.get("ORG_EIN")
+                # Strictly exclude any *_L2 PII column when selecting optional organization name!
+                name_col = next(
+                    (
+                        ent_cols[c]
+                        for c in ("ORG_NAME_L1", "ORG_NAME", "LEGAL_NAME", "CANONICAL_NAME", "NAME")
+                        if c in ent_cols
+                    ),
+                    None,
+                )
+                state_col = ent_cols.get("STATE") or ent_cols.get("ORG_STATE")
+                if ein_col and name_col:
+                    st_expr = f'CAST("{state_col}" AS VARCHAR)' if state_col else "CAST(NULL AS VARCHAR)"
+                    for ent_ein_raw, ent_name_raw, ent_st_raw in con.execute(
+                        f"""
+                        SELECT
+                            CAST("{ein_col}" AS VARCHAR),
+                            CAST("{name_col}" AS VARCHAR),
+                            {st_expr}
+                        FROM mdb_ent
+                        WHERE TRIM(COALESCE(CAST("{name_col}" AS VARCHAR), '')) <> ''
+                        """
+                    ).fetchall():
+                        e_ein, _ = _normalize_nccs_ein(ent_ein_raw)
+                        e_name = _is_valid_org_name(ent_name_raw)
+                        if not e_ein or not e_name:
+                            continue
+                        st_s = clean_text(ent_st_raw).upper()
+                        e_state = st_s if _STATE_US_RE.fullmatch(st_s) else None
+                        matchdb_entity_meta.setdefault(e_ein, (e_name, e_state))
+
+            # --------------------------------------------------------------
+            # 4b. NCCS MATCHDB ein_relation.parquet (historical Sched R / group exemption relations)
             # --------------------------------------------------------------
             mdb_rel_pin = ctx.input_pins.get("nccs_matchdb_ein_relation")
             if mdb_rel_pin is not None:
@@ -1056,16 +1151,24 @@ class NccsDarkMoneyConnector:
                 register_parquet_view(con, "mdb_rel", Path(mdb_rel_pin.path), reject_symlinks=True)
                 cols = {str(r[0]).upper(): str(r[0]) for r in con.execute("DESCRIBE mdb_rel").fetchall()}
                 if {"EIN_A", "EIN_B", "RELATED_NAME"}.issubset(cols):
+                    ev_col = cols.get("EVIDENCE") or cols.get("RELATION")
+                    fy_col = cols.get("FIRST_YEAR") or cols.get("LAST_YEAR")
+                    ly_col = cols.get("LAST_YEAR") or cols.get("FIRST_YEAR")
+                    ctrl_col = cols.get("CONTROLLED_512")
+                    ev_expr = f'CAST("{ev_col}" AS VARCHAR)' if ev_col else "CAST(NULL AS VARCHAR)"
+                    fy_expr = f'CAST("{fy_col}" AS VARCHAR)' if fy_col else "CAST(NULL AS VARCHAR)"
+                    ly_expr = f'CAST("{ly_col}" AS VARCHAR)' if ly_col else "CAST(NULL AS VARCHAR)"
+                    ctrl_expr = f'CAST("{ctrl_col}" AS VARCHAR)' if ctrl_col else "CAST(NULL AS VARCHAR)"
                     for ea_raw, eb_raw, rname_raw, ev_raw, fy_raw, ly_raw, ctrl_raw in con.execute(
                         f"""
                         SELECT
                             CAST("{cols['EIN_A']}" AS VARCHAR),
                             CAST("{cols['EIN_B']}" AS VARCHAR),
                             CAST("{cols['RELATED_NAME']}" AS VARCHAR),
-                            CAST("{cols.get('EVIDENCE', cols['RELATION'])}" AS VARCHAR),
-                            CAST("{cols.get('FIRST_YEAR', cols['LAST_YEAR'])}" AS VARCHAR),
-                            CAST("{cols.get('LAST_YEAR', cols['FIRST_YEAR'])}" AS VARCHAR),
-                            CAST("{cols['CONTROLLED_512']}" AS VARCHAR)
+                            {ev_expr},
+                            {fy_expr},
+                            {ly_expr},
+                            {ctrl_expr}
                         FROM mdb_rel
                         WHERE TRIM(COALESCE(CAST("{cols['RELATED_NAME']}" AS VARCHAR), '')) <> ''
                         """
@@ -1081,27 +1184,63 @@ class NccsDarkMoneyConnector:
                             f"spicy-regs:irs990_schedule_r@sha256:{m_sha}"
                             f"#{compact_json({'source': 'matchdb', 'ein_a': ein_a, 'ein_b': ein_b, 'ev': ev})}"
                         )
-                        # Ensure both sides exist on irs_eo_bmf (or base corroborated) without bare-EIN merge.
-                        subj_anchor = ("irs_eo_bmf", ein_a)
-                        if f"irs_eo_bmf:{ein_a}" not in entity_obs_by_key:
-                            _ensure_tier2_org(
-                                "irs_eo_bmf",
-                                ein_a,
-                                f"Exempt Organization EIN {ein_a}",
-                                state=None,
-                                role="irs990_exempt_filer",
-                                ein=ein_a,
-                                sha=m_sha,
-                                loc=loc,
+                        # Resolve ein_a from base irs_eo_bmf spine, batch tables, or nccs_matchdb_entity;
+                        # NEVER mint fabricated "Exempt Organization EIN ..." names!
+                        subj_anchor: tuple[str, str] | None = None
+                        if ein_a in base_irs_eo_bmf:
+                            b_asys, b_aid, _b_cname = base_irs_eo_bmf[ein_a]
+                            subj_anchor = (b_asys, b_aid)
+                        elif f"irs_eo_bmf:{ein_a}" in entity_obs_by_key:
+                            subj_anchor = ("irs_eo_bmf", ein_a)
+                        else:
+                            meta_a = matchdb_entity_meta.get(ein_a) or batch_ein_names.get(ein_a)
+                            if meta_a is not None and meta_a[0]:
+                                real_name_a, real_state_a = meta_a
+                                subj_anchor = _match_corroborated_base(
+                                    real_name_a,
+                                    ein=ein_a,
+                                    state=real_state_a,
+                                    allowed_systems=_SCHED_R_SPINE_SYSTEMS,
+                                    by_ein_name=by_ein_name,
+                                    by_name_state=by_name_state,
+                                )
+                                if subj_anchor is None:
+                                    subj_anchor = _ensure_tier2_org(
+                                        "irs_eo_bmf",
+                                        ein_a,
+                                        real_name_a,
+                                        state=real_state_a,
+                                        role="irs990_exempt_filer",
+                                        ein=ein_a,
+                                        sha=m_sha,
+                                        loc=loc,
+                                    )
+
+                        if subj_anchor is None:
+                            _queue_hygiene(
+                                "schedule-r-ein-hygiene",
+                                NCCS_RULING_EIN_HYGIENE,
+                                f"mdb-unnamed:{ein_a}",
+                                "NCCS MATCHDB ein_a lacks a verified organization name in base spine or entity table; skipped",
+                                f"ein_a={ein_a};ein_b={ein_b}",
+                                loc,
+                                m_sha,
                             )
-                        obj_anchor = _match_corroborated_base(
-                            rname,
-                            ein=ein_b,
-                            state=None,
-                            allowed_systems=_SCHED_R_SPINE_SYSTEMS,
-                            by_ein_name=by_ein_name,
-                            by_name_state=by_name_state,
-                        )
+                            continue
+
+                        obj_anchor: tuple[str, str] | None = None
+                        if ein_b in base_irs_eo_bmf:
+                            b_asys, b_aid, _b_cname = base_irs_eo_bmf[ein_b]
+                            obj_anchor = (b_asys, b_aid)
+                        if obj_anchor is None:
+                            obj_anchor = _match_corroborated_base(
+                                rname,
+                                ein=ein_b,
+                                state=None,
+                                allowed_systems=_SCHED_R_SPINE_SYSTEMS,
+                                by_ein_name=by_ein_name,
+                                by_name_state=by_name_state,
+                            )
                         if obj_anchor is None:
                             obj_anchor = _ensure_tier2_org(
                                 "irs_eo_bmf",

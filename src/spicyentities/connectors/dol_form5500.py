@@ -28,7 +28,6 @@ from __future__ import annotations
 import csv
 import io
 import re
-import zipfile
 from collections.abc import Iterator, Mapping
 from dataclasses import dataclass, field
 from datetime import date
@@ -60,6 +59,12 @@ from spicyentities.connectors._io import (
     parse_iso_date,
     register_parquet_view,
     table_from_rows,
+)
+from spicyentities.connectors._wave3a_zip import (
+    DEFAULT_MAX_STREAM_MEMBER_BYTES,
+    DEFAULT_MAX_TOTAL_BYTES,
+    open_bounded_zip_member,
+    open_safe_zip,
 )
 from spicyentities.names import normalize_name
 from spicyentities.relationships import mention_identifier
@@ -141,13 +146,19 @@ def _assert_safe_local_pin(pin_key: str, pin: ConnectorInputPin) -> Path:
 
 def _iter_csv_dict(path: Path) -> Iterator[tuple[int, dict[str, str]]]:
     if path.suffix.lower() == ".zip":
-        with zipfile.ZipFile(path) as zf:
+        with open_safe_zip(
+            path,
+            max_member_bytes=DEFAULT_MAX_STREAM_MEMBER_BYTES,
+            max_total_bytes=DEFAULT_MAX_TOTAL_BYTES,
+        ) as zf:
             members = sorted(
                 m for m in zf.namelist() if m.lower().endswith(".csv") and not m.startswith("__MACOSX/")
             )
             if not members:
                 raise ValueError(f"DOL Form 5500 ZIP contains no CSV member: {path.name}")
-            with zf.open(members[0]) as fh:
+            with open_bounded_zip_member(
+                zf, members[0], max_bytes=DEFAULT_MAX_STREAM_MEMBER_BYTES
+            ) as fh:
                 yield from _yield_rows(io.TextIOWrapper(fh, encoding="utf-8-sig", errors="replace", newline=""))
     else:
         with path.open("r", encoding="utf-8-sig", errors="replace", newline="") as fh:
@@ -190,9 +201,9 @@ def _probe_base_corporate_orgs(
 ) -> tuple[
     dict[tuple[str, str], list[tuple[str, str, str]]],
     dict[tuple[str, str], list[tuple[str, str, str]]],
-    dict[str, set[str]],
+    dict[tuple[str, str], set[str]],
 ]:
-    """Index active publishable ``sec`` / ``sam`` / ``lei`` / ``sec_crd`` orgs by ``(ein, corp_match_key)`` and ``(corp_match_key, state)``."""
+    """Index active publishable ``sec`` / ``sam`` / ``lei`` / ``sec_crd`` orgs plus base ``ein``/``dol_ebsa_ein_pn`` owners."""
     orgs_path = base_tables.get("linked/organizations")
     ids_path = base_tables.get("linked/entity-identifiers")
     redir_path = base_tables.get("linked/entity-redirects")
@@ -262,9 +273,26 @@ def _probe_base_corporate_orgs(
             """
         ).fetchall()
 
+        sec_owner_rows = con.execute(
+            f"""
+            SELECT DISTINCT i.source_system, i.source_identifier, {resolved_org} AS org_id
+            FROM b_ids AS i
+            {redir_join}
+            JOIN b_orgs AS o ON o.org_id = {resolved_org}
+            WHERE i.entity_kind = 'organization'
+              AND o.status IN ('active', 'inactive')
+              AND i.source_system IN ('ein', 'dol_ebsa_ein_pn')
+              {vf_sql}
+              {vt_sql}
+            """
+        ).fetchall()
+
         by_ein_name: dict[tuple[str, str], list[tuple[str, str, str]]] = {}
         by_name_state: dict[tuple[str, str], list[tuple[str, str, str]]] = {}
-        base_ein_holders: dict[str, set[str]] = {}
+        base_sec_owners: dict[tuple[str, str], set[str]] = {}
+        for ssys_r, sid_r, oid_r in sec_owner_rows:
+            base_sec_owners.setdefault((str(ssys_r), str(sid_r)), set()).add(str(oid_r))
+
         seen_en: set[tuple[str, str, str]] = set()
         seen_ns: set[tuple[str, str, str]] = set()
         for oid_r, asys_r, aid_r, cname_r, st_r, ein_r in rows:
@@ -272,8 +300,6 @@ def _probe_base_corporate_orgs(
             ckey = corp_match_key(str(cname_r or ""))
             st = str(st_r or "")
             ein = str(ein_r or "")
-            if ein:
-                base_ein_holders.setdefault(ein, set()).add(oid)
             if not ckey:
                 continue
             if ein and (ein, ckey, oid) not in seen_en:
@@ -282,7 +308,7 @@ def _probe_base_corporate_orgs(
             if st and (ckey, st, oid) not in seen_ns:
                 seen_ns.add((ckey, st, oid))
                 by_name_state.setdefault((ckey, st), []).append((oid, asys, aid))
-        return by_ein_name, by_name_state, base_ein_holders
+        return by_ein_name, by_name_state, base_sec_owners
     finally:
         con.close()
 
@@ -295,18 +321,18 @@ def _match_base_org(
     allowed_systems: frozenset[str],
     by_ein_name: Mapping[tuple[str, str], list[tuple[str, str, str]]],
     by_name_state: Mapping[tuple[str, str], list[tuple[str, str, str]]],
-) -> tuple[str, str] | None:
+) -> tuple[str, str, str] | None:
     ckey = corp_match_key(name)
     if not ckey:
         return None
     if ein:
         hits = [h for h in by_ein_name.get((ein, ckey), ()) if h[1] in allowed_systems]
         if len({h[0] for h in hits}) == 1:
-            return hits[0][1], hits[0][2]
+            return hits[0][0], hits[0][1], hits[0][2]
     if state:
         hits = [h for h in by_name_state.get((ckey, state), ()) if h[1] in allowed_systems]
         if len({h[0] for h in hits}) == 1:
-            return hits[0][1], hits[0][2]
+            return hits[0][0], hits[0][1], hits[0][2]
     return None
 
 
@@ -373,7 +399,7 @@ class DolForm5500Connector:
             pin_shas[pin_key] = sha
             used_pins.append(pin)
 
-        by_ein_name, by_name_state, base_ein_holders = _probe_base_corporate_orgs(
+        by_ein_name, by_name_state, base_sec_owners = _probe_base_corporate_orgs(
             ctx.base_tables, as_of=ctx.as_of
         )
 
@@ -383,6 +409,8 @@ class DolForm5500Connector:
         plans_by_ack: dict[str, dict[str, Any]] = {}
         id_claim_rows: list[dict[str, Any]] = []
         seen_id_claims: set[tuple[str, str, str, str]] = set()
+        pending_sec_claims: list[tuple[str, str, str, str, str, str]] = []
+        batch_sec_orgs: dict[tuple[str, str], set[str]] = {}
 
         for row_num, row in _iter_csv_dict(Path(f5500_pin.path)):
             ack_id = clean_text(row.get("ACK_ID"))
@@ -429,51 +457,49 @@ class DolForm5500Connector:
                 "matched_sponsor": matched_sponsor,
             }
 
-            # Attach non-primary dol_ebsa_ein_pn (and corroborated ein if missing) onto corroborated base sponsor.
             if matched_sponsor is not None:
-                asys, aid = matched_sponsor
+                s_oid, asys, aid = matched_sponsor
                 loc = f"dol-ebsa:dol_form5500_schedule_c@sha256:{f_sha}#{compact_json({'ack_id': ack_id, 'plan': plan_key, 'row': row_num})}"
-                ckey_pn = (asys, aid, "dol_ebsa_ein_pn", plan_key)
-                if ckey_pn not in seen_id_claims:
-                    seen_id_claims.add(ckey_pn)
-                    id_claim_rows.append(
-                        {
-                            "entity_kind": "organization",
-                            "anchor_system": asys,
-                            "anchor_identifier": aid,
-                            "source_system": "dol_ebsa_ein_pn",
-                            "source_identifier": plan_key,
-                            "is_primary": False,
-                            "valid_from": vf,
-                            "valid_through": vt,
-                            "audience": "publishable",
-                            "evidence_grade": "E1",
-                            "method_version": DOL_FORM5500_METHOD_VERSION,
-                            "source_sha256": f_sha,
-                            "evidence_locator": loc,
-                        }
-                    )
-                if spons_ein not in base_ein_holders:
-                    ckey_ein = (asys, aid, "ein", spons_ein)
-                    if ckey_ein not in seen_id_claims:
-                        seen_id_claims.add(ckey_ein)
-                        id_claim_rows.append(
-                            {
-                                "entity_kind": "organization",
-                                "anchor_system": asys,
-                                "anchor_identifier": aid,
-                                "source_system": "ein",
-                                "source_identifier": spons_ein,
-                                "is_primary": False,
-                                "valid_from": vf,
-                                "valid_through": vt,
-                                "audience": "publishable",
-                                "evidence_grade": "E1",
-                                "method_version": DOL_FORM5500_METHOD_VERSION,
-                                "source_sha256": f_sha,
-                                "evidence_locator": loc,
-                            }
-                        )
+                batch_sec_orgs.setdefault(("dol_ebsa_ein_pn", plan_key), set()).add(s_oid)
+                pending_sec_claims.append((s_oid, asys, aid, "dol_ebsa_ein_pn", plan_key, loc))
+                batch_sec_orgs.setdefault(("ein", spons_ein), set()).add(s_oid)
+                pending_sec_claims.append((s_oid, asys, aid, "ein", spons_ein, loc))
+
+        # Emit non-primary dol_ebsa_ein_pn and ein id_claims ONLY when 1-entity unique across batch AND base!
+        # Keep valid_from=None, valid_through=None on id_claim so Stage 4D admits 2025 filings at as_of > 2025
+        # and Stage 4F keeps plan_service_provider_for edges publishable!
+        publishable_plan_owners: dict[str, str] = {}
+        for s_oid, asys, aid, ssys, sid, loc in pending_sec_claims:
+            if len(batch_sec_orgs.get((ssys, sid), ())) > 1:
+                continue
+            existing_owners = base_sec_owners.get((ssys, sid), set())
+            if existing_owners - {s_oid}:
+                continue
+            if ssys == "dol_ebsa_ein_pn":
+                publishable_plan_owners[sid] = s_oid
+            if s_oid in existing_owners:
+                continue  # Already owned by this exact base org; no redundant id_claim needed.
+            ckey = (asys, aid, ssys, sid)
+            if ckey in seen_id_claims:
+                continue
+            seen_id_claims.add(ckey)
+            id_claim_rows.append(
+                {
+                    "entity_kind": "organization",
+                    "anchor_system": asys,
+                    "anchor_identifier": aid,
+                    "source_system": ssys,
+                    "source_identifier": sid,
+                    "is_primary": False,
+                    "valid_from": None,
+                    "valid_through": None,
+                    "audience": "publishable",
+                    "evidence_grade": "E1",
+                    "method_version": DOL_FORM5500_METHOD_VERSION,
+                    "source_sha256": f_sha,
+                    "evidence_locator": loc,
+                }
+            )
 
         # 2. Join Schedule C Part 1 service providers (Items 1, 2, 3) onto Form 5500 plans by ACK_ID.
         rel_agg: dict[tuple[str, str, str, str, date], dict[str, Any]] = {}
@@ -512,7 +538,7 @@ class DolForm5500Connector:
                 subj_pub = False
                 subj_mention: str | None = None
                 if matched_prov is not None:
-                    subj_sys, subj_id = matched_prov
+                    _p_oid, subj_sys, subj_id = matched_prov
                     subj_pub = True
                 elif prov_ein is not None and prov_ein != plan["spons_ein"]:
                     subj_sys, subj_id = "ein", prov_ein
@@ -526,18 +552,16 @@ class DolForm5500Connector:
 
                 # Resolve plan/sponsor object.
                 matched_sponsor = plan["matched_sponsor"]
-                obj_pub = False
-                if matched_sponsor is not None:
-                    # Prefer dol_ebsa_ein_pn (which we attached to the publishable sponsor above!).
-                    obj_sys, obj_id = "dol_ebsa_ein_pn", plan["plan_key"]
-                    obj_pub = True
-                else:
-                    obj_sys, obj_id = "dol_ebsa_ein_pn", plan["plan_key"]
+                obj_sys, obj_id = "dol_ebsa_ein_pn", plan["plan_key"]
+                obj_pub = (
+                    matched_sponsor is not None
+                    and publishable_plan_owners.get(plan["plan_key"]) == matched_sponsor[0]
+                )
 
                 # Drop self-loops (same corroborated entity or same EIN).
                 if (subj_sys, subj_id) == (obj_sys, obj_id):
                     continue
-                if matched_prov is not None and matched_sponsor is not None and matched_prov == matched_sponsor:
+                if matched_prov is not None and matched_sponsor is not None and matched_prov[0] == matched_sponsor[0]:
                     continue
                 if prov_ein is not None and prov_ein == plan["spons_ein"] and matched_prov is None:
                     continue
@@ -597,7 +621,7 @@ class DolForm5500Connector:
                     "valid_through": e["valid_through"],
                     "validity_basis": "filing_period",
                     "first_observed_on": e["valid_from"],
-                    "last_observed_on": e["valid_through"] or ctx.as_of,
+                    "last_observed_on": e["valid_through"] or max(e["valid_from"], ctx.as_of),
                     "observation_count": e["count"],
                     "role_detail": e["detail"],
                     "asserted_by": DOL_FORM5500_ASSERTER,

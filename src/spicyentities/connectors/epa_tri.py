@@ -17,11 +17,11 @@ from __future__ import annotations
 
 import csv
 import io
+import math
 import re
 import struct
 import tempfile
 import xml.etree.ElementTree as ET
-import zipfile
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime
@@ -68,6 +68,17 @@ from spicyentities.connectors._io import (
 )
 from spicyentities.connectors._io import (
     table_from_rows,
+)
+from spicyentities.connectors._wave3a_zip import (
+    DEFAULT_MAX_MEMORY_MEMBER_BYTES,
+    DEFAULT_MAX_XLSB_TOTAL_BYTES,
+    DEFAULT_MAX_ZENODO_MEMBER_BYTES,
+    DEFAULT_MAX_ZENODO_TOTAL_BYTES,
+    extract_zip_member_to_file,
+    open_bounded_zip_member,
+    open_safe_zip,
+    read_zip_member_bytes,
+    validate_zip_member_name,
 )
 from spicyentities.names import normalize_name
 from spicyentities.relationships import mention_identifier
@@ -147,33 +158,47 @@ def _read_biff12_records(data: bytes) -> list[tuple[int, bytes]]:
         rec_id = b & 0x7F
         if b & 0x80:
             if pos >= n:
-                break
+                raise ValueError("Truncated BIFF12 record ID varint")
             b2 = data[pos]
             pos += 1
+            if b2 & 0x80:
+                raise ValueError("Invalid multi-byte BIFF12 record ID varint")
             rec_id |= (b2 & 0x7F) << 7
         rec_len = 0
         shift = 0
+        terminated = False
         for _ in range(4):
             if pos >= n:
-                break
+                raise ValueError("Truncated BIFF12 record length varint")
             lb = data[pos]
             pos += 1
             rec_len |= (lb & 0x7F) << shift
             if not (lb & 0x80):
+                terminated = True
                 break
             shift += 7
+        if not terminated:
+            raise ValueError("Unterminated BIFF12 record length varint")
+        if pos + rec_len > n:
+            raise ValueError(
+                f"Truncated BIFF12 record payload: need {rec_len} bytes at offset {pos}, only {n - pos} remain"
+            )
         records.append((rec_id, data[pos : pos + rec_len]))
         pos += rec_len
     return records
 
 
 def _read_xlwidestring(buf: bytes, off: int) -> tuple[str, int]:
-    if off + 4 > len(buf):
-        return "", len(buf)
+    if off < 0 or off + 4 > len(buf):
+        raise ValueError(f"Truncated BIFF12 XLWideString header at offset {off} (len={len(buf)})")
     cch = struct.unpack_from("<I", buf, off)[0]
     off += 4
-    end = off + cch * 2
-    return buf[off:end].decode("utf-16-le", errors="replace"), end
+    byte_len = cch * 2
+    if off + byte_len > len(buf):
+        raise ValueError(
+            f"Truncated BIFF12 XLWideString payload: cch={cch} requires {byte_len} bytes at offset {off} (len={len(buf)})"
+        )
+    return buf[off : off + byte_len].decode("utf-16-le", errors="replace"), off + byte_len
 
 
 def _decode_rk(val: int) -> float:
@@ -187,10 +212,10 @@ def _decode_rk(val: int) -> float:
 
 
 def _normalize_ghgp_frs(raw: Any) -> str | None:
-    if raw is None:
+    if raw is None or isinstance(raw, bool):
         return None
     if isinstance(raw, (int, float)):
-        if raw != raw:  # NaN
+        if not math.isfinite(raw) or raw < 0:
             return None
         s = str(int(raw))
     else:
@@ -201,10 +226,10 @@ def _normalize_ghgp_frs(raw: Any) -> str | None:
 
 
 def _normalize_ghgp_zip5(raw: Any) -> str | None:
-    if raw is None:
+    if raw is None or isinstance(raw, bool):
         return None
     if isinstance(raw, (int, float)):
-        if raw != raw:
+        if not math.isfinite(raw) or raw < 0:
             return None
         digits = str(int(raw)).zfill(5)
     else:
@@ -216,17 +241,18 @@ def _normalize_ghgp_zip5(raw: Any) -> str | None:
 
 
 def _normalize_ghgp_pct(raw: Any) -> float | None:
-    if raw is None:
+    if raw is None or isinstance(raw, bool):
         return None
     if isinstance(raw, (int, float)):
-        return None if raw != raw else float(raw)
+        return float(raw) if math.isfinite(raw) else None
     s = str(raw).strip().rstrip("%").strip()
     if not s:
         return None
     try:
-        return float(s)
+        parsed = float(s)
     except ValueError:
         return None
+    return parsed if math.isfinite(parsed) else None
 
 
 def _add_ghgp_record(
@@ -245,8 +271,9 @@ def _add_ghgp_record(
     if not frs_id or not parent_name:
         return
     year: int | None = None
-    if isinstance(year_raw, (int, float)) and year_raw == year_raw:
-        year = int(year_raw)
+    if isinstance(year_raw, (int, float)) and not isinstance(year_raw, bool):
+        if math.isfinite(year_raw):
+            year = int(year_raw)
     else:
         ys = str(year_raw or "").strip()
         if ys.endswith(".0") and ys[:-2].isdigit():
@@ -277,38 +304,78 @@ def load_ghgp_parent_index(path: Path) -> dict[str, list[GhgpParentRecord]]:
     """Read EPA GHGRP parent-company workbook (``.xlsb``, ``.parquet``, or ``.csv``) keyed by ``epa_frs``.
 
     Implements a zero-dependency pure-stdlib BIFF12 reader for ``.xlsb`` workbooks
-    (such as ``epa_ghgp_data_parent_company.xlsb``) while refusing symlinks and
-    remote URIs fail-closed.
+    (such as ``epa_ghgp_data_parent_company.xlsb``) with strict bounded ZIP and
+    binary-record bounds checking, refusing symlinks, remote URIs, traversal,
+    zip bombs, and malformed records fail-closed with ``ValueError``.
     """
     safe_path = _assert_safe_local_aux_path(path, label="ghgp_parent_path")
     index: dict[str, list[GhgpParentRecord]] = {}
     suffix = safe_path.suffix.lower()
 
     if suffix == ".xlsb":
-        with zipfile.ZipFile(safe_path) as zf:
+        with open_safe_zip(
+            safe_path,
+            max_member_bytes=DEFAULT_MAX_MEMORY_MEMBER_BYTES,
+            max_total_bytes=DEFAULT_MAX_XLSB_TOTAL_BYTES,
+        ) as zf:
+            total_budget = [DEFAULT_MAX_XLSB_TOTAL_BYTES]
+            names_set = set(zf.namelist())
+            wb_bytes = read_zip_member_bytes(
+                zf,
+                "xl/workbook.bin",
+                max_bytes=DEFAULT_MAX_MEMORY_MEMBER_BYTES,
+                total_budget=total_budget,
+            )
             sheets: list[tuple[str, str]] = []
-            for rec_id, payload in _read_biff12_records(zf.read("xl/workbook.bin")):
+            for rec_id, payload in _read_biff12_records(wb_bytes):
                 if rec_id == 0x009C:  # BrtBundleSh
+                    if len(payload) < 12:
+                        raise ValueError(f"Truncated BIFF12 BrtBundleSh record (len={len(payload)})")
                     rel_id, off = _read_xlwidestring(payload, 8)
                     sname, _ = _read_xlwidestring(payload, off)
                     sheets.append((rel_id, sname))
+
+            rels_bytes = read_zip_member_bytes(
+                zf,
+                "xl/_rels/workbook.bin.rels",
+                max_bytes=DEFAULT_MAX_MEMORY_MEMBER_BYTES,
+                total_budget=total_budget,
+            )
+            try:
+                rels_root = ET.fromstring(rels_bytes)
+            except ET.ParseError as exc:
+                raise ValueError(
+                    f"Malformed XLSB relationships XML in {safe_path.name!r}: {exc}"
+                ) from exc
             rel_map = {
                 el.attrib.get("Id", ""): el.attrib.get("Target", "")
-                for el in ET.fromstring(zf.read("xl/_rels/workbook.bin.rels"))
+                for el in rels_root
             }
+
             sst: list[str] = []
-            if "xl/sharedStrings.bin" in zf.namelist():
-                for rec_id, payload in _read_biff12_records(zf.read("xl/sharedStrings.bin")):
+            if "xl/sharedStrings.bin" in names_set:
+                sst_bytes = read_zip_member_bytes(
+                    zf,
+                    "xl/sharedStrings.bin",
+                    max_bytes=DEFAULT_MAX_MEMORY_MEMBER_BYTES,
+                    total_budget=total_budget,
+                )
+                for rec_id, payload in _read_biff12_records(sst_bytes):
                     if rec_id == 0x0013:  # BrtSSTItem
+                        if len(payload) < 5:
+                            raise ValueError(f"Truncated BIFF12 BrtSSTItem record (len={len(payload)})")
                         s, _ = _read_xlwidestring(payload, 1)
                         sst.append(s)
 
             for rel_id, sname in sheets:
-                target_rel = rel_map.get(rel_id, "").lstrip("/")
+                target_rel = rel_map.get(rel_id, "").strip()
                 if not target_rel:
                     continue
+                if target_rel.startswith("/"):
+                    target_rel = target_rel.lstrip("/")
                 target = target_rel if target_rel.startswith("xl/") else f"xl/{target_rel}"
-                if target not in zf.namelist():
+                validate_zip_member_name(target, archive_name=safe_path.name)
+                if target not in names_set:
                     continue
                 fallback_yr = int(sname.strip()) if sname.strip().isdigit() else None
                 cur_row = -1
@@ -341,17 +408,38 @@ def load_ghgp_parent_index(path: Path) -> dict[str, list[GhgpParentRecord]]:
                         fallback_year=fb_yr,
                     )
 
-                for rec_id, payload in _read_biff12_records(zf.read(target)):
+                sheet_bytes = read_zip_member_bytes(
+                    zf,
+                    target,
+                    max_bytes=DEFAULT_MAX_MEMORY_MEMBER_BYTES,
+                    total_budget=total_budget,
+                )
+                for rec_id, payload in _read_biff12_records(sheet_bytes):
                     if rec_id == 0x0000:  # BrtRowHdr
+                        if len(payload) < 4:
+                            raise ValueError(f"Truncated BIFF12 BrtRowHdr record (len={len(payload)})")
                         if cur_row >= 0:
                             _flush(cur_row, row_cells, headers, fallback_yr)
                         cur_row = struct.unpack_from("<I", payload, 0)[0]
                         row_cells = {}
                     elif cur_row >= 0 and rec_id in (0x0002, 0x0005, 0x0006, 0x0007, 0x0008, 0x0009):
+                        if rec_id in (0x0005, 0x0009):
+                            if len(payload) < 16:
+                                raise ValueError(
+                                    f"Truncated BIFF12 numeric cell record 0x{rec_id:04X} (len={len(payload)})"
+                                )
+                        elif len(payload) < 12:
+                            raise ValueError(
+                                f"Truncated BIFF12 cell record 0x{rec_id:04X} (len={len(payload)})"
+                            )
                         col = struct.unpack_from("<I", payload, 0)[0]
                         if rec_id == 0x0007:  # BrtCellIsst
                             isst = struct.unpack_from("<I", payload, 8)[0]
-                            val: Any = sst[isst] if isst < len(sst) else ""
+                            if isst >= len(sst):
+                                raise ValueError(
+                                    f"BIFF12 shared string index {isst} out of range (len={len(sst)})"
+                                )
+                            val: Any = sst[isst]
                         elif rec_id == 0x0002:  # BrtCellRk
                             val = _decode_rk(struct.unpack_from("<I", payload, 8)[0])
                         elif rec_id in (0x0005, 0x0009):  # BrtCellReal / BrtFmlaNum
@@ -440,17 +528,32 @@ def load_zenodo_parent_bridge(path: Path) -> dict[str, set[tuple[str, str]]]:
             con.close()
 
     if safe_path.suffix.lower() == ".zip":
-        with zipfile.ZipFile(safe_path) as zf:
-            pq_mems = [m for m in zf.namelist() if m.endswith("01_firm_directory.parquet")]
+        with open_safe_zip(
+            safe_path,
+            max_member_bytes=DEFAULT_MAX_ZENODO_MEMBER_BYTES,
+            max_total_bytes=DEFAULT_MAX_ZENODO_TOTAL_BYTES,
+        ) as zf:
+            pq_mems = sorted(
+                m for m in zf.namelist() if m.endswith("01_firm_directory.parquet") and not m.startswith("__MACOSX/")
+            )
             if pq_mems:
                 with tempfile.TemporaryDirectory() as td:
                     ext = Path(td) / "01_firm_directory.parquet"
-                    ext.write_bytes(zf.read(pq_mems[0]))
+                    extract_zip_member_to_file(
+                        zf,
+                        pq_mems[0],
+                        ext,
+                        max_bytes=DEFAULT_MAX_ZENODO_MEMBER_BYTES,
+                    )
                     _from_parquet(ext)
             else:
-                csv_mems = [m for m in zf.namelist() if m.endswith("01_firm_directory.csv")]
+                csv_mems = sorted(
+                    m for m in zf.namelist() if m.endswith("01_firm_directory.csv") and not m.startswith("__MACOSX/")
+                )
                 if csv_mems:
-                    with zf.open(csv_mems[0]) as fh:
+                    with open_bounded_zip_member(
+                        zf, csv_mems[0], max_bytes=DEFAULT_MAX_ZENODO_MEMBER_BYTES
+                    ) as fh:
                         rd = csv.DictReader(io.TextIOWrapper(fh, encoding="utf-8-sig", errors="replace", newline=""))
                         for rec in rd:
                             raw_rows.append(
@@ -481,9 +584,7 @@ def load_zenodo_parent_bridge(path: Path) -> dict[str, set[tuple[str, str]]]:
 
     ckey_to_ids: dict[str, set[tuple[str, str]]] = {}
     for cik_r, e_name, e_tier, lei_r, g_name, g_tier in raw_rows:
-        if e_tier and e_tier not in _EXACT_ZENODO_EDGAR_TIERS:
-            continue
-        if g_tier and g_tier not in _EXACT_ZENODO_GLEIF_TIERS:
+        if e_tier not in _EXACT_ZENODO_EDGAR_TIERS or g_tier not in _EXACT_ZENODO_GLEIF_TIERS:
             continue
         cik_digits = re.sub(r"[^0-9]", "", cik_r)
         cik = cik_digits.zfill(10) if cik_digits and len(cik_digits) <= 10 and int(cik_digits) > 0 else None
@@ -491,6 +592,8 @@ def load_zenodo_parent_bridge(path: Path) -> dict[str, set[tuple[str, str]]]:
         if not cik and not lei:
             continue
         for nm in (e_name, g_name):
+            if not is_safe_corporate_match_name(nm):
+                continue
             ck = corp_match_key(nm)
             if not ck:
                 continue
@@ -811,7 +914,12 @@ def _probe_base_spine_parents(
         for candidate_path in (sam_ref_path, duns_crosswalk_path):
             if not candidate_path or not Path(candidate_path).is_file():
                 continue
-            _register_parquet_literal(con, "duns_src", Path(candidate_path))
+            _register_parquet_literal(
+                con,
+                "duns_src",
+                Path(candidate_path),
+                reject_symlinks=(candidate_path == duns_crosswalk_path),
+            )
             cols = {
                 str(r[0]).lower(): str(r[0])
                 for r in con.execute("DESCRIBE duns_src").fetchall()
@@ -1006,6 +1114,56 @@ class EpaTriConnector:
     asserters: tuple[str, ...] = ("epa:tri-basic",)
     ghgp_parent_path: Path | None = None
     zenodo_crosswalk_path: Path | None = None
+    ghgp_parent_pin: ConnectorInputPin | None = None
+    zenodo_crosswalk_pin: ConnectorInputPin | None = None
+
+    def __post_init__(self) -> None:
+        # Eagerly validate auxiliary paths and bind content-hashed ConnectorInputPins so
+        # connector_engine.compute_phase_key() and _scan_embedded_pins_and_receipts
+        # automatically invalidate phase_cache_dir on any content change and block symlinks!
+        if self.ghgp_parent_path is not None:
+            resolved_ghgp = _assert_safe_local_aux_path(
+                self.ghgp_parent_path, label="ghgp_parent_path"
+            )
+            if self.ghgp_parent_pin is None:
+                ghgp_sha, _ = stream_file_sha256_and_size(resolved_ghgp)
+                object.__setattr__(
+                    self,
+                    "ghgp_parent_pin",
+                    ConnectorInputPin(
+                        system="epa_frs",
+                        provenance="retained",
+                        path=resolved_ghgp,
+                        sha256=ghgp_sha,
+                        observed_at="1970-01-01T00:00:00Z",
+                        scope="epa:ghgp-parent-company",
+                    ),
+                )
+        if self.ghgp_parent_pin is not None:
+            _assert_safe_local_aux_path(self.ghgp_parent_pin.path, label="ghgp_parent_pin")
+
+        if self.zenodo_crosswalk_path is not None:
+            resolved_zen = _assert_safe_local_aux_path(
+                self.zenodo_crosswalk_path, label="zenodo_crosswalk_path"
+            )
+            if self.zenodo_crosswalk_pin is None:
+                zen_sha, _ = stream_file_sha256_and_size(resolved_zen)
+                object.__setattr__(
+                    self,
+                    "zenodo_crosswalk_pin",
+                    ConnectorInputPin(
+                        system="lei",
+                        provenance="retained",
+                        path=resolved_zen,
+                        sha256=zen_sha,
+                        observed_at="1970-01-01T00:00:00Z",
+                        scope="zenodo:25470584-cik-lei",
+                    ),
+                )
+        if self.zenodo_crosswalk_pin is not None:
+            _assert_safe_local_aux_path(
+                self.zenodo_crosswalk_pin.path, label="zenodo_crosswalk_pin"
+            )
 
     @property
     def identifier_systems(self) -> tuple[str, ...]:
@@ -1029,59 +1187,48 @@ class EpaTriConnector:
             raise ValueError(
                 "EpaTriConnector hard endpoint guard: forbidden broken 500 mv_tri_basic_download URL"
             )
+        safe_fac_path = _assert_safe_local_aux_path(pin.path, label="epa_tri_facilities")
         pin_sha, _ = verify_input_pin(pin)
 
         duns_pin = ctx.input_pins.get("sam_duns_crosswalk")
         ghgp_pin = ctx.input_pins.get("epa_ghgp_parents")
         zenodo_pin = ctx.input_pins.get("zenodo_corporate_crosswalk")
         used_pins = [pin]
+        safe_duns_path: Path | None = None
         if duns_pin is not None:
+            safe_duns_path = _assert_safe_local_aux_path(
+                duns_pin.path, label="sam_duns_crosswalk"
+            )
             verify_input_pin(duns_pin)
             used_pins.append(duns_pin)
 
         resolved_ghgp_path: Path | None = None
         if ghgp_pin is not None:
+            resolved_ghgp_path = _assert_safe_local_aux_path(
+                ghgp_pin.path, label="epa_ghgp_parents"
+            )
             verify_input_pin(ghgp_pin)
             used_pins.append(ghgp_pin)
-            resolved_ghgp_path = _assert_safe_local_aux_path(ghgp_pin.path, label="epa_ghgp_parents")
-        elif self.ghgp_parent_path is not None:
+        elif self.ghgp_parent_pin is not None:
             resolved_ghgp_path = _assert_safe_local_aux_path(
-                self.ghgp_parent_path, label="ghgp_parent_path"
+                self.ghgp_parent_pin.path, label="ghgp_parent_pin"
             )
-            ghgp_sha, _ = stream_file_sha256_and_size(resolved_ghgp_path)
-            used_pins.append(
-                ConnectorInputPin(
-                    system="epa_frs",
-                    provenance="retained",
-                    path=resolved_ghgp_path,
-                    sha256=ghgp_sha,
-                    observed_at=f"{ctx.as_of.isoformat()}T00:00:00Z",
-                    scope="epa:ghgp-parent-company",
-                )
-            )
+            verify_input_pin(self.ghgp_parent_pin)
+            used_pins.append(self.ghgp_parent_pin)
 
         resolved_zenodo_path: Path | None = None
         if zenodo_pin is not None:
-            verify_input_pin(zenodo_pin)
-            used_pins.append(zenodo_pin)
             resolved_zenodo_path = _assert_safe_local_aux_path(
                 zenodo_pin.path, label="zenodo_corporate_crosswalk"
             )
-        elif self.zenodo_crosswalk_path is not None:
+            verify_input_pin(zenodo_pin)
+            used_pins.append(zenodo_pin)
+        elif self.zenodo_crosswalk_pin is not None:
             resolved_zenodo_path = _assert_safe_local_aux_path(
-                self.zenodo_crosswalk_path, label="zenodo_crosswalk_path"
+                self.zenodo_crosswalk_pin.path, label="zenodo_crosswalk_pin"
             )
-            zen_sha, _ = stream_file_sha256_and_size(resolved_zenodo_path)
-            used_pins.append(
-                ConnectorInputPin(
-                    system="lei",
-                    provenance="retained",
-                    path=resolved_zenodo_path,
-                    sha256=zen_sha,
-                    observed_at=f"{ctx.as_of.isoformat()}T00:00:00Z",
-                    scope="zenodo:25470584-cik-lei",
-                )
-            )
+            verify_input_pin(self.zenodo_crosswalk_pin)
+            used_pins.append(self.zenodo_crosswalk_pin)
 
         ghgp_by_frs: dict[str, list[GhgpParentRecord]] = (
             load_ghgp_parent_index(resolved_ghgp_path)
@@ -1098,7 +1245,7 @@ class EpaTriConnector:
         # querying base tables via DuckDB SQL SEMI JOIN (eliminates multi-million-row OOM).
         con = _open_duckdb()
         try:
-            _register_parquet_literal(con, "tri_fac", Path(pin.path))
+            _register_parquet_literal(con, "tri_fac", safe_fac_path, reject_symlinks=True)
             cols = {
                 str(r[0]).lower() for r in con.execute("DESCRIBE tri_fac").fetchall()
             }
@@ -1159,7 +1306,7 @@ class EpaTriConnector:
             cand_ckeys=cand_ckeys,
             cand_stems=cand_stems,
             cand_duns=cand_duns,
-            duns_crosswalk_path=Path(duns_pin.path) if duns_pin is not None else None,
+            duns_crosswalk_path=safe_duns_path,
         )
         # Optional direct base anchor lookup for Zenodo CIK/LEI corroboration (bounded to Zenodo IDs).
         base_zenodo_anchors: dict[tuple[str, str], tuple[str, str, str, str]] = {}
@@ -1196,6 +1343,19 @@ class EpaTriConnector:
                     else:
                         z_rj = ""
                         z_oid = "i.org_id"
+                    zb_cols = {str(r[0]).lower() for r in zcon.execute("DESCRIBE zb_ids").fetchall()}
+                    z_as_of_iso = ctx.as_of.isoformat()
+                    z_aud_sql = "AND i.audience = 'publishable'" if "audience" in zb_cols else ""
+                    z_vf_sql = (
+                        f"AND (i.valid_from IS NULL OR i.valid_from <= CAST('{z_as_of_iso}' AS DATE))"
+                        if "valid_from" in zb_cols
+                        else ""
+                    )
+                    z_vt_sql = (
+                        f"AND (i.valid_through IS NULL OR i.valid_through >= CAST('{z_as_of_iso}' AS DATE))"
+                        if "valid_through" in zb_cols
+                        else ""
+                    )
                     for ssys, sid, oid, st_r, p_sys, p_id in zcon.execute(
                         f"""
                         WITH active_ids AS (
@@ -1206,6 +1366,9 @@ class EpaTriConnector:
                             WHERE i.entity_kind = 'organization'
                               AND o.status IN ('active', 'inactive')
                               AND o.audience = 'publishable'
+                              {z_aud_sql}
+                              {z_vf_sql}
+                              {z_vt_sql}
                         ),
                         prim AS (
                             SELECT org_id, source_system AS p_sys, source_identifier AS p_id
@@ -1421,10 +1584,14 @@ class EpaTriConnector:
                     )
                     if cross_g is not None:
                         (tsys, tid), cmode = cross_g
-                        # Require HQ-state non-contradiction when base org carries a non-empty state.
+                        # Require HQ-state non-contradiction across BOTH by_ckey and by_sec_canon_stem!
                         hq_ok = True
                         if g_hq_st:
-                            for _oid, h_sys, h_id, h_st, _t1 in by_ckey.get(g_ckey, []):
+                            g_stem = corp_stem_key(ghgp_rec.parent_name)
+                            check_hits = list(by_ckey.get(g_ckey, []))
+                            if g_stem:
+                                check_hits.extend(by_sec_canon_stem.get(g_stem, []))
+                            for _oid, h_sys, h_id, h_st, _t1 in check_hits:
                                 if (h_sys, h_id) == (tsys, tid) and h_st and h_st != g_hq_st:
                                     hq_ok = False
                                     break

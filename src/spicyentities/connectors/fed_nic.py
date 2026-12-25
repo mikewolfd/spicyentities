@@ -30,7 +30,6 @@ from __future__ import annotations
 import csv
 import io
 import re
-import zipfile
 from collections.abc import Iterator, Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime
@@ -61,6 +60,12 @@ from spicyentities.connectors._io import (
     parse_iso_date,
     register_parquet_view,
     table_from_rows,
+)
+from spicyentities.connectors._wave3a_zip import (
+    DEFAULT_MAX_STREAM_MEMBER_BYTES,
+    DEFAULT_MAX_TOTAL_BYTES,
+    open_bounded_zip_member,
+    open_safe_zip,
 )
 from spicyentities.names import normalize_name
 from spicyentities.relationships import mention_identifier
@@ -96,14 +101,6 @@ _PLACEHOLDER_EINS: frozenset[str] = frozenset(
     }
 )
 
-_TRANSFORMATION_DESCRIPTIONS: Mapping[str, str] = {
-    "1": "charter_discontinued_merger",
-    "5": "split",
-    "7": "failure_acquisition",
-    "9": "charter_retained_merger",
-    "50": "sale_of_assets",
-}
-
 _ALLOWED_PIN_KEYS: frozenset[str] = frozenset(
     {
         "fed_nic_attributes_active",
@@ -136,13 +133,19 @@ def _assert_safe_local_pin(pin_key: str, pin: ConnectorInputPin) -> Path:
 def _iter_nic_csv_rows(path: Path) -> Iterator[tuple[int, dict[str, str]]]:
     """Stream CSV rows from a Fed NIC ``.zip`` or plain ``.csv`` file, stripping leading ``#`` on col 1."""
     if path.suffix.lower() == ".zip":
-        with zipfile.ZipFile(path) as zf:
+        with open_safe_zip(
+            path,
+            max_member_bytes=DEFAULT_MAX_STREAM_MEMBER_BYTES,
+            max_total_bytes=DEFAULT_MAX_TOTAL_BYTES,
+        ) as zf:
             csv_members = sorted(
                 m for m in zf.namelist() if m.lower().endswith(".csv") and not m.startswith("__MACOSX/")
             )
             if not csv_members:
                 raise ValueError(f"Fed NIC ZIP archive contains no CSV member: {path.name}")
-            with zf.open(csv_members[0]) as fh:
+            with open_bounded_zip_member(
+                zf, csv_members[0], max_bytes=DEFAULT_MAX_STREAM_MEMBER_BYTES
+            ) as fh:
                 wrapper = io.TextIOWrapper(fh, encoding="utf-8-sig", errors="replace", newline="")
                 yield from _iter_nic_reader(wrapper)
     else:
@@ -215,19 +218,89 @@ def _normalize_lei(raw: str | None) -> str | None:
     return s if _LEI_RE.fullmatch(s) else None
 
 
+_COUNTRY_TO_ISO2: Mapping[str, str] = {
+    "UNITED STATES": "US", "UNITED STATES OF AMERICA": "US", "USA": "US",
+    "UNITED KINGDOM": "GB", "GREAT BRITAIN": "GB", "UK": "GB", "GBR": "GB",
+    "CANADA": "CA", "CAN": "CA",
+    "AUSTRALIA": "AU", "AUS": "AU",
+    "AUSTRIA": "AT", "AUT": "AT",
+    "BELGIUM": "BE", "BEL": "BE",
+    "BERMUDA": "BM", "BMU": "BM",
+    "BRAZIL": "BR", "BRA": "BR",
+    "BRITISH VIRGIN ISLANDS": "VG", "VGB": "VG",
+    "CAYMAN ISLANDS": "KY", "CYM": "KY",
+    "CHILE": "CL", "CHL": "CL",
+    "CHINA": "CN", "PEOPLES REPUBLIC OF CHINA": "CN", "CHN": "CN",
+    "COLOMBIA": "CO", "COL": "CO",
+    "CYPRUS": "CY", "CYP": "CY",
+    "CZECH REPUBLIC": "CZ", "CZECHIA": "CZ", "CZE": "CZ",
+    "DENMARK": "DK", "DNK": "DK",
+    "FINLAND": "FI", "FIN": "FI",
+    "FRANCE": "FR", "FRA": "FR",
+    "GERMANY": "DE", "DEU": "DE",
+    "GIBRALTAR": "GI", "GIB": "GI",
+    "GREECE": "GR", "GRC": "GR",
+    "GUAM": "GU", "GUM": "GU",
+    "GUERNSEY": "GG", "GGY": "GG",
+    "HONG KONG": "HK", "HKG": "HK",
+    "HUNGARY": "HU", "HUN": "HU",
+    "ICELAND": "IS", "ISL": "IS",
+    "INDIA": "IN", "IND": "IN",
+    "INDONESIA": "ID", "IDN": "ID",
+    "IRELAND": "IE", "IRL": "IE",
+    "ISLE OF MAN": "IM", "IMN": "IM",
+    "ISRAEL": "IL", "ISR": "IL",
+    "ITALY": "IT", "ITA": "IT",
+    "JAPAN": "JP", "JPN": "JP",
+    "JERSEY": "JE", "JEY": "JE",
+    "SOUTH KOREA": "KR", "KOREA, SOUTH": "KR", "REPUBLIC OF KOREA": "KR", "KOR": "KR",
+    "LIECHTENSTEIN": "LI", "LIE": "LI",
+    "LUXEMBOURG": "LU", "LUX": "LU",
+    "MALAYSIA": "MY", "MYS": "MY",
+    "MALTA": "MT", "MLT": "MT",
+    "MEXICO": "MX", "MEX": "MX",
+    "MONACO": "MC", "MCO": "MC",
+    "NETHERLANDS": "NL", "THE NETHERLANDS": "NL", "NLD": "NL",
+    "NEW ZEALAND": "NZ", "NZL": "NZ",
+    "NORWAY": "NO", "NOR": "NO",
+    "PANAMA": "PA", "PAN": "PA",
+    "PERU": "PE", "PER": "PE",
+    "PHILIPPINES": "PH", "PHL": "PH",
+    "POLAND": "PL", "POL": "PL",
+    "PORTUGAL": "PT", "PRT": "PT",
+    "PUERTO RICO": "PR", "PRI": "PR",
+    "QATAR": "QA", "QAT": "QA",
+    "ROMANIA": "RO", "ROU": "RO",
+    "SAUDI ARABIA": "SA", "SAU": "SA",
+    "SINGAPORE": "SG", "SGP": "SG",
+    "SOUTH AFRICA": "ZA", "ZAF": "ZA",
+    "SPAIN": "ES", "ESP": "ES",
+    "SWEDEN": "SE", "SWE": "SE",
+    "SWITZERLAND": "CH", "CHE": "CH",
+    "TAIWAN": "TW", "TWN": "TW",
+    "THAILAND": "TH", "THA": "TH",
+    "TURKEY": "TR", "TURKIYE": "TR", "TUR": "TR",
+    "UNITED ARAB EMIRATES": "AE", "ARE": "AE",
+    "US VIRGIN ISLANDS": "VI", "VIRGIN ISLANDS, U.S.": "VI", "VIR": "VI",
+    "BAHAMAS": "BS", "THE BAHAMAS": "BS", "BHS": "BS",
+    "ARGENTINA": "AR", "ARG": "AR",
+    "VIETNAM": "VN", "VNM": "VN",
+}
+
+
 def _normalize_country(raw: str | None) -> str | None:
     s = clean_text(raw).upper()
-    if not s or s in {"0", "NA", "NONE"}:
+    if not s or s in {"0", "NA", "NONE", "N/A"}:
         return None
-    if s in {"UNITED STATES", "UNITED STATES OF AMERICA", "USA", "US"}:
-        return "US"
+    if s in _COUNTRY_TO_ISO2:
+        return _COUNTRY_TO_ISO2[s]
     if len(s) == 2 and s.isalpha():
         return s
-    return s[:2] if len(s) >= 2 and s[:2].isalpha() else None
+    return None
 
 
-def _tarjan_scc_cycle_nodes(edges: list[tuple[str, str]]) -> set[str]:
-    """Return every node belonging to a directed strongly connected component of size >= 2."""
+def _tarjan_scc_cycle_components(edges: list[tuple[str, str]]) -> dict[str, int]:
+    """Return ``node -> scc_id`` for every node in a directed strongly connected component of size >= 2."""
     adj: dict[str, list[str]] = {}
     nodes: set[str] = set()
     for u, v in edges:
@@ -242,7 +315,8 @@ def _tarjan_scc_cycle_nodes(edges: list[tuple[str, str]]) -> set[str]:
     lowlink: dict[str, int] = {}
     on_stack: set[str] = set()
     stack: list[str] = []
-    cycle_nodes: set[str] = set()
+    scc_map: dict[str, int] = {}
+    next_scc_id = 0
 
     for start in sorted(nodes):
         if start in indices:
@@ -281,8 +355,10 @@ def _tarjan_scc_cycle_nodes(edges: list[tuple[str, str]]) -> set[str]:
                         if w == v:
                             break
                     if len(comp) >= 2:
-                        cycle_nodes.update(comp)
-    return cycle_nodes
+                        for node in comp:
+                            scc_map[node] = next_scc_id
+                        next_scc_id += 1
+    return scc_map
 
 
 def _probe_base_bank_anchors(
@@ -292,12 +368,15 @@ def _probe_base_bank_anchors(
 ) -> tuple[
     dict[tuple[str, str], tuple[str, str, str]],
     dict[str, dict[str, set[str]]],
+    dict[tuple[str, str], set[str]],
 ]:
-    """Probe active publishable base organizations indexed by ``fed_rssd``, ``fdic_cert``, ``ncua_charter``, or ``lei``.
+    """Probe active publishable base organizations indexed by bank IDs plus ALL secondary-ID owners (incl. ``ein``).
 
     Returns:
     - ``id_to_anchor``: ``(source_system, source_identifier) -> (org_id, primary_anchor_system, primary_anchor_id)``
+      for authoritative non-EIN systems (``fed_rssd``, ``fdic_cert``, ``ncua_charter``, ``lei``)
     - ``org_once_ids``: ``org_id -> {source_system: {source_identifier, ...}}`` (for once_per_entity conflict checks)
+    - ``base_id_owners``: ``(source_system, source_identifier) -> {org_id, ...}`` across ALL 5 systems including ``ein``
     """
     orgs_path = base_tables.get("linked/organizations")
     ids_path = base_tables.get("linked/entity-identifiers")
@@ -308,7 +387,7 @@ def _probe_base_bank_anchors(
         or not Path(orgs_path).is_file()
         or not Path(ids_path).is_file()
     ):
-        return {}, {}
+        return {}, {}, {}
 
     con = open_bounded_duckdb()
     try:
@@ -363,14 +442,31 @@ def _probe_base_bank_anchors(
             """
         ).fetchall()
 
+        owner_rows = con.execute(
+            f"""
+            SELECT DISTINCT i.source_system, i.source_identifier, {resolved_org} AS org_id
+            FROM b_ids AS i
+            {redir_join}
+            JOIN b_orgs AS o ON o.org_id = {resolved_org}
+            WHERE i.entity_kind = 'organization'
+              AND o.status IN ('active', 'inactive')
+              AND i.source_system IN ('fed_rssd', 'fdic_cert', 'ncua_charter', 'lei', 'ein')
+              {vf_sql}
+              {vt_sql}
+            """
+        ).fetchall()
+
         id_to_anchor: dict[tuple[str, str], tuple[str, str, str]] = {}
         org_once_ids: dict[str, dict[str, set[str]]] = {}
+        base_id_owners: dict[tuple[str, str], set[str]] = {}
+        for ssys, sid, oid in owner_rows:
+            base_id_owners.setdefault((str(ssys), str(sid)), set()).add(str(oid))
         for ssys, sid, oid, asys, aid in rows:
             key = (str(ssys), str(sid))
             oid_s = str(oid)
             id_to_anchor[key] = (oid_s, str(asys), str(aid))
             org_once_ids.setdefault(oid_s, {}).setdefault(str(ssys), set()).add(str(sid))
-        return id_to_anchor, org_once_ids
+        return id_to_anchor, org_once_ids, base_id_owners
     finally:
         con.close()
 
@@ -481,6 +577,8 @@ class FedNicConnector:
                     continue
                 dt_start = _parse_nic_date(rec.get("DT_START"), rec.get("D_DT_START"))
                 dt_end = _parse_nic_date(rec.get("DT_END"), rec.get("D_DT_END"))
+                if dt_start is not None and dt_end is not None and dt_end < dt_start:
+                    dt_end = None
                 sort_key = (
                     1 if status_tag == "active" else 0,
                     1 if dt_end is None else 0,
@@ -489,8 +587,6 @@ class FedNicConnector:
                     row_num,
                 )
                 prev = institutions.get(rssd)
-                if prev is not None and prev["nm_lgl"] != nm_lgl:
-                    former_names.setdefault(rssd, set()).add(prev["nm_lgl"])
                 if prev is None or sort_key >= prev["sort_key"]:
                     if prev is not None and prev["nm_lgl"] != nm_lgl:
                         former_names.setdefault(rssd, set()).add(prev["nm_lgl"])
@@ -534,7 +630,7 @@ class FedNicConnector:
                 if val:
                     sec_owners.setdefault((sys_name, val), set()).add(rssd)
 
-        base_id_to_anchor, base_org_once_ids = _probe_base_bank_anchors(
+        base_id_to_anchor, base_org_once_ids, base_id_owners = _probe_base_bank_anchors(
             ctx.base_tables, as_of=ctx.as_of
         )
         now_utc = datetime(ctx.as_of.year, ctx.as_of.month, ctx.as_of.day, tzinfo=UTC)
@@ -546,6 +642,9 @@ class FedNicConnector:
         seen_id_claims: set[tuple[str, str, str, str]] = set()
         seen_labels: set[tuple[str, str, str, str]] = set()
         rssd_to_anchor: dict[str, tuple[str, str]] = {}
+        quarantined_rssds: set[str] = set()
+        pending_secondary_claims: list[tuple[str, str | None, str, str, str, str, date | None, date | None, str, str]] = []
+        batch_sec_anchors: dict[tuple[str, str], set[tuple[str, str]]] = {}
 
         for rssd in sorted(institutions):
             inst = institutions[rssd]
@@ -604,8 +703,9 @@ class FedNicConnector:
                             "source_sha256": sha,
                         }
                     )
-                else:
-                    matched_base = (cand_oid, cand_asys, cand_aid)
+                    quarantined_rssds.add(rssd)
+                    continue
+                matched_base = (cand_oid, cand_asys, cand_aid)
             elif len(base_hits) > 1:
                 handle = mention_identifier("fed-nic-multi-base", rssd)
                 jq_rows.append(
@@ -632,33 +732,38 @@ class FedNicConnector:
                         "source_sha256": sha,
                     }
                 )
+                quarantined_rssds.add(rssd)
+                continue
 
             if matched_base is not None:
-                _oid, anchor_sys, anchor_id = matched_base
+                matched_oid, anchor_sys, anchor_id = matched_base
                 rssd_to_anchor[rssd] = (anchor_sys, anchor_id)
                 # Attach fed_rssd as secondary claim onto the base anchor if not already the primary anchor.
                 if (anchor_sys, anchor_id) != ("fed_rssd", rssd):
-                    ckey = (anchor_sys, anchor_id, "fed_rssd", rssd)
-                    if ckey not in seen_id_claims:
-                        seen_id_claims.add(ckey)
-                        id_claim_rows.append(
-                            {
-                                "entity_kind": "organization",
-                                "anchor_system": anchor_sys,
-                                "anchor_identifier": anchor_id,
-                                "source_system": "fed_rssd",
-                                "source_identifier": rssd,
-                                "is_primary": False,
-                                "valid_from": inst["dt_start"],
-                                "valid_through": inst["dt_end"],
-                                "audience": "publishable",
-                                "evidence_grade": "E1",
-                                "method_version": FED_NIC_METHOD_VERSION,
-                                "source_sha256": sha,
-                                "evidence_locator": loc,
-                            }
-                        )
+                    existing_rssd_owners = base_id_owners.get(("fed_rssd", rssd), set())
+                    if not (existing_rssd_owners - {matched_oid}):
+                        ckey = (anchor_sys, anchor_id, "fed_rssd", rssd)
+                        if ckey not in seen_id_claims:
+                            seen_id_claims.add(ckey)
+                            id_claim_rows.append(
+                                {
+                                    "entity_kind": "organization",
+                                    "anchor_system": anchor_sys,
+                                    "anchor_identifier": anchor_id,
+                                    "source_system": "fed_rssd",
+                                    "source_identifier": rssd,
+                                    "is_primary": False,
+                                    "valid_from": inst["dt_start"],
+                                    "valid_through": inst["dt_end"],
+                                    "audience": "publishable",
+                                    "evidence_grade": "E1",
+                                    "method_version": FED_NIC_METHOD_VERSION,
+                                    "source_sha256": sha,
+                                    "evidence_locator": loc,
+                                }
+                            )
             else:
+                matched_oid = None
                 anchor_sys, anchor_id = "fed_rssd", rssd
                 rssd_to_anchor[rssd] = (anchor_sys, anchor_id)
                 entity_obs_rows.append(
@@ -701,36 +806,17 @@ class FedNicConnector:
                     }
                 )
 
-            # Secondary non-primary identifier claims (fdic_cert, ncua_charter, lei, ein) — unique within batch only.
+            # Defer secondary non-primary identifier claims (fdic_cert, ncua_charter, lei, ein) for full 1-anchor uniqueness check.
             for sys_name in ("fdic_cert", "ncua_charter", "lei", "ein"):
                 val = inst[sys_name]
                 if not val or (anchor_sys, anchor_id) == (sys_name, val):
                     continue
                 if len(sec_owners.get((sys_name, val), ())) > 1:
                     continue
-                if sys_name != "ein" and (sys_name, val) in base_id_to_anchor:
-                    if matched_base is None or base_id_to_anchor[(sys_name, val)][0] != matched_base[0]:
-                        continue
-                ckey = (anchor_sys, anchor_id, sys_name, val)
-                if ckey not in seen_id_claims:
-                    seen_id_claims.add(ckey)
-                    id_claim_rows.append(
-                        {
-                            "entity_kind": "organization",
-                            "anchor_system": anchor_sys,
-                            "anchor_identifier": anchor_id,
-                            "source_system": sys_name,
-                            "source_identifier": val,
-                            "is_primary": False,
-                            "valid_from": inst["dt_start"],
-                            "valid_through": inst["dt_end"],
-                            "audience": "publishable",
-                            "evidence_grade": "E1",
-                            "method_version": FED_NIC_METHOD_VERSION,
-                            "source_sha256": sha,
-                            "evidence_locator": loc,
-                        }
-                    )
+                batch_sec_anchors.setdefault((sys_name, val), set()).add((anchor_sys, anchor_id))
+                pending_secondary_claims.append(
+                    (rssd, matched_oid, anchor_sys, anchor_id, sys_name, val, inst["dt_start"], inst["dt_end"], sha, loc)
+                )
 
             # Short & former labels.
             if inst["nm_short"]:
@@ -770,9 +856,41 @@ class FedNicConnector:
                         }
                     )
 
-        # 3. Extract BHC parent/subsidiary relationships (strictly child -> parent!).
+        # Emit secondary claims ONLY when uniquely claimed in-batch AND non-colliding with base_identifiers (incl. ein)!
+        for _rssd, matched_oid, anchor_sys, anchor_id, sys_name, val, dt_s, dt_e, sha, loc in pending_secondary_claims:
+            if len(batch_sec_anchors.get((sys_name, val), ())) > 1:
+                continue
+            existing_owners = base_id_owners.get((sys_name, val), set())
+            if matched_oid is not None:
+                if existing_owners - {matched_oid}:
+                    continue
+                if matched_oid in existing_owners:
+                    continue
+            elif existing_owners:
+                continue
+            ckey = (anchor_sys, anchor_id, sys_name, val)
+            if ckey not in seen_id_claims:
+                seen_id_claims.add(ckey)
+                id_claim_rows.append(
+                    {
+                        "entity_kind": "organization",
+                        "anchor_system": anchor_sys,
+                        "anchor_identifier": anchor_id,
+                        "source_system": sys_name,
+                        "source_identifier": val,
+                        "is_primary": False,
+                        "valid_from": dt_s,
+                        "valid_through": dt_e,
+                        "audience": "publishable",
+                        "evidence_grade": "E1",
+                        "method_version": FED_NIC_METHOD_VERSION,
+                        "source_sha256": sha,
+                        "evidence_locator": loc,
+                    }
+                )
+
+        # 3. Extract standing BHC parent/subsidiary equity relationships (strictly child -> parent!).
         raw_edges: dict[tuple[str, str, date], dict[str, Any]] = {}
-        active_directed_pairs: list[tuple[str, str]] = []
         if rel_pin is not None:
             r_sha = pin_shas["relationships"]
             for row_num, rec in _iter_nic_csv_rows(Path(rel_pin.path)):
@@ -780,7 +898,12 @@ class FedNicConnector:
                 child_rssd = _normalize_positive_int_id(rec.get("ID_RSSD_OFFSPRING"), _FED_RSSD_RE)
                 if not parent_rssd or not child_rssd or parent_rssd == child_rssd:
                     continue
+                if parent_rssd in quarantined_rssds or child_rssd in quarantined_rssds:
+                    continue
                 if parent_rssd not in rssd_to_anchor or child_rssd not in rssd_to_anchor:
+                    continue
+                # Skip projected entity self-loops when two RSSDs resolve to the same base anchor.
+                if rssd_to_anchor[parent_rssd] == rssd_to_anchor[child_rssd]:
                     continue
                 dt_start = _parse_nic_date(rec.get("DT_START"), rec.get("D_DT_START"))
                 dt_end = _parse_nic_date(rec.get("DT_END"), rec.get("D_DT_END"))
@@ -820,58 +943,56 @@ class FedNicConnector:
                     if prev_e["valid_through"] is not None:
                         if dt_end is None or dt_end > prev_e["valid_through"]:
                             prev_e["valid_through"] = dt_end
-                if dt_end is None or dt_end >= ctx.as_of:
-                    active_directed_pairs.append((child_rssd, parent_rssd))
 
-        # 4. Extract M&A transformation lineage (dated predecessor -> successor events).
+        # 4. Validate CSV_TRANSFORMATIONS.zip safely when pinned, while keeping M&A events
+        #    (split, sale_of_assets, mergers) strictly OUT of bank_holding_subsidiary_of!
         if trans_pin is not None:
-            t_sha = pin_shas["transformations"]
-            for row_num, rec in _iter_nic_csv_rows(Path(trans_pin.path)):
-                pred_rssd = _normalize_positive_int_id(rec.get("ID_RSSD_PREDECESSOR"), _FED_RSSD_RE)
-                succ_rssd = _normalize_positive_int_id(rec.get("ID_RSSD_SUCCESSOR"), _FED_RSSD_RE)
-                if not pred_rssd or not succ_rssd or pred_rssd == succ_rssd:
-                    continue
-                if pred_rssd not in rssd_to_anchor or succ_rssd not in rssd_to_anchor:
-                    continue
-                dt_trans = _parse_nic_date(rec.get("DT_TRANS"), rec.get("D_DT_TRANS"))
-                if dt_trans is None:
-                    continue
-                trns_cd = clean_text(rec.get("TRNSFM_CD"))
-                acct_method = clean_text(rec.get("ACCT_METHOD"))
-                trns_desc = _TRANSFORMATION_DESCRIPTIONS.get(trns_cd, f"code_{trns_cd or 'unknown'}")
-                detail = f"kind=ma_transformation;trnsfm_cd={trns_cd};event={trns_desc}" + (
-                    f";acct_method={acct_method}" if acct_method else ""
-                )
-                loc = (
-                    f"fed-nic:fed_nic_relationships@sha256:{t_sha}"
-                    f"#{compact_json({'predecessor_rssd': pred_rssd, 'successor_rssd': succ_rssd, 'trnsfm_cd': trns_cd, 'row': row_num})}"
-                )
-                ekey = (pred_rssd, succ_rssd, dt_trans)
-                if ekey not in raw_edges:
-                    raw_edges[ekey] = {
-                        "child": pred_rssd,
-                        "parent": succ_rssd,
-                        "valid_from": dt_trans,
-                        "valid_through": dt_trans,
-                        "count": 1,
-                        "detail": detail,
-                        "locator": loc,
-                        "sha": t_sha,
-                    }
-                else:
-                    raw_edges[ekey]["count"] += 1
+            for _row_num, _rec in _iter_nic_csv_rows(Path(trans_pin.path)):
+                pass
 
-        # Quarantine directed SCC >= 2 cycles among all emitted bank_holding_subsidiary_of edges.
-        all_pairs = [(e["child"], e["parent"]) for e in raw_edges.values()]
-        cycle_nodes = _tarjan_scc_cycle_nodes(active_directed_pairs) | _tarjan_scc_cycle_nodes(all_pairs)
+        # Quarantine directed SCC >= 2 cycles over temporally overlapping equity edges ONLY
+        # (never falsely quarantining bridge edges between disjoint SCCs or non-overlapping historical reversals!).
+        static_scc = _tarjan_scc_cycle_components(
+            [(e["child"], e["parent"]) for e in raw_edges.values()]
+        )
+        quarantined_edge_keys: set[tuple[str, str, date]] = set()
+        if static_scc:
+            cand_edges = [
+                (ekey, edge)
+                for ekey, edge in raw_edges.items()
+                if (
+                    static_scc.get(edge["child"]) is not None
+                    and static_scc.get(edge["child"]) == static_scc.get(edge["parent"])
+                )
+            ]
+            probe_dates = sorted({edge["valid_from"] for _, edge in cand_edges} | {ctx.as_of})
+            for probe_dt in probe_dates:
+                live_pairs = [
+                    (edge["child"], edge["parent"])
+                    for _, edge in cand_edges
+                    if edge["valid_from"] <= probe_dt
+                    and (edge["valid_through"] is None or edge["valid_through"] >= probe_dt)
+                ]
+                if not live_pairs:
+                    continue
+                live_scc = _tarjan_scc_cycle_components(live_pairs)
+                if not live_scc:
+                    continue
+                for ekey, edge in cand_edges:
+                    if edge["valid_from"] <= probe_dt and (
+                        edge["valid_through"] is None or edge["valid_through"] >= probe_dt
+                    ):
+                        c_scc = live_scc.get(edge["child"])
+                        if c_scc is not None and c_scc == live_scc.get(edge["parent"]):
+                            quarantined_edge_keys.add(ekey)
 
         rel_claim_rows: list[dict[str, Any]] = []
         for ekey in sorted(raw_edges):
             edge = raw_edges[ekey]
             child_rssd = edge["child"]
             parent_rssd = edge["parent"]
-            if child_rssd in cycle_nodes and parent_rssd in cycle_nodes:
-                handle = mention_identifier("fed-nic-cycle", f"{child_rssd}|{parent_rssd}")
+            if ekey in quarantined_edge_keys:
+                handle = mention_identifier("fed-nic-cycle", f"{child_rssd}|{parent_rssd}|{edge['valid_from'].isoformat()}")
                 jq_rows.append(
                     {
                         "record_kind": "review_queue",
@@ -915,7 +1036,7 @@ class FedNicConnector:
                     "valid_through": edge["valid_through"],
                     "validity_basis": "stated",
                     "first_observed_on": edge["valid_from"],
-                    "last_observed_on": edge["valid_through"] or ctx.as_of,
+                    "last_observed_on": edge["valid_through"] or max(edge["valid_from"], ctx.as_of),
                     "observation_count": edge["count"],
                     "role_detail": edge["detail"],
                     "asserted_by": FED_NIC_ASSERTER,

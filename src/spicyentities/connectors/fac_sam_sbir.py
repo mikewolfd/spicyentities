@@ -38,7 +38,6 @@ import csv
 import gzip
 import io
 import re
-import zipfile
 from collections.abc import Iterator, Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime
@@ -69,6 +68,12 @@ from spicyentities.connectors._io import (
     parse_iso_date,
     register_parquet_view,
     table_from_rows,
+)
+from spicyentities.connectors._wave3a_zip import (
+    DEFAULT_MAX_STREAM_MEMBER_BYTES,
+    DEFAULT_MAX_TOTAL_BYTES,
+    open_bounded_zip_member,
+    open_safe_zip,
 )
 from spicyentities.names import normalize_name
 from spicyentities.relationships import mention_identifier
@@ -151,6 +156,84 @@ _PLACEHOLDER_9DIGIT: frozenset[str] = frozenset(
 _EXPLICIT_FALSE: frozenset[str] = frozenset({"no", "f", "false", "n", "0"})
 _SOLE_PROP_STRUCTURES: frozenset[str] = frozenset({"2J"})
 
+_US_STATE_NAME_TO_ABBR: Mapping[str, str] = {
+    "ALABAMA": "AL", "ALASKA": "AK", "ARIZONA": "AZ", "ARKANSAS": "AR",
+    "CALIFORNIA": "CA", "COLORADO": "CO", "CONNECTICUT": "CT", "DELAWARE": "DE",
+    "DISTRICT OF COLUMBIA": "DC", "FLORIDA": "FL", "GEORGIA": "GA", "HAWAII": "HI",
+    "IDAHO": "ID", "ILLINOIS": "IL", "INDIANA": "IN", "IOWA": "IA",
+    "KANSAS": "KS", "KENTUCKY": "KY", "LOUISIANA": "LA", "MAINE": "ME",
+    "MARYLAND": "MD", "MASSACHUSETTS": "MA", "MICHIGAN": "MI", "MINNESOTA": "MN",
+    "MISSISSIPPI": "MS", "MISSOURI": "MO", "MONTANA": "MT", "NEBRASKA": "NE",
+    "NEVADA": "NV", "NEW HAMPSHIRE": "NH", "NEW JERSEY": "NJ", "NEW MEXICO": "NM",
+    "NEW YORK": "NY", "NORTH CAROLINA": "NC", "NORTH DAKOTA": "ND", "OHIO": "OH",
+    "OKLAHOMA": "OK", "OREGON": "OR", "PENNSYLVANIA": "PA", "PUERTO RICO": "PR",
+    "RHODE ISLAND": "RI", "SOUTH CAROLINA": "SC", "SOUTH DAKOTA": "SD", "TENNESSEE": "TN",
+    "TEXAS": "TX", "UTAH": "UT", "VERMONT": "VT", "VIRGINIA": "VA",
+    "WASHINGTON": "WA", "WEST VIRGINIA": "WV", "WISCONSIN": "WI", "WYOMING": "WY",
+    "GUAM": "GU", "US VIRGIN ISLANDS": "VI", "VIRGIN ISLANDS": "VI",
+    "AMERICAN SAMOA": "AS", "NORTHERN MARIANA ISLANDS": "MP",
+}
+_COUNTRY_TO_ISO2: Mapping[str, str] = {
+    "UNITED STATES": "US", "UNITED STATES OF AMERICA": "US", "USA": "US",
+    "UNITED KINGDOM": "GB", "GREAT BRITAIN": "GB", "UK": "GB", "GBR": "GB",
+    "CANADA": "CA", "CAN": "CA",
+    "AUSTRALIA": "AU", "AUS": "AU",
+    "AUSTRIA": "AT", "AUT": "AT",
+    "BELGIUM": "BE", "BEL": "BE",
+    "BERMUDA": "BM", "BMU": "BM",
+    "BRAZIL": "BR", "BRA": "BR",
+    "BRITISH VIRGIN ISLANDS": "VG", "VGB": "VG",
+    "CAYMAN ISLANDS": "KY", "CYM": "KY",
+    "CHILE": "CL", "CHL": "CL",
+    "CHINA": "CN", "CHN": "CN",
+    "COLOMBIA": "CO", "COL": "CO",
+    "CYPRUS": "CY", "CYP": "CY",
+    "CZECH REPUBLIC": "CZ", "CZECHIA": "CZ", "CZE": "CZ",
+    "DENMARK": "DK", "DNK": "DK",
+    "FINLAND": "FI", "FIN": "FI",
+    "FRANCE": "FR", "FRA": "FR",
+    "GERMANY": "DE", "DEU": "DE",
+    "GREECE": "GR", "GRC": "GR",
+    "GUAM": "GU", "GUM": "GU",
+    "HONG KONG": "HK", "HKG": "HK",
+    "HUNGARY": "HU", "HUN": "HU",
+    "ICELAND": "IS", "ISL": "IS",
+    "INDIA": "IN", "IND": "IN",
+    "INDONESIA": "ID", "IDN": "ID",
+    "IRELAND": "IE", "IRL": "IE",
+    "ISRAEL": "IL", "ISR": "IL",
+    "ITALY": "IT", "ITA": "IT",
+    "JAPAN": "JP", "JPN": "JP",
+    "SOUTH KOREA": "KR", "REPUBLIC OF KOREA": "KR", "KOR": "KR",
+    "LUXEMBOURG": "LU", "LUX": "LU",
+    "MALAYSIA": "MY", "MYS": "MY",
+    "MALTA": "MT", "MLT": "MT",
+    "MEXICO": "MX", "MEX": "MX",
+    "NETHERLANDS": "NL", "NLD": "NL",
+    "NEW ZEALAND": "NZ", "NZL": "NZ",
+    "NORWAY": "NO", "NOR": "NO",
+    "PANAMA": "PA", "PAN": "PA",
+    "PERU": "PE", "PER": "PE",
+    "PHILIPPINES": "PH", "PHL": "PH",
+    "POLAND": "PL", "POL": "PL",
+    "PORTUGAL": "PT", "PRT": "PT",
+    "PUERTO RICO": "PR", "PRI": "PR",
+    "QATAR": "QA", "QAT": "QA",
+    "ROMANIA": "RO", "ROU": "RO",
+    "SAUDI ARABIA": "SA", "SAU": "SA",
+    "SINGAPORE": "SG", "SGP": "SG",
+    "SOUTH AFRICA": "ZA", "ZAF": "ZA",
+    "SPAIN": "ES", "ESP": "ES",
+    "SWEDEN": "SE", "SWE": "SE",
+    "SWITZERLAND": "CH", "CHE": "CH",
+    "TAIWAN": "TW", "TWN": "TW",
+    "THAILAND": "TH", "THA": "TH",
+    "TURKEY": "TR", "TURKIYE": "TR", "TUR": "TR",
+    "UNITED ARAB EMIRATES": "AE", "ARE": "AE",
+    "US VIRGIN ISLANDS": "VI", "VIR": "VI",
+    "VIETNAM": "VN", "VNM": "VN",
+}
+
 _ALLOWED_EXACT_PINS: frozenset[str] = frozenset(
     {
         "fac_general",
@@ -158,7 +241,6 @@ _ALLOWED_EXACT_PINS: frozenset[str] = frozenset(
         "sbir_awards",
         "cms_pecos_owners",
         "cms_pecos_enrollments",
-        "ahrq_systems",
         "ahrq_linkages",
     }
 )
@@ -166,9 +248,28 @@ _ALLOWED_PIN_PREFIXES: tuple[str, ...] = (
     "fac_general:",
     "cms_pecos_owners:",
     "cms_pecos_enrollments:",
-    "ahrq_systems:",
     "ahrq_linkages:",
 )
+
+
+def _normalize_us_state(raw: str | None) -> str | None:
+    s = clean_text(raw).upper()
+    if not s:
+        return None
+    if _STATE_US_RE.fullmatch(s):
+        return s
+    return _US_STATE_NAME_TO_ABBR.get(s)
+
+
+def _normalize_country_iso2(raw: str | None) -> str | None:
+    s = clean_text(raw).upper()
+    if not s or s in {"0", "NA", "NONE", "N/A"}:
+        return None
+    if s in _COUNTRY_TO_ISO2:
+        return _COUNTRY_TO_ISO2[s]
+    if len(s) == 2 and s.isalpha():
+        return s
+    return None
 
 
 def _assert_safe_local_pin(pin_key: str, pin: ConnectorInputPin) -> Path:
@@ -197,13 +298,19 @@ def _open_text_stream(path: Path) -> io.TextIOBase:
 
 def _iter_csv_dict(path: Path) -> Iterator[tuple[int, dict[str, str]]]:
     if path.suffix.lower() == ".zip":
-        with zipfile.ZipFile(path) as zf:
+        with open_safe_zip(
+            path,
+            max_member_bytes=DEFAULT_MAX_STREAM_MEMBER_BYTES,
+            max_total_bytes=DEFAULT_MAX_TOTAL_BYTES,
+        ) as zf:
             members = sorted(
                 m for m in zf.namelist() if m.lower().endswith(".csv") and not m.startswith("__MACOSX/")
             )
             if not members:
                 raise ValueError(f"ZIP archive contains no CSV member: {path.name}")
-            with zf.open(members[0]) as fh:
+            with open_bounded_zip_member(
+                zf, members[0], max_bytes=DEFAULT_MAX_STREAM_MEMBER_BYTES
+            ) as fh:
                 wrapper = io.TextIOWrapper(fh, encoding="utf-8-sig", errors="replace", newline="")
                 yield from _yield_dict_rows(wrapper)
     else:
@@ -226,13 +333,19 @@ def _yield_dict_rows(fh: io.TextIOBase) -> Iterator[tuple[int, dict[str, str]]]:
 def _iter_sam_v2_lines(path: Path) -> Iterator[tuple[int, list[str]]]:
     """Stream SAM V2 pipe-delimited rows strictly via ``.split('|')`` — NEVER ``csv.reader``."""
     if path.suffix.lower() == ".zip":
-        with zipfile.ZipFile(path) as zf:
+        with open_safe_zip(
+            path,
+            max_member_bytes=DEFAULT_MAX_STREAM_MEMBER_BYTES,
+            max_total_bytes=DEFAULT_MAX_TOTAL_BYTES,
+        ) as zf:
             members = sorted(
                 m for m in zf.namelist() if m.lower().endswith(".dat") and not m.startswith("__MACOSX/")
             )
             if not members:
                 raise ValueError(f"SAM V2 ZIP contains no .dat member: {path.name}")
-            with zf.open(members[0]) as fh:
+            with open_bounded_zip_member(
+                zf, members[0], max_bytes=DEFAULT_MAX_STREAM_MEMBER_BYTES
+            ) as fh:
                 wrapper = io.TextIOWrapper(fh, encoding="utf-8", errors="replace")
                 yield from _yield_sam_lines(wrapper)
     else:
@@ -315,8 +428,9 @@ def _probe_base_sam_cms(
     dict[str, tuple[str, str, str]],
     dict[str, tuple[str, str, str]],
     dict[str, set[str]],
+    dict[tuple[str, str], set[str]],
 ]:
-    """Return ``(uei_to_anchor, pac_to_anchor, ccn_to_pac_ids)`` from active publishable base tables."""
+    """Return ``(uei_to_anchor, pac_to_anchor, ccn_to_pac_ids, base_sec_owners)`` from active publishable base tables."""
     orgs_path = base_tables.get("linked/organizations")
     ids_path = base_tables.get("linked/entity-identifiers")
     redir_path = base_tables.get("linked/entity-redirects")
@@ -326,7 +440,7 @@ def _probe_base_sam_cms(
         or not Path(orgs_path).is_file()
         or not Path(ids_path).is_file()
     ):
-        return {}, {}, {}
+        return {}, {}, {}, {}
 
     con = open_bounded_duckdb()
     try:
@@ -380,11 +494,29 @@ def _probe_base_sam_cms(
             """
         ).fetchall()
 
+        sec_owner_rows = con.execute(
+            f"""
+            SELECT DISTINCT i.source_system, i.source_identifier, {resolved_org} AS org_id
+            FROM b_ids AS i
+            {redir_join}
+            JOIN b_orgs AS o ON o.org_id = {resolved_org}
+            WHERE i.entity_kind = 'organization'
+              AND o.status IN ('active', 'inactive')
+              AND i.source_system IN ('cage', 'duns', 'ein', 'cms_ccn')
+              {vf_sql}
+              {vt_sql}
+            """
+        ).fetchall()
+
         uei_to_anchor: dict[str, tuple[str, str, str]] = {}
         pac_to_anchor: dict[str, tuple[str, str, str]] = {}
         ccn_to_pacs: dict[str, set[str]] = {}
         org_pacs: dict[str, set[str]] = {}
         org_ccns: dict[str, set[str]] = {}
+        base_sec_owners: dict[tuple[str, str], set[str]] = {}
+        for ssys, sid, oid in sec_owner_rows:
+            base_sec_owners.setdefault((str(ssys), str(sid)), set()).add(str(oid))
+
         for ssys, sid, oid, asys, aid in rows:
             ss, si, oid_s = str(ssys), str(sid), str(oid)
             triple = (oid_s, str(asys), str(aid))
@@ -399,7 +531,7 @@ def _probe_base_sam_cms(
             for ccn in ccns:
                 for pac in org_pacs.get(oid_s, ()):
                     ccn_to_pacs.setdefault(ccn, set()).add(pac)
-        return uei_to_anchor, pac_to_anchor, ccn_to_pacs
+        return uei_to_anchor, pac_to_anchor, ccn_to_pacs, base_sec_owners
     finally:
         con.close()
 
@@ -452,7 +584,7 @@ class FacSamSbirConnector:
                 "142 pipe-delimited cols, POC cols 46..111, structure '2J' sole props), SBIR/STTR (219.8K rows, "
                 "10 PI/contact PII cols), and CMS PECOS SNF/Hospital owners (TRUST OR TRUSTEE - OWNER='Y' = 10,671)."
             ),
-            disposition="valid",
+            disposition="corrected",
         )
     )
     lineage_entry_ref: str = "evaluation/lineage.md#fac-sam-sbir"
@@ -487,7 +619,7 @@ class FacSamSbirConnector:
             pin_shas[pin_key] = sha
             used_pins.append(pin)
 
-        uei_to_anchor, pac_to_anchor, ccn_to_pacs = _probe_base_sam_cms(
+        uei_to_anchor, pac_to_anchor, ccn_to_pacs, base_sec_owners = _probe_base_sam_cms(
             ctx.base_tables, as_of=ctx.as_of
         )
         now_utc = datetime(ctx.as_of.year, ctx.as_of.month, ctx.as_of.day, tzinfo=UTC)
@@ -502,6 +634,14 @@ class FacSamSbirConnector:
         emitted_sam_anchors: dict[str, tuple[str, str]] = {
             uei: (asys, aid) for uei, (_oid, asys, aid) in uei_to_anchor.items()
         }
+        anchor_to_base_oid: dict[tuple[str, str], str] = {}
+        for _uei, (oid, asys, aid) in uei_to_anchor.items():
+            anchor_to_base_oid[(asys, aid)] = oid
+        for _pac, (oid, asys, aid) in pac_to_anchor.items():
+            anchor_to_base_oid[(asys, aid)] = oid
+
+        pending_sec_claims: list[tuple[str, str, str, str, str, str, str, str]] = []
+        batch_sec_anchors: dict[tuple[str, str], set[tuple[str, str]]] = {}
 
         def _ensure_sam_org(
             uei: str,
@@ -560,7 +700,7 @@ class FacSamSbirConnector:
                 )
             return ("sam", uei)
 
-        def _add_secondary_id(
+        def _queue_secondary_id(
             anchor_sys: str,
             anchor_id: str,
             source_sys: str,
@@ -571,26 +711,9 @@ class FacSamSbirConnector:
             audience: str = "publishable",
             grade: str = "E1",
         ) -> None:
-            ckey = (anchor_sys, anchor_id, source_sys, source_id)
-            if ckey in seen_id_claims:
-                return
-            seen_id_claims.add(ckey)
-            id_claim_rows.append(
-                {
-                    "entity_kind": "organization",
-                    "anchor_system": anchor_sys,
-                    "anchor_identifier": anchor_id,
-                    "source_system": source_sys,
-                    "source_identifier": source_id,
-                    "is_primary": False,
-                    "valid_from": None,
-                    "valid_through": None,
-                    "audience": audience,
-                    "evidence_grade": grade,
-                    "method_version": FAC_SAM_SBIR_METHOD_VERSION,
-                    "source_sha256": sha,
-                    "evidence_locator": loc,
-                }
+            batch_sec_anchors.setdefault((source_sys, source_id), set()).add((anchor_sys, anchor_id))
+            pending_sec_claims.append(
+                (anchor_sys, anchor_id, source_sys, source_id, sha, loc, audience, grade)
             )
 
         # ------------------------------------------------------------------
@@ -622,8 +745,8 @@ class FacSamSbirConnector:
                 if entity_structure in _SOLE_PROP_STRUCTURES or "2J" in bus_codes:
                     continue
 
-                state = phys_state_raw if _STATE_US_RE.fullmatch(phys_state_raw) else None
-                country = "US" if phys_country_raw in {"USA", "US"} else (phys_country_raw[:2] if len(phys_country_raw) >= 2 else None)
+                state = _normalize_us_state(phys_state_raw)
+                country = _normalize_country_iso2(phys_country_raw)
                 loc = f"sam:sam_public_v2@sha256:{s_sha}#{compact_json({'uei': uei, 'line': line_num})}"
                 asys, aid = _ensure_sam_org(
                     uei,
@@ -635,7 +758,7 @@ class FacSamSbirConnector:
                     loc=loc,
                 )
                 if cage:
-                    _add_secondary_id(asys, aid, "cage", cage, sha=s_sha, loc=loc)
+                    _queue_secondary_id(asys, aid, "cage", cage, sha=s_sha, loc=loc)
                 if dba_name and dba_name.upper() != legal_name.upper():
                     lkey = (asys, aid, "dba", dba_name)
                     if lkey not in seen_labels:
@@ -763,7 +886,7 @@ class FacSamSbirConnector:
             )
             ein = rec["ein"]
             if ein and len(fac_ein_owners.get(ein, ())) == 1:
-                _add_secondary_id(asys, aid, "ein", ein, sha=rec["sha"], loc=rec["loc"])
+                _queue_secondary_id(asys, aid, "ein", ein, sha=rec["sha"], loc=rec["loc"])
 
         # ------------------------------------------------------------------
         # 3. SBIR/STTR awards (strip 10 PI/contact PII cols; emit duns non-merge-key on sam UEI)
@@ -776,8 +899,7 @@ class FacSamSbirConnector:
                 company = clean_text(row.get("Company"))
                 uei = _normalize_uei(row.get("UEI"))
                 duns = _normalize_9digit(row.get("Duns"))
-                st_raw = clean_text(row.get("State")).upper()
-                state = st_raw if _STATE_US_RE.fullmatch(st_raw) else None
+                state = _normalize_us_state(row.get("State"))
                 if not uei or not company:
                     continue
                 loc = f"sbir:sbir_awards@sha256:{sb_sha}#{compact_json({'uei': uei, 'row': row_num})}"
@@ -791,7 +913,7 @@ class FacSamSbirConnector:
                     loc=loc,
                 )
                 if duns and _DUNS_RE.fullmatch(duns):
-                    _add_secondary_id(asys, aid, "duns", duns, sha=sb_sha, loc=loc)
+                    _queue_secondary_id(asys, aid, "duns", duns, sha=sb_sha, loc=loc)
 
         # ------------------------------------------------------------------
         # 4. Optional CMS PECOS org-only owners + enrollments + AHRQ supplement
@@ -814,6 +936,8 @@ class FacSamSbirConnector:
             loc: str,
         ) -> tuple[str, str]:
             if pac_id in pac_to_anchor:
+                if audience == "internal_evidence_only":
+                    cms_pacs_emitted[pac_id] = "internal_evidence_only"
                 _oid, asys, aid = pac_to_anchor[pac_id]
                 return asys, aid
             obs_key = f"cms-pac:{pac_id}"
@@ -899,7 +1023,7 @@ class FacSamSbirConnector:
             holders = cms_ccn_to_pacs_batch.get(ccn, set())
             if len(holders) == 1:
                 asys, aid = pac_to_anchor[pac_id][1:] if pac_id in pac_to_anchor else ("cms_pac_id", pac_id)
-                _add_secondary_id(asys, aid, "cms_ccn", ccn, sha=e_sha, loc=loc)
+                _queue_secondary_id(asys, aid, "cms_ccn", ccn, sha=e_sha, loc=loc)
             else:
                 handle = mention_identifier("cms-ccn-multi", f"{ccn}|{pac_id}")
                 jq_rows.append(
@@ -1044,7 +1168,7 @@ class FacSamSbirConnector:
                     "valid_through": None,
                     "validity_basis": "stated",
                     "first_observed_on": e["valid_from"],
-                    "last_observed_on": ctx.as_of,
+                    "last_observed_on": max(e["valid_from"], ctx.as_of),
                     "observation_count": e["count"],
                     "role_detail": e["detail"],
                     "asserted_by": CMS_PECOS_ASSERTER,
@@ -1085,6 +1209,41 @@ class FacSamSbirConnector:
                             "source_sha256": a_sha,
                         }
                     )
+
+        # Emit secondary claims (cage, duns, ein, cms_ccn) ONLY when 1-anchor unique in-batch AND non-colliding with base!
+        for asys, aid, ssys, sid, sha, loc, aud, grade in pending_sec_claims:
+            if len(batch_sec_anchors.get((ssys, sid), ())) > 1:
+                continue
+            existing_owners = base_sec_owners.get((ssys, sid), set())
+            base_oid = anchor_to_base_oid.get((asys, aid))
+            if base_oid is not None:
+                if existing_owners - {base_oid}:
+                    continue
+                if base_oid in existing_owners:
+                    continue
+            elif existing_owners:
+                continue
+            ckey = (asys, aid, ssys, sid)
+            if ckey in seen_id_claims:
+                continue
+            seen_id_claims.add(ckey)
+            id_claim_rows.append(
+                {
+                    "entity_kind": "organization",
+                    "anchor_system": asys,
+                    "anchor_identifier": aid,
+                    "source_system": ssys,
+                    "source_identifier": sid,
+                    "is_primary": False,
+                    "valid_from": None,
+                    "valid_through": None,
+                    "audience": aud,
+                    "evidence_grade": grade,
+                    "method_version": FAC_SAM_SBIR_METHOD_VERSION,
+                    "source_sha256": sha,
+                    "evidence_locator": loc,
+                }
+            )
 
         entity_obs = table_from_rows(
             [entity_obs_by_key[k] for k in sorted(entity_obs_by_key)],

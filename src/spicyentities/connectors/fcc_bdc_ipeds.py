@@ -26,6 +26,7 @@ import csv
 import gzip
 import io
 import re
+import xml.etree.ElementTree as ET
 import zipfile
 from collections.abc import Iterator, Mapping
 from dataclasses import dataclass, field
@@ -34,6 +35,7 @@ from pathlib import Path
 from typing import Any
 
 import openpyxl
+from openpyxl.utils.exceptions import InvalidFileException
 
 from spicyentities.connector_spec import (
     ENTITY_OBS_SCHEMA,
@@ -61,6 +63,15 @@ from spicyentities.connectors._io import (
     open_bounded_duckdb,
     register_parquet_view,
     table_from_rows,
+)
+from spicyentities.connectors._wave3a_zip import (
+    DEFAULT_MAX_MEMORY_MEMBER_BYTES,
+    DEFAULT_MAX_STREAM_MEMBER_BYTES,
+    DEFAULT_MAX_TOTAL_BYTES,
+    DEFAULT_MAX_XLSX_TOTAL_BYTES,
+    open_bounded_zip_member,
+    open_safe_zip,
+    validate_safe_xlsx_zip,
 )
 from spicyentities.names import normalize_name
 from spicyentities.relationships import mention_identifier
@@ -149,8 +160,18 @@ def _assert_safe_local_pin(pin_key: str, pin: ConnectorInputPin) -> Path:
 def _iter_fcc_bdc_rows(path: Path) -> Iterator[tuple[int, dict[str, Any]]]:
     low = path.name.lower()
     if low.endswith(".xlsx"):
-        wb = openpyxl.load_workbook(path, read_only=True, data_only=True)
+        validate_safe_xlsx_zip(
+            path,
+            max_member_bytes=DEFAULT_MAX_MEMORY_MEMBER_BYTES,
+            max_total_bytes=DEFAULT_MAX_XLSX_TOTAL_BYTES,
+        )
         try:
+            wb = openpyxl.load_workbook(path, read_only=True, data_only=True)
+        except (zipfile.BadZipFile, ET.ParseError, InvalidFileException, KeyError) as exc:
+            raise ValueError(f"Corrupt or invalid FCC BDC XLSX workbook {path.name!r}: {exc}") from exc
+        try:
+            if not wb.sheetnames:
+                raise ValueError(f"FCC BDC XLSX workbook contains no worksheets: {path.name!r}")
             ws = wb[wb.sheetnames[0]]
             headers: list[str] = []
             for idx, row in enumerate(ws.iter_rows(values_only=True), start=1):
@@ -160,6 +181,8 @@ def _iter_fcc_bdc_rows(path: Path) -> Iterator[tuple[int, dict[str, Any]]]:
                 if not any(v is not None and str(v).strip() for v in row):
                     continue
                 yield idx, {headers[i]: (row[i] if i < len(row) else None) for i in range(len(headers))}
+        except (zipfile.BadZipFile, ET.ParseError, KeyError) as exc:
+            raise ValueError(f"Corrupt worksheet XML in FCC BDC XLSX {path.name!r}: {exc}") from exc
         finally:
             wb.close()
     else:
@@ -176,13 +199,19 @@ def _iter_fcc_bdc_rows(path: Path) -> Iterator[tuple[int, dict[str, Any]]]:
 
 def _iter_ipeds_rows(path: Path) -> Iterator[tuple[int, dict[str, str]]]:
     if path.suffix.lower() == ".zip":
-        with zipfile.ZipFile(path) as zf:
+        with open_safe_zip(
+            path,
+            max_member_bytes=DEFAULT_MAX_STREAM_MEMBER_BYTES,
+            max_total_bytes=DEFAULT_MAX_TOTAL_BYTES,
+        ) as zf:
             members = sorted(
                 m for m in zf.namelist() if m.lower().endswith(".csv") and not m.startswith("__MACOSX/")
             )
             if not members:
                 raise ValueError(f"IPEDS HD ZIP contains no CSV member: {path.name}")
-            with zf.open(members[0]) as fh:
+            with open_bounded_zip_member(
+                zf, members[0], max_bytes=DEFAULT_MAX_STREAM_MEMBER_BYTES
+            ) as fh:
                 yield from _yield_ipeds_reader(
                     io.TextIOWrapper(fh, encoding="utf-8-sig", errors="replace", newline="")
                 )
@@ -260,7 +289,8 @@ def _clean_chief_admin_name(raw: str | None) -> tuple[str, str] | None:
     return text, norm
 
 
-def _tarjan_scc_cycle_nodes(edges: list[tuple[str, str]]) -> set[str]:
+def _tarjan_scc_cycle_components(edges: list[tuple[str, str]]) -> dict[str, int]:
+    """Return ``node -> scc_id`` for every node in a directed strongly connected component of size >= 2."""
     adj: dict[str, list[str]] = {}
     nodes: set[str] = set()
     for u, v in edges:
@@ -274,7 +304,8 @@ def _tarjan_scc_cycle_nodes(edges: list[tuple[str, str]]) -> set[str]:
     lowlink: dict[str, int] = {}
     on_stack: set[str] = set()
     stack: list[str] = []
-    cycles: set[str] = set()
+    scc_map: dict[str, int] = {}
+    next_scc_id = 0
     for start in sorted(nodes):
         if start in indices:
             continue
@@ -311,8 +342,10 @@ def _tarjan_scc_cycle_nodes(edges: list[tuple[str, str]]) -> set[str]:
                         if w == v:
                             break
                     if len(comp) >= 2:
-                        cycles.update(comp)
-    return cycles
+                        for node in comp:
+                            scc_map[node] = next_scc_id
+                        next_scc_id += 1
+    return scc_map
 
 
 def _probe_base_telecom_and_ipeds(
@@ -323,9 +356,9 @@ def _probe_base_telecom_and_ipeds(
     dict[str, tuple[str, str, str]],
     dict[str, list[tuple[str, str, str]]],
     dict[str, tuple[str, str, str]],
-    dict[str, set[str]],
+    dict[tuple[str, str], set[str]],
 ]:
-    """Probe active publishable base ``fcc_frn``/``sec``/``sam``/``lei`` and ``ipeds_unitid`` orgs."""
+    """Probe active publishable base ``fcc_frn``/``sec``/``sam``/``lei``/``ipeds_unitid`` orgs plus ``ein``/``opeid`` owners."""
     orgs_path = base_tables.get("linked/organizations")
     ids_path = base_tables.get("linked/entity-identifiers")
     redir_path = base_tables.get("linked/entity-redirects")
@@ -386,14 +419,31 @@ def _probe_base_telecom_and_ipeds(
             FROM resolved_ids AS r
             JOIN prim AS p ON p.org_id = r.org_id
             JOIN b_orgs AS o ON o.org_id = r.org_id
-            WHERE r.source_system IN ('fcc_frn', 'sec', 'sam', 'lei', 'ipeds_unitid', 'ein')
+            WHERE r.source_system IN ('fcc_frn', 'sec', 'sam', 'lei', 'ipeds_unitid')
+            """
+        ).fetchall()
+
+        sec_owner_rows = con.execute(
+            f"""
+            SELECT DISTINCT i.source_system, i.source_identifier, {resolved_org} AS org_id
+            FROM b_ids AS i
+            {redir_join}
+            JOIN b_orgs AS o ON o.org_id = {resolved_org}
+            WHERE i.entity_kind = 'organization'
+              AND o.status IN ('active', 'inactive')
+              AND i.source_system IN ('ein', 'opeid')
+              {vf_sql}
+              {vt_sql}
             """
         ).fetchall()
 
         frn_to_anchor: dict[str, tuple[str, str, str]] = {}
         holding_by_ckey: dict[str, list[tuple[str, str, str]]] = {}
         ipeds_to_anchor: dict[str, tuple[str, str, str]] = {}
-        base_ein_holders: dict[str, set[str]] = {}
+        base_sec_owners: dict[tuple[str, str], set[str]] = {}
+        for ssys, sid, oid in sec_owner_rows:
+            base_sec_owners.setdefault((str(ssys), str(sid)), set()).add(str(oid))
+
         seen_hc: set[tuple[str, str]] = set()
         for ssys, sid, oid, asys, aid, cname in rows:
             ss, si, oid_s = str(ssys), str(sid), str(oid)
@@ -402,14 +452,12 @@ def _probe_base_telecom_and_ipeds(
                 frn_to_anchor[si] = triple
             elif ss == "ipeds_unitid":
                 ipeds_to_anchor[si] = triple
-            elif ss == "ein":
-                base_ein_holders.setdefault(si, set()).add(oid_s)
             if ss in {"sec", "sam", "lei", "fcc_frn"} and str(asys) in {"sec", "sam", "lei", "fcc_frn"}:
                 ck = corp_match_key(str(cname or ""))
                 if ck and (ck, oid_s) not in seen_hc:
                     seen_hc.add((ck, oid_s))
                     holding_by_ckey.setdefault(ck, []).append(triple)
-        return frn_to_anchor, holding_by_ckey, ipeds_to_anchor, base_ein_holders
+        return frn_to_anchor, holding_by_ckey, ipeds_to_anchor, base_sec_owners
     finally:
         con.close()
 
@@ -497,7 +545,7 @@ class FccBdcIpedsConnector:
             pin_shas[pin_key] = sha
             used_pins.append(pin)
 
-        frn_to_anchor, holding_by_ckey, ipeds_to_anchor, base_ein_holders = (
+        frn_to_anchor, holding_by_ckey, ipeds_to_anchor, base_sec_owners = (
             _probe_base_telecom_and_ipeds(ctx.base_tables, as_of=ctx.as_of)
         )
         now_utc = datetime(ctx.as_of.year, ctx.as_of.month, ctx.as_of.day, tzinfo=UTC)
@@ -645,22 +693,39 @@ class FccBdcIpedsConnector:
                 target: tuple[str, str] | None = None
                 target_mention: str | None = None
                 edge_aud = "publishable"
+                is_projected_self_loop = False
 
                 same_bdc_frns = bdc_name_to_frns.get(hc_ckey, set()) - {child_frn}
                 if len(same_bdc_frns) == 1 and is_safe_corporate_match_name(hc_name):
-                    target = ("fcc_frn", next(iter(same_bdc_frns)))
+                    cand_frn = next(iter(same_bdc_frns))
+                    if (
+                        child_frn in frn_to_anchor
+                        and cand_frn in frn_to_anchor
+                        and frn_to_anchor[child_frn][0] == frn_to_anchor[cand_frn][0]
+                    ):
+                        is_projected_self_loop = True
+                    else:
+                        target = ("fcc_frn", cand_frn)
                 elif is_safe_corporate_match_name(hc_name):
                     # 2) Unique active publishable base org (sec > sam > lei > fcc_frn).
                     base_hits = holding_by_ckey.get(hc_ckey, [])
                     for pref_sys in ("sec", "sam", "lei", "fcc_frn"):
                         tier = [h for h in base_hits if h[1] == pref_sys]
                         if len({h[0] for h in tier}) == 1:
-                            cand_sys, cand_id = tier[0][1], tier[0][2]
-                            if (cand_sys, cand_id) != ("fcc_frn", child_frn):
+                            cand_oid, cand_sys, cand_id = tier[0]
+                            if (cand_sys, cand_id) == ("fcc_frn", child_frn) or (
+                                child_frn in frn_to_anchor
+                                and frn_to_anchor[child_frn][0] == cand_oid
+                            ):
+                                is_projected_self_loop = True
+                            else:
                                 target = (cand_sys, cand_id)
                             break
                         if len({h[0] for h in tier}) > 1:
                             break  # ambiguous -> fallback to org_mention
+
+                if is_projected_self_loop:
+                    continue
 
                 if target is None:
                     hc_norm = normalize_name(hc_name)
@@ -690,10 +755,11 @@ class FccBdcIpedsConnector:
                 else:
                     cand_bdc_edges[ekey]["count"] += 1
 
-            cycle_frns = _tarjan_scc_cycle_nodes(frn_to_frn_pairs)
+            cycle_scc = _tarjan_scc_cycle_components(frn_to_frn_pairs)
             for ekey in sorted(cand_bdc_edges):
                 e = cand_bdc_edges[ekey]
-                if e["obj_sys"] == "fcc_frn" and e["child_frn"] in cycle_frns and e["obj_id"] in cycle_frns:
+                child_scc = cycle_scc.get(e["child_frn"])
+                if e["obj_sys"] == "fcc_frn" and child_scc is not None and child_scc == cycle_scc.get(e["obj_id"]):
                     handle = mention_identifier("fcc-bdc-cycle", f"{e['child_frn']}|{e['obj_id']}")
                     jq_rows.append(
                         {
@@ -752,7 +818,6 @@ class FccBdcIpedsConnector:
         # 2. NCES IPEDS HD2022-HD2024 (ipeds_unitid + university_president_of feeding Witness ER pool)
         # ------------------------------------------------------------------
         ipeds_schools: dict[str, dict[str, Any]] = {}
-        ipeds_ein_owners: dict[str, set[str]] = {}
         ipeds_pres_agg: dict[tuple[str, str], dict[str, Any]] = {}
 
         for pin_key, ipeds_pin in _collect_pins(ctx.input_pins, "ipeds_hd", "ipeds_hd:"):
@@ -772,9 +837,6 @@ class FccBdcIpedsConnector:
                 ialias_raw = clean_text(rec.get("IALIAS"))
                 ialias = ialias_raw if ialias_raw not in _IPEDS_SENTINELS and ialias_raw.upper() != instnm.upper() else None
                 loc = f"ipeds:ipeds_directory@sha256:{i_sha}#{compact_json({'unitid': unitid, 'year': hd_year, 'row': row_num})}"
-
-                if ein:
-                    ipeds_ein_owners.setdefault(ein, set()).add(unitid)
 
                 prev = ipeds_schools.get(unitid)
                 if prev is None or hd_year >= prev["year"]:
@@ -820,13 +882,24 @@ class FccBdcIpedsConnector:
                             cur_p["title"] = chf_title
                             cur_p["mention_text"] = chf_display
 
+        # Precompute resolved-anchor ownership across ALL ipeds_schools for ein & opeid (Stage 4A 1-entity uniqueness!).
+        ipeds_sec_anchors: dict[tuple[str, str], set[tuple[str, str]]] = {}
+        for unitid, s in ipeds_schools.items():
+            anchor = ipeds_to_anchor[unitid][1:] if unitid in ipeds_to_anchor else ("ipeds_unitid", unitid)
+            if s["ein"]:
+                ipeds_sec_anchors.setdefault(("ein", s["ein"]), set()).add(anchor)
+            if s["opeid"]:
+                ipeds_sec_anchors.setdefault(("opeid", s["opeid"]), set()).add(anchor)
+
         for unitid in sorted(ipeds_schools):
             s = ipeds_schools[unitid]
             sha = s["sha"]
             loc = s["loc"]
             if unitid in ipeds_to_anchor:
-                _oid, asys, aid = ipeds_to_anchor[unitid]
+                base_oid: str | None = ipeds_to_anchor[unitid][0]
+                asys, aid = ipeds_to_anchor[unitid][1], ipeds_to_anchor[unitid][2]
             else:
+                base_oid = None
                 asys, aid = "ipeds_unitid", unitid
                 obs_key = f"ipeds:{unitid}"
                 entity_obs_by_key[obs_key] = {
@@ -869,40 +942,30 @@ class FccBdcIpedsConnector:
                         }
                     )
 
-            # Attach non-primary ein (strictly when unique in batch & absent from base) and opeid (multiple).
-            ein = s["ein"]
-            if ein and ein not in base_ein_holders and len(ipeds_ein_owners.get(ein, ())) == 1:
-                ckey_ein = (asys, aid, "ein", ein)
-                if ckey_ein not in seen_id_claims:
-                    seen_id_claims.add(ckey_ein)
+            # Attach non-primary ein & opeid ONLY when 1-anchor unique in batch AND non-colliding with base_identifiers!
+            for ssys, sval in (("ein", s["ein"]), ("opeid", s["opeid"])):
+                if not sval:
+                    continue
+                if len(ipeds_sec_anchors.get((ssys, sval), ())) > 1:
+                    continue
+                existing_owners = base_sec_owners.get((ssys, sval), set())
+                if base_oid is not None:
+                    if existing_owners - {base_oid}:
+                        continue
+                    if base_oid in existing_owners:
+                        continue
+                elif existing_owners:
+                    continue
+                ckey_sec = (asys, aid, ssys, sval)
+                if ckey_sec not in seen_id_claims:
+                    seen_id_claims.add(ckey_sec)
                     id_claim_rows.append(
                         {
                             "entity_kind": "organization",
                             "anchor_system": asys,
                             "anchor_identifier": aid,
-                            "source_system": "ein",
-                            "source_identifier": ein,
-                            "is_primary": False,
-                            "valid_from": None,
-                            "valid_through": None,
-                            "audience": "publishable",
-                            "evidence_grade": "E1",
-                            "method_version": FCC_BDC_IPEDS_METHOD_VERSION,
-                            "source_sha256": sha,
-                            "evidence_locator": loc,
-                        }
-                    )
-            if s["opeid"]:
-                ckey_op = (asys, aid, "opeid", s["opeid"])
-                if ckey_op not in seen_id_claims:
-                    seen_id_claims.add(ckey_op)
-                    id_claim_rows.append(
-                        {
-                            "entity_kind": "organization",
-                            "anchor_system": asys,
-                            "anchor_identifier": aid,
-                            "source_system": "opeid",
-                            "source_identifier": s["opeid"],
+                            "source_system": ssys,
+                            "source_identifier": sval,
                             "is_primary": False,
                             "valid_from": None,
                             "valid_through": None,

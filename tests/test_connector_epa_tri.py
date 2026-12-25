@@ -838,9 +838,236 @@ def test_epa_tri_ghgp_xlsb_parent_hq_and_zenodo_recovery_with_negative_controls(
     assert out.judgement_or_queue.num_rows == 1
     assert "10993BWLNP00001" in out.judgement_or_queue.to_pylist()[0]["rationale_or_detail"]
 
-    # Symlink refusal on ghgp_parent_path!
+    # Symlink refusal on ghgp_parent_path (eagerly enforced at construction / phase-key time)!
     sym_ghgp = tmp_path / "sym.xlsb"
     sym_ghgp.symlink_to(ghgp_xlsb)
     with pytest.raises(ValueError, match="symlink"):
         EpaTriConnector(ghgp_parent_path=sym_ghgp).extract(ctx)
+
+    # Symlink refusal on epa_tri_facilities pin!
+    sym_fac = tmp_path / "sym_fac.parquet"
+    sym_fac.symlink_to(fac_pin.path)
+    with pytest.raises(ValueError, match="symlink"):
+        EpaTriConnector().extract(
+            ConnectorContext(
+                as_of=AS_OF,
+                base_tables={"linked/organizations": orgs_p, "linked/entity-identifiers": ids_p},
+                scratch_dir=tmp_path / "scratch_sym_fac",
+                input_pins={
+                    "epa_tri_facilities": ConnectorInputPin(
+                        system="epa_tri_facility",
+                        provenance="catalog",
+                        path=sym_fac,
+                        sha256=fac_pin.sha256,
+                        observed_at="2026-12-23T12:00:00Z",
+                        scope="test:sym",
+                    )
+                },
+            )
+        )
+
+
+def test_epa_tri_biff12_xlsb_corrupt_truncated_inf_and_traversal_fail_closed(tmp_path: Path) -> None:
+    """BLOCKER 4: Pure-stdlib BIFF12 .xlsb reader fails closed with ValueError on corrupt/truncated/traversal inputs and handles Inf/NaN cleanly."""
+    import struct
+    import zipfile
+
+    from spicyentities.connectors.epa_tri import load_ghgp_parent_index
+
+    # 1. Corrupt non-ZIP bytes -> ValueError (never zipfile.BadZipFile)
+    bad_zip = tmp_path / "bad.xlsb"
+    bad_zip.write_bytes(b"NOT A ZIP ARCHIVE")
+    with pytest.raises(ValueError, match="Corrupt or invalid ZIP"):
+        load_ghgp_parent_index(bad_zip)
+
+    # 2. ZIP path traversal -> ValueError
+    trav = tmp_path / "trav.xlsb"
+    with zipfile.ZipFile(trav, "w") as zf:
+        zf.writestr("../evil.bin", b"boom")
+    with pytest.raises(ValueError, match="traversal"):
+        load_ghgp_parent_index(trav)
+
+    # 3. Malformed workbook.bin.rels XML -> ValueError (never ET.ParseError)
+    bad_xml = tmp_path / "bad_xml.xlsb"
+    with zipfile.ZipFile(bad_xml, "w") as zf:
+        zf.writestr("xl/workbook.bin", b"")
+        zf.writestr("xl/_rels/workbook.bin.rels", b"<Relationships><broken")
+    with pytest.raises(ValueError, match="Malformed XLSB relationships XML"):
+        load_ghgp_parent_index(bad_xml)
+
+    # 4. Truncated BIFF12 payload & unterminated varint -> ValueError
+    trunc_wb = tmp_path / "trunc_wb.xlsb"
+    with zipfile.ZipFile(trunc_wb, "w") as zf:
+        # rec_id=0x01, rec_len=10, but only 2 payload bytes follow!
+        zf.writestr("xl/workbook.bin", bytes([0x01, 0x0A, 0x00, 0x00]))
+        zf.writestr("xl/_rels/workbook.bin.rels", b'<Relationships/>')
+    with pytest.raises(ValueError, match="Truncated BIFF12"):
+        load_ghgp_parent_index(trunc_wb)
+
+    unterm_varint = tmp_path / "unterm.xlsb"
+    with zipfile.ZipFile(unterm_varint, "w") as zf:
+        zf.writestr("xl/workbook.bin", bytes([0x01, 0x80, 0x80, 0x80, 0x80]))
+        zf.writestr("xl/_rels/workbook.bin.rels", b'<Relationships/>')
+    with pytest.raises(ValueError, match="Unterminated BIFF12"):
+        load_ghgp_parent_index(unterm_varint)
+
+    # 5. Out-of-bounds BrtCellIsst index (isst >= len(sst)) -> ValueError!
+    oob_sst = tmp_path / "oob_sst.xlsb"
+    rels_xml = (
+        '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+        '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.bin"/>'
+        "</Relationships>"
+    )
+    wb_payload = struct.pack("<II", 0, 1) + struct.pack("<I", 4) + "rId1".encode("utf-16-le") + struct.pack("<I", 4) + "2023".encode("utf-16-le")
+    wb_bin = bytes([0x9C, 0x01, len(wb_payload)]) + wb_payload
+    # Row 0 header + BrtCellIsst pointing to isst=99 when sst is empty!
+    sheet_bin = (
+        bytes([0x00, 0x04]) + struct.pack("<I", 0)
+        + bytes([0x07, 0x0C]) + struct.pack("<III", 0, 0, 99)
+    )
+    with zipfile.ZipFile(oob_sst, "w") as zf:
+        zf.writestr("xl/workbook.bin", wb_bin)
+        zf.writestr("xl/_rels/workbook.bin.rels", rels_xml.encode("utf-8"))
+        zf.writestr("xl/worksheets/sheet1.bin", sheet_bin)
+    with pytest.raises(ValueError, match="out of range"):
+        load_ghgp_parent_index(oob_sst)
+
+    # 6. float('inf') / float('-inf') / float('nan') in BrtCellReal MUST NOT raise OverflowError!
+    inf_xlsb = _build_minimal_ghgp_xlsb(
+        tmp_path / "inf_values.xlsb",
+        "2023",
+        [
+            ["FRS ID (FACILITY)", "REPORTING YEAR", "PARENT COMPANY NAME", "PARENT CO. STATE", "PARENT CO. ZIP", "PARENT CO. PERCENT OWNERSHIP"],
+            [float("inf"), 2023, "BAD INF FRS CORP", "TX", float("-inf"), float("inf")],
+            ["110070921944", float("inf"), "GOOD FALLBACK YEAR CORP", "AL", float("nan"), float("inf")],
+        ],
+    )
+    parsed = load_ghgp_parent_index(inf_xlsb)
+    assert set(parsed) == {"110070921944"}
+    assert parsed["110070921944"][0].reporting_year == 2023
+    assert parsed["110070921944"][0].parent_hq_zip5 is None
+    assert parsed["110070921944"][0].ownership_pct is None
+
+
+def test_epa_tri_warning10_zenodo_tier_safety_and_stem_hq_contradiction(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """WARNING 10: Zenodo rejects empty tiers & generic names, filters base_zenodo_anchors by audience/validity,
+    and Tier 4d rejects SEC stem matches with contradicting HQ state."""
+    from spicyentities import connector_spec, guards
+    from spicyentities.connectors.epa_tri import load_zenodo_parent_bridge
+
+    _patch_stream_3d_registries(monkeypatch)
+    ext_rels = dict(guards.RELATIONSHIP_TYPES)
+    ext_rels["epa_tri_parent_of"] = (
+        ("epa_tri_org",),
+        ("sam", "sec", "lei", "pudl_ex21_sub", "federal_agencies"),
+    )
+    for mod in (guards, connector_spec, connector_engine):
+        monkeypatch.setattr(mod, "RELATIONSHIP_TYPES", ext_rels)
+
+    # 1. Empty match tiers & generic names rejected by load_zenodo_parent_bridge
+    zen_pq = tmp_path / "zen_bad.parquet"
+    pq.write_table(
+        pa.Table.from_pylist(
+            [
+                # Empty edgar_match_tier -> MUST reject!
+                {"edgar_cik_10": "0001111111", "edgar_official_name": "SOLAR TITAN CORP", "edgar_match_tier": "", "gleif_lei": "549300SOLAR123456789", "gleif_legal_name": "SOLAR TITAN CORP", "gleif_match_tier": "edgar_name_exact_gleif"},
+                # Generic name -> MUST reject!
+                {"edgar_cik_10": "0002222222", "edgar_official_name": "NATIONAL HOLDINGS INC", "edgar_match_tier": "company_name_exact_edgar", "gleif_lei": "549300NATL1234567890", "gleif_legal_name": "NATIONAL HOLDINGS INC", "gleif_match_tier": "edgar_name_exact_gleif"},
+                # Valid exact tier + distinctive name -> kept!
+                {"edgar_cik_10": "0003333333", "edgar_official_name": "AURORA TITANIUM WORKS INC", "edgar_match_tier": "company_name_exact_edgar", "gleif_lei": "549300AURORA12345678", "gleif_legal_name": "AURORA TITANIUM WORKS INC", "gleif_match_tier": "edgar_name_exact_gleif"},
+            ]
+        ),
+        zen_pq,
+    )
+    bridge = load_zenodo_parent_bridge(zen_pq)
+    assert all(sid != "0001111111" for vals in bridge.values() for _s, sid in vals)
+    assert all(sid != "0002222222" for vals in bridge.values() for _s, sid in vals)
+    assert any(sid == "0003333333" for vals in bridge.values() for _s, sid in vals)
+
+    # 2. Tier 4d SEC canonical stem match with contradicting HQ state (SEC base in CA vs GHGRP HQ in NY) MUST hold!
+    #    AND expired base_zenodo_anchors ID (valid_through=2020-12-31) MUST NOT match!
+    base_dir = tmp_path / "base_w10"
+    base_dir.mkdir(parents=True, exist_ok=True)
+    orgs_p = base_dir / "organizations.parquet"
+    ids_p = base_dir / "entity-identifiers.parquet"
+    pq.write_table(
+        pa.Table.from_pylist(
+            [
+                {"org_id": "org:sec_stem000001", "canonical_name": "CASCADE FOUNDRY CORPORATION", "org_kind": "sec_registrant", "parent_org_id": None, "state": "CA", "country": "US", "status": "active", "audience": "publishable"},
+                {"org_id": "org:sec_exp0000002", "canonical_name": "AURORA TITANIUM HOLDINGS", "org_kind": "sec_registrant", "parent_org_id": None, "state": "TX", "country": "US", "status": "active", "audience": "publishable"},
+            ]
+        ),
+        orgs_p,
+    )
+    pq.write_table(
+        pa.Table.from_pylist(
+            [
+                {"entity_kind": "organization", "source_system": "sec", "source_identifier": "0000444444", "person_id": None, "org_id": "org:sec_stem000001", "is_primary": True, "valid_from": None, "valid_through": None, "audience": "publishable"},
+                {"entity_kind": "organization", "source_system": "sec", "source_identifier": "0003333333", "person_id": None, "org_id": "org:sec_exp0000002", "is_primary": True, "valid_from": date(2015, 1, 1), "valid_through": date(2020, 12, 31), "audience": "publishable"},
+            ]
+        ),
+        ids_p,
+    )
+    ghgp_w10 = _build_minimal_ghgp_xlsb(
+        tmp_path / "ghgp_w10.xlsb",
+        "2023",
+        [
+            ["FRS ID (FACILITY)", "REPORTING YEAR", "PARENT COMPANY NAME", "PARENT CO. STATE", "PARENT CO. ZIP", "PARENT CO. PERCENT OWNERSHIP"],
+            # Stem matches "CASCADE FOUNDRY" (LLC vs CORPORATION), but GHGRP HQ state NY contradicts base CA!
+            ["110011111111", 2023, "CASCADE FOUNDRY LLC", "NY", "10001", 100.0],
+            # Zenodo points to expired SEC 0003333333 -> MUST NOT match!
+            ["110022222222", 2023, "AURORA TITANIUM WORKS INC", "TX", "77001", 100.0],
+        ],
+    )
+    fac_pin = _write_pin(
+        tmp_path / "tri_w10.parquet",
+        pa.Table.from_pylist(
+            [
+                {"reporting_year": 2024, "tri_facility_id": "10001CSCDE00001", "frs_id": "110011111111", "facility_name": "CASCADE NY", "city": "BUFFALO", "state": "NY", "naics_primary": "331511", "standardized_parent_company_name": "UNRELATED ALIAS", "parent_company_db_num": None},
+                {"reporting_year": 2024, "tri_facility_id": "77001AUROR00002", "frs_id": "110022222222", "facility_name": "AURORA TX", "city": "HOUSTON", "state": "TX", "naics_primary": "331511", "standardized_parent_company_name": "UNRELATED ALIAS 2", "parent_company_db_num": None},
+            ]
+        ),
+        "epa_tri_facility",
+    )
+    out = EpaTriConnector(ghgp_parent_path=ghgp_w10, zenodo_crosswalk_path=zen_pq).extract(
+        ConnectorContext(
+            as_of=AS_OF,
+            base_tables={"linked/organizations": orgs_p, "linked/entity-identifiers": ids_p},
+            scratch_dir=tmp_path / "scratch_w10",
+            input_pins={"epa_tri_facilities": fac_pin},
+        )
+    )
+    assert out.rel_claim.num_rows == 0
+    assert out.judgement_or_queue.num_rows == 2
+
+
+def test_epa_tri_phase_key_invalidates_when_same_basename_ghgp_changes(tmp_path: Path) -> None:
+    """BLOCKER 5: compute_phase_key() includes ghgp_parent_pin.sha256 so same-basename content changes invalidate phase cache."""
+    ghgp = tmp_path / "epa_ghgp_data_parent_company.xlsb"
+    _build_minimal_ghgp_xlsb(ghgp, "2023", [["FRS ID (FACILITY)", "PARENT COMPANY NAME"], ["110070921944", "ALPHA CORP"]])
+    c1 = EpaTriConnector(ghgp_parent_path=ghgp)
+    k1, _, pins1 = connector_engine.compute_phase_key(
+        phase_index=0,
+        prior_key="a" * 64,
+        connectors=[c1],
+        global_pins={},
+        per_connector_pins={},
+        as_of=AS_OF,
+    )
+    assert any(p.scope == "epa:ghgp-parent-company" for p in pins1)
+
+    # Overwrite SAME basename with new content -> new connector instance MUST yield different phase_key!
+    _build_minimal_ghgp_xlsb(ghgp, "2023", [["FRS ID (FACILITY)", "PARENT COMPANY NAME"], ["110070921944", "BETA CORP"]])
+    c2 = EpaTriConnector(ghgp_parent_path=ghgp)
+    k2, _, _ = connector_engine.compute_phase_key(
+        phase_index=0,
+        prior_key="a" * 64,
+        connectors=[c2],
+        global_pins={},
+        per_connector_pins={},
+        as_of=AS_OF,
+    )
+    assert k1 != k2
 

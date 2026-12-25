@@ -45,6 +45,7 @@ from __future__ import annotations
 import argparse
 import gzip
 import json
+import math
 import random
 import re
 import sys
@@ -52,6 +53,7 @@ from collections import Counter, defaultdict
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime
+from fractions import Fraction
 from hashlib import sha256
 from pathlib import Path
 from typing import Any, Literal
@@ -191,6 +193,14 @@ _ORG_LEGAL_SUFFIX_RE = re.compile(
     r"\b(?:inc|incorporated|corp|corporation|co|company|llc|llp|lp|ltd|limited|plc|pc|pa|na|fsb|trust|holdings?|group)\b"
 )
 _METHOD_VERSION_RE = re.compile(guards.METHOD_VERSION_PATTERN)
+_MEETING_OCCASION_RE = re.compile(r"^meeting:(\d+)$")
+
+_BLIND_AUDIT_TRUE_VERDICTS: frozenset[str] = frozenset({"TRUE", "SAME"})
+_BLIND_AUDIT_FALSE_VERDICTS: frozenset[str] = frozenset({"FALSE", "DIFFERENT"})
+_BLIND_AUDIT_UNCERTAIN_VERDICTS: frozenset[str] = frozenset({"UNCERTAIN"})
+_BLIND_AUDIT_MODES: frozenset[str] = frozenset(
+    {"full_census", "census_unmatched_plus_littlesis", "blind_random_sample"}
+)
 
 # Exact 14-column PyArrow schema matching linked/entity-judgements.parquet and guards.JUDGEMENT_COLUMNS.
 ENTITY_JUDGEMENTS_SCHEMA = pa.schema(
@@ -387,6 +397,11 @@ class CatalogTables:
     entity_redirects: Path | pa.Table | None = None
     entity_resolution: Path | pa.Table | None = None
     witness_public_mint_admissions: Path | pa.Table | None = None
+    ct_meetings: Path | pa.Table | None = None
+    ct_witness_appearances: Path | pa.Table | None = None
+    ct_detail: Path | pa.Table | None = None
+    ct_sources: Path | pa.Table | None = None
+    ct_links: Path | pa.Table | None = None
 
     @classmethod
     def from_dir(cls, catalog_tables_dir: Path | str) -> CatalogTables:
@@ -416,6 +431,8 @@ class CatalogTables:
             entity_redirects=_opt("linked/entity-redirects.parquet"),
             entity_resolution=_opt("answers/entity-resolution.parquet"),
             witness_public_mint_admissions=_opt("source/witness-public-mint-admissions.parquet"),
+            ct_meetings=_opt("source/ct-meetings.parquet"),
+            ct_witness_appearances=_opt("source/ct-witness-appearances.parquet"),
         )
 
 
@@ -946,6 +963,8 @@ class _EdgeBundle:
     )
     dated_intervals: list[tuple[date, date]] = field(default_factory=list)
     has_undated_only: bool = False
+    had_native_dated_edge: bool = False
+    date_fallback_sources: list[str] = field(default_factory=list)
 
 
 @dataclass(slots=True)
@@ -969,6 +988,7 @@ class _PairCandidate:
     window_tier: str
     witness_locator: str
     target_locator: str
+    witness_date_fallback: str | None = None
 
 
 # --- Core Corroboration Engine --------------------------------------------------------------------
@@ -1007,6 +1027,196 @@ def _table_to_affiliations(tbl: pa.Table) -> list[PersonOrgAffiliation]:
             )
         )
     return out
+
+
+def _table_columns(src: Path | pa.Table) -> list[str]:
+    if isinstance(src, pa.Table):
+        return list(src.column_names)
+    return list(pq.ParquetFile(src).schema_arrow.names)
+
+
+def _load_verified_witness_hearing_dates(
+    con: duckdb.DuckDBPyConnection,
+    tables: CatalogTables,
+    stats: Counter[str],
+) -> dict[str, tuple[date, str]]:
+    """Recover verified native hearing dates for undated witness appearances.
+
+    Never fabricates dates:
+    1. Reads ``ct_meetings`` (e.g. ``source/ct-meetings.parquet``) ONLY when a native date column
+       (``meeting_date`` / ``hearing_date`` / ``event_date`` / ``date``) is present and
+       ``not_held`` is not true, joining via ``ct_witness_appearances`` (``event_id`` or
+       ``occasion = 'meeting:<id>'``).
+    2. Optionally reads ``ct_detail`` (e.g. Congressional-Tech archive ``detail.parquet``) ONLY
+       for rows with ``document_date IS NOT NULL`` and ``document_date_status == 'accepted'``,
+       requiring an unambiguous single date per package / witness key / Senate hearing URL.
+    """
+    recovered: dict[str, tuple[date, str]] = {}
+
+    # Source 1: ct-meetings.parquet (+ ct-witness-appearances.parquet).
+    meeting_dates_by_event: dict[int, date] = {}
+    if tables.ct_meetings is not None:
+        m_cols = set(_table_columns(tables.ct_meetings))
+        date_col = next(
+            (c for c in ("meeting_date", "hearing_date", "event_date", "date") if c in m_cols),
+            None,
+        )
+        if date_col is None:
+            stats["ct_meetings_missing_date_column"] += 1
+        else:
+            _register_source(con, "v_ct_meetings", tables.ct_meetings)
+            has_not_held = "not_held" in m_cols
+            not_held_sql = "AND COALESCE(not_held, FALSE) = FALSE" if has_not_held else ""
+            if "event_id" in m_cols:
+                event_candidates: dict[int, set[date]] = defaultdict(set)
+                for eid, raw_dt in con.execute(
+                    f"""
+                    SELECT event_id, {date_col}
+                    FROM v_ct_meetings
+                    WHERE event_id IS NOT NULL AND {date_col} IS NOT NULL {not_held_sql}
+                    """
+                ).fetchall():
+                    d = _coerce_date(raw_dt)
+                    if d is not None and 1900 <= d.year <= 2100:
+                        event_candidates[int(eid)].add(d)
+                for eid, dset in event_candidates.items():
+                    if len(dset) == 1:
+                        meeting_dates_by_event[eid] = next(iter(dset))
+                stats["ct_meetings_verified_dated_events"] = len(meeting_dates_by_event)
+
+            if "witness_key" in m_cols:
+                wk_direct: dict[str, set[date]] = defaultdict(set)
+                for wk, raw_dt in con.execute(
+                    f"""
+                    SELECT witness_key, {date_col}
+                    FROM v_ct_meetings
+                    WHERE witness_key IS NOT NULL AND {date_col} IS NOT NULL {not_held_sql}
+                    """
+                ).fetchall():
+                    d = _coerce_date(raw_dt)
+                    if d is not None and 1900 <= d.year <= 2100:
+                        wk_direct[str(wk)].add(d)
+                for wk, dset in wk_direct.items():
+                    if len(dset) == 1:
+                        recovered[wk] = (next(iter(dset)), "ct-meetings:witness_key")
+
+    if tables.ct_witness_appearances is not None:
+        w_cols = set(_table_columns(tables.ct_witness_appearances))
+        if "witness_key" in w_cols and meeting_dates_by_event:
+            _register_source(con, "v_ct_wapp", tables.ct_witness_appearances)
+            eid_expr = "event_id" if "event_id" in w_cols else "NULL::BIGINT AS event_id"
+            occ_expr = "occasion" if "occasion" in w_cols else "NULL::VARCHAR AS occasion"
+            for wk, eid, occ in con.execute(
+                f"SELECT witness_key, {eid_expr}, {occ_expr} FROM v_ct_wapp WHERE witness_key IS NOT NULL"
+            ).fetchall():
+                wk_s = str(wk)
+                if wk_s in recovered:
+                    continue
+                resolved_eid: int | None = None
+                if eid is not None:
+                    resolved_eid = int(eid)
+                elif occ:
+                    m = _MEETING_OCCASION_RE.fullmatch(str(occ).strip())
+                    if m:
+                        resolved_eid = int(m.group(1))
+                if resolved_eid is not None and resolved_eid in meeting_dates_by_event:
+                    recovered[wk_s] = (
+                        meeting_dates_by_event[resolved_eid],
+                        f"ct-meetings:event_id={resolved_eid}",
+                    )
+
+        # Source 2 (optional): CT archive detail.parquet (strictly document_date_status == 'accepted').
+        if tables.ct_detail is not None and "witness_key" in w_cols:
+            d_cols = set(_table_columns(tables.ct_detail))
+            if "document_date" in d_cols and "document_date_status" in d_cols:
+                _register_source(con, "v_ct_wapp", tables.ct_witness_appearances)
+                _register_source(con, "v_ct_detail", tables.ct_detail)
+
+                # 2a. package_id -> unambiguous accepted document_date
+                if "package_id" in w_cols and "package_id" in d_cols:
+                    for wk, pkg, d_cnt, min_dt in con.execute(
+                        """
+                        WITH pkg_dates AS (
+                            SELECT package_id,
+                                   COUNT(DISTINCT document_date) AS n_dates,
+                                   MIN(document_date) AS doc_date
+                            FROM v_ct_detail
+                            WHERE package_id IS NOT NULL
+                              AND document_date IS NOT NULL
+                              AND LOWER(COALESCE(document_date_status, '')) = 'accepted'
+                            GROUP BY package_id
+                        )
+                        SELECT w.witness_key, w.package_id, p.n_dates, p.doc_date
+                        FROM v_ct_wapp w
+                        JOIN pkg_dates p ON p.package_id = w.package_id
+                        WHERE w.witness_key IS NOT NULL
+                        """
+                    ).fetchall():
+                        wk_s = str(wk)
+                        if wk_s in recovered or int(d_cnt) != 1:
+                            continue
+                        d = _coerce_date(min_dt)
+                        if d is not None and 1900 <= d.year <= 2100:
+                            recovered[wk_s] = (d, f"ct-detail:package_id={pkg}")
+
+                # 2b. detail.witness_keys array -> unambiguous accepted document_date
+                if "witness_keys" in d_cols:
+                    for wk, d_cnt, min_dt in con.execute(
+                        """
+                        WITH wk_dates AS (
+                            SELECT unnest(witness_keys) AS wk, document_date
+                            FROM v_ct_detail
+                            WHERE witness_keys IS NOT NULL
+                              AND len(witness_keys) > 0
+                              AND document_date IS NOT NULL
+                              AND LOWER(COALESCE(document_date_status, '')) = 'accepted'
+                        )
+                        SELECT wk, COUNT(DISTINCT document_date) AS n_dates, MIN(document_date)
+                        FROM wk_dates
+                        GROUP BY wk
+                        """
+                    ).fetchall():
+                        wk_s = str(wk)
+                        if wk_s in recovered or int(d_cnt) != 1:
+                            continue
+                        d = _coerce_date(min_dt)
+                        if d is not None and 1900 <= d.year <= 2100:
+                            recovered[wk_s] = (d, "ct-detail:witness_keys")
+
+                # 2c. Senate page URL -> sources -> links -> detail (when supplied).
+                if (
+                    tables.ct_sources is not None
+                    and tables.ct_links is not None
+                    and "page_url" in w_cols
+                    and "link_key" in d_cols
+                ):
+                    _register_source(con, "v_ct_sources", tables.ct_sources)
+                    _register_source(con, "v_ct_links", tables.ct_links)
+                    for wk, d_cnt, min_dt in con.execute(
+                        """
+                        SELECT w.witness_key,
+                               COUNT(DISTINCT d.document_date) AS n_dates,
+                               MIN(d.document_date) AS doc_date
+                        FROM v_ct_wapp w
+                        JOIN v_ct_sources s ON s.url = w.page_url
+                        JOIN v_ct_links l ON l.list_row = s.list_row
+                        JOIN v_ct_detail d ON d.link_key = l.link_key
+                        WHERE w.witness_key IS NOT NULL
+                          AND w.page_url IS NOT NULL
+                          AND d.document_date IS NOT NULL
+                          AND LOWER(COALESCE(d.document_date_status, '')) = 'accepted'
+                        GROUP BY w.witness_key
+                        """
+                    ).fetchall():
+                        wk_s = str(wk)
+                        if wk_s in recovered or int(d_cnt) != 1:
+                            continue
+                        d = _coerce_date(min_dt)
+                        if d is not None and 1900 <= d.year <= 2100:
+                            recovered[wk_s] = (d, "ct-detail:page_url")
+
+    stats["verified_fallback_witness_dates_indexed"] = len(recovered)
+    return recovered
 
 
 def _empty_judgements_table() -> pa.Table:
@@ -1395,6 +1605,9 @@ def run_person_corroboration(
                     retired_entities.add(oid)
                 org_info[str(oid)] = (str(oname) if oname else None, str(okind) if okind else None)
 
+        # 7b. Load verified native witness hearing dates from ct-meetings.parquet (and optional ct_detail).
+        recovered_witness_dates = _load_verified_witness_hearing_dates(con, tables, stats)
+
         # 8. Populate source (witness) and target pool edge bundles keyed by (org_id, person_id).
         witness_bundles: dict[tuple[str, str], _EdgeBundle] = {}
         target_bundles: dict[str, dict[tuple[str, str], _EdgeBundle]] = {
@@ -1501,9 +1714,6 @@ def run_person_corroboration(
                 if bundle is None:
                     bundle = _EdgeBundle(person_id=cpid, org_id=coid, pool_slug=cfg.source_pool.pool_slug)
                     witness_bundles[bkey] = bundle
-                bundle.edges.append(
-                    (subj_sys, subj_id, rel_type, valid_from, valid_through, is_current, date_precision, locator)
-                )
                 iv = _effective_interval(
                     valid_from,
                     valid_through,
@@ -1511,8 +1721,28 @@ def run_person_corroboration(
                     date_precision=date_precision,
                     as_of=cfg.as_of,
                 )
+                eff_vf = valid_from
+                eff_vt = valid_through
+                eff_dp = date_precision
                 if iv is not None:
+                    bundle.had_native_dated_edge = True
                     bundle.dated_intervals.append(iv)
+                elif subj_sys == "ct_witness_appearance" and subj_id in recovered_witness_dates:
+                    rec_date, rec_prov = recovered_witness_dates[subj_id]
+                    eff_vf = rec_date
+                    eff_vt = rec_date
+                    eff_dp = "exact_day"
+                    bundle.dated_intervals.append((rec_date, rec_date))
+                    if rec_prov not in bundle.date_fallback_sources:
+                        bundle.date_fallback_sources.append(rec_prov)
+                    stats["recovered_witness_edges_dated"] += 1
+                    if rec_prov.startswith("ct-meetings:"):
+                        stats["recovered_witness_edges_from_ct_meetings"] += 1
+                    elif rec_prov.startswith("ct-detail:"):
+                        stats["recovered_witness_edges_from_ct_detail"] += 1
+                bundle.edges.append(
+                    (subj_sys, subj_id, rel_type, eff_vf, eff_vt, is_current, eff_dp, locator)
+                )
                 return
 
             # Target pools ingestion
@@ -1937,6 +2167,11 @@ def run_person_corroboration(
                             )
                             continue
 
+                        w_date_fb = (
+                            wb.date_fallback_sources[0]
+                            if (not wb.had_native_dated_edge and wb.date_fallback_sources)
+                            else None
+                        )
                         org_pool_matches.append(
                             _PairCandidate(
                                 pool=tp,
@@ -1958,6 +2193,7 @@ def run_person_corroboration(
                                 window_tier=window_tier,
                                 witness_locator=w_loc,
                                 target_locator=t_loc,
+                                witness_date_fallback=w_date_fb,
                             )
                         )
 
@@ -2264,7 +2500,7 @@ def run_person_corroboration(
             if private_witness_guard:
                 stats["proposals_touching_internal_evidence_only_entity"] += 1
 
-            rationale_payload = {
+            rationale_payload: dict[str, Any] = {
                 "name_match_kind": best.name_match_kind,
                 "pool_slug": best.pool.pool_slug,
                 "private_witness_guard": private_witness_guard,
@@ -2279,6 +2515,9 @@ def run_person_corroboration(
                 "witness_evidence_locator": best.witness_locator,
                 "witness_relationship_types": list(best.witness_rels),
             }
+            if best.witness_date_fallback is not None:
+                rationale_payload["witness_date_fallback"] = best.witness_date_fallback
+                stats["proposals_recovered_via_hearing_date_fallback"] += 1
             rationale_json = json.dumps(rationale_payload, sort_keys=True, separators=(",", ":"))
             jid = guards.judgement_id("person", left_side, right_side, cfg.created_at)
 
@@ -2418,6 +2657,92 @@ def _clopper_pearson_one_sided_lower(successes: int, n: int, *, alpha: float = A
     if successes >= n:
         return float(alpha ** (1.0 / n))
     return float(beta_ppf(alpha, float(successes), float(n - successes + 1)))
+
+
+def _log_comb(a: int, b: int) -> float:
+    if b < 0 or b > a:
+        return float("-inf")
+    return math.lgamma(a + 1) - math.lgamma(b + 1) - math.lgamma(a - b + 1)
+
+
+def _hypergeom_tail_gt_alpha(N: int, M: int, n: int, k: int, alpha: float) -> bool:
+    """Return True iff ``P(X >= k | N, M, n) > alpha`` for ``X ~ Hypergeometric(N, M, n)``.
+
+    Uses exact arbitrary-precision integer ``math.comb`` + rational comparison whenever
+    ``N <= 5000`` or ``min(n, N - n) <= 500`` (zero float overflow or rounding error),
+    falling back to log-gamma log-sum-exp for very large ``N`` and ``n``.
+    """
+    lo_x = max(0, n - (N - M))
+    hi_x = min(n, M)
+    if k <= lo_x:
+        return True
+    if k > hi_x:
+        return False
+
+    if N <= 5000 or min(n, N - n) <= 500:
+        denom = math.comb(N, n)
+        num = sum(math.comb(M, x) * math.comb(N - M, n - x) for x in range(k, hi_x + 1))
+        alpha_frac = Fraction(str(alpha))
+        return num * alpha_frac.denominator > alpha_frac.numerator * denom
+
+    log_denom = _log_comb(N, n)
+    log_alpha = math.log(alpha)
+    # Sum upper-tail log-probabilities via log-sum-exp; stop early once past the mode and negligible.
+    mode = (n + 1) * (M + 1) // (N + 2)
+    log_terms: list[float] = []
+    max_lp = float("-inf")
+    for x in range(k, hi_x + 1):
+        lp = _log_comb(M, x) + _log_comb(N - M, n - x) - log_denom
+        log_terms.append(lp)
+        if lp > max_lp:
+            max_lp = lp
+        elif x > mode and lp < max_lp - 40.0:
+            break
+    log_tail = max_lp + math.log(sum(math.exp(lp - max_lp) for lp in log_terms))
+    return log_tail > log_alpha
+
+
+def hypergeometric_lower_bound(
+    N: int,
+    n: int,
+    k: int,
+    *,
+    alpha: float = ALPHA,
+) -> float:
+    """Exact one-sided ``(1 - alpha)`` finite-population hypergeometric lower bound on ``M / N``.
+
+    Given a finite population of size ``N`` sampled without replacement ``n`` times with ``k``
+    observed true positives (``0 <= k <= n <= N``), returns ``M_lb / N`` where ``M_lb`` is the
+    smallest integer ``M`` in ``[k, N - (n - k)]`` satisfying ``P(X >= k | N, M, n) > alpha``.
+
+    Properties:
+    - When ``n == N`` (100% census), returns exact ``k / N`` (``1.0`` when ``k == N``).
+    - Monotonically tightens toward Clopper-Pearson as ``N -> infinity`` with fixed ``(n, k)``.
+    """
+    if isinstance(N, bool) or not isinstance(N, int) or N < 1:
+        raise ValueError(f"N must be a positive int, got {N!r}")
+    if isinstance(n, bool) or not isinstance(n, int) or n < 1 or n > N:
+        raise ValueError(f"n must be an int in [1, N={N}], got {n!r}")
+    if isinstance(k, bool) or not isinstance(k, int) or k < 0 or k > n:
+        raise ValueError(f"k must be an int in [0, n={n}], got {k!r}")
+    if not (0.0 < alpha < 1.0):
+        raise ValueError(f"alpha must lie strictly in (0, 1), got {alpha!r}")
+
+    if k == 0:
+        return 0.0
+    if n == N:
+        return float(k / N)
+
+    # Binary search for smallest M in [k, N - (n - k)] with P(X >= k | N, M, n) > alpha.
+    lo = k
+    hi = N - (n - k)
+    while lo < hi:
+        mid = (lo + hi) // 2
+        if _hypergeom_tail_gt_alpha(N, mid, n, k, alpha):
+            hi = mid
+        else:
+            lo = mid + 1
+    return float(lo / N)
 
 
 def evaluate_against_challenge(
@@ -3109,17 +3434,33 @@ def evaluate_against_littlesis(
             wilson_lb = None
             cp_lb = None
 
+        # LittleSis is strictly a non-random external pre-screening check (biased toward prominent
+        # officials). Never treat partial LittleSis matches (`n_unmatched > 0`) as an i.i.d. random
+        # sample for promotion, and never apply finite-pop hypergeometric promotion without an
+        # independent blind audit receipt.
         eligible = bool(
             n_covered > 0
+            and n_unmatched == 0
+            and n_conf == 0
             and wilson_lb is not None
             and cp_lb is not None
             and wilson_lb >= THRESHOLD
             and cp_lb >= THRESHOLD
         )
         status = VERDICT_ELIGIBLE if eligible else VERDICT_HOLD
+        hold_reason: str | None = None
+        if not eligible:
+            if n_conf > 0:
+                hold_reason = "littlesis_biographical_conflict"
+            elif n_unmatched > 0:
+                hold_reason = "non_random_littlesis_prescreen_unmatched_unaudited"
+            else:
+                hold_reason = "below_infinite_pop_threshold_needs_blind_audit_receipt"
 
         strata_report[stratum_key] = {
             "N_h": n_total,
+            "precheck_sampling_model": "non_random_external_prescreen",
+            "littlesis_is_iid_sample": False,
             "littlesis_covered": n_covered,
             "littlesis_confirmed_same": n_same,
             "littlesis_conflicts": n_conf,
@@ -3128,9 +3469,13 @@ def evaluate_against_littlesis(
             "point_precision": round(point, 6) if point is not None else None,
             "wilson_lb_95": round(wilson_lb, 6) if wilson_lb is not None else None,
             "clopper_pearson_lb_95": round(cp_lb, 6) if cp_lb is not None else None,
+            "hypergeometric_lb_95": None,
             "eligible_for_ratification": eligible,
             "status": status,
+            "hold_reason": hold_reason,
             "conflict_examples": [r for r in recs if r["verdict"] == "conflict"][:10],
+            "confirmed_judgement_ids": sorted(r["judgement_id"] for r in recs if r["verdict"] == "confirmed_same"),
+            "unmatched_judgement_ids": sorted(r["judgement_id"] for r in recs if r["verdict"] == "unmatched"),
         }
 
         # Deterministic stratified blind-audit review packet compatible with precision.make_json_audit_validator.
@@ -3144,7 +3489,7 @@ def evaluate_against_littlesis(
             "successes": n_same if (sample_n == n_total and n_covered == n_total) else 0,
             "errors": n_conf if (sample_n == n_total and n_covered == n_total) else sample_n,
             "census": sample_n == n_total,
-            "audit_status": "littlesis_verified_census" if (sample_n == n_total and n_covered == n_total) else "pending_blind_human_audit",
+            "audit_status": "littlesis_prescreen_complete_needs_blind_receipt" if (sample_n == n_total and n_covered == n_total) else "pending_blind_human_audit",
             "seed": seed,
             "items": [
                 {
@@ -3163,6 +3508,7 @@ def evaluate_against_littlesis(
 
     return {
         "littlesis_dir": str(ls_path),
+        "sampling_model": "non_random_external_prescreen",
         "proposals_evaluated": len(prop_rows),
         "covered_total": confirmed_same_total + conflicts_total,
         "confirmed_same_total": confirmed_same_total,
@@ -3175,22 +3521,177 @@ def evaluate_against_littlesis(
     }
 
 
+def _load_blind_audit_receipt(
+    blind_audit: Mapping[str, Any] | Path | str | None,
+) -> Mapping[str, Any] | None:
+    if blind_audit is None:
+        return None
+    if isinstance(blind_audit, (Path, str)):
+        p = Path(blind_audit)
+        _assert_no_corpfam_path(p)
+        raw = json.loads(p.read_text(encoding="utf-8"))
+        if not isinstance(raw, Mapping):
+            raise ValueError(f"Blind audit receipt must be a JSON object: {p}")
+        return raw
+    return blind_audit
+
+
+def _evaluate_stratum_blind_audit(
+    *,
+    stratum_key: str,
+    stratum_jids: set[str],
+    receipt_entry: Mapping[str, Any],
+    ls_info: Mapping[str, Any] | None,
+) -> dict[str, Any]:
+    """Validate one stratum's blind audit receipt and compute exact finite-pop hypergeometric LB.
+
+    Fail-closed rules:
+    - Every audited ``judgement_id`` must exist in ``stratum_jids`` with no duplicates.
+    - Every verdict must be one of ``TRUE``/``SAME``, ``FALSE``/``DIFFERENT``, or ``UNCERTAIN``.
+      Both ``FALSE``/``DIFFERENT`` and ``UNCERTAIN`` count conservatively as non-successes!
+    - ``full_census`` requires 100% coverage of ``stratum_jids``.
+    - ``census_unmatched_plus_littlesis`` requires LittleSis precheck with ``0`` conflicts AND
+      100% blind audit coverage of every unmatched ``judgement_id`` in the stratum (if a
+      LittleSis-confirmed row is also blind-audited, the blind verdict overrides conservatively).
+    - ``blind_random_sample`` requires ``sampling_frame == "full_stratum"`` (never restricted to
+      non-random LittleSis matches!).
+    """
+    N_h = len(stratum_jids)
+    mode = str(receipt_entry.get("mode") or "").strip()
+    if mode not in _BLIND_AUDIT_MODES:
+        return {
+            "valid": False,
+            "error": f"Invalid blind audit mode {mode!r}; expected one of {sorted(_BLIND_AUDIT_MODES)}",
+        }
+    items = receipt_entry.get("items")
+    if not isinstance(items, Sequence) or isinstance(items, (str, bytes)):
+        return {"valid": False, "error": "Blind audit receipt entry missing 'items' list"}
+
+    verdicts_by_jid: dict[str, str] = {}
+    for item in items:
+        if not isinstance(item, Mapping):
+            return {"valid": False, "error": "Blind audit item must be an object"}
+        jid = str(item.get("judgement_id") or "")
+        if jid not in stratum_jids:
+            return {
+                "valid": False,
+                "error": f"Audited judgement_id {jid!r} does not belong to stratum {stratum_key!r}",
+            }
+        if jid in verdicts_by_jid:
+            return {"valid": False, "error": f"Duplicate audited judgement_id {jid!r} in stratum {stratum_key!r}"}
+        raw_v = str(item.get("verdict") or "").strip().upper()
+        if raw_v in _BLIND_AUDIT_TRUE_VERDICTS:
+            verdicts_by_jid[jid] = "TRUE"
+        elif raw_v in _BLIND_AUDIT_FALSE_VERDICTS:
+            verdicts_by_jid[jid] = "FALSE"
+        elif raw_v in _BLIND_AUDIT_UNCERTAIN_VERDICTS:
+            verdicts_by_jid[jid] = "UNCERTAIN"
+        else:
+            return {"valid": False, "error": f"Invalid blind verdict {item.get('verdict')!r} for {jid!r}"}
+
+    audited_ids = set(verdicts_by_jid.keys())
+    n_audited = len(audited_ids)
+    if n_audited == 0:
+        return {"valid": False, "error": "Blind audit receipt contains 0 adjudicated items"}
+
+    n_true_audited = sum(1 for v in verdicts_by_jid.values() if v == "TRUE")
+    n_false_audited = sum(1 for v in verdicts_by_jid.values() if v == "FALSE")
+    n_uncertain_audited = sum(1 for v in verdicts_by_jid.values() if v == "UNCERTAIN")
+
+    if mode == "full_census":
+        if audited_ids != stratum_jids:
+            missing = len(stratum_jids - audited_ids)
+            return {
+                "valid": False,
+                "error": f"full_census incomplete: missing {missing} of {N_h} stratum judgement_ids",
+            }
+        n_eff = N_h
+        k_eff = n_true_audited
+        census = True
+    elif mode == "census_unmatched_plus_littlesis":
+        if ls_info is None:
+            return {
+                "valid": False,
+                "error": "census_unmatched_plus_littlesis requires LittleSis precheck report",
+            }
+        if int(ls_info.get("littlesis_conflicts", 0)) > 0:
+            return {"valid": False, "error": "LittleSis conflicts > 0 block census_unmatched_plus_littlesis"}
+        ls_unmatched_ids = set(ls_info.get("unmatched_judgement_ids") or ())
+        ls_confirmed_ids = set(ls_info.get("confirmed_judgement_ids") or ())
+        if ls_unmatched_ids | ls_confirmed_ids != stratum_jids:
+            return {"valid": False, "error": "LittleSis partition does not match stratum judgement_ids"}
+        missing_unmatched = ls_unmatched_ids - audited_ids
+        if missing_unmatched:
+            return {
+                "valid": False,
+                "error": f"census_unmatched_plus_littlesis missing {len(missing_unmatched)} unmatched rows",
+            }
+        # Combine: every audited row uses its blind verdict; remaining LittleSis-confirmed rows count as TRUE.
+        ls_only_confirmed = ls_confirmed_ids - audited_ids
+        n_eff = N_h
+        k_eff = len(ls_only_confirmed) + n_true_audited
+        census = True
+    else:  # blind_random_sample
+        frame = str(receipt_entry.get("sampling_frame") or "").strip()
+        if frame != "full_stratum":
+            return {
+                "valid": False,
+                "error": (
+                    f"blind_random_sample requires sampling_frame='full_stratum' (got {frame!r}); "
+                    "non-random LittleSis subsets cannot serve as random samples"
+                ),
+            }
+        n_eff = n_audited
+        k_eff = n_true_audited
+        census = n_eff == N_h
+
+    point = k_eff / n_eff
+    hg_lb = hypergeometric_lower_bound(N_h, n_eff, k_eff, alpha=ALPHA)
+    w_lb = wilson_one_sided_lower(point, float(n_eff), alpha=ALPHA)
+    cp_lb = _clopper_pearson_one_sided_lower(k_eff, n_eff, alpha=ALPHA)
+    return {
+        "valid": True,
+        "mode": mode,
+        "census": census,
+        "N_h": N_h,
+        "n_audited_blind": n_audited,
+        "n_effective": n_eff,
+        "k_effective": k_eff,
+        "errors_effective": n_eff - k_eff,
+        "blind_true": n_true_audited,
+        "blind_false": n_false_audited,
+        "blind_uncertain": n_uncertain_audited,
+        "point_precision": round(point, 6),
+        "hypergeometric_lb_95": round(hg_lb, 6),
+        "wilson_lb_95": round(w_lb, 6),
+        "clopper_pearson_lb_95": round(cp_lb, 6),
+    }
+
+
 def evaluate_against_benchmarks(
     proposals_tbl: pa.Table,
     catalog_tables_dir: CatalogTables | Path | str,
     *,
     challenge_path: Path = CHALLENGE_PATH,
     littlesis_dir: Path | str | None = None,
+    blind_audit: Mapping[str, Any] | Path | str | None = None,
     audit_sample_size: int = 50,
     seed: int = 20261225,
 ) -> dict[str, Any]:
-    """Run the complete offline benchmark suite: ``challenge.jsonl`` + optional ``LittleSis`` enclave.
+    """Run the complete offline benchmark suite: ``challenge.jsonl`` + optional ``LittleSis`` + optional blind audit.
 
-    Flags every stratum as ``ELIGIBLE_FOR_RATIFICATION`` (``wilson_lb_95 >= 0.99``,
-    ``clopper_pearson_lb_95 >= 0.99``, and ``0`` challenge violations) vs ``HOLD_IN_REVIEW_QUEUE``.
+    Promotion rules (fail-closed):
+    - Zero ``challenge.jsonl`` violations and zero LittleSis biographical conflicts required.
+    - Non-random LittleSis precheck alone NEVER promotes a stratum with unaudited unmatched rows
+      (``littlesis_unmatched > 0``) or finite-pop hypergeometric bounds.
+    - An independent blind audit receipt (``full_census``, ``census_unmatched_plus_littlesis``, or
+      ``blind_random_sample`` over ``sampling_frame == 'full_stratum'``) promotes a stratum when
+      exact one-sided 95% finite-population ``hypergeometric_lb_95 >= 0.99`` (``1.0000`` at 100%
+      census with 0 errors), ``0`` LittleSis conflicts, and ``0`` challenge violations.
     """
     _assert_no_corpfam_path(challenge_path)
     _assert_no_corpfam_path(littlesis_dir)
+    audit_receipt = _load_blind_audit_receipt(blind_audit)
 
     challenge_report = evaluate_against_challenge(
         proposals_tbl,
@@ -3209,37 +3710,125 @@ def evaluate_against_benchmarks(
         else None
     )
 
-    # Combine verdicts: any challenge violation immediately forces HOLD_IN_REVIEW_QUEUE.
+    # Index actual proposed judgement_ids per stratum for tamper-proof receipt verification.
+    stratum_jids: dict[str, set[str]] = defaultdict(set)
+    for pr in proposals_tbl.to_pylist():
+        left_sys, right_sys = sorted((str(pr["left_source_system"]), str(pr["right_source_system"])))
+        sk = f"person:{left_sys}~{right_sys}@{pr['method_version']}"
+        stratum_jids[sk].add(str(pr["judgement_id"]))
+
+    # Normalize blind audit receipt into per-stratum entries.
+    receipt_by_stratum: dict[str, Mapping[str, Any]] = {}
+    if audit_receipt is not None:
+        if isinstance(audit_receipt.get("strata"), Mapping):
+            for sk, entry in audit_receipt["strata"].items():
+                if isinstance(entry, Mapping):
+                    receipt_by_stratum[str(sk)] = entry
+        elif "stratum" in audit_receipt:
+            receipt_by_stratum[str(audit_receipt["stratum"])] = audit_receipt
+
+    # Combine verdicts: any challenge violation or LittleSis conflict immediately forces HOLD.
     combined_strata: dict[str, Any] = {}
     challenge_ok = bool(challenge_report["passed"])
-    if littlesis_report is not None:
-        for sk, info in littlesis_report["strata"].items():
-            eligible = bool(challenge_ok and info["eligible_for_ratification"])
-            combined_strata[sk] = {
-                **info,
-                "challenge_passed": challenge_ok,
-                "eligible_for_ratification": eligible,
-                "status": VERDICT_ELIGIBLE if eligible else VERDICT_HOLD,
+    all_strata = sorted(
+        set(stratum_jids.keys())
+        | (set(littlesis_report["strata"].keys()) if littlesis_report is not None else set())
+    )
+
+    pooled_N = 0
+    pooled_n = 0
+    pooled_k = 0
+    all_strata_audited = bool(all_strata)
+
+    for sk in all_strata:
+        jids = stratum_jids.get(sk, set())
+        ls_info = littlesis_report["strata"].get(sk) if littlesis_report is not None else None
+        base_entry: dict[str, Any] = (
+            {k: v for k, v in ls_info.items() if k not in ("confirmed_judgement_ids", "unmatched_judgement_ids")}
+            if ls_info is not None
+            else {
+                "N_h": len(jids),
+                "precheck_sampling_model": "none",
+                "littlesis_is_iid_sample": False,
+                "littlesis_covered": 0,
+                "littlesis_confirmed_same": 0,
+                "littlesis_conflicts": 0,
+                "littlesis_unmatched": len(jids),
+                "hypergeometric_lb_95": None,
+                "eligible_for_ratification": False,
+                "status": VERDICT_HOLD,
+                "hold_reason": "no_audit_evidence",
             }
-    else:
-        for pr in proposals_tbl.to_pylist():
-            left_sys, right_sys = sorted((str(pr["left_source_system"]), str(pr["right_source_system"])))
-            sk = f"person:{left_sys}~{right_sys}@{pr['method_version']}"
-            entry = combined_strata.setdefault(
-                sk,
-                {
-                    "N_h": 0,
-                    "challenge_passed": challenge_ok,
-                    "eligible_for_ratification": False,
-                    "status": VERDICT_HOLD,
-                },
+        )
+        ls_conflicts = int(base_entry.get("littlesis_conflicts", 0))
+
+        if sk in receipt_by_stratum:
+            audit_eval = _evaluate_stratum_blind_audit(
+                stratum_key=sk,
+                stratum_jids=jids,
+                receipt_entry=receipt_by_stratum[sk],
+                ls_info=ls_info,
             )
-            entry["N_h"] += 1
+            base_entry["blind_audit"] = audit_eval
+            if audit_eval.get("valid"):
+                hg_lb = float(audit_eval["hypergeometric_lb_95"])
+                base_entry["point_precision"] = audit_eval["point_precision"]
+                base_entry["hypergeometric_lb_95"] = hg_lb
+                base_entry["wilson_lb_95"] = audit_eval["wilson_lb_95"]
+                base_entry["clopper_pearson_lb_95"] = audit_eval["clopper_pearson_lb_95"]
+                eligible = bool(challenge_ok and ls_conflicts == 0 and hg_lb >= THRESHOLD)
+                base_entry["challenge_passed"] = challenge_ok
+                base_entry["eligible_for_ratification"] = eligible
+                base_entry["status"] = VERDICT_ELIGIBLE if eligible else VERDICT_HOLD
+                base_entry["hold_reason"] = (
+                    None
+                    if eligible
+                    else (
+                        "challenge_violation"
+                        if not challenge_ok
+                        else ("littlesis_biographical_conflict" if ls_conflicts > 0 else "hypergeometric_lb_below_threshold")
+                    )
+                )
+                pooled_N += int(audit_eval["N_h"])
+                pooled_n += int(audit_eval["n_effective"])
+                pooled_k += int(audit_eval["k_effective"])
+            else:
+                all_strata_audited = False
+                base_entry["challenge_passed"] = challenge_ok
+                base_entry["eligible_for_ratification"] = False
+                base_entry["status"] = VERDICT_HOLD
+                base_entry["hold_reason"] = f"invalid_blind_audit_receipt: {audit_eval.get('error')}"
+        else:
+            all_strata_audited = False
+            eligible = bool(challenge_ok and ls_conflicts == 0 and base_entry.get("eligible_for_ratification", False))
+            base_entry["challenge_passed"] = challenge_ok
+            base_entry["eligible_for_ratification"] = eligible
+            base_entry["status"] = VERDICT_ELIGIBLE if eligible else VERDICT_HOLD
+            if not challenge_ok:
+                base_entry["hold_reason"] = "challenge_violation"
+
+        combined_strata[sk] = base_entry
+
+    pooled_audit: dict[str, Any] | None = None
+    if pooled_N > 0 and pooled_n > 0:
+        p_pt = pooled_k / pooled_n
+        pooled_audit = {
+            "all_strata_audited": all_strata_audited,
+            "N_total": pooled_N,
+            "n_effective_total": pooled_n,
+            "k_effective_total": pooled_k,
+            "errors_total": pooled_n - pooled_k,
+            "point_precision": round(p_pt, 6),
+            "hypergeometric_lb_95": round(hypergeometric_lower_bound(pooled_N, pooled_n, pooled_k, alpha=ALPHA), 6),
+            "wilson_lb_95": round(wilson_one_sided_lower(p_pt, float(pooled_n), alpha=ALPHA), 6),
+            "clopper_pearson_lb_95": round(_clopper_pearson_one_sided_lower(pooled_k, pooled_n, alpha=ALPHA), 6),
+        }
 
     return {
         "challenge": challenge_report,
         "littlesis": littlesis_report,
         "strata": combined_strata,
+        "pooled_blind_audit": pooled_audit,
         "all_challenge_passed": challenge_ok,
         "eligible_strata": sorted(sk for sk, v in combined_strata.items() if v["eligible_for_ratification"]),
         "held_strata": sorted(sk for sk, v in combined_strata.items() if not v["eligible_for_ratification"]),
@@ -3269,6 +3858,17 @@ def _build_parser() -> argparse.ArgumentParser:
     p_run.add_argument("--tight-gap-years", type=float, default=DEFAULT_TIGHT_GAP_YEARS)
     p_run.add_argument("--max-gap-years", type=float, default=DEFAULT_MAX_TEMPORAL_GAP_YEARS)
     p_run.add_argument("--littlesis-dir", type=Path, default=None, help="Optional local LittleSis enclave dir.")
+    p_run.add_argument("--blind-audit", type=Path, default=None, help="Optional blind audit JSON receipt.")
+    p_run.add_argument("--ct-meetings", type=Path, default=None, help="Optional ct-meetings.parquet override.")
+    p_run.add_argument(
+        "--ct-witness-appearances",
+        type=Path,
+        default=None,
+        help="Optional ct-witness-appearances / witnesses.parquet override.",
+    )
+    p_run.add_argument("--ct-detail", type=Path, default=None, help="Optional CT archive detail.parquet.")
+    p_run.add_argument("--ct-sources", type=Path, default=None, help="Optional CT archive sources.parquet.")
+    p_run.add_argument("--ct-links", type=Path, default=None, help="Optional CT archive links.parquet.")
     p_run.add_argument("--challenge", type=Path, default=CHALLENGE_PATH, help="Path to evaluation/challenge.jsonl.")
     return parser
 
@@ -3282,13 +3882,37 @@ def main(argv: Sequence[str] | None = None) -> int:
             tight_gap_years=args.tight_gap_years,
             max_temporal_gap_years=args.max_gap_years,
         )
-        result = run_person_corroboration(args.catalog_tables, cfg)
+        tables = CatalogTables.from_dir(args.catalog_tables)
+        if any(
+            opt is not None
+            for opt in (args.ct_meetings, args.ct_witness_appearances, args.ct_detail, args.ct_sources, args.ct_links)
+        ):
+            tables = CatalogTables(
+                people=tables.people,
+                entity_identifiers=tables.entity_identifiers,
+                entity_labels=tables.entity_labels,
+                entity_judgements=tables.entity_judgements,
+                projected_relationships=tables.projected_relationships,
+                review_queue=tables.review_queue,
+                entity_relationships=tables.entity_relationships,
+                organizations=tables.organizations,
+                entity_redirects=tables.entity_redirects,
+                entity_resolution=tables.entity_resolution,
+                witness_public_mint_admissions=tables.witness_public_mint_admissions,
+                ct_meetings=args.ct_meetings or tables.ct_meetings,
+                ct_witness_appearances=args.ct_witness_appearances or tables.ct_witness_appearances,
+                ct_detail=args.ct_detail or tables.ct_detail,
+                ct_sources=args.ct_sources or tables.ct_sources,
+                ct_links=args.ct_links or tables.ct_links,
+            )
+        result = run_person_corroboration(tables, cfg)
         written = result.write_outputs(args.output_dir)
         bench = evaluate_against_benchmarks(
             result.proposed_judgements,
-            args.catalog_tables,
+            tables,
             challenge_path=args.challenge,
             littlesis_dir=args.littlesis_dir,
+            blind_audit=args.blind_audit,
         )
         bench_path = Path(args.output_dir).resolve() / "benchmark-report.json"
         bench_path.write_text(json.dumps(bench, indent=2, sort_keys=True) + "\n", encoding="utf-8")

@@ -5,6 +5,7 @@ from __future__ import annotations
 import ast
 import gzip
 import json
+import os
 from datetime import UTC, date, datetime
 from pathlib import Path
 from typing import Any
@@ -2178,3 +2179,592 @@ def test_blind_audit_full_census_random_sample_and_conflict_overrides(tmp_path: 
     assert b_ch_fail["all_challenge_passed"] is False
     assert b_ch_fail["strata"][stratum]["status"] == pc.VERDICT_HOLD
     assert b_ch_fail["strata"][stratum]["hold_reason"] == "challenge_violation"
+    assert b_ch_fail["pooled_blind_audit"]["all_challenge_passed"] is False
+    assert b_ch_fail["pooled_blind_audit"]["all_strata_eligible"] is False
+
+
+# --- 7. KILL-6 Round-1 Blind-Review Hardening & Adversarial Negative Controls ---------------------
+
+
+def test_hypergeometric_input_validation_types_and_5000_5001_boundary_continuity() -> None:
+    """Verify ValueError on bad alpha/bool types and exact continuity across N=5000/5001 switchover."""
+    with pytest.raises(ValueError, match="alpha"):
+        pc.hypergeometric_lower_bound(100, 50, 50, alpha=float("nan"))
+    with pytest.raises(ValueError, match="alpha"):
+        pc.hypergeometric_lower_bound(100, 50, 50, alpha=float("inf"))
+    with pytest.raises(ValueError, match="alpha"):
+        pc.hypergeometric_lower_bound(100, 50, 50, alpha="0.05")  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="alpha"):
+        pc.hypergeometric_lower_bound(100, 50, 50, alpha=True)  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="n must be"):
+        pc.hypergeometric_lower_bound(10, True, 1)  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="k must be"):
+        pc.hypergeometric_lower_bound(10, 5, True)  # type: ignore[arg-type]
+
+    # Boundary continuity AND exact agreement across exact math.comb/Fraction (N=5000) vs log-gamma (N=5001, n=501 -> min=501>500).
+    import math
+    from fractions import Fraction
+
+    alpha_frac = Fraction("0.05")
+    for k in (501, 500, 495, 480):
+        lb_exact_5000 = pc.hypergeometric_lower_bound(5000, 501, k)
+        lb_loggamma_5001 = pc.hypergeometric_lower_bound(5001, 501, k)
+        # Verify exact match of log-gamma branch against independent exact integer math.comb oracle at N=5001!
+        m_loggamma = round(lb_loggamma_5001 * 5001)
+        denom = math.comb(5001, 501)
+        tail_at_m = sum(math.comb(m_loggamma, x) * math.comb(5001 - m_loggamma, 501 - x) for x in range(k, min(501, m_loggamma) + 1))
+        tail_at_m_minus_1 = sum(
+            math.comb(m_loggamma - 1, x) * math.comb(5001 - (m_loggamma - 1), 501 - x)
+            for x in range(k, min(501, m_loggamma - 1) + 1)
+        )
+        assert tail_at_m * alpha_frac.denominator > alpha_frac.numerator * denom
+        assert tail_at_m_minus_1 * alpha_frac.denominator <= alpha_frac.numerator * denom
+        assert abs(lb_exact_5000 - lb_loggamma_5001) <= 1 / 5000
+
+
+def test_blind_audit_receipt_security_hardening_and_schema_rejections(tmp_path: Path) -> None:
+    """Reject symlinks, FIFOs/dirs, remote URIs, malformed JSON, non-Mapping, bool verdicts, dup/unknown jids."""
+    org_id = "org:0000000000000090"
+    cat = _catalog(
+        people=[
+            _person("person:w1", "Diana Prince"),
+            _person("person:t1", "DIANA PRINCE", primary_role="executive_official"),
+            _person("person:w2", "Bruce Wayne"),
+            _person("person:t2", "BRUCE WAYNE", primary_role="executive_official"),
+        ],
+        identifiers=[
+            _ident("ct_witness_appearance", "8100000000000001", person_id="person:w1"),
+            _ident("opm_plum_appointee", "plum:2024:8100000000000001", person_id="person:t1"),
+            _ident("ct_witness_appearance", "8100000000000002", person_id="person:w2"),
+            _ident("opm_plum_appointee", "plum:2024:8100000000000002", person_id="person:t2"),
+        ],
+        organizations=[_org(org_id, "Justice Bureau")],
+        projected_relationships=[
+            _rel("ct_witness_appearance", "8100000000000001", "person:w1", "testified_representing", "federal_agencies", "jb", org_id),
+            _rel("opm_plum_appointee", "plum:2024:8100000000000001", "person:t1", "appointed_to", "federal_agencies", "jb", org_id),
+            _rel("ct_witness_appearance", "8100000000000002", "person:w2", "testified_representing", "federal_agencies", "jb", org_id),
+            _rel("opm_plum_appointee", "plum:2024:8100000000000002", "person:t2", "appointed_to", "federal_agencies", "jb", org_id),
+        ],
+    )
+    res = pc.run_person_corroboration(cat)
+    assert res.proposed_judgements.num_rows == 2
+    jids = sorted(res.proposed_judgements["judgement_id"].to_pylist())
+    stratum = "person:ct_witness_appearance~opm_plum_appointee@person-corrob-opm_plum-overlap_or_gap_le_5y@v1"
+
+    ch_path = tmp_path / "ch.jsonl"
+    ch_path.write_text("", encoding="utf-8")
+
+    # 1. Remote URIs (str and Path-collapsed) -> ValueError
+    for uri in (
+        "s3://bucket/receipt.json",
+        "https://example.com/receipt.json",
+        "http://example.com/receipt.json",
+        "file:///etc/passwd",
+        "md:mydb",
+        "motherduck:mydb",
+        Path("s3://bucket/receipt.json"),
+        Path("https://example.com/receipt.json"),
+    ):
+        with pytest.raises(ValueError, match="Refusing remote URI"):
+            pc._load_blind_audit_receipt(uri)
+
+    # 2. Symlink, directory, and FIFO receipt paths -> ValueError
+    real_receipt = tmp_path / "real_receipt.json"
+    real_receipt.write_text(
+        json.dumps({"strata": {stratum: {"mode": "full_census", "items": [{"judgement_id": j, "verdict": "TRUE"} for j in jids]}}}),
+        encoding="utf-8",
+    )
+    sym_receipt = tmp_path / "sym_receipt.json"
+    sym_receipt.symlink_to(real_receipt)
+    with pytest.raises(ValueError, match="Refusing symlink"):
+        pc._load_blind_audit_receipt(sym_receipt)
+
+    with pytest.raises(ValueError, match="non-regular"):
+        pc._load_blind_audit_receipt(tmp_path)
+
+    if hasattr(os, "mkfifo"):
+        fifo_path = tmp_path / "receipt.fifo"
+        os.mkfifo(fifo_path)
+        with pytest.raises(ValueError, match="non-regular"):
+            pc._load_blind_audit_receipt(fifo_path)
+
+    # 3. Malformed JSON, non-UTF-8 bytes, JSON list, and non-Mapping in-memory inputs -> ValueError
+    bad_json = tmp_path / "bad.json"
+    bad_json.write_text("{not valid json", encoding="utf-8")
+    with pytest.raises(ValueError, match="Invalid blind audit receipt JSON"):
+        pc._load_blind_audit_receipt(bad_json)
+
+    bad_utf8 = tmp_path / "bad_utf8.json"
+    bad_utf8.write_bytes(b"\xff\xfe\xfd")
+    with pytest.raises(ValueError, match="Invalid blind audit receipt JSON"):
+        pc._load_blind_audit_receipt(bad_utf8)
+
+    list_json = tmp_path / "list.json"
+    list_json.write_text("[]", encoding="utf-8")
+    with pytest.raises(ValueError, match="JSON object"):
+        pc._load_blind_audit_receipt(list_json)
+
+    for bad_mem in ([], 123, True):
+        with pytest.raises(ValueError, match="Mapping"):
+            pc._load_blind_audit_receipt(bad_mem)  # type: ignore[arg-type]
+
+    # 4. Duplicate judgement_id -> fail closed
+    dup_rec = {
+        "strata": {
+            stratum: {
+                "mode": "full_census",
+                "items": [
+                    {"judgement_id": jids[0], "verdict": "TRUE"},
+                    {"judgement_id": jids[0], "verdict": "TRUE"},
+                ],
+            }
+        }
+    }
+    b_dup = pc.evaluate_against_benchmarks(res.proposed_judgements, cat, challenge_path=ch_path, blind_audit=dup_rec)
+    assert b_dup["strata"][stratum]["blind_audit"]["valid"] is False
+    assert "Duplicate" in b_dup["strata"][stratum]["blind_audit"]["error"]
+    assert b_dup["strata"][stratum]["status"] == pc.VERDICT_HOLD
+
+    # 5. Unknown / fabricated judgement_id -> fail closed
+    unk_rec = {
+        "strata": {
+            stratum: {
+                "mode": "full_census",
+                "items": [
+                    {"judgement_id": jids[0], "verdict": "TRUE"},
+                    {"judgement_id": "j-fabricated-does-not-exist", "verdict": "TRUE"},
+                ],
+            }
+        }
+    }
+    b_unk = pc.evaluate_against_benchmarks(res.proposed_judgements, cat, challenge_path=ch_path, blind_audit=unk_rec)
+    assert b_unk["strata"][stratum]["blind_audit"]["valid"] is False
+    assert "does not belong" in b_unk["strata"][stratum]["blind_audit"]["error"]
+    assert b_unk["strata"][stratum]["status"] == pc.VERDICT_HOLD
+
+    # 6. Non-string verdict (JSON boolean True / False) and non-string judgement_id -> fail closed
+    bool_v_rec = {
+        "strata": {
+            stratum: {
+                "mode": "full_census",
+                "items": [
+                    {"judgement_id": jids[0], "verdict": True},
+                    {"judgement_id": jids[1], "verdict": "TRUE"},
+                ],
+            }
+        }
+    }
+    b_bool_v = pc.evaluate_against_benchmarks(res.proposed_judgements, cat, challenge_path=ch_path, blind_audit=bool_v_rec)
+    assert b_bool_v["strata"][stratum]["blind_audit"]["valid"] is False
+    assert "must be a str" in b_bool_v["strata"][stratum]["blind_audit"]["error"]
+    assert b_bool_v["strata"][stratum]["status"] == pc.VERDICT_HOLD
+
+    int_jid_rec = {
+        "strata": {
+            stratum: {
+                "mode": "full_census",
+                "items": [
+                    {"judgement_id": 12345, "verdict": "TRUE"},
+                    {"judgement_id": jids[1], "verdict": "TRUE"},
+                ],
+            }
+        }
+    }
+    b_int_jid = pc.evaluate_against_benchmarks(res.proposed_judgements, cat, challenge_path=ch_path, blind_audit=int_jid_rec)
+    assert b_int_jid["strata"][stratum]["blind_audit"]["valid"] is False
+    assert "must be a non-empty str" in b_int_jid["strata"][stratum]["blind_audit"]["error"]
+    assert b_int_jid["strata"][stratum]["status"] == pc.VERDICT_HOLD
+
+    # 7. Real regular file receipt still passes end-to-end!
+    b_ok = pc.evaluate_against_benchmarks(res.proposed_judgements, cat, challenge_path=ch_path, blind_audit=real_receipt)
+    assert b_ok["strata"][stratum]["status"] == pc.VERDICT_ELIGIBLE
+    assert b_ok["pooled_blind_audit"]["all_strata_eligible"] is True
+    assert b_ok["pooled_blind_audit"]["littlesis_conflicts_total"] == 0
+    assert b_ok["pooled_blind_audit"]["all_challenge_passed"] is True
+
+
+def test_littlesis_conflict_blocks_100pct_full_census_and_reflected_in_pooled(tmp_path: Path) -> None:
+    """Even a 100% TRUE full_census blind audit MUST HOLD when littlesis_conflicts > 0, and pooled reports it."""
+    org_id = "org:0000000000000091"
+    org_sec = "0006665544"
+    cat = _catalog(
+        people=[
+            _person("person:w1", "Arthur Pendelton", birth_year=None),
+            _person("person:t1", "ARTHUR PENDELTON", birth_year=1982, primary_role="executive_official"),
+        ],
+        identifiers=[
+            _ident("sec", org_sec, org_id=org_id, entity_kind="organization"),
+            _ident("ct_witness_appearance", "8200000000000001", person_id="person:w1"),
+            _ident("opm_plum_appointee", "plum:2024:8200000000000001", person_id="person:t1"),
+        ],
+        organizations=[_org(org_id, "Pendelton Holdings", org_kind="sec_registrant")],
+        projected_relationships=[
+            _rel("ct_witness_appearance", "8200000000000001", "person:w1", "testified_representing", "sec", org_sec, org_id),
+            _rel("opm_plum_appointee", "plum:2024:8200000000000001", "person:t1", "appointed_to", "sec", org_sec, org_id),
+        ],
+    )
+    res = pc.run_person_corroboration(cat)
+    assert res.proposed_judgements.num_rows == 1
+    jid = res.proposed_judgements["judgement_id"].to_pylist()[0]
+    stratum = "person:ct_witness_appearance~opm_plum_appointee@person-corrob-opm_plum-overlap_or_gap_le_5y@v1"
+
+    ls_dir = tmp_path / "ls_conf"
+    ls_dir.mkdir()
+    with gzip.open(ls_dir / "entities.json.gz", "wt", encoding="utf-8") as fh:
+        json.dump(
+            [
+                {
+                    "type": "entities",
+                    "id": 10,
+                    "attributes": {
+                        "id": 10,
+                        "name": "Pendelton Holdings",
+                        "primary_ext": "Org",
+                        "extensions": {"PublicCompany": {"sec_cik": "6665544"}},
+                    },
+                },
+                {
+                    "type": "entities",
+                    "id": 20,
+                    "attributes": {
+                        "id": 20,
+                        "name": "Arthur Pendelton",
+                        "primary_ext": "Person",
+                        "start_date": "1950-01-01",  # conflicts with target birth_year=1982!
+                        "extensions": {"Person": {"name_first": "Arthur", "name_last": "Pendelton"}},
+                    },
+                },
+            ],
+            fh,
+        )
+    with gzip.open(ls_dir / "relationships.json.gz", "wt", encoding="utf-8") as fh:
+        json.dump(
+            [{"type": "relationships", "id": 30, "attributes": {"id": 30, "entity1_id": 20, "entity2_id": 10, "category_id": 1}}],
+            fh,
+        )
+    ch_path = tmp_path / "ch.jsonl"
+    ch_path.write_text("", encoding="utf-8")
+
+    rec_full = {"strata": {stratum: {"mode": "full_census", "items": [{"judgement_id": jid, "verdict": "TRUE"}]}}}
+    bench = pc.evaluate_against_benchmarks(
+        res.proposed_judgements, cat, challenge_path=ch_path, littlesis_dir=ls_dir, blind_audit=rec_full
+    )
+    assert bench["strata"][stratum]["status"] == pc.VERDICT_HOLD
+    assert bench["strata"][stratum]["hold_reason"] == "littlesis_biographical_conflict"
+    assert bench["strata"][stratum]["eligible_for_ratification"] is False
+    assert bench["eligible_strata"] == []
+    assert bench["pooled_blind_audit"]["all_strata_eligible"] is False
+    assert bench["pooled_blind_audit"]["littlesis_conflicts_total"] == 1
+    assert bench["pooled_blind_audit"]["all_challenge_passed"] is True
+
+
+def test_unrounded_threshold_comparison_20099_19898_fails_closed(tmp_path: Path) -> None:
+    """N=20099, n=20099, k=19898 gives 0.9899995... which rounds to 0.990000 but MUST fail closed (< 0.99)."""
+    N = 20_099
+    k = 19_898
+    exact_lb = pc.hypergeometric_lower_bound(N, N, k)
+    assert exact_lb < pc.THRESHOLD
+    assert round(exact_lb, 6) == 0.99
+
+    stratum = "person:ct_witness_appearance~opm_plum_appointee@person-corrob-opm_plum-overlap_or_gap_le_5y@v1"
+    ts = datetime(2026, 12, 25, 0, 0, tzinfo=UTC)
+    jids = [f"j-unrounded-{i:05d}" for i in range(N)]
+    prop_tbl = pa.Table.from_pydict(
+        {
+            "judgement_id": jids,
+            "entity_kind": ["person"] * N,
+            "left_source_system": ["ct_witness_appearance"] * N,
+            "left_source_identifier": [f"w{i:05d}" for i in range(N)],
+            "right_source_system": ["opm_plum_appointee"] * N,
+            "right_source_identifier": [f"p{i:05d}" for i in range(N)],
+            "judgement": ["positive"] * N,
+            "evidence_grade": ["E4"] * N,
+            "method_version": ["person-corrob-opm_plum-overlap_or_gap_le_5y@v1"] * N,
+            "actor": [pc.ACTOR] * N,
+            "created_at": [ts] * N,
+            "retracted_at": [None] * N,
+            "rationale": ["{}"] * N,
+            "audience": [pc.DEFAULT_AUDIENCE] * N,
+        },
+        schema=pc.ENTITY_JUDGEMENTS_SCHEMA,
+    )
+    receipt = {
+        "strata": {
+            stratum: {
+                "mode": "full_census",
+                "items": [{"judgement_id": jid, "verdict": "TRUE" if i < k else "FALSE"} for i, jid in enumerate(jids)],
+            }
+        }
+    }
+    ch_path = tmp_path / "ch_empty.jsonl"
+    ch_path.write_text("", encoding="utf-8")
+    empty_cat = _catalog(people=[], identifiers=[], organizations=[], projected_relationships=[])
+
+    bench = pc.evaluate_against_benchmarks(prop_tbl, empty_cat, challenge_path=ch_path, blind_audit=receipt)
+    s_out = bench["strata"][stratum]
+    assert s_out["hypergeometric_lb_95"] == 0.99  # Display rounds to 0.990000...
+    assert s_out["meets_threshold"] is False  # ...but exact unrounded comparison is strictly < 0.99!
+    assert s_out["eligible_for_ratification"] is False
+    assert s_out["status"] == pc.VERDICT_HOLD
+    assert s_out["hold_reason"] == "hypergeometric_lb_below_threshold"
+    assert bench["pooled_blind_audit"]["meets_threshold"] is False
+    assert bench["pooled_blind_audit"]["all_strata_eligible"] is False
+
+
+def test_ct_meetings_io_hardening_glob_isolation_and_ambiguity_branches(tmp_path: Path) -> None:
+    """Verify symlink/URI/glob-char isolation on ct-meetings, multi-date ambiguity rejection, 2b/2c branches & w_date_fb."""
+    import pyarrow.parquet as pq
+
+    org_id = "org:0000000000000092"
+    base_cat = _catalog(
+        people=[
+            _person("person:w_glob", "Marie Curie"),
+            _person("person:t_glob", "MARIE CURIE", primary_role="executive_official"),
+            _person("person:w_decoy", "Pierre Curie"),
+            _person("person:t_decoy", "PIERRE CURIE", primary_role="executive_official"),
+            _person("person:w_amb_ev", "Niels Bohr"),
+            _person("person:t_amb_ev", "NIELS BOHR", primary_role="executive_official"),
+            _person("person:w_amb_pkg", "Max Planck"),
+            _person("person:t_amb_pkg", "MAX PLANCK", primary_role="executive_official"),
+            _person("person:w_amb_det", "Erwin Schrodinger"),
+            _person("person:t_amb_det", "ERWIN SCHRODINGER", primary_role="executive_official"),
+            _person("person:w_2b", "Lise Meitner"),
+            _person("person:t_2b", "LISE MEITNER", primary_role="executive_official"),
+            _person("person:w_2c", "Rosalind Franklin"),
+            _person("person:t_2c", "ROSALIND FRANKLIN", primary_role="executive_official"),
+            _person("person:w_mixed", "Richard Feynman"),
+            _person("person:t_mixed", "RICHARD FEYNMAN", primary_role="executive_official"),
+            _person("person:w_native_wins", "Enrico Fermi"),
+            _person("person:t_native_wins", "ENRICO FERMI", primary_role="executive_official"),
+        ],
+        identifiers=[
+            _ident("ct_witness_appearance", "b000000000000001", person_id="person:w_glob"),
+            _ident("opm_plum_appointee", "plum:2024:b000000000000001", person_id="person:t_glob"),
+            _ident("ct_witness_appearance", "b000000000000002", person_id="person:w_decoy"),
+            _ident("opm_plum_appointee", "plum:2024:b000000000000002", person_id="person:t_decoy"),
+            _ident("ct_witness_appearance", "b000000000000003", person_id="person:w_amb_ev"),
+            _ident("opm_plum_appointee", "plum:2024:b000000000000003", person_id="person:t_amb_ev"),
+            _ident("ct_witness_appearance", "b000000000000004", person_id="person:w_amb_pkg"),
+            _ident("opm_plum_appointee", "plum:2024:b000000000000004", person_id="person:t_amb_pkg"),
+            _ident("ct_witness_appearance", "b000000000000005", person_id="person:w_amb_det"),
+            _ident("opm_plum_appointee", "plum:2024:b000000000000005", person_id="person:t_amb_det"),
+            _ident("ct_witness_appearance", "b000000000000006", person_id="person:w_2b"),
+            _ident("opm_plum_appointee", "plum:2024:b000000000000006", person_id="person:t_2b"),
+            _ident("ct_witness_appearance", "b000000000000007", person_id="person:w_2c"),
+            _ident("opm_plum_appointee", "plum:2024:b000000000000007", person_id="person:t_2c"),
+            _ident("ct_witness_appearance", "b000000000000008", person_id="person:w_mixed"),
+            _ident("ct_witness_appearance", "b000000000000009", person_id="person:w_mixed"),
+            _ident("opm_plum_appointee", "plum:2024:b000000000000008", person_id="person:t_mixed"),
+            _ident("ct_witness_appearance", "b000000000000010", person_id="person:w_native_wins"),
+            _ident("ct_witness_appearance", "b000000000000011", person_id="person:w_native_wins"),
+            _ident("opm_plum_appointee", "plum:2024:b000000000000010", person_id="person:t_native_wins"),
+        ],
+        organizations=[_org(org_id, "National Science Foundation")],
+        projected_relationships=[
+            _rel("ct_witness_appearance", "b000000000000001", "person:w_glob", "testified_representing", "federal_agencies", "nsf", org_id, valid_from=date(2023, 1, 1), valid_through=date(2023, 1, 1), date_precision="unknown"),
+            _rel("opm_plum_appointee", "plum:2024:b000000000000001", "person:t_glob", "appointed_to", "federal_agencies", "nsf", org_id, valid_from=date(2024, 1, 10), valid_through=date(2024, 1, 10)),
+            _rel("ct_witness_appearance", "b000000000000002", "person:w_decoy", "testified_representing", "federal_agencies", "nsf", org_id, valid_from=date(2023, 1, 1), valid_through=date(2023, 1, 1), date_precision="unknown"),
+            _rel("opm_plum_appointee", "plum:2024:b000000000000002", "person:t_decoy", "appointed_to", "federal_agencies", "nsf", org_id, valid_from=date(2024, 1, 10), valid_through=date(2024, 1, 10)),
+            _rel("ct_witness_appearance", "b000000000000003", "person:w_amb_ev", "testified_representing", "federal_agencies", "nsf", org_id, valid_from=date(2023, 1, 1), valid_through=date(2023, 1, 1), date_precision="unknown"),
+            _rel("opm_plum_appointee", "plum:2024:b000000000000003", "person:t_amb_ev", "appointed_to", "federal_agencies", "nsf", org_id, valid_from=date(2024, 1, 10), valid_through=date(2024, 1, 10)),
+            _rel("ct_witness_appearance", "b000000000000004", "person:w_amb_pkg", "testified_representing", "federal_agencies", "nsf", org_id, valid_from=date(2023, 1, 1), valid_through=date(2023, 1, 1), date_precision="unknown"),
+            _rel("opm_plum_appointee", "plum:2024:b000000000000004", "person:t_amb_pkg", "appointed_to", "federal_agencies", "nsf", org_id, valid_from=date(2024, 1, 10), valid_through=date(2024, 1, 10)),
+            _rel("ct_witness_appearance", "b000000000000005", "person:w_amb_det", "testified_representing", "federal_agencies", "nsf", org_id, valid_from=date(2023, 1, 1), valid_through=date(2023, 1, 1), date_precision="unknown"),
+            _rel("opm_plum_appointee", "plum:2024:b000000000000005", "person:t_amb_det", "appointed_to", "federal_agencies", "nsf", org_id, valid_from=date(2024, 1, 10), valid_through=date(2024, 1, 10)),
+            _rel("ct_witness_appearance", "b000000000000006", "person:w_2b", "testified_representing", "federal_agencies", "nsf", org_id, valid_from=date(2023, 1, 1), valid_through=date(2023, 1, 1), date_precision="unknown"),
+            _rel("opm_plum_appointee", "plum:2024:b000000000000006", "person:t_2b", "appointed_to", "federal_agencies", "nsf", org_id, valid_from=date(2024, 1, 10), valid_through=date(2024, 1, 10)),
+            _rel("ct_witness_appearance", "b000000000000007", "person:w_2c", "testified_representing", "federal_agencies", "nsf", org_id, valid_from=date(2023, 1, 1), valid_through=date(2023, 1, 1), date_precision="unknown"),
+            _rel("opm_plum_appointee", "plum:2024:b000000000000007", "person:t_2c", "appointed_to", "federal_agencies", "nsf", org_id, valid_from=date(2024, 1, 10), valid_through=date(2024, 1, 10)),
+            # w_mixed has BOTH a stale native edge (1995, >20y away) AND a closer fallback edge (2023-06-15) -> fallback wins!
+            _rel("ct_witness_appearance", "b000000000000008", "person:w_mixed", "testified_representing", "federal_agencies", "nsf", org_id, valid_from=date(1995, 1, 1), valid_through=date(1995, 1, 1), date_precision="exact_day"),
+            _rel("ct_witness_appearance", "b000000000000009", "person:w_mixed", "testified_representing", "federal_agencies", "nsf", org_id, valid_from=date(2023, 1, 1), valid_through=date(2023, 1, 1), date_precision="unknown"),
+            _rel("opm_plum_appointee", "plum:2024:b000000000000008", "person:t_mixed", "appointed_to", "federal_agencies", "nsf", org_id, valid_from=date(2024, 1, 10), valid_through=date(2024, 1, 10)),
+            # w_native_wins has a close native edge (2024-01-10) AND an older fallback edge (2015-01-01) -> native wins (no fallback attr)!
+            _rel("ct_witness_appearance", "b000000000000010", "person:w_native_wins", "testified_representing", "federal_agencies", "nsf", org_id, valid_from=date(2024, 1, 10), valid_through=date(2024, 1, 10), date_precision="exact_day"),
+            _rel("ct_witness_appearance", "b000000000000011", "person:w_native_wins", "testified_representing", "federal_agencies", "nsf", org_id, valid_from=date(2015, 1, 1), valid_through=date(2015, 1, 1), date_precision="unknown"),
+            _rel("opm_plum_appointee", "plum:2024:b000000000000010", "person:t_native_wins", "appointed_to", "federal_agencies", "nsf", org_id, valid_from=date(2024, 1, 10), valid_through=date(2024, 1, 10)),
+        ],
+    )
+
+    # Literal glob-metacharacter filename `m[12].parquet` + decoy `m1.parquet`!
+    # Also uses reserved-keyword column name `"date"` and a non-integer `event_id` string ("EV-BAD")!
+    m_schema = pa.schema([("event_id", pa.string()), ("date", pa.date32()), ("not_held", pa.bool_())])
+    m_literal = tmp_path / "m[12].parquet"
+    m_decoy = tmp_path / "m1.parquet"
+    pq.write_table(
+        pa.Table.from_pylist(
+            [
+                {"event_id": "2001", "date": date(2023, 6, 15), "not_held": False},
+                {"event_id": "2003", "date": date(2023, 5, 1), "not_held": False},
+                {"event_id": "2004", "date": date(2023, 9, 1), "not_held": False},
+                {"event_id": "2011", "date": date(2015, 1, 1), "not_held": False},
+                {"event_id": "EV-BAD", "date": date(2023, 6, 1), "not_held": False},
+            ],
+            schema=m_schema,
+        ),
+        m_literal,
+    )
+    pq.write_table(
+        pa.Table.from_pylist(
+            [{"event_id": "2002", "date": date(2023, 6, 20), "not_held": False}],
+            schema=m_schema,
+        ),
+        m_decoy,
+    )
+
+    # 1. Symlink and remote URI rejections on ct_meetings
+    m_sym = tmp_path / "m_sym.parquet"
+    m_sym.symlink_to(m_literal)
+    with pytest.raises(ValueError, match="Refusing symlink"):
+        pc.run_person_corroboration(
+            pc.CatalogTables(
+                people=base_cat.people,
+                entity_identifiers=base_cat.entity_identifiers,
+                entity_labels=base_cat.entity_labels,
+                entity_judgements=base_cat.entity_judgements,
+                projected_relationships=base_cat.projected_relationships,
+                organizations=base_cat.organizations,
+                ct_meetings=m_sym,
+            )
+        )
+    for bad_uri in ("s3://bucket/m.parquet", "https://example.com/m.parquet", "file:///tmp/m.parquet", "md:db", Path("s3://bucket/m.parquet")):
+        with pytest.raises(ValueError, match="Refusing remote URI"):
+            pc.run_person_corroboration(
+                pc.CatalogTables(
+                    people=base_cat.people,
+                    entity_identifiers=base_cat.entity_identifiers,
+                    entity_labels=base_cat.entity_labels,
+                    entity_judgements=base_cat.entity_judgements,
+                    projected_relationships=base_cat.projected_relationships,
+                    organizations=base_cat.organizations,
+                    ct_meetings=bad_uri,
+                )
+            )
+    with pytest.raises(ValueError, match="non-regular"):
+        pc.run_person_corroboration(
+            pc.CatalogTables(
+                people=base_cat.people,
+                entity_identifiers=base_cat.entity_identifiers,
+                entity_labels=base_cat.entity_labels,
+                entity_judgements=base_cat.entity_judgements,
+                projected_relationships=base_cat.projected_relationships,
+                organizations=base_cat.organizations,
+                ct_meetings=tmp_path,
+            )
+        )
+
+    # 2. Full run with literal `m[12].parquet` + multi-row ambiguity + branches 2b & 2c + w_date_fb attribution
+    ct_wapp = pa.Table.from_pylist(
+        [
+            # Non-integer event_id falls through safely to occasion='meeting:2001'
+            {"witness_key": "b000000000000001", "event_id": "NOT_AN_INT", "occasion": "meeting:2001", "package_id": None, "page_url": None},
+            # Points to decoy m1.parquet event 2002 -> MUST NOT resolve when reading literal m[12].parquet!
+            {"witness_key": "b000000000000002", "event_id": "2002", "occasion": None, "package_id": None, "page_url": None},
+            # Conflicting event_id rows for SAME witness_key (2003 -> May 1 vs 2004 -> Sep 1) -> MUST REJECT (and NOT fall back to ct_detail)!
+            {"witness_key": "b000000000000003", "event_id": "2003", "occasion": None, "package_id": "PKG-OK-FALLBACK", "page_url": None},
+            {"witness_key": "b000000000000003", "event_id": "2004", "occasion": None, "package_id": "PKG-OK-FALLBACK", "page_url": None},
+            # Conflicting package_id rows for SAME witness_key -> MUST REJECT!
+            {"witness_key": "b000000000000004", "event_id": None, "occasion": None, "package_id": "PKG-A", "page_url": None},
+            {"witness_key": "b000000000000004", "event_id": None, "occasion": None, "package_id": "PKG-B", "page_url": None},
+            # Single package_id with COUNT(DISTINCT document_date) > 1 in ct_detail -> MUST REJECT!
+            {"witness_key": "b000000000000005", "event_id": None, "occasion": None, "package_id": "PKG-MULTI-DATE", "page_url": None},
+            # Branch 2c (page_url -> ct_sources -> ct_links -> ct_detail)
+            {"witness_key": "b000000000000007", "event_id": None, "occasion": None, "package_id": None, "page_url": "https://senate.example/hearing-7"},
+            # w_mixed fallback edge (2023-06-15) beats stale native 1995 edge!
+            {"witness_key": "b000000000000009", "event_id": "2001", "occasion": None, "package_id": None, "page_url": None},
+            # w_native_wins fallback edge (2015-01-01) loses to close native 2024-01-10 edge!
+            {"witness_key": "b000000000000011", "event_id": "2011", "occasion": None, "package_id": None, "page_url": None},
+        ],
+        schema=pa.schema(
+            [
+                ("witness_key", pa.string()),
+                ("event_id", pa.string()),
+                ("occasion", pa.string()),
+                ("package_id", pa.string()),
+                ("page_url", pa.string()),
+            ]
+        ),
+    )
+    ct_detail = pa.Table.from_pylist(
+        [
+            {"package_id": "PKG-OK-FALLBACK", "witness_keys": [], "link_key": None, "document_date": date(2023, 5, 1), "document_date_status": "accepted"},
+            {"package_id": "PKG-A", "witness_keys": [], "link_key": None, "document_date": date(2023, 2, 1), "document_date_status": "accepted"},
+            {"package_id": "PKG-B", "witness_keys": [], "link_key": None, "document_date": date(2023, 8, 1), "document_date_status": "accepted"},
+            {"package_id": "PKG-MULTI-DATE", "witness_keys": [], "link_key": None, "document_date": date(2023, 3, 1), "document_date_status": "accepted"},
+            {"package_id": "PKG-MULTI-DATE", "witness_keys": [], "link_key": None, "document_date": date(2023, 4, 1), "document_date_status": "accepted"},
+            # Branch 2b (detail.witness_keys array)
+            {"package_id": None, "witness_keys": ["b000000000000006"], "link_key": None, "document_date": date(2023, 10, 5), "document_date_status": "accepted"},
+            # Branch 2c (link_key)
+            {"package_id": None, "witness_keys": [], "link_key": "lk-senate-7", "document_date": date(2023, 11, 12), "document_date_status": "accepted"},
+        ],
+        schema=pa.schema(
+            [
+                ("package_id", pa.string()),
+                ("witness_keys", pa.list_(pa.string())),
+                ("link_key", pa.string()),
+                ("document_date", pa.date32()),
+                ("document_date_status", pa.string()),
+            ]
+        ),
+    )
+    ct_sources = pa.Table.from_pylist(
+        [{"url": "https://senate.example/hearing-7", "list_row": "row-7"}],
+        schema=pa.schema([("url", pa.string()), ("list_row", pa.string())]),
+    )
+    ct_links = pa.Table.from_pylist(
+        [{"list_row": "row-7", "link_key": "lk-senate-7"}],
+        schema=pa.schema([("list_row", pa.string()), ("link_key", pa.string())]),
+    )
+
+    cat_full = pc.CatalogTables(
+        people=base_cat.people,
+        entity_identifiers=base_cat.entity_identifiers,
+        entity_labels=base_cat.entity_labels,
+        entity_judgements=base_cat.entity_judgements,
+        projected_relationships=base_cat.projected_relationships,
+        organizations=base_cat.organizations,
+        ct_meetings=m_literal,
+        ct_witness_appearances=ct_wapp,
+        ct_detail=ct_detail,
+        ct_sources=ct_sources,
+        ct_links=ct_links,
+    )
+    res = pc.run_person_corroboration(cat_full)
+    by_w = {p.witness_person_id: json.loads(p.rationale_json) for p in res.proposals}
+    assert sorted(by_w.keys()) == [
+        "person:w_2b",
+        "person:w_2c",
+        "person:w_glob",
+        "person:w_mixed",
+        "person:w_native_wins",
+    ]
+    assert by_w["person:w_glob"]["witness_date_fallback"] == "ct-meetings:event_id=2001"
+    assert by_w["person:w_2b"]["witness_date_fallback"] == "ct-detail:witness_keys"
+    assert by_w["person:w_2c"]["witness_date_fallback"] == "ct-detail:page_url"
+    # w_mixed winning interval came from fallback edge (beats stale 1995 native edge) -> attributed!
+    assert by_w["person:w_mixed"]["witness_date_fallback"] == "ct-meetings:event_id=2001"
+    # w_native_wins winning interval came from native 2024 edge -> NOT attributed to fallback!
+    assert "witness_date_fallback" not in by_w["person:w_native_wins"]
+    # Decoy (m1.parquet) + all 3 ambiguous witnesses MUST remain held undated!
+    assert res.summary["diagnostics"]["ct_meetings_ambiguous_witness_key_rejected"] == 1
+    assert res.summary["diagnostics"]["ct_detail_ambiguous_witness_key_rejected"] == 2
+    assert res.summary["diagnostics"]["held_undated_endpoint"] == 4
+
+    # 3. Missing required columns on ct_sources / ct_links degrades cleanly without crashing DuckDB
+    bad_sources = pa.Table.from_pylist([{"wrong_col": "x"}], schema=pa.schema([("wrong_col", pa.string())]))
+    cat_bad_src = pc.CatalogTables(
+        people=base_cat.people,
+        entity_identifiers=base_cat.entity_identifiers,
+        entity_labels=base_cat.entity_labels,
+        entity_judgements=base_cat.entity_judgements,
+        projected_relationships=base_cat.projected_relationships,
+        organizations=base_cat.organizations,
+        ct_meetings=m_literal,
+        ct_witness_appearances=ct_wapp,
+        ct_detail=ct_detail,
+        ct_sources=bad_sources,
+        ct_links=ct_links,
+    )
+    res_bad_src = pc.run_person_corroboration(cat_bad_src)
+    assert res_bad_src.summary["diagnostics"]["ct_detail_sources_or_links_missing_columns"] == 1
+    assert "person:w_2c" not in {p.witness_person_id for p in res_bad_src.proposals}

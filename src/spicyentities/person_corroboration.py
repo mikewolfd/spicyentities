@@ -43,11 +43,14 @@ Identity & Privacy Invariants (see ``AGENTS.md`` and ``guards.py``):
 from __future__ import annotations
 
 import argparse
+import errno
 import gzip
 import json
 import math
+import os
 import random
 import re
+import stat
 import sys
 from collections import Counter, defaultdict
 from collections.abc import Mapping, Sequence
@@ -64,6 +67,7 @@ import pyarrow.parquet as pq
 import spicy_docs_persons as sdp
 
 from spicyentities import guards
+from spicyentities.connectors import _io as connector_io
 from spicyentities.paths import REPO_ROOT
 from spicyentities.precision import (
     ALPHA,
@@ -386,22 +390,22 @@ class CatalogTables:
     or individual PyArrow tables / paths for isolated unit testing.
     """
 
-    people: Path | pa.Table
-    entity_identifiers: Path | pa.Table
-    entity_labels: Path | pa.Table
-    entity_judgements: Path | pa.Table
-    projected_relationships: Path | pa.Table
-    review_queue: Path | pa.Table | None = None
-    entity_relationships: Path | pa.Table | None = None
-    organizations: Path | pa.Table | None = None
-    entity_redirects: Path | pa.Table | None = None
-    entity_resolution: Path | pa.Table | None = None
-    witness_public_mint_admissions: Path | pa.Table | None = None
-    ct_meetings: Path | pa.Table | None = None
-    ct_witness_appearances: Path | pa.Table | None = None
-    ct_detail: Path | pa.Table | None = None
-    ct_sources: Path | pa.Table | None = None
-    ct_links: Path | pa.Table | None = None
+    people: Path | str | pa.Table
+    entity_identifiers: Path | str | pa.Table
+    entity_labels: Path | str | pa.Table
+    entity_judgements: Path | str | pa.Table
+    projected_relationships: Path | str | pa.Table
+    review_queue: Path | str | pa.Table | None = None
+    entity_relationships: Path | str | pa.Table | None = None
+    organizations: Path | str | pa.Table | None = None
+    entity_redirects: Path | str | pa.Table | None = None
+    entity_resolution: Path | str | pa.Table | None = None
+    witness_public_mint_admissions: Path | str | pa.Table | None = None
+    ct_meetings: Path | str | pa.Table | None = None
+    ct_witness_appearances: Path | str | pa.Table | None = None
+    ct_detail: Path | str | pa.Table | None = None
+    ct_sources: Path | str | pa.Table | None = None
+    ct_links: Path | str | pa.Table | None = None
 
     @classmethod
     def from_dir(cls, catalog_tables_dir: Path | str) -> CatalogTables:
@@ -411,13 +415,15 @@ class CatalogTables:
 
         def _req(rel: str) -> Path:
             p = root / rel
-            if not p.is_file():
+            connector_io._assert_no_intermediate_symlinks(root, p)
+            if not p.is_file() and not p.is_symlink():
                 raise FileNotFoundError(f"Required catalog table missing: {p}")
             return p
 
         def _opt(rel: str) -> Path | None:
             p = root / rel
-            return p if p.is_file() else None
+            connector_io._assert_no_intermediate_symlinks(root, p)
+            return p if (p.is_file() or p.is_symlink()) else None
 
         return cls(
             people=_req("linked/people.parquet"),
@@ -866,26 +872,74 @@ class _UnionFind:
         return ra
 
 
-def _register_source(con: duckdb.DuckDBPyConnection, name: str, src: Path | pa.Table) -> str:
+# Catches POSIX-Path-collapsed remote URI schemes (e.g. Path("s3://bucket/x") -> "s3:/bucket/x")
+# while never colliding with single-character Windows drive letters.
+_COLLAPSED_REMOTE_SCHEME_RE = re.compile(r"(?i)^\s*[a-z][a-z0-9+.-]+:/")
+
+
+def _reject_remote_uri(path: Path | str) -> str:
+    raw = connector_io._reject_remote_path(path)
+    if _COLLAPSED_REMOTE_SCHEME_RE.match(raw):
+        raise ValueError(f"Refusing remote URI path: {raw!r}")
+    return raw
+
+
+def _validate_local_parquet_file(src: Path | str) -> Path:
+    """Validate ``src`` is a local, non-symlink regular file (rejecting remote URIs, symlinks, FIFOs, dirs)."""
+    raw = _reject_remote_uri(src)
+    p = Path(raw)
+    if p.is_symlink():
+        raise ValueError(f"Refusing symlink Parquet path: {p}")
+    flags = os.O_RDONLY
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    if hasattr(os, "O_NONBLOCK"):
+        flags |= os.O_NONBLOCK
+    try:
+        fd = os.open(p, flags)
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise ValueError(f"Refusing symlink Parquet path: {p}") from exc
+        raise
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError(f"Refusing non-regular Parquet path: {p}")
+    finally:
+        os.close(fd)
+    return p
+
+
+def _register_source(con: duckdb.DuckDBPyConnection, name: str, src: Path | str | pa.Table) -> str:
+    connector_io._validate_sql_identifier(name, label="view_name")
     if isinstance(src, pa.Table):
         con.register(name, src)
         return name
-    p = str(Path(src)).replace("'", "''")
-    con.execute(f"CREATE OR REPLACE TEMP VIEW {name} AS SELECT * FROM read_parquet('{p}')")
+    p = _validate_local_parquet_file(src)
+    connector_io.register_parquet_view(
+        con,
+        name,
+        p,
+        allow_dir=False,
+        require_file=True,
+        hive_partitioning=False,
+        reject_symlinks=True,
+    )
     return name
 
 
-def _read_table(src: Path | pa.Table, columns: Sequence[str] | None = None) -> pa.Table:
+def _read_table(src: Path | str | pa.Table, columns: Sequence[str] | None = None) -> pa.Table:
     if isinstance(src, pa.Table):
         if columns is None:
             return src
         available = [c for c in columns if c in src.column_names]
         return src.select(available)
+    p = _validate_local_parquet_file(src)
+    pf = pq.ParquetFile(p)
     if columns is None:
-        return pq.read_table(src)
-    pf = pq.ParquetFile(src)
+        return pf.read()
     available = [c for c in columns if c in pf.schema_arrow.names]
-    return pq.read_table(src, columns=available)
+    return pf.read(columns=available)
 
 
 def _queue_id(
@@ -965,6 +1019,7 @@ class _EdgeBundle:
     has_undated_only: bool = False
     had_native_dated_edge: bool = False
     date_fallback_sources: list[str] = field(default_factory=list)
+    edge_date_fallback_by_idx: dict[int, str] = field(default_factory=dict)
 
 
 @dataclass(slots=True)
@@ -995,10 +1050,11 @@ class _PairCandidate:
 
 
 def _load_extra_affiliations(
-    affiliations: Sequence[PersonOrgAffiliation] | pa.Table | Path,
+    affiliations: Sequence[PersonOrgAffiliation] | pa.Table | Path | str,
 ) -> list[PersonOrgAffiliation]:
-    if isinstance(affiliations, Path):
-        tbl = pq.read_table(affiliations)
+    if isinstance(affiliations, (Path, str)):
+        p = _validate_local_parquet_file(affiliations)
+        tbl = pq.ParquetFile(p).read()
         return _table_to_affiliations(tbl)
     if isinstance(affiliations, pa.Table):
         return _table_to_affiliations(affiliations)
@@ -1029,10 +1085,29 @@ def _table_to_affiliations(tbl: pa.Table) -> list[PersonOrgAffiliation]:
     return out
 
 
-def _table_columns(src: Path | pa.Table) -> list[str]:
+def _table_columns(src: Path | str | pa.Table) -> list[str]:
     if isinstance(src, pa.Table):
         return list(src.column_names)
-    return list(pq.ParquetFile(src).schema_arrow.names)
+    p = _validate_local_parquet_file(src)
+    return list(pq.ParquetFile(p).schema_arrow.names)
+
+
+def _coerce_event_id(val: Any) -> int | None:
+    if val is None or isinstance(val, bool):
+        return None
+    if isinstance(val, int):
+        return val
+    if isinstance(val, float):
+        if math.isfinite(val) and val.is_integer():
+            return int(val)
+        return None
+    s = str(val).strip()
+    if not s:
+        return None
+    try:
+        return int(s)
+    except ValueError:
+        return None
 
 
 def _load_verified_witness_hearing_dates(
@@ -1042,19 +1117,36 @@ def _load_verified_witness_hearing_dates(
 ) -> dict[str, tuple[date, str]]:
     """Recover verified native hearing dates for undated witness appearances.
 
-    Never fabricates dates:
+    Never fabricates dates and rejects ambiguous multi-date ``witness_key`` mappings fail-closed:
     1. Reads ``ct_meetings`` (e.g. ``source/ct-meetings.parquet``) ONLY when a native date column
        (``meeting_date`` / ``hearing_date`` / ``event_date`` / ``date``) is present and
        ``not_held`` is not true, joining via ``ct_witness_appearances`` (``event_id`` or
-       ``occasion = 'meeting:<id>'``).
+       ``occasion = 'meeting:<id>'``). Collects ALL candidate ``(date, provenance)`` entries per
+       ``witness_key`` and commits ONLY when ``len(distinct_dates) == 1``.
     2. Optionally reads ``ct_detail`` (e.g. Congressional-Tech archive ``detail.parquet``) ONLY
        for rows with ``document_date IS NOT NULL`` and ``document_date_status == 'accepted'``,
-       requiring an unambiguous single date per package / witness key / Senate hearing URL.
+       collecting ALL candidate ``(date, provenance)`` entries across ``package_id``,
+       ``witness_keys``, and ``page_url`` and committing ONLY when ``len(distinct_dates) == 1``.
     """
     recovered: dict[str, tuple[date, str]] = {}
 
-    # Source 1: ct-meetings.parquet (+ ct-witness-appearances.parquet).
+    w_cols: set[str] = set()
+    wapp_registered = False
+    if tables.ct_witness_appearances is not None:
+        w_cols = set(_table_columns(tables.ct_witness_appearances))
+
+    def _ensure_wapp_registered() -> None:
+        nonlocal wapp_registered
+        if not wapp_registered and tables.ct_witness_appearances is not None:
+            _register_source(con, "v_ct_wapp", tables.ct_witness_appearances)
+            wapp_registered = True
+
+    # Stage 1: ct-meetings.parquet (+ ct-witness-appearances.parquet).
     meeting_dates_by_event: dict[int, date] = {}
+    ambiguous_event_ids: set[int] = set()
+    stage1_cands: dict[str, set[tuple[date, str]]] = defaultdict(set)
+    stage1_ambiguous: set[str] = set()
+
     if tables.ct_meetings is not None:
         m_cols = set(_table_columns(tables.ct_meetings))
         date_col = next(
@@ -1065,138 +1157,142 @@ def _load_verified_witness_hearing_dates(
             stats["ct_meetings_missing_date_column"] += 1
         else:
             _register_source(con, "v_ct_meetings", tables.ct_meetings)
+            quoted_date_col = f'"{date_col}"'
             has_not_held = "not_held" in m_cols
             not_held_sql = "AND COALESCE(not_held, FALSE) = FALSE" if has_not_held else ""
             if "event_id" in m_cols:
                 event_candidates: dict[int, set[date]] = defaultdict(set)
-                for eid, raw_dt in con.execute(
+                for raw_eid, raw_dt in con.execute(
                     f"""
-                    SELECT event_id, {date_col}
+                    SELECT event_id, {quoted_date_col}
                     FROM v_ct_meetings
-                    WHERE event_id IS NOT NULL AND {date_col} IS NOT NULL {not_held_sql}
+                    WHERE event_id IS NOT NULL AND {quoted_date_col} IS NOT NULL {not_held_sql}
                     """
                 ).fetchall():
+                    eid = _coerce_event_id(raw_eid)
                     d = _coerce_date(raw_dt)
-                    if d is not None and 1900 <= d.year <= 2100:
-                        event_candidates[int(eid)].add(d)
+                    if eid is not None and d is not None and 1900 <= d.year <= 2100:
+                        event_candidates[eid].add(d)
                 for eid, dset in event_candidates.items():
                     if len(dset) == 1:
                         meeting_dates_by_event[eid] = next(iter(dset))
+                    elif len(dset) > 1:
+                        ambiguous_event_ids.add(eid)
                 stats["ct_meetings_verified_dated_events"] = len(meeting_dates_by_event)
 
             if "witness_key" in m_cols:
-                wk_direct: dict[str, set[date]] = defaultdict(set)
                 for wk, raw_dt in con.execute(
                     f"""
-                    SELECT witness_key, {date_col}
+                    SELECT witness_key, {quoted_date_col}
                     FROM v_ct_meetings
-                    WHERE witness_key IS NOT NULL AND {date_col} IS NOT NULL {not_held_sql}
+                    WHERE witness_key IS NOT NULL AND {quoted_date_col} IS NOT NULL {not_held_sql}
                     """
                 ).fetchall():
                     d = _coerce_date(raw_dt)
                     if d is not None and 1900 <= d.year <= 2100:
-                        wk_direct[str(wk)].add(d)
-                for wk, dset in wk_direct.items():
-                    if len(dset) == 1:
-                        recovered[wk] = (next(iter(dset)), "ct-meetings:witness_key")
+                        stage1_cands[str(wk)].add((d, "ct-meetings:witness_key"))
 
-    if tables.ct_witness_appearances is not None:
-        w_cols = set(_table_columns(tables.ct_witness_appearances))
-        if "witness_key" in w_cols and meeting_dates_by_event:
-            _register_source(con, "v_ct_wapp", tables.ct_witness_appearances)
-            eid_expr = "event_id" if "event_id" in w_cols else "NULL::BIGINT AS event_id"
-            occ_expr = "occasion" if "occasion" in w_cols else "NULL::VARCHAR AS occasion"
-            for wk, eid, occ in con.execute(
-                f"SELECT witness_key, {eid_expr}, {occ_expr} FROM v_ct_wapp WHERE witness_key IS NOT NULL"
-            ).fetchall():
-                wk_s = str(wk)
-                if wk_s in recovered:
-                    continue
-                resolved_eid: int | None = None
-                if eid is not None:
-                    resolved_eid = int(eid)
-                elif occ:
-                    m = _MEETING_OCCASION_RE.fullmatch(str(occ).strip())
-                    if m:
-                        resolved_eid = int(m.group(1))
-                if resolved_eid is not None and resolved_eid in meeting_dates_by_event:
-                    recovered[wk_s] = (
-                        meeting_dates_by_event[resolved_eid],
-                        f"ct-meetings:event_id={resolved_eid}",
+    if (
+        tables.ct_witness_appearances is not None
+        and "witness_key" in w_cols
+        and (meeting_dates_by_event or ambiguous_event_ids)
+    ):
+        _ensure_wapp_registered()
+        eid_expr = "event_id" if "event_id" in w_cols else "NULL AS event_id"
+        occ_expr = "occasion" if "occasion" in w_cols else "NULL::VARCHAR AS occasion"
+        for wk, raw_eid, occ in con.execute(
+            f"SELECT witness_key, {eid_expr}, {occ_expr} FROM v_ct_wapp WHERE witness_key IS NOT NULL"
+        ).fetchall():
+            wk_s = str(wk)
+            resolved_eid = _coerce_event_id(raw_eid)
+            if resolved_eid is None and occ is not None:
+                m = _MEETING_OCCASION_RE.fullmatch(str(occ).strip())
+                if m:
+                    resolved_eid = _coerce_event_id(m.group(1))
+            if resolved_eid is None:
+                continue
+            if resolved_eid in ambiguous_event_ids:
+                stage1_ambiguous.add(wk_s)
+            elif resolved_eid in meeting_dates_by_event:
+                stage1_cands[wk_s].add(
+                    (meeting_dates_by_event[resolved_eid], f"ct-meetings:event_id={resolved_eid}")
+                )
+
+    for wk_s, cands in sorted(stage1_cands.items()):
+        if wk_s in stage1_ambiguous:
+            continue
+        distinct_dates = {d for d, _ in cands}
+        if len(distinct_dates) == 1:
+            chosen_date, chosen_prov = sorted(cands)[0]
+            recovered[wk_s] = (chosen_date, chosen_prov)
+        else:
+            stage1_ambiguous.add(wk_s)
+    if stage1_ambiguous:
+        stats["ct_meetings_ambiguous_witness_key_rejected"] = len(stage1_ambiguous)
+
+    # Stage 2 (optional): CT archive detail.parquet (strictly document_date_status == 'accepted').
+    if tables.ct_detail is not None:
+        d_cols = set(_table_columns(tables.ct_detail))
+        if "document_date" in d_cols and "document_date_status" in d_cols:
+            _register_source(con, "v_ct_detail", tables.ct_detail)
+            stage2_cands: dict[str, set[tuple[date, str]]] = defaultdict(set)
+            has_wapp = tables.ct_witness_appearances is not None and "witness_key" in w_cols
+
+            # 2a. package_id -> accepted document_date
+            if has_wapp and "package_id" in w_cols and "package_id" in d_cols:
+                _ensure_wapp_registered()
+                for wk, pkg, raw_dt in con.execute(
+                    """
+                    SELECT DISTINCT w.witness_key, w.package_id, d.document_date
+                    FROM v_ct_wapp w
+                    JOIN v_ct_detail d ON d.package_id = w.package_id
+                    WHERE w.witness_key IS NOT NULL
+                      AND w.package_id IS NOT NULL
+                      AND d.document_date IS NOT NULL
+                      AND LOWER(COALESCE(d.document_date_status, '')) = 'accepted'
+                    """
+                ).fetchall():
+                    d = _coerce_date(raw_dt)
+                    if d is not None and 1900 <= d.year <= 2100:
+                        stage2_cands[str(wk)].add((d, f"ct-detail:package_id={pkg}"))
+
+            # 2b. detail.witness_keys array -> accepted document_date
+            if "witness_keys" in d_cols:
+                for wk, raw_dt in con.execute(
+                    """
+                    SELECT DISTINCT wk, document_date
+                    FROM (
+                        SELECT unnest(witness_keys) AS wk, document_date
+                        FROM v_ct_detail
+                        WHERE witness_keys IS NOT NULL
+                          AND len(witness_keys) > 0
+                          AND document_date IS NOT NULL
+                          AND LOWER(COALESCE(document_date_status, '')) = 'accepted'
                     )
+                    WHERE wk IS NOT NULL
+                    """
+                ).fetchall():
+                    d = _coerce_date(raw_dt)
+                    if d is not None and 1900 <= d.year <= 2100:
+                        stage2_cands[str(wk)].add((d, "ct-detail:witness_keys"))
 
-        # Source 2 (optional): CT archive detail.parquet (strictly document_date_status == 'accepted').
-        if tables.ct_detail is not None and "witness_key" in w_cols:
-            d_cols = set(_table_columns(tables.ct_detail))
-            if "document_date" in d_cols and "document_date_status" in d_cols:
-                _register_source(con, "v_ct_wapp", tables.ct_witness_appearances)
-                _register_source(con, "v_ct_detail", tables.ct_detail)
-
-                # 2a. package_id -> unambiguous accepted document_date
-                if "package_id" in w_cols and "package_id" in d_cols:
-                    for wk, pkg, d_cnt, min_dt in con.execute(
-                        """
-                        WITH pkg_dates AS (
-                            SELECT package_id,
-                                   COUNT(DISTINCT document_date) AS n_dates,
-                                   MIN(document_date) AS doc_date
-                            FROM v_ct_detail
-                            WHERE package_id IS NOT NULL
-                              AND document_date IS NOT NULL
-                              AND LOWER(COALESCE(document_date_status, '')) = 'accepted'
-                            GROUP BY package_id
-                        )
-                        SELECT w.witness_key, w.package_id, p.n_dates, p.doc_date
-                        FROM v_ct_wapp w
-                        JOIN pkg_dates p ON p.package_id = w.package_id
-                        WHERE w.witness_key IS NOT NULL
-                        """
-                    ).fetchall():
-                        wk_s = str(wk)
-                        if wk_s in recovered or int(d_cnt) != 1:
-                            continue
-                        d = _coerce_date(min_dt)
-                        if d is not None and 1900 <= d.year <= 2100:
-                            recovered[wk_s] = (d, f"ct-detail:package_id={pkg}")
-
-                # 2b. detail.witness_keys array -> unambiguous accepted document_date
-                if "witness_keys" in d_cols:
-                    for wk, d_cnt, min_dt in con.execute(
-                        """
-                        WITH wk_dates AS (
-                            SELECT unnest(witness_keys) AS wk, document_date
-                            FROM v_ct_detail
-                            WHERE witness_keys IS NOT NULL
-                              AND len(witness_keys) > 0
-                              AND document_date IS NOT NULL
-                              AND LOWER(COALESCE(document_date_status, '')) = 'accepted'
-                        )
-                        SELECT wk, COUNT(DISTINCT document_date) AS n_dates, MIN(document_date)
-                        FROM wk_dates
-                        GROUP BY wk
-                        """
-                    ).fetchall():
-                        wk_s = str(wk)
-                        if wk_s in recovered or int(d_cnt) != 1:
-                            continue
-                        d = _coerce_date(min_dt)
-                        if d is not None and 1900 <= d.year <= 2100:
-                            recovered[wk_s] = (d, "ct-detail:witness_keys")
-
-                # 2c. Senate page URL -> sources -> links -> detail (when supplied).
-                if (
-                    tables.ct_sources is not None
-                    and tables.ct_links is not None
-                    and "page_url" in w_cols
-                    and "link_key" in d_cols
-                ):
+            # 2c. Senate page URL -> sources -> links -> detail (when supplied with required columns).
+            if (
+                has_wapp
+                and tables.ct_sources is not None
+                and tables.ct_links is not None
+                and "page_url" in w_cols
+                and "link_key" in d_cols
+            ):
+                s_cols = set(_table_columns(tables.ct_sources))
+                l_cols = set(_table_columns(tables.ct_links))
+                if {"url", "list_row"}.issubset(s_cols) and {"list_row", "link_key"}.issubset(l_cols):
+                    _ensure_wapp_registered()
                     _register_source(con, "v_ct_sources", tables.ct_sources)
                     _register_source(con, "v_ct_links", tables.ct_links)
-                    for wk, d_cnt, min_dt in con.execute(
+                    for wk, raw_dt in con.execute(
                         """
-                        SELECT w.witness_key,
-                               COUNT(DISTINCT d.document_date) AS n_dates,
-                               MIN(d.document_date) AS doc_date
+                        SELECT DISTINCT w.witness_key, d.document_date
                         FROM v_ct_wapp w
                         JOIN v_ct_sources s ON s.url = w.page_url
                         JOIN v_ct_links l ON l.list_row = s.list_row
@@ -1205,15 +1301,23 @@ def _load_verified_witness_hearing_dates(
                           AND w.page_url IS NOT NULL
                           AND d.document_date IS NOT NULL
                           AND LOWER(COALESCE(d.document_date_status, '')) = 'accepted'
-                        GROUP BY w.witness_key
                         """
                     ).fetchall():
-                        wk_s = str(wk)
-                        if wk_s in recovered or int(d_cnt) != 1:
-                            continue
-                        d = _coerce_date(min_dt)
+                        d = _coerce_date(raw_dt)
                         if d is not None and 1900 <= d.year <= 2100:
-                            recovered[wk_s] = (d, "ct-detail:page_url")
+                            stage2_cands[str(wk)].add((d, "ct-detail:page_url"))
+                else:
+                    stats["ct_detail_sources_or_links_missing_columns"] += 1
+
+            for wk_s, cands in sorted(stage2_cands.items()):
+                if wk_s in recovered or wk_s in stage1_ambiguous:
+                    continue
+                distinct_dates = {d for d, _ in cands}
+                if len(distinct_dates) == 1:
+                    chosen_date, chosen_prov = sorted(cands)[0]
+                    recovered[wk_s] = (chosen_date, chosen_prov)
+                else:
+                    stats["ct_detail_ambiguous_witness_key_rejected"] += 1
 
     stats["verified_fallback_witness_dates_indexed"] = len(recovered)
     return recovered
@@ -1724,6 +1828,7 @@ def run_person_corroboration(
                 eff_vf = valid_from
                 eff_vt = valid_through
                 eff_dp = date_precision
+                edge_fb_prov: str | None = None
                 if iv is not None:
                     bundle.had_native_dated_edge = True
                     bundle.dated_intervals.append(iv)
@@ -1732,6 +1837,7 @@ def run_person_corroboration(
                     eff_vf = rec_date
                     eff_vt = rec_date
                     eff_dp = "exact_day"
+                    edge_fb_prov = rec_prov
                     bundle.dated_intervals.append((rec_date, rec_date))
                     if rec_prov not in bundle.date_fallback_sources:
                         bundle.date_fallback_sources.append(rec_prov)
@@ -1740,9 +1846,12 @@ def run_person_corroboration(
                         stats["recovered_witness_edges_from_ct_meetings"] += 1
                     elif rec_prov.startswith("ct-detail:"):
                         stats["recovered_witness_edges_from_ct_detail"] += 1
+                edge_idx = len(bundle.edges)
                 bundle.edges.append(
                     (subj_sys, subj_id, rel_type, eff_vf, eff_vt, is_current, eff_dp, locator)
                 )
+                if edge_fb_prov is not None:
+                    bundle.edge_date_fallback_by_idx[edge_idx] = edge_fb_prov
                 return
 
             # Target pools ingestion
@@ -1932,10 +2041,10 @@ def run_person_corroboration(
         def _best_edge_for_bundle(
             bundle: _EdgeBundle,
             other_intervals: Sequence[tuple[date, date]],
-        ) -> tuple[str, str, str]:
-            """Deterministically select the best (source_system, source_identifier, locator) on a bundle."""
-            ranked: list[tuple[int, int, str, str, str, str]] = []
-            for ssys, sid, _rtype, vf, vt, curr, dp, loc in bundle.edges:
+        ) -> tuple[str, str, str, str | None]:
+            """Deterministically select the best (source_system, source_identifier, locator, date_fallback)."""
+            ranked: list[tuple[int, int, int, str, str, str, str, int]] = []
+            for idx, (ssys, sid, _rtype, vf, vt, curr, dp, loc) in enumerate(bundle.edges):
                 iv = _effective_interval(vf, vt, is_current=curr, date_precision=dp, as_of=cfg.as_of)
                 if iv is not None and other_intervals:
                     g = min(interval_gap_days(iv[0], iv[1], os, oe) for os, oe in other_intervals)
@@ -1946,11 +2055,12 @@ def run_person_corroboration(
                 else:
                     g = 10**9
                     is_dated_rank = 1
+                is_fallback_rank = 1 if idx in bundle.edge_date_fallback_by_idx else 0
                 vf_str = vf.isoformat() if vf is not None else "9999-12-31"
-                ranked.append((is_dated_rank, g, vf_str, ssys, sid, loc))
+                ranked.append((is_dated_rank, g, is_fallback_rank, vf_str, ssys, sid, loc, idx))
             ranked.sort()
-            _, _, _, ssys, sid, loc = ranked[0]
-            return ssys, sid, loc
+            _, _, _, _, ssys, sid, loc, win_idx = ranked[0]
+            return ssys, sid, loc, bundle.edge_date_fallback_by_idx.get(win_idx)
 
         # 9. Candidate generation (Gates 1-5) + MHER Intra-Org Homonym Tracking (Gate 6).
         queue_entries: list[QueueEntry] = []
@@ -2044,8 +2154,8 @@ def run_person_corroboration(
                             continue
 
                         # Select representative keys & evidence locators.
-                        w_sys, w_id, w_loc = _best_edge_for_bundle(wb, tb.dated_intervals)
-                        t_sys, t_id, t_loc = _best_edge_for_bundle(tb, wb.dated_intervals)
+                        w_sys, w_id, w_loc, w_date_fb = _best_edge_for_bundle(wb, tb.dated_intervals)
+                        t_sys, t_id, t_loc, _ = _best_edge_for_bundle(tb, wb.dated_intervals)
                         pair_sorted = tuple(sorted(((w_sys, w_id), (t_sys, t_id))))
                         left_side, right_side = pair_sorted
 
@@ -2167,11 +2277,6 @@ def run_person_corroboration(
                             )
                             continue
 
-                        w_date_fb = (
-                            wb.date_fallback_sources[0]
-                            if (not wb.had_native_dated_edge and wb.date_fallback_sources)
-                            else None
-                        )
                         org_pool_matches.append(
                             _PairCandidate(
                                 pool=tp,
@@ -2725,8 +2830,14 @@ def hypergeometric_lower_bound(
         raise ValueError(f"n must be an int in [1, N={N}], got {n!r}")
     if isinstance(k, bool) or not isinstance(k, int) or k < 0 or k > n:
         raise ValueError(f"k must be an int in [0, n={n}], got {k!r}")
-    if not (0.0 < alpha < 1.0):
-        raise ValueError(f"alpha must lie strictly in (0, 1), got {alpha!r}")
+    if (
+        isinstance(alpha, bool)
+        or not isinstance(alpha, (int, float))
+        or not math.isfinite(alpha)
+        or not (0.0 < float(alpha) < 1.0)
+    ):
+        raise ValueError(f"alpha must be a finite float strictly in (0, 1), got {alpha!r}")
+    alpha_f = float(alpha)
 
     if k == 0:
         return 0.0
@@ -2738,7 +2849,7 @@ def hypergeometric_lower_bound(
     hi = N - (n - k)
     while lo < hi:
         mid = (lo + hi) // 2
-        if _hypergeom_tail_gt_alpha(N, mid, n, k, alpha):
+        if _hypergeom_tail_gt_alpha(N, mid, n, k, alpha_f):
             hi = mid
         else:
             lo = mid + 1
@@ -3527,12 +3638,43 @@ def _load_blind_audit_receipt(
     if blind_audit is None:
         return None
     if isinstance(blind_audit, (Path, str)):
-        p = Path(blind_audit)
+        raw_path = _reject_remote_uri(blind_audit)
+        p = Path(raw_path)
         _assert_no_corpfam_path(p)
-        raw = json.loads(p.read_text(encoding="utf-8"))
+        if p.is_symlink():
+            raise ValueError(f"Refusing symlink blind audit receipt: {p}")
+        flags = os.O_RDONLY
+        if hasattr(os, "O_NOFOLLOW"):
+            flags |= os.O_NOFOLLOW
+        if hasattr(os, "O_NONBLOCK"):
+            flags |= os.O_NONBLOCK
+        try:
+            fd = os.open(p, flags)
+        except OSError as exc:
+            if exc.errno == errno.ELOOP:
+                raise ValueError(f"Refusing symlink blind audit receipt: {p}") from exc
+            raise
+        try:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode):
+                raise ValueError(f"Refusing non-regular blind audit receipt path: {p}")
+            with os.fdopen(fd, "rb") as fh:
+                fd = -1
+                payload_bytes = fh.read()
+        finally:
+            if fd >= 0:
+                os.close(fd)
+        try:
+            raw = json.loads(payload_bytes.decode("utf-8"))
+        except (json.JSONDecodeError, UnicodeDecodeError, RecursionError) as exc:
+            raise ValueError(f"Invalid blind audit receipt JSON in {p}: {exc}") from exc
         if not isinstance(raw, Mapping):
             raise ValueError(f"Blind audit receipt must be a JSON object: {p}")
         return raw
+    if not isinstance(blind_audit, Mapping):
+        raise ValueError(
+            f"blind_audit must be a Mapping, Path, str, or None; got {type(blind_audit).__name__}"
+        )
     return blind_audit
 
 
@@ -3546,8 +3688,9 @@ def _evaluate_stratum_blind_audit(
     """Validate one stratum's blind audit receipt and compute exact finite-pop hypergeometric LB.
 
     Fail-closed rules:
-    - Every audited ``judgement_id`` must exist in ``stratum_jids`` with no duplicates.
-    - Every verdict must be one of ``TRUE``/``SAME``, ``FALSE``/``DIFFERENT``, or ``UNCERTAIN``.
+    - Every audited ``judgement_id`` must be a ``str`` present in ``stratum_jids`` with no duplicates.
+    - Every ``verdict`` must be a ``str`` in ``TRUE``/``SAME``, ``FALSE``/``DIFFERENT``, or ``UNCERTAIN``
+      (non-strings such as JSON booleans ``true``/``false`` are refused fail-closed).
       Both ``FALSE``/``DIFFERENT`` and ``UNCERTAIN`` count conservatively as non-successes!
     - ``full_census`` requires 100% coverage of ``stratum_jids``.
     - ``census_unmatched_plus_littlesis`` requires LittleSis precheck with ``0`` conflicts AND
@@ -3555,14 +3698,17 @@ def _evaluate_stratum_blind_audit(
       LittleSis-confirmed row is also blind-audited, the blind verdict overrides conservatively).
     - ``blind_random_sample`` requires ``sampling_frame == "full_stratum"`` (never restricted to
       non-random LittleSis matches!).
+    - Threshold comparison ``meets_threshold = bool(hg_lb >= THRESHOLD)`` uses the exact unrounded
+      ``hg_lb``; rounded values are strictly for display.
     """
     N_h = len(stratum_jids)
-    mode = str(receipt_entry.get("mode") or "").strip()
-    if mode not in _BLIND_AUDIT_MODES:
+    raw_mode = receipt_entry.get("mode")
+    if not isinstance(raw_mode, str) or raw_mode.strip() not in _BLIND_AUDIT_MODES:
         return {
             "valid": False,
-            "error": f"Invalid blind audit mode {mode!r}; expected one of {sorted(_BLIND_AUDIT_MODES)}",
+            "error": f"Invalid blind audit mode {raw_mode!r}; expected one of {sorted(_BLIND_AUDIT_MODES)}",
         }
+    mode = raw_mode.strip()
     items = receipt_entry.get("items")
     if not isinstance(items, Sequence) or isinstance(items, (str, bytes)):
         return {"valid": False, "error": "Blind audit receipt entry missing 'items' list"}
@@ -3571,7 +3717,13 @@ def _evaluate_stratum_blind_audit(
     for item in items:
         if not isinstance(item, Mapping):
             return {"valid": False, "error": "Blind audit item must be an object"}
-        jid = str(item.get("judgement_id") or "")
+        raw_jid = item.get("judgement_id")
+        if not isinstance(raw_jid, str) or not raw_jid.strip():
+            return {
+                "valid": False,
+                "error": f"Audited judgement_id must be a non-empty str, got {raw_jid!r}",
+            }
+        jid = raw_jid
         if jid not in stratum_jids:
             return {
                 "valid": False,
@@ -3579,7 +3731,13 @@ def _evaluate_stratum_blind_audit(
             }
         if jid in verdicts_by_jid:
             return {"valid": False, "error": f"Duplicate audited judgement_id {jid!r} in stratum {stratum_key!r}"}
-        raw_v = str(item.get("verdict") or "").strip().upper()
+        raw_verdict = item.get("verdict")
+        if not isinstance(raw_verdict, str):
+            return {
+                "valid": False,
+                "error": f"Blind verdict must be a str, got {raw_verdict!r} ({type(raw_verdict).__name__}) for {jid!r}",
+            }
+        raw_v = raw_verdict.strip().upper()
         if raw_v in _BLIND_AUDIT_TRUE_VERDICTS:
             verdicts_by_jid[jid] = "TRUE"
         elif raw_v in _BLIND_AUDIT_FALSE_VERDICTS:
@@ -3587,7 +3745,7 @@ def _evaluate_stratum_blind_audit(
         elif raw_v in _BLIND_AUDIT_UNCERTAIN_VERDICTS:
             verdicts_by_jid[jid] = "UNCERTAIN"
         else:
-            return {"valid": False, "error": f"Invalid blind verdict {item.get('verdict')!r} for {jid!r}"}
+            return {"valid": False, "error": f"Invalid blind verdict {raw_verdict!r} for {jid!r}"}
 
     audited_ids = set(verdicts_by_jid.keys())
     n_audited = len(audited_ids)
@@ -3632,12 +3790,13 @@ def _evaluate_stratum_blind_audit(
         k_eff = len(ls_only_confirmed) + n_true_audited
         census = True
     else:  # blind_random_sample
-        frame = str(receipt_entry.get("sampling_frame") or "").strip()
+        raw_frame = receipt_entry.get("sampling_frame")
+        frame = raw_frame.strip() if isinstance(raw_frame, str) else ""
         if frame != "full_stratum":
             return {
                 "valid": False,
                 "error": (
-                    f"blind_random_sample requires sampling_frame='full_stratum' (got {frame!r}); "
+                    f"blind_random_sample requires sampling_frame='full_stratum' (got {raw_frame!r}); "
                     "non-random LittleSis subsets cannot serve as random samples"
                 ),
             }
@@ -3649,6 +3808,7 @@ def _evaluate_stratum_blind_audit(
     hg_lb = hypergeometric_lower_bound(N_h, n_eff, k_eff, alpha=ALPHA)
     w_lb = wilson_one_sided_lower(point, float(n_eff), alpha=ALPHA)
     cp_lb = _clopper_pearson_one_sided_lower(k_eff, n_eff, alpha=ALPHA)
+    meets_threshold = bool(hg_lb >= THRESHOLD)
     return {
         "valid": True,
         "mode": mode,
@@ -3661,6 +3821,7 @@ def _evaluate_stratum_blind_audit(
         "blind_true": n_true_audited,
         "blind_false": n_false_audited,
         "blind_uncertain": n_uncertain_audited,
+        "meets_threshold": meets_threshold,
         "point_precision": round(point, 6),
         "hypergeometric_lb_95": round(hg_lb, 6),
         "wilson_lb_95": round(w_lb, 6),
@@ -3771,12 +3932,13 @@ def evaluate_against_benchmarks(
             )
             base_entry["blind_audit"] = audit_eval
             if audit_eval.get("valid"):
-                hg_lb = float(audit_eval["hypergeometric_lb_95"])
+                meets_threshold = bool(audit_eval.get("meets_threshold", False))
                 base_entry["point_precision"] = audit_eval["point_precision"]
-                base_entry["hypergeometric_lb_95"] = hg_lb
+                base_entry["hypergeometric_lb_95"] = audit_eval["hypergeometric_lb_95"]
+                base_entry["meets_threshold"] = meets_threshold
                 base_entry["wilson_lb_95"] = audit_eval["wilson_lb_95"]
                 base_entry["clopper_pearson_lb_95"] = audit_eval["clopper_pearson_lb_95"]
-                eligible = bool(challenge_ok and ls_conflicts == 0 and hg_lb >= THRESHOLD)
+                eligible = bool(challenge_ok and ls_conflicts == 0 and meets_threshold)
                 base_entry["challenge_passed"] = challenge_ok
                 base_entry["eligible_for_ratification"] = eligible
                 base_entry["status"] = VERDICT_ELIGIBLE if eligible else VERDICT_HOLD
@@ -3809,17 +3971,29 @@ def evaluate_against_benchmarks(
 
         combined_strata[sk] = base_entry
 
+    littlesis_conflicts_total = sum(
+        int(v.get("littlesis_conflicts", 0)) for v in combined_strata.values()
+    )
+    all_strata_eligible = bool(combined_strata) and all(
+        bool(v["eligible_for_ratification"]) for v in combined_strata.values()
+    )
+
     pooled_audit: dict[str, Any] | None = None
     if pooled_N > 0 and pooled_n > 0:
         p_pt = pooled_k / pooled_n
+        pooled_hg_lb = hypergeometric_lower_bound(pooled_N, pooled_n, pooled_k, alpha=ALPHA)
         pooled_audit = {
             "all_strata_audited": all_strata_audited,
+            "all_strata_eligible": all_strata_eligible,
+            "all_challenge_passed": challenge_ok,
+            "littlesis_conflicts_total": littlesis_conflicts_total,
             "N_total": pooled_N,
             "n_effective_total": pooled_n,
             "k_effective_total": pooled_k,
             "errors_total": pooled_n - pooled_k,
+            "meets_threshold": bool(pooled_hg_lb >= THRESHOLD),
             "point_precision": round(p_pt, 6),
-            "hypergeometric_lb_95": round(hypergeometric_lower_bound(pooled_N, pooled_n, pooled_k, alpha=ALPHA), 6),
+            "hypergeometric_lb_95": round(pooled_hg_lb, 6),
             "wilson_lb_95": round(wilson_one_sided_lower(p_pt, float(pooled_n), alpha=ALPHA), 6),
             "clopper_pearson_lb_95": round(_clopper_pearson_one_sided_lower(pooled_k, pooled_n, alpha=ALPHA), 6),
         }

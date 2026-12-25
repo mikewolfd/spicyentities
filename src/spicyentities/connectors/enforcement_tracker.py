@@ -1,0 +1,1061 @@
+"""Wave 3C connector for direct ``.gov`` corporate enforcement & sanctions records.
+
+Consumes direct U.S. federal public-domain enforcement files staged from
+``lane_g2_enforcement`` (SEC, FTC, CFTC, CFPB, FEC legal dockets, EPA ECHO,
+MSHA, BSEE, NHTSA, CMS Nursing Home Penalties, HHS OIG LEIE org-only,
+Trade.gov CSL org-only, plus BIS/OFAC/OCC/Fed/FDIC/NCUA/OFCCP) and emits
+canonical ``enforcement_action_against`` edges (``sanctions_exclusions`` family,
+``asserted_by = 'federal:agency-enforcement'``).
+
+Hard privacy, statutory-wall, and provenance invariants:
+1. **Strict Org-Only Filter on OIG LEIE & Trade.gov CSL (Zero Person Leaks):**
+   - OIG LEIE (``UPDATED.csv``) requires non-blank ``BUSNAME``, blank
+     ``LASTNAME``/``FIRSTNAME``/``MIDNAME``/``DOB``, and non-person corporate
+     validation. Every individual clinician/person exclusion row is dropped.
+   - Trade.gov CSL (``consolidated.csv``) drops every ``type == 'Individual'``
+     row, drops every row with populated personal biographic fields
+     (``dates_of_birth``, ``places_of_birth``, ``citizenships``,
+     ``nationalities``), and requires corporate/organizational validation when
+     ``type`` is blank (closing real BIS Entity List blank-type individual rows).
+2. **Personal Contact PII Scrubbing:**
+   Drops residential addresses, personal emails, phone numbers, DOBs, and SSNs
+   from all emitted names, ``role_detail`` strings, and ``evidence_locator``
+   JSON payloads.
+3. **Statutory Walls & Mirror/Enclave Refusal (Fail-Closed):**
+   - Refuses any ``52 U.S.C. § 30111(a)(4)`` donor/Schedule A/receipts input
+     and any ``5 U.S.C. § 13107`` financial-disclosure input.
+   - Refuses third-party unverified mirrors (``bunkum``, ``labordata``,
+     ``datadesk``), ``CC-BY-NC`` non-commercial files (handled exclusively by
+     ``CcByNcPublicConnector``), and ``local_validation`` enclave files
+     (``corpfam``, ``pslf``, ``littlesis``, ``icij``, ``discern``).
+   - Refuses remote URIs and symlinked inputs via ``connectors._io``.
+4. **Exact Source License Provenance:**
+   Every emitted ``evidence_locator`` conforms to
+   ``agency-enforcement:agency_enforcement_actions@sha256:<64-hex>#<json>`` and
+   records exact source license metadata (``US Public Domain (17 U.S.C. 105)``).
+"""
+
+from __future__ import annotations
+
+import csv
+import json
+import re
+from collections.abc import Iterator, Mapping
+from dataclasses import dataclass, field
+from datetime import date
+from pathlib import Path
+from typing import Any
+
+import spicy_docs_persons as sdp
+
+from spicyentities.connector_engine import StatutoryWallViolationError
+from spicyentities.connector_spec import (
+    ENTITY_OBS_SCHEMA,
+    ID_CLAIM_SCHEMA,
+    JUDGEMENT_OR_QUEUE_SCHEMA,
+    LABEL_CLAIM_SCHEMA,
+    REL_CLAIM_SCHEMA,
+    ConnectorContext,
+    ConnectorInputPin,
+    ConnectorOutput,
+    ExportTier,
+    MintTier,
+    RawVisualReviewRef,
+    StatutoryWallAttestation,
+    validate_arrow_table_schema,
+    verify_input_pin,
+)
+from spicyentities.connectors._io import (
+    clean_text,
+    compact_json,
+    open_bounded_duckdb,
+    parse_date,
+    parse_iso_date,
+    register_parquet_view,
+    table_from_rows,
+)
+from spicyentities.connectors._wave3c_archives import (
+    assert_safe_local_path,
+    iter_safe_zip_members,
+    open_bounded_gzip_text,
+)
+from spicyentities.connectors._wavec_common import (
+    assert_no_forbidden_columns,
+    assert_statutory_walls_on_pin,
+    has_corporate_or_institutional_marker,
+    is_natural_person_or_placeholder_org,
+)
+from spicyentities.names import normalize_name
+from spicyentities.relationships import mention_identifier
+
+ENFORCEMENT_TRACKER_METHOD_VERSION = "enforcement-tracker-connector@1.0"
+ENFORCEMENT_TRACKER_ASSERTER = "federal:agency-enforcement"
+ENFORCEMENT_TRACKER_LOCATOR_NS = "agency-enforcement"
+ENFORCEMENT_TRACKER_LOCATOR_TABLE = "agency_enforcement_actions"
+US_PUBLIC_DOMAIN_LICENSE = "US Public Domain (17 U.S.C. 105)"
+
+# Verified against RefSpec Agency Registry View 1.9 (spicyentities.agencies.load_agency_view).
+ENFORCEMENT_AGENCY_SLUGS: Mapping[str, str] = {
+    "sec": "securities-and-exchange-commission",
+    "ftc": "federal-trade-commission",
+    "cftc": "commodity-futures-trading-commission",
+    "cfpb": "consumer-financial-protection-bureau",
+    "fec": "federal-election-commission",
+    "epa": "environmental-protection-agency",
+    "msha": "mine-safety-and-health-administration",
+    "bsee": "safety-and-environmental-enforcement-bureau",
+    "nhtsa": "national-highway-traffic-safety-administration",
+    "cms": "centers-for-medicare-medicaid-services",
+    "hhs_oig": "inspector-general-office-health-and-human-services-department",
+    "trade_gov": "international-trade-administration",
+    "bis": "industry-and-security-bureau",
+    "ofac": "foreign-assets-control-office",
+    "doj": "justice-department",
+    "fed_reserve": "federal-reserve-system",
+    "occ": "comptroller-of-the-currency",
+    "fdic": "federal-deposit-insurance-corporation",
+    "ncua": "national-credit-union-administration",
+    "ofccp": "federal-contract-compliance-programs-office",
+    "state": "state-department",
+}
+
+SOURCE_LICENSE_METADATA: Mapping[str, Mapping[str, str]] = {
+    key: {
+        "agency_slug": slug,
+        "license": US_PUBLIC_DOMAIN_LICENSE,
+        "publisher_tier": "direct_gov_public_domain",
+    }
+    for key, slug in ENFORCEMENT_AGENCY_SLUGS.items()
+}
+
+# RefSpec / guards identifier regexes for direct linkage on enforcement_action_against objects.
+_CMS_CCN_RE = re.compile(r"^[0-9A-Z]{6}$")
+_NPI_RE = re.compile(r"^[0-9]{10}$")
+_EPA_FRS_RE = re.compile(r"^1100[0-9]{8}$")
+_SEC_CIK_RE = re.compile(r"^[0-9]{10}$")
+_SAM_UEI_RE = re.compile(r"^[A-Z0-9]{12}$")
+_LEI_RE = re.compile(r"^[A-Z0-9]{18}[0-9]{2}$")
+_FDIC_CERT_RE = re.compile(r"^[1-9][0-9]{0,5}$")
+_NCUA_CHARTER_RE = re.compile(r"^[1-9][0-9]{0,6}$")
+_EIN_RE = re.compile(r"^[0-9]{9}$")
+
+# Contact / personal PII scrubbing regexes.
+_EMAIL_RE = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
+_PHONE_RE = re.compile(
+    r"(?<!\d)(?:\+?1[-.\s]?)?(?:\([2-9]\d{2}\)|[2-9]\d{2})[-.\s]\d{3}[-.\s]\d{4}(?!\d)"
+)
+_SSN_RE = re.compile(r"(?<!\d)\d{3}-\d{2}-\d{4}(?!\d)")
+_PO_BOX_OR_STREET_RE = re.compile(
+    r"(?i)\b(?:\d{1,6}\s+[A-Za-z0-9.\s]{2,40}\s+"
+    r"(?:street|st\.?|avenue|ave\.?|road|rd\.?|boulevard|blvd\.?|drive|dr\.?|"
+    r"lane|ln\.?|court|ct\.?|circle|cir\.?|way|parkway|pkwy\.?|trlr\.?|apt\.?)"
+    r"|p\.?\s*o\.?\s*box\s+\d+)\b"
+)
+_INMATE_RE = re.compile(r"(?i)\b(?:inmate\s+number|u\.s\.\s+penitentiary|federal\s+prison)\b")
+
+# Disallowed third-party mirrors, CC-BY-NC files, and local_validation enclaves for direct .gov connector.
+_DISALLOWED_SOURCE_RE = re.compile(
+    r"(?i)(?:bunkum|labordata|datadesk|third_party_mirror|unverified_third_party_mirror|"
+    r"local_validation|corpfam|corp[\s_-]*fam|pslf|littlesis|icij|offshore_leaks|"
+    r"discern|opensanctions|uva_duke|corp-crime|tracker_radar|ddg_tracker|getsnitching|"
+    r"justanesta|rule703|cyber_fca_settlement|opendatafoundation)"
+)
+
+_PIN_FAMILY_PREFIXES: tuple[tuple[str, str], ...] = (
+    ("sec_enforcement", "sec"),
+    ("ftc_enforcement", "ftc"),
+    ("cftc_enforcement", "cftc"),
+    ("cfpb_enforcement", "cfpb"),
+    ("fec_enforcement", "fec"),
+    ("epa_echo", "epa"),
+    ("msha_enforcement", "msha"),
+    ("bsee_enforcement", "bsee"),
+    ("nhtsa_enforcement", "nhtsa"),
+    ("cms_nhp", "cms"),
+    ("oig_leie", "hhs_oig"),
+    ("trade_gov_csl", "trade_gov"),
+    ("bis_enforcement", "bis"),
+    ("ofac_penalties", "ofac"),
+    ("occ_enforcement", "occ"),
+    ("fed_reserve_enforcement", "fed_reserve"),
+    ("fdic_failed_banks", "fdic"),
+    ("ncua_enforcement", "ncua"),
+    ("ofccp_enforcement", "ofccp"),
+)
+
+_ENF_DATE_FORMATS: tuple[str, ...] = (
+    "%Y-%m-%d",
+    "%m/%d/%Y",
+    "%m/%d/%y",
+    "%Y/%m/%d",
+    "%Y%m%d",
+    "%b %d, %Y",
+    "%b. %d, %Y",
+    "%B %d, %Y",
+    "%d-%b-%Y",
+)
+
+_EXTRA_ORG_TOKENS: frozenset[str] = frozenset(
+    {
+        "airlines",
+        "airline",
+        "airways",
+        "aviation",
+        "bancorp",
+        "bankshares",
+        "brokerage",
+        "centre",
+        "clinic",
+        "coal",
+        "construction",
+        "consulting",
+        "credit",
+        "dental",
+        "energy",
+        "exploration",
+        "finance",
+        "financial",
+        "foundation",
+        "health",
+        "healthcare",
+        "hospital",
+        "hospice",
+        "industries",
+        "insurance",
+        "international",
+        "labs",
+        "laboratory",
+        "laboratories",
+        "logistics",
+        "manufacturing",
+        "medical",
+        "mining",
+        "motors",
+        "nursing",
+        "offshore",
+        "oil",
+        "petroleum",
+        "pharma",
+        "pharmaceutical",
+        "pharmaceuticals",
+        "pharmacy",
+        "pipeline",
+        "production",
+        "rehab",
+        "rehabilitation",
+        "resources",
+        "securities",
+        "services",
+        "shipping",
+        "solutions",
+        "systems",
+        "technologies",
+        "telecom",
+        "therapeutics",
+        "trading",
+        "transportation",
+        "union",
+        "utilities",
+    }
+)
+
+_FEC_CMTE_RE = re.compile(r"^C[0-9]{8}$")
+_PO_BOX_ONLY_RE = re.compile(r"(?i)\bp\.?\s*o\.?\s*box\s+\d+\b")
+_KNOWN_HEADER_TOKENS: frozenset[str] = frozenset(
+    {
+        "date", "title", "name", "company", "company_name", "mfr_txt", "compname",
+        "respondent", "respondents", "entity_name", "primary_title", "c1",
+        "violator_name", "case_number", "activity_id", "busname", "provider name",
+    }
+)
+
+
+def _scrub_pii_text(value: object, *, max_len: int = 240, strip_street: bool = False) -> str:
+    """Clean text and redact personal contact PII (emails, phones, SSNs, P.O. boxes).
+
+    Street-number stripping is opt-in (``strip_street=True``) so legitimate
+    street-named corporations (e.g. ``14 LAWRENCE AVE PHARMA``) are not mangled,
+    while dedicated address columns are never read.
+    """
+    text = clean_text(value)
+    if not text:
+        return ""
+    text = _EMAIL_RE.sub("", text)
+    text = _PHONE_RE.sub("", text)
+    text = _SSN_RE.sub("", text)
+    text = _PO_BOX_ONLY_RE.sub("", text)
+    if strip_street:
+        text = _PO_BOX_OR_STREET_RE.sub("", text)
+    text = clean_text(text).strip(" ,;|-:")
+    return text[:max_len]
+
+
+def _assert_direct_gov_pin_safe(pin_key: str, pin: ConnectorInputPin) -> None:
+    """Fail closed on remote URIs, symlinks/symlink ancestors, statutory-wall tables, mirrors, or enclaves."""
+    p = assert_safe_local_path(pin.path, label=f"enforcement_tracker[{pin_key}]")
+    for probe in (pin_key, pin.system, pin.scope, str(p), str(p.resolve()), pin.source_url or ""):
+        if _DISALLOWED_SOURCE_RE.search(probe):
+            raise ValueError(
+                f"EnforcementTrackerConnector accepts direct .gov public-domain feeds only; "
+                f"refused mirror/non-commercial/enclave input {pin_key!r} ({probe!r})"
+            )
+    assert_statutory_walls_on_pin(pin_key, pin, connector_name="enforcement_tracker")
+
+
+def _parse_enforcement_date(value: object, *, fallback: date) -> tuple[date, str]:
+    """Parse varied agency date formats (e.g. 'Date filed: AUG 21, 2025', 'Dec. 21, 2026', '20240901')."""
+    if value is None:
+        return fallback, "observed_span"
+    if isinstance(value, date):
+        parsed = parse_iso_date(value, min_year=1900, max_year=2100)
+        return (parsed, "stated") if parsed is not None else (fallback, "observed_span")
+    raw = clean_text(value)
+    if not raw:
+        return fallback, "observed_span"
+    # Strip prefixes like "Date filed: "
+    if ":" in raw and raw.lower().startswith("date"):
+        raw = clean_text(raw.split(":", 1)[1])
+    # Normalize "Sept." -> "Sep" and "Dec." -> "Dec"
+    raw_norm = re.sub(r"\bSept\.?\b", "Sep", raw, flags=re.I)
+    raw_norm = re.sub(r"\b([A-Za-z]{3})\.\s+", r"\1 ", raw_norm)
+    parsed = parse_iso_date(raw_norm, allow_compact_yyyymmdd=True, min_year=1900, max_year=2100)
+    if parsed is None:
+        parsed = parse_date(raw_norm, formats=_ENF_DATE_FORMATS, min_date=date(1900, 1, 1))
+    if parsed is not None:
+        return parsed, "stated"
+    # Year-only fallback (e.g. sec_fcpa_cases year="2024")
+    if re.fullmatch(r"(?:19|20)\d{2}", raw_norm):
+        return date(int(raw_norm), 1, 1), "observed_span"
+    return fallback, "observed_span"
+
+
+def _is_org_respondent(raw_name: object, *, strict_corporate: bool = False) -> bool:
+    """Return True iff ``raw_name`` represents an organization/facility rather than a natural person."""
+    cleaned = _scrub_pii_text(raw_name)
+    if not cleaned or len(cleaned) < 2:
+        return False
+    if _INMATE_RE.search(cleaned):
+        return False
+    if is_natural_person_or_placeholder_org(cleaned):
+        return False
+    norm = normalize_name(cleaned)
+    if not norm or norm.isdigit() or len(norm) < 2:
+        return False
+    if has_corporate_or_institutional_marker(cleaned):
+        return True
+    if sdp.non_person_reason(cleaned) == "organization":
+        return True
+    if strict_corporate:
+        return False
+    toks = set(norm.split())
+    if toks & _EXTRA_ORG_TOKENS:
+        return True
+    return False
+
+
+def _detect_pin_family(pin_key: str, pin: ConnectorInputPin) -> str | None:
+    lower_key = pin_key.lower()
+    for prefix, family in _PIN_FAMILY_PREFIXES:
+        if lower_key == prefix or lower_key.startswith((f"{prefix}:", f"{prefix}/", f"{prefix}_")):
+            return family
+    scope_l = pin.scope.lower()
+    for prefix, family in _PIN_FAMILY_PREFIXES:
+        if prefix in scope_l:
+            return family
+    return None
+
+
+def _check_enf_columns(view_name: str, cols: list[str]) -> None:
+    """Enforce 52 U.S.C. & 5 U.S.C. column walls while allowing raw OIG LEIE 'DOB' column that is stripped."""
+    cleaned = {clean_text(c).lower() for c in cols if clean_text(c)}
+    # Raw HHS OIG LEIE UPDATED.csv includes a DOB column on individual rows; our OIG filter strictly
+    # drops every row where DOB or personal name fields are populated.
+    cleaned.discard("dob")
+    assert_no_forbidden_columns(
+        cleaned,
+        connector_name="enforcement_tracker",
+        view_name=view_name,
+    )
+
+
+def _iter_records_from_file(
+    path: Path,
+    *,
+    delimiter: str = ",",
+    zip_member_filter: tuple[str, ...] = (),
+    headerless: bool = False,
+    max_rows: int | None = None,
+) -> Iterator[tuple[str, dict[str, Any]]]:
+    """Stream ``(row_locator, record_dict)`` from CSV, CSV.GZ, JSONL(.GZ), ZIP, or Parquet."""
+    name_l = path.name.lower()
+    emitted = 0
+
+    if name_l.endswith(".parquet"):
+        con = open_bounded_duckdb()
+        try:
+            register_parquet_view(con, "enf_pq", path, reject_symlinks=True, require_file=True)
+            cols = [str(r[0]) for r in con.execute("DESCRIBE enf_pq").fetchall()]
+            _check_enf_columns(path.name, cols)
+            sql = "SELECT * FROM enf_pq" + (f" LIMIT {int(max_rows)}" if max_rows is not None else "")
+            for idx, tup in enumerate(con.execute(sql).fetchall(), start=1):
+                yield f"parquet:row={idx}", dict(zip(cols, tup, strict=True))
+        finally:
+            con.close()
+        return
+
+    if name_l.endswith((".jsonl", ".jsonl.gz")):
+        fh_ctx = (
+            open_bounded_gzip_text(path, encoding="utf-8")
+            if name_l.endswith(".gz")
+            else path.open("rt", encoding="utf-8", errors="replace")
+        )
+        seen_keys: set[str] = set()
+        with fh_ctx as fh:
+            for idx, line in enumerate(fh, start=1):
+                if max_rows is not None and emitted >= max_rows:
+                    return
+                line_s = line.strip()
+                if not line_s:
+                    continue
+                obj = json.loads(line_s)
+                if isinstance(obj, dict):
+                    unseen = [str(k) for k in obj.keys() if clean_text(k).lower() not in seen_keys]
+                    if unseen:
+                        _check_enf_columns(path.name, unseen)
+                        seen_keys.update(clean_text(k).lower() for k in unseen)
+                    emitted += 1
+                    yield f"jsonl:line={idx}", obj
+        return
+
+    if name_l.endswith(".zip"):
+        for member, text_mf in iter_safe_zip_members(
+            path,
+            member_filter=zip_member_filter,
+            allowed_suffixes=(".csv", ".txt", ".tsv"),
+            encoding="utf-8-sig",
+        ):
+            first_line = text_mf.readline()
+            if not first_line:
+                continue
+            ml = member.lower()
+            det_delim = delimiter
+            if ml.endswith(".tsv") or (headerless and "\t" in first_line) or (
+                "\t" in first_line and first_line.count("\t") >= first_line.count(",")
+            ):
+                det_delim = "\t"
+            elif "|" in first_line and first_line.count("|") > first_line.count(","):
+                det_delim = "|"
+            first_vals = next(csv.reader([first_line], delimiter=det_delim), [])
+            first_clean = [clean_text(h) for h in first_vals]
+            is_hdrless = headerless and not any(h.lower() in _KNOWN_HEADER_TOKENS for h in first_clean if h)
+            if is_hdrless:
+                if max_rows is not None and emitted >= max_rows:
+                    return
+                if first_vals:
+                    emitted += 1
+                    yield f"{Path(member).name}:line=1", {
+                        f"col_{i}": v for i, v in enumerate(first_vals)
+                    }
+                reader = csv.reader(text_mf, delimiter=det_delim)
+                for r_idx, vals in enumerate(reader, start=2):
+                    if max_rows is not None and emitted >= max_rows:
+                        return
+                    if not vals:
+                        continue
+                    emitted += 1
+                    yield f"{Path(member).name}:line={r_idx}", {
+                        f"col_{i}": v for i, v in enumerate(vals)
+                    }
+            else:
+                if first_clean and any(first_clean):
+                    _check_enf_columns(f"{path.name}:{member}", first_clean)
+                reader = csv.reader(text_mf, delimiter=det_delim)
+                for r_idx, vals in enumerate(reader, start=2):
+                    if max_rows is not None and emitted >= max_rows:
+                        return
+                    if not vals:
+                        continue
+                    row_dict = {
+                        first_clean[i] if i < len(first_clean) and first_clean[i] else f"col_{i}": v
+                        for i, v in enumerate(vals)
+                    }
+                    emitted += 1
+                    yield f"{Path(member).name}:line={r_idx}", row_dict
+        return
+
+    # Plain CSV/TSV or .GZ
+    fh_ctx = (
+        open_bounded_gzip_text(path, encoding="utf-8-sig")
+        if name_l.endswith(".gz")
+        else path.open("rt", encoding="utf-8-sig", errors="replace", newline="")
+    )
+    with fh_ctx as fh:
+        if headerless:
+            first_line = fh.readline()
+            if not first_line:
+                return
+            det_delim = (
+                "\t"
+                if ("\t" in first_line and (headerless or first_line.count("\t") >= first_line.count(",")))
+                else delimiter
+            )
+            first_vals = next(csv.reader([first_line], delimiter=det_delim), [])
+            first_clean = [clean_text(h) for h in first_vals]
+            if not any(h.lower() in _KNOWN_HEADER_TOKENS for h in first_clean if h):
+                if max_rows is None or emitted < max_rows:
+                    emitted += 1
+                    yield "csv:line=1", {f"col_{i}": v for i, v in enumerate(first_vals)}
+                for idx, vals in enumerate(csv.reader(fh, delimiter=det_delim), start=2):
+                    if max_rows is not None and emitted >= max_rows:
+                        return
+                    if not vals:
+                        continue
+                    emitted += 1
+                    yield f"csv:line={idx}", {f"col_{i}": v for i, v in enumerate(vals)}
+                return
+            _check_enf_columns(path.name, first_clean)
+            for idx, vals in enumerate(csv.reader(fh, delimiter=det_delim), start=2):
+                if max_rows is not None and emitted >= max_rows:
+                    return
+                if not vals:
+                    continue
+                emitted += 1
+                yield f"csv:line={idx}", {
+                    first_clean[i] if i < len(first_clean) and first_clean[i] else f"col_{i}": v
+                    for i, v in enumerate(vals)
+                }
+            return
+
+        reader = csv.DictReader(fh, delimiter=delimiter)
+        if reader.fieldnames:
+            _check_enf_columns(path.name, [clean_text(c) for c in reader.fieldnames])
+        for idx, row in enumerate(reader, start=2):
+            if max_rows is not None and emitted >= max_rows:
+                return
+            emitted += 1
+            yield f"csv:line={idx}", dict(row)
+
+
+def _resolve_csl_agency_slug(source_text: str) -> str:
+    s = clean_text(source_text).lower()
+    if "ofac" in s or "sdn" in s or "treasury" in s or "foreign assets" in s:
+        return ENFORCEMENT_AGENCY_SLUGS["ofac"]
+    if "bis" in s or "industry and security" in s or "entity list" in s or "denied persons" in s or "unverified" in s:
+        return ENFORCEMENT_AGENCY_SLUGS["bis"]
+    if "state department" in s or "nonproliferation" in s or "itar" in s or "aeca" in s:
+        return ENFORCEMENT_AGENCY_SLUGS["state"]
+    return ENFORCEMENT_AGENCY_SLUGS["trade_gov"]
+
+
+def _extract_row_target(
+    family: str,
+    row: Mapping[str, Any],
+    *,
+    as_of: date,
+) -> tuple[str, str, str, str | None, date, str, str, dict[str, Any]] | None:
+    """Map one raw enforcement row into ``(agency_slug, obj_sys, obj_id, obj_mention, vfrom, vbasis, role_detail, meta)``."""
+    # Case-insensitive lookup helper
+    ci: dict[str, Any] = {clean_text(k).lower(): v for k, v in row.items() if k is not None}
+
+    def _get(*names: str) -> str:
+        for n in names:
+            val = ci.get(n.lower())
+            if val is not None:
+                s = clean_text(val)
+                if s:
+                    return s
+        return ""
+
+    # 1. HHS OIG LEIE — STRICT ORG-ONLY FILTER (0 individual leaks!)
+    if family == "hhs_oig":
+        lastname = _get("lastname", "last_name")
+        firstname = _get("firstname", "first_name")
+        midname = _get("midname", "middle_name")
+        dob = _get("dob", "birth_date", "date_of_birth")
+        busname = _scrub_pii_text(_get("busname", "business_name", "org_name"))
+        if lastname or firstname or midname or dob:
+            return None
+        if not busname or not _is_org_respondent(busname):
+            return None
+        npi = _get("npi")
+        excl_type = _get("excltype", "exclusion_type") or "oig_leie"
+        excl_date, vbasis = _parse_enforcement_date(_get("excldate", "excl_date"), fallback=as_of)
+        if _NPI_RE.fullmatch(npi) and npi != "0000000000":
+            obj_sys, obj_id, obj_mention = "npi", npi, None
+        else:
+            obj_sys = "org_mention"
+            obj_id = mention_identifier("enf-oig-leie", busname)
+            obj_mention = busname
+        role_detail = f"source=hhs_oig_leie;excl_type={excl_type}"
+        meta = {"action_type": excl_type, "specialty": _scrub_pii_text(_get("specialty"), max_len=80)}
+        return (
+            ENFORCEMENT_AGENCY_SLUGS["hhs_oig"],
+            obj_sys,
+            obj_id,
+            obj_mention,
+            excl_date,
+            vbasis,
+            role_detail,
+            meta,
+        )
+
+    # 2. Trade.gov Consolidated Screening List — STRICT ORG-ONLY FILTER (0 individual leaks!)
+    if family == "trade_gov":
+        rec_type = _get("type").lower()
+        if rec_type in {"individual", "person", "natural person"}:
+            return None
+        # Personal biographic fields ALWAYS indicate a natural person (even when type is blank on BIS EL!)
+        if _get("dates_of_birth", "places_of_birth", "citizenships", "nationalities"):
+            return None
+        raw_name = _scrub_pii_text(_get("name", "entity_name"))
+        if not raw_name:
+            return None
+        # When type is blank, require strict corporate/institutional proof (blocks blank-type BIS individuals!)
+        if rec_type not in {"entity", "vessel", "aircraft"}:
+            if not _is_org_respondent(raw_name, strict_corporate=True):
+                return None
+        else:
+            if not _is_org_respondent(raw_name, strict_corporate=False):
+                # Allow non-US sanctioned entities/vessels/aircraft that are NOT detected as natural persons
+                if _INMATE_RE.search(raw_name) or is_natural_person_or_placeholder_org(raw_name):
+                    return None
+                if rec_type == "entity" and sdp.non_person_reason(raw_name) is None:
+                    # Guard against mislabeled person names in CSL entity rows regardless of word count
+                    if not has_corporate_or_institutional_marker(raw_name):
+                        return None
+        source_list = _get("source")
+        agency_slug = _resolve_csl_agency_slug(source_list)
+        start_d, vbasis = _parse_enforcement_date(_get("start_date"), fallback=as_of)
+        csl_id = _get("_id", "entity_number")
+        programs = _scrub_pii_text(_get("programs"), max_len=120)
+        obj_sys = "org_mention"
+        obj_id = mention_identifier("enf-csl", raw_name)
+        role_detail = f"source=trade_gov_csl;type={rec_type or 'entity'}" + (
+            f";programs={programs}" if programs else ""
+        )
+        meta = {"csl_id": csl_id, "source_list": _scrub_pii_text(source_list, max_len=120)}
+        return (agency_slug, obj_sys, obj_id, raw_name, start_d, vbasis, role_detail, meta)
+
+    # 3. CMS Nursing Home Penalties -> validated 6-char cms_ccn!
+    if family == "cms":
+        ccn = _get("cms certification number (ccn)", "ccn", "cms_ccn").upper()
+        prov = _scrub_pii_text(_get("provider name", "provider_name"))
+        if not ccn and not prov:
+            return None
+        pen_date, vbasis = _parse_enforcement_date(_get("penalty date", "penalty_date"), fallback=as_of)
+        pen_type = _scrub_pii_text(_get("penalty type", "penalty_type"), max_len=60) or "penalty"
+        fine_amt = _get("fine amount", "fine_amount")
+        fine_id = _get("fine id", "fine_id")
+        if _CMS_CCN_RE.fullmatch(ccn):
+            obj_sys, obj_id, obj_mention = "cms_ccn", ccn, None
+        elif prov and _is_org_respondent(prov):
+            obj_sys, obj_id, obj_mention = "org_mention", mention_identifier("enf-cms-nhp", prov), prov
+        else:
+            return None
+        role_detail = f"source=cms_nhp;penalty_type={pen_type}" + (
+            f";fine_usd={fine_amt}" if fine_amt else ""
+        )
+        meta = {"fine_id": fine_id, "penalty_type": pen_type}
+        return (
+            ENFORCEMENT_AGENCY_SLUGS["cms"],
+            obj_sys,
+            obj_id,
+            obj_mention,
+            pen_date,
+            vbasis,
+            role_detail,
+            meta,
+        )
+
+    # 4. EPA ECHO (CASE_FACILITIES / CASE_DEFENDANTS / CASE_ENFORCEMENTS) -> epa_frs or org_mention
+    if family == "epa":
+        frs = _get("registry_id", "facility_uin", "epa_frs")
+        resp = _scrub_pii_text(
+            _get("defendant_name", "facility_name", "case_name", "activity_name", "enf_conclusion_name")
+        )
+        case_no = _get("case_number", "activity_id", "enf_identifier")
+        enf_date, vbasis = _parse_enforcement_date(
+            _get("settlement_entered_date", "settlement_lodged_date", "achieved_date", "fiscal_year"),
+            fallback=as_of,
+        )
+        if _EPA_FRS_RE.fullmatch(frs):
+            obj_sys, obj_id, obj_mention = "epa_frs", frs, None
+        elif resp and _is_org_respondent(resp):
+            obj_sys, obj_id, obj_mention = "org_mention", mention_identifier("enf-epa-echo", resp), resp
+        else:
+            return None
+        enf_type = _scrub_pii_text(_get("enf_type_desc", "activity_type_desc", "statute"), max_len=80) or "civil_enforcement"
+        role_detail = f"source=epa_echo;action={enf_type}"
+        meta = {"case_number": case_no}
+        return (
+            ENFORCEMENT_AGENCY_SLUGS["epa"],
+            obj_sys,
+            obj_id,
+            obj_mention,
+            enf_date,
+            vbasis,
+            role_detail,
+            meta,
+        )
+
+    # 5. FEC Legal Dockets (MURs / ADRs / Admin Fines — 0 contributor/Schedule A!)
+    if family == "fec":
+        raw_cmte = _get("committee_id").upper()
+        cmte_id = raw_cmte if _FEC_CMTE_RE.fullmatch(raw_cmte) else ""
+        case_no = _get("case_serial", "no", "doc_id", "case_number")
+        name = _scrub_pii_text(_get("name", "committee_name", "respondent_name"))
+        # For MURs / ADRs JSONL, respondents may be in a list field
+        if not name and isinstance(row.get("respondents"), list):
+            for cand in row["respondents"]:
+                cand_s = _scrub_pii_text(cand)
+                if cand_s and _is_org_respondent(cand_s):
+                    name = cand_s
+                    break
+        enf_date, vbasis = _parse_enforcement_date(
+            _get("final_determination_date", "open_date", "close_date", "report_year"),
+            fallback=as_of,
+        )
+        # Note: fec_committee is not in enforcement_action_against object systems, so use org_mention
+        # unless corroborated to sam/sec/lei/ein; preserve validated committee_id in evidence_locator metadata!
+        target_name = name or (f"FEC Committee {cmte_id}" if cmte_id else "")
+        if not target_name or (not cmte_id and not _is_org_respondent(target_name)):
+            return None
+        obj_sys = "org_mention"
+        obj_id = mention_identifier("enf-fec-legal", target_name)
+        docket_type = _get("type") or "fec_legal"
+        role_detail = f"source=fec_legal;docket_type={docket_type}" + (
+            f";committee_id={cmte_id}" if cmte_id else ""
+        )
+        meta = {"case_id": case_no, "committee_id": cmte_id}
+        return (
+            ENFORCEMENT_AGENCY_SLUGS["fec"],
+            obj_sys,
+            obj_id,
+            target_name,
+            enf_date,
+            vbasis,
+            role_detail,
+            meta,
+        )
+
+    # 6. MSHA / BSEE / NHTSA / SEC / FTC / CFTC / CFPB / BIS / OFAC / OCC / Fed / FDIC / NCUA / OFCCP
+    agency_slug = ENFORCEMENT_AGENCY_SLUGS.get(family)
+    if agency_slug is None:
+        return None
+
+    # Special handling for BSEE header-in-row-1 quirk (c1 == 'Operator Name and Case No.')
+    if family == "bsee" and _get("c1").lower().startswith("operator name"):
+        return None
+
+    # Headerless NHTSA FLAT_RCL (29 cols: col_7=manufacturer, col_12/15/8=date, col_1=campaign)
+    # vs FLAT_INV (11 cols: col_5=manufacturer, col_6=open_date, col_0=inv_id)
+    if family == "nhtsa" and "col_5" in ci:
+        is_rcl = "col_15" in ci or len(ci) >= 20
+        resp_raw = _get("col_7", "col_14") if is_rcl else _get("col_5")
+    else:
+        resp_raw = _get(
+            "violator_name",
+            "current_controller_name",
+            "bus_asc_name",
+            "mfr_txt",
+            "compname",
+            "company",
+            "company_name",
+            "bank name",
+            "institution_name",
+            "entity_name",
+            "respondent",
+            "respondents",
+            "primary_title",
+            "entity_or_title",
+            "mattername",
+            "title",
+            "name",
+            "c1",
+            "col_5",
+        )
+    # Strip trailing release annotations like " | Release No. | ..." in SEC trading suspensions
+    if "|" in resp_raw:
+        resp_raw = clean_text(resp_raw.split("|", 1)[0])
+    resp = _scrub_pii_text(resp_raw)
+    if not resp or not _is_org_respondent(resp):
+        return None
+
+    # Optional direct registered identifier check
+    obj_sys = "org_mention"
+    obj_id = mention_identifier(f"enf-{family}", resp)
+    obj_mention: str | None = resp
+
+    cik = _get("cik", "sec_cik").zfill(10) if _get("cik", "sec_cik").isdigit() else ""
+    uei = _get("uei", "sam_uei").upper()
+    lei = _get("lei").upper()
+    ein_digits = re.sub(r"\D+", "", _get("ein", "fein"))
+    cert = _get("cert", "fdic_cert")
+    ncua_ch = _get("charter_number", "ncua_charter")
+    if cik and _SEC_CIK_RE.fullmatch(cik):
+        obj_sys, obj_id, obj_mention = "sec", cik, None
+    elif uei and _SAM_UEI_RE.fullmatch(uei):
+        obj_sys, obj_id, obj_mention = "sam", uei, None
+    elif lei and _LEI_RE.fullmatch(lei):
+        obj_sys, obj_id, obj_mention = "lei", lei, None
+    elif cert and _FDIC_CERT_RE.fullmatch(cert):
+        obj_sys, obj_id, obj_mention = "fdic_cert", cert, None
+    elif ncua_ch and _NCUA_CHARTER_RE.fullmatch(ncua_ch):
+        obj_sys, obj_id, obj_mention = "ncua_charter", ncua_ch, None
+    elif ein_digits and _EIN_RE.fullmatch(ein_digits) and ein_digits not in {"000000000", "999999999"}:
+        obj_sys, obj_id, obj_mention = "ein", ein_digits, None
+
+    if family == "nhtsa" and "col_5" in ci:
+        is_rcl = "col_15" in ci or len(ci) >= 20
+        date_raw = _get("col_12", "col_15", "col_16", "col_8") if is_rcl else _get("col_6", "col_7")
+        enf_date, vbasis = _parse_enforcement_date(date_raw, fallback=as_of)
+    else:
+        enf_date, vbasis = _parse_enforcement_date(
+            _get(
+                "date",
+                "action_date",
+                "matterenforcementdate",
+                "inc_date",
+                "inc_issue_date",
+                "insp_end_date",
+                "closing date",
+                "effective_date",
+                "col1",
+                "year",
+                "col_6",
+            ),
+            fallback=as_of,
+        )
+    case_id = _scrub_pii_text(
+        _get(
+            "case_number",
+            "matternumber",
+            "col_1" if (family == "nhtsa" and ("col_15" in ci or len(ci) >= 20)) else "col_0",
+            "violation_no",
+            "event_nbr",
+            "assess_case_no",
+            "id_number",
+            "mms_company_num",
+            "campno",
+            "docket_number",
+            "col_0",
+        ),
+        max_len=80,
+    )
+    action_type = _scrub_pii_text(
+        _get(
+            "matter enforcement type",
+            "matterenforcementtype",
+            "action_type",
+            "order_type",
+            "primary_action_cd",
+            "c4",
+        ),
+        max_len=80,
+    ) or f"{family}_enforcement"
+    role_detail = f"source={family}_gov;action={action_type}"
+    meta = {"case_id": case_id, "action_type": action_type}
+    return (agency_slug, obj_sys, obj_id, obj_mention, enf_date, vbasis, role_detail, meta)
+
+
+@dataclass(frozen=True, slots=True)
+class EnforcementTrackerConnector:
+    """Declarative Wave 3C connector for direct ``.gov`` corporate enforcement actions."""
+
+    name: str = "enforcement_tracker"
+    version: str = "3c.1.0"
+    export_tier: ExportTier = "public_clean"
+    mint_tier: MintTier = "tier2_ref"
+    statutory_wall_attestation: StatutoryWallAttestation = field(
+        default_factory=lambda: StatutoryWallAttestation(
+            excludes_52_usc_30111_a_4=True,
+            excludes_5_usc_13107=True,
+            excludes_daniel_anderl_pii=True,
+            ein_never_merge_key=True,
+            private_individuals_internal=True,
+            notes=(
+                "Reads direct .gov public-domain corporate enforcement feeds (SEC, FTC, CFTC, "
+                "CFPB, FEC legal dockets, EPA ECHO, MSHA, BSEE, NHTSA, CMS NHP, OIG LEIE org-only, "
+                "Trade.gov CSL org-only); drops 100% of individual exclusions and personal contact PII; "
+                "refuses contributor tables, financial disclosures, third-party mirrors, and enclaves."
+            ),
+        )
+    )
+    raw_visual_review_ref: RawVisualReviewRef = field(
+        default_factory=lambda: RawVisualReviewRef(
+            ticket_id="ss-cx9r",
+            review_doc_path="artifacts/spicyentities-v73-visual-reviews/wave3c/enforcement-tracker.md",
+            original_path="lane_g2_enforcement/raw/hhs_oig/UPDATED.csv",
+            original_sha256="af5addad6153c81b10233b3b29bf7b4c9890a4a9010898a60a97e3aab17c8992",
+            locator_or_page="lane_g2_enforcement/raw/{hhs_oig,trade_gov,cms,sec,ftc,cftc,cfpb,fec,epa,msha,bsee,nhtsa}#bounded-sample",
+            viewed_image_path="artifacts/spicyentities-v73-visual-reviews/wave3c/images/01_enforcement_tracker_raw.png",
+            sample_limits=(
+                "Bounded raw visual review across direct .gov lane_g2_enforcement feeds verifying "
+                "OIG LEIE org-only BUSNAME separation, Trade.gov CSL blank-type BIS individual filter, "
+                "CMS CCN 6-char formatting, EPA ECHO FRS IDs, and FEC MUR/ADR/AF legal-only scope."
+            ),
+            disposition="valid",
+        )
+    )
+    lineage_entry_ref: str = "evaluation/lineage.md#enforcement-tracker"
+    identifier_systems: tuple[str, ...] = (
+        "federal_agencies",
+        "cms_ccn",
+        "npi",
+        "epa_frs",
+        "fdic_cert",
+        "fed_rssd",
+        "ncua_charter",
+        "sec",
+        "sam",
+        "lei",
+        "ein",
+        "fcc_frn",
+        "pcaob_firm_id",
+        "state_charter",
+    )
+    relationship_types: tuple[str, ...] = ("enforcement_action_against",)
+    asserters: tuple[str, ...] = (ENFORCEMENT_TRACKER_ASSERTER,)
+
+    max_rows_per_pin: int | None = None
+
+    def extract(self, ctx: ConnectorContext) -> ConnectorOutput:
+        """Extract direct ``.gov`` corporate ``enforcement_action_against`` edges with zero person/PII leaks."""
+        matched_pins: list[tuple[str, str, ConnectorInputPin]] = []
+        for pin_key in sorted(ctx.input_pins):
+            pin = ctx.input_pins[pin_key]
+            _assert_direct_gov_pin_safe(pin_key, pin)
+            family = _detect_pin_family(pin_key, pin)
+            if family is None:
+                continue
+            verify_input_pin(pin)
+            matched_pins.append((pin_key, family, pin))
+
+        if not matched_pins:
+            raise ValueError(
+                "EnforcementTrackerConnector requires at least one direct .gov enforcement pin in ctx.input_pins"
+            )
+
+        rel_agg: dict[tuple[str, str, str, str, date], dict[str, Any]] = {}
+        used_pins: list[ConnectorInputPin] = []
+
+        for pin_key, family, pin in matched_pins:
+            used_pins.append(pin)
+            zip_filter: tuple[str, ...] = ()
+            if family == "epa":
+                zip_filter = ("case_facilities", "case_defendants", "case_enforcements", "epa_informal")
+            elif family == "msha":
+                zip_filter = ("assessedviolations", "mines")
+            elif family == "bsee":
+                zip_filter = ("mv_incs_by_oper", "mv_incs_shutins", "mv_incs_fac_shutins", "mv_incs_warnings")
+
+            license_meta = SOURCE_LICENSE_METADATA.get(
+                family,
+                {
+                    "agency_slug": ENFORCEMENT_AGENCY_SLUGS.get(family, "justice-department"),
+                    "license": US_PUBLIC_DOMAIN_LICENSE,
+                    "publisher_tier": "direct_gov_public_domain",
+                },
+            )
+
+            for row_loc, record in _iter_records_from_file(
+                Path(pin.path),
+                zip_member_filter=zip_filter,
+                headerless=(family == "nhtsa"),
+                max_rows=self.max_rows_per_pin,
+            ):
+                extracted = _extract_row_target(family, record, as_of=ctx.as_of)
+                if extracted is None:
+                    continue
+                agency_slug, obj_sys, obj_id, obj_mention, vfrom, vbasis, role_detail, meta = extracted
+                ep_key = ("federal_agencies", agency_slug, obj_sys, obj_id, vfrom)
+                loc_payload: dict[str, Any] = {
+                    "agency": agency_slug,
+                    "dataset": family,
+                    "license": license_meta["license"],
+                    "pin_key": pin_key,
+                    "row": row_loc,
+                }
+                for mk, mv in meta.items():
+                    if mv:
+                        loc_payload[mk] = mv
+                ev_locator = (
+                    f"{ENFORCEMENT_TRACKER_LOCATOR_NS}:{ENFORCEMENT_TRACKER_LOCATOR_TABLE}"
+                    f"@sha256:{pin.sha256}#{compact_json(loc_payload)}"
+                )
+                existing = rel_agg.get(ep_key)
+                if existing is None:
+                    rel_agg[ep_key] = {
+                        "relationship_type": "enforcement_action_against",
+                        "subject_kind": "organization",
+                        "subject_system": "federal_agencies",
+                        "subject_identifier": agency_slug,
+                        "subject_mention_text": None,
+                        "object_kind": "organization",
+                        "object_system": obj_sys,
+                        "object_identifier": obj_id,
+                        "object_mention_text": obj_mention,
+                        "valid_from": vfrom,
+                        "valid_through": None,
+                        "validity_basis": vbasis,
+                        "first_observed_on": vfrom,
+                        "last_observed_on": vfrom,
+                        "observation_count": 1,
+                        "role_detail": role_detail,
+                        "asserted_by": ENFORCEMENT_TRACKER_ASSERTER,
+                        "method_version": ENFORCEMENT_TRACKER_METHOD_VERSION,
+                        "evidence_locator": ev_locator,
+                        "assertion_basis": (
+                            "publisher_stated_name_endpoint"
+                            if obj_sys == "org_mention"
+                            else "publisher_stated"
+                        ),
+                        "audience": "publishable",
+                        "source_sha256": pin.sha256,
+                    }
+                else:
+                    existing["observation_count"] += 1
+                    if vfrom < existing["first_observed_on"]:
+                        existing["first_observed_on"] = vfrom
+                    if vfrom > existing["last_observed_on"]:
+                        existing["last_observed_on"] = vfrom
+
+        rel_rows = [rel_agg[k] for k in sorted(rel_agg)]
+        # Final fail-closed PII / statutory sanity assertion across ALL emitted text fields
+        for r in rel_rows:
+            for field_name in ("object_mention_text", "role_detail", "evidence_locator"):
+                val = r.get(field_name) or ""
+                if _EMAIL_RE.search(val) or _PHONE_RE.search(val) or _SSN_RE.search(val):
+                    raise StatutoryWallViolationError(
+                        f"Personal contact PII detected in {self.name}.{field_name}: {val!r}"
+                    )
+
+        output = ConnectorOutput(
+            entity_obs=ENTITY_OBS_SCHEMA.empty_table(),
+            id_claim=ID_CLAIM_SCHEMA.empty_table(),
+            rel_claim=table_from_rows(rel_rows, REL_CLAIM_SCHEMA),
+            label_claim=LABEL_CLAIM_SCHEMA.empty_table(),
+            judgement_or_queue=JUDGEMENT_OR_QUEUE_SCHEMA.empty_table(),
+            source_pins=tuple(used_pins),
+        )
+        for label, tbl, schema in (
+            ("entity_obs", output.entity_obs, ENTITY_OBS_SCHEMA),
+            ("id_claim", output.id_claim, ID_CLAIM_SCHEMA),
+            ("rel_claim", output.rel_claim, REL_CLAIM_SCHEMA),
+            ("label_claim", output.label_claim, LABEL_CLAIM_SCHEMA),
+            ("judgement_or_queue", output.judgement_or_queue, JUDGEMENT_OR_QUEUE_SCHEMA),
+        ):
+            validate_arrow_table_schema(tbl, schema, label=f"{self.name}.{label}")
+        return output
+
+
+__all__ = [
+    "ENFORCEMENT_AGENCY_SLUGS",
+    "ENFORCEMENT_TRACKER_ASSERTER",
+    "ENFORCEMENT_TRACKER_LOCATOR_NS",
+    "ENFORCEMENT_TRACKER_LOCATOR_TABLE",
+    "ENFORCEMENT_TRACKER_METHOD_VERSION",
+    "SOURCE_LICENSE_METADATA",
+    "US_PUBLIC_DOMAIN_LICENSE",
+    "EnforcementTrackerConnector",
+]

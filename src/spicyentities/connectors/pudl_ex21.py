@@ -35,6 +35,7 @@ import json
 import math
 import re
 import tempfile
+import unicodedata
 from collections import Counter, defaultdict
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
@@ -153,17 +154,25 @@ _ASCII_LETTER_RE = re.compile(r"[A-Za-z]")
 _TOKEN_RE = re.compile(r"[a-z]+")
 _ALNUM_TOKEN_RE = re.compile(r"[a-z0-9]+")
 _CIK_DIGITS_RE = re.compile(r"^[0-9]{1,10}$")
-# Collapse dotted legal-form abbreviations without corrupting company initials like "A.B." or "J.C.".
+# Collapse multi-word and dotted legal-form abbreviations without splitting mid-acronym
+# (left anchor `(?<![A-Za-z0-9.])` and right anchor `(?![A-Za-z0-9])(?!\.[A-Za-z0-9])`
+# protect "U.S.A.", "A.L.P. Inc", "A.B.V. Inc", "C.V.S. Inc", "G.E. Capital", "S.C. Johnson").
+_MULTIWORD_LEGAL_SUFFIX_RE = re.compile(
+    r"(?i)(?<![A-Za-z0-9.])(?:"
+    r"s\.?\s+de\s+r\.?l\.?(?:\s+de\s+c\.?v\.?)?"
+    r"|s\.a\.?\s+r\.l\.?"
+    r")(?![A-Za-z0-9])(?!\.[A-Za-z0-9])"
+)
 _DOTTED_LEGAL_SUFFIX_RE = re.compile(
-    r"(?i)\b(?:"
+    r"(?i)(?<![A-Za-z0-9.])(?:"
     r"l\.l\.l\.p|l\.l\.c|l\.l\.p|l\.p|l\.c|"
     r"s\.a\.r\.l|s\.a\.s|s\.r\.l|s\.p\.a|s\.a|c\.v|b\.v|n\.v|r\.l|"
-    r"p\.l\.c|p\.c|p\.a|n\.a|a\.g|k\.k"
-    r")\.?(?=\s|$|[,;)\]/])"
+    r"p\.l\.c|p\.c|p\.a|n\.a|a\.g|k\.k|u\.s\.a"
+    r")\.?(?![A-Za-z0-9])(?!\.[A-Za-z0-9])"
 )
 
 # Unambiguous trailing legal suffixes and dangling connectors stripped iteratively from the
-# right edge only (preserving leading acronyms like "SCS Corporation" or "A & A S.R.L.").
+# right edge only (preserving leading acronyms like "SCS Corporation", "PA Darby", or "A & A S.R.L.").
 _TRAILING_LEGAL_SUFFIX_TOKENS: frozenset[str] = frozenset(
     {
         "inc",
@@ -204,6 +213,11 @@ _TRAILING_LEGAL_SUFFIX_TOKENS: frozenset[str] = frozenset(
         "ulc",
         "spol",
         "rl",
+        "pc",
+        "pa",
+        "na",
+        "sderl",
+        "sderldecv",
         "de",
         "of",
         "and",
@@ -234,6 +248,8 @@ _LEADING_STRIP_TOKENS: frozenset[str] = frozenset(
         "srl",
         "ltda",
         "mbh",
+        "sderl",
+        "sderldecv",
     }
 )
 GENERIC_CORPORATE_STUB_WORDS: frozenset[str] = frozenset(
@@ -321,6 +337,9 @@ _PURE_LEGAL_SUFFIX_TOKENS: frozenset[str] = frozenset(
         "a",
         "de",
         "cv",
+        "ltda",
+        "sderl",
+        "sderldecv",
     }
 )
 _PURE_JURISDICTION_TOKENS: frozenset[str] = frozenset(
@@ -521,20 +540,39 @@ def _has_unbalanced_parens(text: str) -> bool:
     return depth != 0
 
 
-def stripped_ex21_core_tokens(raw_name: object) -> tuple[str, ...]:
-    """Return alphanumeric core tokens after stripping punctuation and legal suffixes.
+def _fold_unicode_accents(text: str) -> str:
+    """Apply NFD accent folding matching ``spicyentities.names.normalize_name()``."""
+    if text.isascii():
+        return text
+    folded = unicodedata.normalize("NFD", unicodedata.normalize("NFC", text))
+    return "".join(ch for ch in folded if not unicodedata.combining(ch))
 
-    Collapses dotted legal-form abbreviations (e.g. ``S.A. de C.V.``, ``S.R.L.``,
-    ``L.L.C.``) and iteratively strips trailing legal suffixes plus leading articles /
-    unambiguous leading legal fragments without mangling company initials or prefixes
-    such as ``SCS Corporation`` or ``A & A S.R.L.``.
+
+def _collapse_legal_forms_lower(text: str) -> str:
+    """Fold Unicode accents, lowercase, and collapse multi-word/dotted legal forms safely."""
+    folded = _fold_unicode_accents(text).lower()
+    collapsed = _MULTIWORD_LEGAL_SUFFIX_RE.sub(
+        lambda m: re.sub(r"[^a-z]+", "", m.group(0)), folded
+    )
+    return _DOTTED_LEGAL_SUFFIX_RE.sub(
+        lambda m: m.group(0).replace(".", ""), collapsed
+    )
+
+
+def stripped_ex21_core_tokens(raw_name: object) -> tuple[str, ...]:
+    """Return alphanumeric core tokens after Unicode accent folding, punctuation, and legal-suffix stripping.
+
+    Applies NFD accent folding (matching ``names.normalize_name()``), collapses multi-word
+    and dotted legal forms (e.g. ``S. de R.L. de C.V.``, ``S.à r.l.``, ``L.L.C.``, ``P.C.``)
+    with strict left/right anchors so acronyms like ``U.S.A.``, ``C.V.S.``, ``A.L.P.``,
+    ``A.B.V.``, and ``G.E.`` are never split mid-acronym, and iteratively strips trailing
+    legal suffixes plus leading articles / unambiguous leading legal fragments without
+    mangling company prefixes such as ``SCS Corporation``, ``PA Darby``, or ``Ö Management, Inc.``.
     """
     text = _clean_text(raw_name)
     if not text:
         return ()
-    collapsed = _DOTTED_LEGAL_SUFFIX_RE.sub(
-        lambda m: m.group(0).replace(".", ""), text.lower()
-    )
+    collapsed = _collapse_legal_forms_lower(text)
     tokens = _ALNUM_TOKEN_RE.findall(collapsed)
     while tokens and tokens[-1] in _TRAILING_LEGAL_SUFFIX_TOKENS:
         tokens.pop()
@@ -554,6 +592,11 @@ def is_truncated_ex21_stub(raw_name: object) -> bool:
     return not core or (len(core) == 1 and core[0] in GENERIC_CORPORATE_STUB_WORDS)
 
 
+_USA_DOTTED_RE = re.compile(
+    r"(?i)(?<![A-Za-z0-9.])u\.s\.a\.?(?![A-Za-z0-9])(?!\.[A-Za-z0-9])"
+)
+
+
 def classify_ex21_subsidiary_name(raw_name: object) -> tuple[bool, str | None]:
     """Deterministic HTML/OCR garbage & truncated-stub filter matching ``spicy_docs.sources.pudl_ex21``."""
     text = _clean_text(raw_name)
@@ -565,9 +608,11 @@ def classify_ex21_subsidiary_name(raw_name: object) -> tuple[bool, str | None]:
         return False, "unbalanced_parentheses"
     if _BOILERPLATE_PREFIX_RE.search(text):
         return False, "header_or_footnote_boilerplate"
-    if len(text) <= 2 or len(_ASCII_LETTER_RE.findall(text)) < 3:
+    folded = _fold_unicode_accents(text)
+    if len(folded) <= 2 or len(_ASCII_LETTER_RE.findall(folded)) < 3:
         return False, "too_short_or_few_letters"
-    tokens = _TOKEN_RE.findall(text.lower())
+    jur_probe = _USA_DOTTED_RE.sub("usa", folded.lower())
+    tokens = _ALNUM_TOKEN_RE.findall(jur_probe)
     if not tokens:
         return False, "too_short_or_few_letters"
     if not any(
@@ -769,6 +814,63 @@ def _load_base_sec_ciks(
     """Return active, publishable, in-period base SEC CIKs, or None when base_tables lacks identifiers."""
     active_pub, _, _ = _load_base_sec_context(base_tables, as_of=as_of)
     return active_pub
+
+
+def _load_base_pudl_canonical(
+    base_tables: Mapping[str, Path],
+    *,
+    scratch_dir: Path | None = None,
+) -> dict[str, str]:
+    """Return ``pudl_ex21_sub -> canonical_name`` already indexed in ``base_tables`` (1-hop redirect aware)."""
+    b_ids_p = base_tables.get("linked/entity-identifiers")
+    b_orgs_p = base_tables.get("linked/organizations")
+    b_red_p = base_tables.get("linked/entity-redirects")
+    if (
+        not b_ids_p
+        or not b_orgs_p
+        or not Path(b_ids_p).is_file()
+        or not Path(b_orgs_p).is_file()
+    ):
+        return {}
+    if scratch_dir is not None:
+        Path(scratch_dir).mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(
+        dir=scratch_dir, prefix="pudl_ex21_base_sub_"
+    ) as tmp_dir_str:
+        con = _open_duckdb(temp_dir=Path(tmp_dir_str) / "spill")
+        try:
+            _register_parquet_literal(con, "_b_ids_p21", Path(b_ids_p))
+            _register_parquet_literal(con, "_b_orgs_p21", Path(b_orgs_p))
+            b_org_cols = {
+                str(r[0]).lower()
+                for r in con.execute("DESCRIBE _b_orgs_p21").fetchall()
+            }
+            cname_expr = (
+                "o.canonical_name" if "canonical_name" in b_org_cols else "''::VARCHAR"
+            )
+            if b_red_p and Path(b_red_p).is_file():
+                _register_parquet_literal(con, "_b_red_p21", Path(b_red_p))
+                red_j = "LEFT JOIN _b_red_p21 AS r ON r.superseded_id = i.org_id"
+                res_o = "COALESCE(r.current_id, i.org_id)"
+            else:
+                red_j = ""
+                res_o = "i.org_id"
+            out: dict[str, str] = {}
+            for sid_b, cname_b in con.execute(
+                f"""
+                SELECT i.source_identifier, {cname_expr}
+                FROM _b_ids_p21 AS i
+                {red_j}
+                JOIN _b_orgs_p21 AS o ON o.org_id = {res_o}
+                WHERE i.entity_kind = 'organization'
+                  AND i.source_system = '{PUDL_EX21_SUB_SYSTEM}'
+                """
+            ).fetchall():
+                if sid_b is not None:
+                    out[str(sid_b)] = str(cname_b or "")
+            return out
+        finally:
+            con.close()
 
 
 def _iter_allowlisted_rows(path: Path) -> tuple[Iterable[dict[str, Any]], list[str]]:
@@ -2130,6 +2232,16 @@ class PudlEx21Connector:
         label_rows: list[dict[str, Any]] = []
         rel_rows: list[dict[str, Any]] = []
         emitted_tier2_keys: set[str] = set()
+        a1_claimed_sub_keys = {
+            str(r["source_identifier"])
+            for r in id_claim_rows
+            if r["source_system"] == PUDL_EX21_SUB_SYSTEM
+        }
+        base_pudl_canonical = (
+            _load_base_pudl_canonical(ctx.base_tables, scratch_dir=ctx.scratch_dir)
+            if ctx.allow_tier2_mint
+            else {}
+        )
 
         for (parent_cik, child_system, child_id), obs_list in sorted(
             grouped_obs.items()
@@ -2158,40 +2270,48 @@ class PudlEx21Connector:
                     f"spicy-regs:pudl_ex21_subsidiaries@sha256:{pin_sha}"
                     f"#{_compact_json({'parent_cik': parent_cik, 'sub_key': child_id, 'filing': meta['sample_filing']})}"
                 )
-                entity_obs_rows.append(
-                    {
-                        "obs_key": f"pudl_ex21:sub:{child_id}",
-                        "entity_kind": "organization",
-                        "anchor_system": PUDL_EX21_SUB_SYSTEM,
-                        "anchor_identifier": child_id,
-                        "canonical_name": meta["canonical_name"],
-                        "normalized_name": meta["normalized_name"],
-                        "role_or_kind": "sec_exhibit21_subsidiary",
-                        "parent_anchor_system": None,
-                        "parent_anchor_identifier": None,
-                        "state": None,
-                        "country": None,
-                        "birth_year": None,
-                        "status": "active",
-                        "audience": "publishable",
-                        "mint_tier": "tier2_ref",
-                        "source_sha256": pin_sha,
-                        "evidence_locator": obs_loc,
-                    }
-                )
-                label_rows.append(
-                    {
-                        "entity_kind": "organization",
-                        "anchor_system": PUDL_EX21_SUB_SYSTEM,
-                        "anchor_identifier": child_id,
-                        "label_kind": "canonical",
-                        "label": meta["canonical_name"],
-                        "tenure": 0,
-                        "valid_from": None,
-                        "valid_through": None,
-                        "source_sha256": pin_sha,
-                    }
-                )
+                if child_id not in a1_claimed_sub_keys:
+                    entity_obs_rows.append(
+                        {
+                            "obs_key": f"pudl_ex21:sub:{child_id}",
+                            "entity_kind": "organization",
+                            "anchor_system": PUDL_EX21_SUB_SYSTEM,
+                            "anchor_identifier": child_id,
+                            "canonical_name": meta["canonical_name"],
+                            "normalized_name": meta["normalized_name"],
+                            "role_or_kind": "sec_exhibit21_subsidiary",
+                            "parent_anchor_system": None,
+                            "parent_anchor_identifier": None,
+                            "state": None,
+                            "country": None,
+                            "birth_year": None,
+                            "status": "active",
+                            "audience": "publishable",
+                            "mint_tier": "tier2_ref",
+                            "source_sha256": pin_sha,
+                            "evidence_locator": obs_loc,
+                        }
+                    )
+                in_base = child_id in base_pudl_canonical
+                if not (in_base and base_pudl_canonical[child_id] == meta["canonical_name"]):
+                    lbl_kind = (
+                        "alias"
+                        if (child_id in a1_claimed_sub_keys or in_base)
+                        else "canonical"
+                    )
+                    label_rows.append(
+                        {
+                            "entity_kind": "organization",
+                            "anchor_system": PUDL_EX21_SUB_SYSTEM,
+                            "anchor_identifier": child_id,
+                            "label_kind": lbl_kind,
+                            "label": meta["canonical_name"],
+                            "tenure": 0,
+                            "valid_from": None,
+                            "valid_through": None,
+                            "source_sha256": pin_sha,
+                        }
+                    )
 
             for ep in episodes:
                 ev_locator = (

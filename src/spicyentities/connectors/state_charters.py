@@ -43,7 +43,8 @@ from dataclasses import dataclass, field
 from datetime import UTC, date, datetime
 from hashlib import sha256
 from pathlib import Path
-from typing import Any
+from typing import Any, ClassVar
+from uuid import uuid4
 
 import duckdb
 import pyarrow as pa
@@ -113,6 +114,7 @@ _SYSTEM_SYMLINK_ROOTS: frozenset[Path] = frozenset({Path("/var"), Path("/tmp"), 
 
 RING2_STATE_CHARTERS_REF_FILENAME = "state-charters-ref.parquet"
 RING2_STATE_CHARTERS_MANIFEST_FILENAME = "ring2-manifest.json"
+RING2_STATE_CHARTERS_STATS_FILENAME = "state_charters_ring2_stats.json"
 RING2_STATE_CHARTERS_MANIFEST_SCHEMA_VERSION = "spicyentities.ring2_state_charters_ref.v1"
 
 # External Ring-2 reference Parquet schema (matching irs-exempt-organizations-ref pattern:
@@ -175,6 +177,15 @@ def _validate_ring2_export_dir(raw_dir: object) -> Path:
     return target
 
 
+def _fsync_file(path: Path) -> None:
+    """Flush file descriptors to stable storage before atomic ``os.replace``."""
+    fd = os.open(path, os.O_RDONLY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
 def _write_ring2_state_charters_export(
     con: duckdb.DuckDBPyConnection,
     *,
@@ -182,23 +193,26 @@ def _write_ring2_state_charters_export(
     as_of: date,
     used_pins: list[ConnectorInputPin],
     total_dedup_charters: int,
+    ring1_existing_in_base: int,
     ring1_corroborated_gleif: int,
     ring1_existing_cross_registry: int,
     ring1_standing_edge_participants: int,
+    ring1_base_judged: int,
     ring1_preserved_total: int,
     ring1_entity_obs_emitted: int,
 ) -> dict[str, Any]:
-    """Stream unlinked Ring-2 charters from DuckDB into ``export_dir`` (atomic, symlink-refused)."""
+    """Stream unlinked Ring-2 charters from DuckDB into ``export_dir`` (PID/UUID-scoped atomic writes, symlink-refused)."""
     validated_dir = _validate_ring2_export_dir(export_dir)
     validated_dir.mkdir(parents=True, exist_ok=True)
     # Re-verify directory itself was not swapped for a symlink.
     if validated_dir.is_symlink():
         raise ValueError(f"Refusing symlink for ring2_export_dir: {validated_dir}")
 
+    nonce = f"{os.getpid()}.{uuid4().hex[:12]}"
     out_parquet = validated_dir / RING2_STATE_CHARTERS_REF_FILENAME
-    tmp_parquet = validated_dir / f".{RING2_STATE_CHARTERS_REF_FILENAME}.tmp"
+    tmp_parquet = validated_dir / f".{RING2_STATE_CHARTERS_REF_FILENAME}.{nonce}.tmp"
     out_manifest = validated_dir / RING2_STATE_CHARTERS_MANIFEST_FILENAME
-    tmp_manifest = validated_dir / f".{RING2_STATE_CHARTERS_MANIFEST_FILENAME}.tmp"
+    tmp_manifest = validated_dir / f".{RING2_STATE_CHARTERS_MANIFEST_FILENAME}.{nonce}.tmp"
     for p in (out_parquet, tmp_parquet, out_manifest, tmp_manifest):
         if p.is_symlink():
             raise ValueError(f"Refusing symlink inside ring2_export_dir: {p}")
@@ -256,58 +270,67 @@ def _write_ring2_state_charters_export(
                 ring2_exported_rows += tbl.num_rows
             if ring2_exported_rows == 0:
                 writer.write_table(RING2_STATE_CHARTERS_REF_SCHEMA.empty_table())
-        os.replace(tmp_parquet, out_parquet)
-    except BaseException:
-        tmp_parquet.unlink(missing_ok=True)
-        raise
+        _fsync_file(tmp_parquet)
 
-    jur_counts = {
-        str(jur): int(cnt)
-        for jur, cnt in con.execute(
-            """
-            SELECT dc.jurisdiction, COUNT(*) AS cnt
-            FROM dedup_charters AS dc
-            ANTI JOIN ring1_kept_cids AS r1 ON r1.cid = dc.state_charter_id
-            GROUP BY 1
-            ORDER BY 1 ASC
-            """
-        ).fetchall()
-    }
-    pq_sha, pq_bytes = stream_file_sha256_and_size(out_parquet)
-    manifest: dict[str, Any] = {
-        "schema_version": RING2_STATE_CHARTERS_MANIFEST_SCHEMA_VERSION,
-        "connector": "state_charters",
-        "method_version": STATE_CHARTERS_METHOD_VERSION,
-        "as_of": as_of.isoformat(),
-        "linked_only_ring1": True,
-        "parquet_file": RING2_STATE_CHARTERS_REF_FILENAME,
-        "parquet_sha256": pq_sha,
-        "parquet_bytes": pq_bytes,
-        "total_dedup_charters": total_dedup_charters,
-        "ring1_preserved_total": ring1_preserved_total,
-        "ring1_corroborated_gleif": ring1_corroborated_gleif,
-        "ring1_existing_cross_registry": ring1_existing_cross_registry,
-        "ring1_standing_edge_participants": ring1_standing_edge_participants,
-        "ring1_entity_obs_emitted": ring1_entity_obs_emitted,
-        "ring2_unlinked_exported": ring2_exported_rows,
-        "jurisdiction_counts": jur_counts,
-        "source_pins": [
-            {
-                "system": p.system,
-                "scope": p.scope,
-                "sha256": p.sha256,
-                "observed_at": p.observed_at,
-            }
-            for p in used_pins
-        ],
-    }
-    try:
-        tmp_manifest.write_text(
-            json.dumps(manifest, indent=2, sort_keys=True) + "\n",
-            encoding="utf-8",
-        )
+        jur_counts = {
+            str(jur): int(cnt)
+            for jur, cnt in con.execute(
+                """
+                SELECT dc.jurisdiction, COUNT(*) AS cnt
+                FROM dedup_charters AS dc
+                ANTI JOIN ring1_kept_cids AS r1 ON r1.cid = dc.state_charter_id
+                GROUP BY 1
+                ORDER BY 1 ASC
+                """
+            ).fetchall()
+        }
+        pq_sha, pq_bytes = stream_file_sha256_and_size(tmp_parquet)
+        manifest: dict[str, Any] = {
+            "schema_version": RING2_STATE_CHARTERS_MANIFEST_SCHEMA_VERSION,
+            "connector": "state_charters",
+            "method_version": STATE_CHARTERS_METHOD_VERSION,
+            "as_of": as_of.isoformat(),
+            "linked_only_ring1": True,
+            "ring2_export_skipped": False,
+            "parquet_file": RING2_STATE_CHARTERS_REF_FILENAME,
+            "parquet_sha256": pq_sha,
+            "parquet_bytes": pq_bytes,
+            "total_dedup_charters": total_dedup_charters,
+            "ring1_preserved_total": ring1_preserved_total,
+            "ring1_existing_in_base": ring1_existing_in_base,
+            "ring1_corroborated_gleif": ring1_corroborated_gleif,
+            "ring1_existing_cross_registry": ring1_existing_cross_registry,
+            "ring1_standing_edge_participants": ring1_standing_edge_participants,
+            "ring1_base_judged": ring1_base_judged,
+            "ring1_entity_obs_emitted": ring1_entity_obs_emitted,
+            "ring2_unlinked_exported": ring2_exported_rows,
+            "jurisdiction_counts": jur_counts,
+            "source_pins": [
+                {
+                    "system": p.system,
+                    "scope": p.scope,
+                    "sha256": p.sha256,
+                    "observed_at": p.observed_at,
+                }
+                for p in used_pins
+            ],
+        }
+        manifest_bytes = (
+            json.dumps(manifest, indent=2, sort_keys=True) + "\n"
+        ).encode("utf-8")
+        with tmp_manifest.open("wb") as fh:
+            fh.write(manifest_bytes)
+            fh.flush()
+            os.fsync(fh.fileno())
+
+        # Re-verify neither target became a symlink before committing both temp files back-to-back.
+        for p in (out_parquet, out_manifest):
+            if p.is_symlink():
+                raise ValueError(f"Refusing symlink inside ring2_export_dir: {p}")
+        os.replace(tmp_parquet, out_parquet)
         os.replace(tmp_manifest, out_manifest)
     except BaseException:
+        tmp_parquet.unlink(missing_ok=True)
         tmp_manifest.unlink(missing_ok=True)
         raise
     return manifest
@@ -834,6 +857,8 @@ class StateChartersConnector:
         STATE_CHARTERS_ASSERTER,
         STATE_CHARTERS_MERGERS_ASSERTER,
     )
+    CACHE_KEY_EXCLUDED_CONFIG_FIELDS: ClassVar[tuple[str, ...]] = ("ring2_export_dir",)
+
     linked_only_ring1: bool = False
     ring2_export_dir: Path | None = None
 
@@ -842,31 +867,46 @@ class StateChartersConnector:
             raise ValueError(
                 f"linked_only_ring1 must be a bool, got {self.linked_only_ring1!r}"
             )
+        if self.ring2_export_dir is not None and not self.linked_only_ring1:
+            raise ValueError("ring2_export_dir requires linked_only_ring1=True")
         if self.ring2_export_dir is not None:
             validated = _validate_ring2_export_dir(self.ring2_export_dir)
             object.__setattr__(self, "ring2_export_dir", validated)
+
+    def external_sidecar_targets(self) -> tuple[Path, ...]:
+        """Declare verified external Ring-2 sidecar files for ``connector_engine`` phase-cache checks."""
+        if not self.linked_only_ring1 or self.ring2_export_dir is None:
+            return ()
+        return (
+            self.ring2_export_dir / RING2_STATE_CHARTERS_REF_FILENAME,
+            self.ring2_export_dir / RING2_STATE_CHARTERS_MANIFEST_FILENAME,
+        )
 
     def extract(self, ctx: ConnectorContext) -> ConnectorOutput:
         """Extract Tier-2 ``ref_org`` charters, corporate-only manager edges, mergers, name history, and GLEIF RA spine corroborations.
 
         When ``linked_only_ring1=True``, isolated unlinked charters (0 cross-registry links
-        and 0 standing edges) are exported to ``ring2_export_dir`` (or
-        ``ctx.scratch_dir / 'ring2_state_charters_ref'`` when omitted) instead of emitting
-        ``entity_obs`` / ``label_claim`` into Ring-1 core tables, while 100% of GLEIF RA
-        corroborations, existing cross-registry links, and standing-edge participants remain
-        preserved in Ring-1.
+        and 0 standing edges, and not already residing in base Ring-1 tables) are excluded from
+        Ring-1 ``entity_obs`` / ``label_claim`` tables while 100% of GLEIF RA corroborations,
+        existing Ring-1 base charters, cross-registry links, base judgements, and standing-edge
+        participants remain preserved in Ring-1:
+        - If ``ring2_export_dir`` is provided, unlinked charters are streamed atomically to
+          ``ring2_export_dir / 'state-charters-ref.parquet'`` plus ``'ring2-manifest.json'``.
+        - If ``ring2_export_dir`` is ``None``, Ring-2 Parquet export is explicitly skipped
+          (never written into ephemeral ``ctx.scratch_dir``) and ``ring2_export_skipped=True``
+          is recorded in ``ctx.scratch_dir / 'state_charters_ring2_stats.json'``.
         """
         if not isinstance(self.linked_only_ring1, bool):
             raise ValueError(
                 f"linked_only_ring1 must be a bool, got {self.linked_only_ring1!r}"
             )
-        target_ring2_dir: Path | None = None
-        if self.ring2_export_dir is not None:
-            target_ring2_dir = _validate_ring2_export_dir(self.ring2_export_dir)
-        elif self.linked_only_ring1:
-            target_ring2_dir = _validate_ring2_export_dir(
-                ctx.scratch_dir / "ring2_state_charters_ref"
-            )
+        if self.ring2_export_dir is not None and not self.linked_only_ring1:
+            raise ValueError("ring2_export_dir requires linked_only_ring1=True")
+        target_ring2_dir: Path | None = (
+            _validate_ring2_export_dir(self.ring2_export_dir)
+            if self.ring2_export_dir is not None
+            else None
+        )
 
         charter_pins = _collect_charter_pins(ctx.input_pins)
         used_pins: list[ConnectorInputPin] = [p for p, _ in charter_pins]
@@ -1904,8 +1944,10 @@ class StateChartersConnector:
                             )
 
                 # Partition Ring-1 vs external Ring-2 AFTER resolving all mergers & corporate managers
-                # so every standing-edge participant, GLEIF RA match, and existing cross-registry charter
-                # is 100% preserved in Ring-1 while isolated charters route cleanly to ring2_export_dir!
+                # so every standing-edge participant, GLEIF RA match, existing Ring-1 base charter,
+                # base judgement, and cross-registry charter is 100% preserved in Ring-1 while
+                # unlinked charters route cleanly to ring2_export_dir with strict Ring-1/Ring-2
+                # disjointness (and exact admitted_cids intersection when allow_tier2_mint=False).
                 if self.linked_only_ring1:
                     current_edge_cids: set[str] = set()
                     for rel_row in rel_claim_rows:
@@ -1926,23 +1968,28 @@ class StateChartersConnector:
                     con.execute(
                         """
                         CREATE TEMP TABLE ring1_kept_cids AS
-                        SELECT cid FROM corroborated_cids
-                        UNION
-                        SELECT cid FROM b_cross_registry_charters
-                        UNION
-                        SELECT cid FROM b_base_edge_charters
-                        UNION
-                        SELECT cid FROM b_base_judged_charters
-                        UNION
-                        SELECT cid FROM current_edge_cids
+                        WITH candidates AS (
+                            SELECT cid FROM corroborated_cids
+                            UNION
+                            SELECT cid FROM b_existing_charters
+                            UNION
+                            SELECT cid FROM b_cross_registry_charters
+                            UNION
+                            SELECT cid FROM b_base_edge_charters
+                            UNION
+                            SELECT cid FROM b_base_judged_charters
+                            UNION
+                            SELECT cid FROM current_edge_cids
+                        )
+                        SELECT c.cid
+                        FROM candidates AS c
+                        SEMI JOIN admitted_cids AS ac ON ac.cid = c.cid
                         """
                     )
                     con.execute(
                         """
                         CREATE TEMP VIEW ring1_admitted_cids AS
-                        SELECT ac.cid
-                        FROM admitted_cids AS ac
-                        SEMI JOIN ring1_kept_cids AS r1 ON r1.cid = ac.cid
+                        SELECT cid FROM ring1_kept_cids
                         """
                     )
                     obs_ring1_filter = "SEMI JOIN ring1_kept_cids AS r1 ON r1.cid = dc.state_charter_id"
@@ -2128,7 +2175,7 @@ class StateChartersConnector:
                         .cast(LABEL_CLAIM_SCHEMA)
                     )
 
-                if self.linked_only_ring1 and target_ring2_dir is not None:
+                if self.linked_only_ring1:
                     total_dedup = int(
                         con.execute("SELECT COUNT(*) FROM dedup_charters").fetchone()[0]
                     )
@@ -2141,12 +2188,23 @@ class StateChartersConnector:
                             """
                         ).fetchone()[0]
                     )
+                    ring1_existing_in_base = int(
+                        con.execute(
+                            """
+                            SELECT COUNT(*)
+                            FROM dedup_charters AS dc
+                            SEMI JOIN b_existing_charters AS be ON be.cid = dc.state_charter_id
+                            SEMI JOIN ring1_kept_cids AS r1 ON r1.cid = dc.state_charter_id
+                            """
+                        ).fetchone()[0]
+                    )
                     ring1_base_xref = int(
                         con.execute(
                             """
                             SELECT COUNT(*)
                             FROM dedup_charters AS dc
                             SEMI JOIN b_cross_registry_charters AS bx ON bx.cid = dc.state_charter_id
+                            SEMI JOIN ring1_kept_cids AS r1 ON r1.cid = dc.state_charter_id
                             """
                         ).fetchone()[0]
                     )
@@ -2155,22 +2213,59 @@ class StateChartersConnector:
                             """
                             SELECT COUNT(*)
                             FROM dedup_charters AS dc
+                            SEMI JOIN ring1_kept_cids AS r1 ON r1.cid = dc.state_charter_id
                             WHERE dc.state_charter_id IN (SELECT cid FROM current_edge_cids)
                                OR dc.state_charter_id IN (SELECT cid FROM b_base_edge_charters)
                             """
                         ).fetchone()[0]
                     )
-                    _write_ring2_state_charters_export(
-                        con,
-                        export_dir=target_ring2_dir,
-                        as_of=ctx.as_of,
-                        used_pins=used_pins,
-                        total_dedup_charters=total_dedup,
-                        ring1_corroborated_gleif=len(corroborated_targets),
-                        ring1_existing_cross_registry=ring1_base_xref,
-                        ring1_standing_edge_participants=ring1_edge_cnt,
-                        ring1_preserved_total=ring1_kept_in_input,
-                        ring1_entity_obs_emitted=int(entity_obs_tbl.num_rows),
+                    ring1_judged_cnt = int(
+                        con.execute(
+                            """
+                            SELECT COUNT(*)
+                            FROM dedup_charters AS dc
+                            SEMI JOIN b_base_judged_charters AS bj ON bj.cid = dc.state_charter_id
+                            SEMI JOIN ring1_kept_cids AS r1 ON r1.cid = dc.state_charter_id
+                            """
+                        ).fetchone()[0]
+                    )
+                    ring2_unlinked_cnt = total_dedup - ring1_kept_in_input
+                    if target_ring2_dir is not None:
+                        ring2_stats = _write_ring2_state_charters_export(
+                            con,
+                            export_dir=target_ring2_dir,
+                            as_of=ctx.as_of,
+                            used_pins=used_pins,
+                            total_dedup_charters=total_dedup,
+                            ring1_existing_in_base=ring1_existing_in_base,
+                            ring1_corroborated_gleif=len(corroborated_targets),
+                            ring1_existing_cross_registry=ring1_base_xref,
+                            ring1_standing_edge_participants=ring1_edge_cnt,
+                            ring1_base_judged=ring1_judged_cnt,
+                            ring1_preserved_total=ring1_kept_in_input,
+                            ring1_entity_obs_emitted=int(entity_obs_tbl.num_rows),
+                        )
+                    else:
+                        ring2_stats = {
+                            "schema_version": RING2_STATE_CHARTERS_MANIFEST_SCHEMA_VERSION,
+                            "connector": "state_charters",
+                            "method_version": STATE_CHARTERS_METHOD_VERSION,
+                            "as_of": ctx.as_of.isoformat(),
+                            "linked_only_ring1": True,
+                            "ring2_export_skipped": True,
+                            "total_dedup_charters": total_dedup,
+                            "ring1_preserved_total": ring1_kept_in_input,
+                            "ring1_existing_in_base": ring1_existing_in_base,
+                            "ring1_corroborated_gleif": len(corroborated_targets),
+                            "ring1_existing_cross_registry": ring1_base_xref,
+                            "ring1_standing_edge_participants": ring1_edge_cnt,
+                            "ring1_base_judged": ring1_judged_cnt,
+                            "ring1_entity_obs_emitted": int(entity_obs_tbl.num_rows),
+                            "ring2_unlinked_skipped": ring2_unlinked_cnt,
+                        }
+                    (ctx.scratch_dir / RING2_STATE_CHARTERS_STATS_FILENAME).write_text(
+                        json.dumps(ring2_stats, indent=2, sort_keys=True) + "\n",
+                        encoding="utf-8",
                     )
             finally:
                 con.close()
@@ -2351,6 +2446,7 @@ __all__ = [
     "RING2_STATE_CHARTERS_MANIFEST_SCHEMA_VERSION",
     "RING2_STATE_CHARTERS_REF_FILENAME",
     "RING2_STATE_CHARTERS_REF_SCHEMA",
+    "RING2_STATE_CHARTERS_STATS_FILENAME",
     "RULING_AGENT_COLLISION",
     "RULING_MANAGER_AMBIGUOUS",
     "RULING_MANAGER_CYCLE",

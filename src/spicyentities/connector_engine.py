@@ -1459,6 +1459,14 @@ def _pin_digest_tuple(cname: str, pin_key: str, pin: ConnectorInputPin) -> tuple
     )
 
 
+def _connector_excluded_config_fields(value: Any) -> frozenset[str]:
+    """Return any opt-in config field names excluded from ``_connector_config_digest``."""
+    raw = getattr(type(value), "CACHE_KEY_EXCLUDED_CONFIG_FIELDS", ())
+    if isinstance(raw, (tuple, list, set, frozenset)):
+        return frozenset(name for name in raw if isinstance(name, str) and name)
+    return frozenset()
+
+
 def _canonicalize_config_value(value: Any, *, _seen: set[int]) -> Any:
     """Recursively serialize any connector configuration value into canonical JSON-compatible data."""
     if value is None or isinstance(value, (bool, int, str)):
@@ -1512,16 +1520,27 @@ def _canonicalize_config_value(value: Any, *, _seen: set[int]) -> Any:
         if isinstance(value, (list, tuple)):
             return [_canonicalize_config_value(item, _seen=_seen) for item in value]
         if is_dataclass(value) and not isinstance(value, type):
+            excluded = _connector_excluded_config_fields(value)
             data: dict[str, Any] = {"__dataclass__": f"{type(value).__module__}.{type(value).__qualname__}"}
             for f in dataclass_fields(value):
-                if not f.init or f.name.startswith("_") or f.name in _CONNECTOR_OUTPUT_ONLY_ATTRS:
+                if (
+                    not f.init
+                    or f.name.startswith("_")
+                    or f.name in _CONNECTOR_OUTPUT_ONLY_ATTRS
+                    or f.name in excluded
+                ):
                     continue
                 data[f.name] = _canonicalize_config_value(getattr(value, f.name), _seen=_seen)
             return data
         if hasattr(value, "__dict__"):
+            excluded = _connector_excluded_config_fields(value)
             data = {"__object__": f"{type(value).__module__}.{type(value).__qualname__}"}
             for attr_name in sorted(vars(value).keys()):
-                if attr_name.startswith("_") or attr_name in _CONNECTOR_OUTPUT_ONLY_ATTRS:
+                if (
+                    attr_name.startswith("_")
+                    or attr_name in _CONNECTOR_OUTPUT_ONLY_ATTRS
+                    or attr_name in excluded
+                ):
                     continue
                 attr_val = getattr(value, attr_name)
                 if callable(attr_val):
@@ -1593,8 +1612,14 @@ def _scan_embedded_pins_and_receipts(
                 )
             return
         if is_dataclass(value) and not isinstance(value, type):
+            excluded = _connector_excluded_config_fields(value)
             for f in dataclass_fields(value):
-                if not f.init or f.name.startswith("_") or f.name in _CONNECTOR_OUTPUT_ONLY_ATTRS:
+                if (
+                    not f.init
+                    or f.name.startswith("_")
+                    or f.name in _CONNECTOR_OUTPUT_ONLY_ATTRS
+                    or f.name in excluded
+                ):
                     continue
                 _scan_embedded_pins_and_receipts(
                     getattr(value, f.name),
@@ -1605,8 +1630,13 @@ def _scan_embedded_pins_and_receipts(
                 )
             return
         if hasattr(value, "__dict__"):
+            excluded = _connector_excluded_config_fields(value)
             for attr_name in sorted(vars(value).keys()):
-                if attr_name.startswith("_") or attr_name in _CONNECTOR_OUTPUT_ONLY_ATTRS:
+                if (
+                    attr_name.startswith("_")
+                    or attr_name in _CONNECTOR_OUTPUT_ONLY_ATTRS
+                    or attr_name in excluded
+                ):
                     continue
                 attr_val = getattr(value, attr_name)
                 if callable(attr_val):
@@ -1969,6 +1999,142 @@ def _compute_manifest_receipt_sha256(manifest: Mapping[str, Any]) -> str:
     return hashlib.sha256(raw).hexdigest()
 
 
+def _collect_connector_external_sidecars(connector: ConnectorSpec) -> tuple[Path, ...]:
+    """Return validated, symlink-free declared external sidecar paths for ``connector``."""
+    fn = getattr(connector, "external_sidecar_targets", None)
+    if not callable(fn):
+        return ()
+    raw_targets = fn()
+    if raw_targets is None:
+        return ()
+    if isinstance(raw_targets, (Path, str)) or not isinstance(raw_targets, Sequence):
+        raise ConnectorEngineError(
+            f"Connector {connector.name!r}.external_sidecar_targets() must return a sequence of Paths"
+        )
+    targets: list[Path] = []
+    seen_names: set[str] = set()
+    for raw in raw_targets:
+        if not isinstance(raw, (Path, str)):
+            raise ConnectorEngineError(
+                f"Connector {connector.name!r}.external_sidecar_targets() yielded non-Path "
+                f"{type(raw).__name__}"
+            )
+        p = Path(raw)
+        if not p.name or p.name in (".", "..") or "/" in p.name or "\\" in p.name:
+            raise ConnectorEngineError(
+                f"Connector {connector.name!r} declared invalid external sidecar filename: {p!r}"
+            )
+        if p.name in seen_names:
+            raise ConnectorEngineError(
+                f"Connector {connector.name!r} declared duplicate external sidecar filename: {p.name!r}"
+            )
+        seen_names.add(p.name)
+        _reject_symlinks_on_cache_path(
+            p, label=f"external_sidecar[{connector.name}:{p.name}]"
+        )
+        targets.append(p)
+    return tuple(sorted(targets, key=lambda item: item.name))
+
+
+def _hash_external_sidecars(
+    connectors: Sequence[ConnectorSpec],
+    *,
+    label: str,
+) -> dict[str, list[dict[str, Any]]]:
+    """Hash every declared connector external sidecar file (recording filename/sha256/size_bytes only, never host paths)."""
+    recorded: dict[str, list[dict[str, Any]]] = {}
+    for conn in sorted(connectors, key=lambda c: c.name):
+        targets = _collect_connector_external_sidecars(conn)
+        if not targets:
+            continue
+        entries: list[dict[str, Any]] = []
+        for target in targets:
+            _reject_symlinks_on_cache_path(
+                target, label=f"{label}:external_sidecar[{conn.name}:{target.name}]"
+            )
+            if not target.is_file():
+                raise PhaseCacheCorruptionError(
+                    f"{label}: declared external sidecar for {conn.name!r} missing after extract: "
+                    f"{target.name!r}"
+                )
+            size_bytes = int(target.stat().st_size)
+            with target.open("rb") as fh:
+                digest = hashlib.file_digest(fh, "sha256").hexdigest()
+            entries.append(
+                {
+                    "filename": target.name,
+                    "sha256": digest,
+                    "size_bytes": size_bytes,
+                }
+            )
+        recorded[conn.name] = entries
+    return recorded
+
+
+def verify_phase_cache_external_sidecars(
+    connectors: Sequence[ConnectorSpec],
+    manifest: Mapping[str, Any],
+    *,
+    label: str = "phase_cache",
+) -> tuple[bool, str | None]:
+    """Verify declared connector external sidecars against sealed ``manifest['external_sidecars']``.
+
+    Returns ``(True, None)`` iff every declared external sidecar exists on disk as a regular
+    non-symlink file matching its sealed ``{filename, sha256, size_bytes}`` (zero-copy cache HIT).
+    Raises ``PhaseCacheCorruptionError(is_symlink_violation=True)`` fail-closed on any symlink.
+    Returns ``(False, reason)`` when a declared target is missing or mismatched (forcing a clean
+    cache MISS so ``extract()`` regenerates and verifies the sidecar at its target directory).
+    """
+    raw_recorded = manifest.get("external_sidecars")
+    recorded_map: Mapping[str, Any] = raw_recorded if isinstance(raw_recorded, Mapping) else {}
+    for conn in sorted(connectors, key=lambda c: c.name):
+        targets = _collect_connector_external_sidecars(conn)
+        if not targets:
+            continue
+        recorded_entries = recorded_map.get(conn.name)
+        if not isinstance(recorded_entries, list):
+            return (
+                False,
+                f"connector {conn.name!r} has no sealed external_sidecars in phase cache manifest",
+            )
+        by_name: dict[str, Mapping[str, Any]] = {}
+        for item in recorded_entries:
+            if isinstance(item, Mapping) and isinstance(item.get("filename"), str):
+                by_name[item["filename"]] = item
+        declared_names = {p.name for p in targets}
+        if set(by_name.keys()) != declared_names:
+            return (
+                False,
+                f"connector {conn.name!r} external_sidecars inventory differs "
+                f"(sealed={sorted(by_name)}, declared={sorted(declared_names)})",
+            )
+        for target in targets:
+            _reject_symlinks_on_cache_path(
+                target, label=f"{label}:external_sidecar[{conn.name}:{target.name}]"
+            )
+            if not target.exists() or not target.is_file():
+                return (
+                    False,
+                    f"external sidecar missing on disk for {conn.name!r}: {target.name!r}",
+                )
+            rec = by_name[target.name]
+            actual_size = int(target.stat().st_size)
+            if actual_size != rec.get("size_bytes"):
+                return (
+                    False,
+                    f"external sidecar size mismatch for {conn.name!r}:{target.name!r} "
+                    f"(expected {rec.get('size_bytes')}, got {actual_size})",
+                )
+            with target.open("rb") as fh:
+                actual_sha = hashlib.file_digest(fh, "sha256").hexdigest()
+            if actual_sha != rec.get("sha256"):
+                return (
+                    False,
+                    f"external sidecar sha256 mismatch for {conn.name!r}:{target.name!r}",
+                )
+    return True, None
+
+
 def _seal_phase_cache_entry(
     tmp_phase_dir: Path,
     phase_dir: Path,
@@ -2007,6 +2173,10 @@ def _seal_phase_cache_entry(
             digest = hashlib.file_digest(fh, "sha256").hexdigest()
         files_meta[rel_path] = {"bytes": int(byte_size), "sha256": digest}
 
+    external_sidecars = _hash_external_sidecars(
+        connectors, label=f"phase_cache[{phase_key[:12]}]"
+    )
+
     manifest: dict[str, Any] = {
         "schemaVersion": PHASE_CACHE_SCHEMA_VERSION,
         "phaseKey": phase_key,
@@ -2023,6 +2193,8 @@ def _seal_phase_cache_entry(
         "sourceSpecs": [dict(s) for s in phase_res.source_specs],
         "files": files_meta,
     }
+    if external_sidecars:
+        manifest["external_sidecars"] = external_sidecars
     manifest["receiptSha256"] = _compute_manifest_receipt_sha256(manifest)
 
     manifest_path = tmp_phase_dir / PHASE_CACHE_MANIFEST_FILENAME
@@ -2034,7 +2206,29 @@ def _seal_phase_cache_entry(
         fh.flush()
         os.fsync(fh.fileno())
 
-    os.replace(tmp_phase_dir, phase_dir)
+    replaced_backup: Path | None = None
+    if phase_dir.exists() or phase_dir.is_symlink():
+        if phase_dir.is_symlink():
+            raise PhaseCacheCorruptionError(
+                f"Refusing to replace symlinked phase cache entry: {phase_dir}",
+                is_symlink_violation=True,
+            )
+        replaced_backup = (
+            phase_dir.parent / f".replaced.{phase_key[:16]}.{uuid4().hex[:8]}"
+        )
+        os.replace(phase_dir, replaced_backup)
+    try:
+        os.replace(tmp_phase_dir, phase_dir)
+    except BaseException:
+        if (
+            replaced_backup is not None
+            and replaced_backup.exists()
+            and not phase_dir.exists()
+        ):
+            os.replace(replaced_backup, phase_dir)
+        raise
+    if replaced_backup is not None:
+        shutil.rmtree(replaced_backup, ignore_errors=True)
     return manifest
 
 
@@ -2166,6 +2360,40 @@ def verify_phase_cache_entry(
             raise PhaseCacheCorruptionError(
                 f"{label}: manifest {list_field!r} must be a list of JSON objects"
             )
+
+    if "external_sidecars" in manifest:
+        ext_sc = manifest["external_sidecars"]
+        if not isinstance(ext_sc, Mapping):
+            raise PhaseCacheCorruptionError(
+                f"{label}: manifest 'external_sidecars' must be a JSON object"
+            )
+        for cname, entries in ext_sc.items():
+            if not isinstance(cname, str) or not cname.strip() or not isinstance(entries, list):
+                raise PhaseCacheCorruptionError(
+                    f"{label}: malformed external_sidecars entry for connector {cname!r}"
+                )
+            for item in entries:
+                if not isinstance(item, Mapping):
+                    raise PhaseCacheCorruptionError(
+                        f"{label}: external_sidecars item for {cname!r} must be a JSON object"
+                    )
+                fname = item.get("filename")
+                sha = item.get("sha256")
+                sz = item.get("size_bytes")
+                if (
+                    not isinstance(fname, str)
+                    or not fname
+                    or "/" in fname
+                    or "\\" in fname
+                    or fname in (".", "..")
+                    or not is_hex64(sha)
+                    or isinstance(sz, bool)
+                    or not isinstance(sz, int)
+                    or sz < 0
+                ):
+                    raise PhaseCacheCorruptionError(
+                        f"{label}: invalid external_sidecars metadata for {cname!r}: {item!r}"
+                    )
 
     return manifest
 
@@ -2437,7 +2665,24 @@ def run_connectors(
                     verify_input_pin(pin)
                 for receipt in plan.concrete_receipts:
                     _verify_blind_audit_receipt_file_on_hit(receipt)
-                cache_status = "hit"
+                # Verify any declared external sidecar files (e.g. Ring-2 state_charters Parquet):
+                # intact match -> zero-copy cache HIT; missing/mismatched -> force clean cache MISS!
+                sidecars_ok, sidecar_reason = verify_phase_cache_external_sidecars(
+                    plan.connectors,
+                    verified_manifest,
+                    label=f"phase_cache[{plan.phase_key[:12]}]",
+                )
+                if sidecars_ok:
+                    cache_status = "hit"
+                else:
+                    logger.info(
+                        "Phase %d (%s) external sidecar check missed (%s); rebuilding cleanly.",
+                        plan.phase_index,
+                        plan.phase_key[:12],
+                        sidecar_reason,
+                    )
+                    verified_manifest = None
+                    cache_status = "miss"
             except PhaseCacheCorruptionError as exc:
                 if exc.is_symlink_violation or options.fail_on_corrupt_phase_cache:
                     raise
@@ -4983,4 +5228,5 @@ __all__ = [
     "resolve_ledger_head_sha256",
     "run_connectors",
     "verify_phase_cache_entry",
+    "verify_phase_cache_external_sidecars",
 ]

@@ -1001,7 +1001,7 @@ class StateLobbyingAndTravelConnector:
                         f"spicy-regs:state_lobbying@sha256:{spin.sha256}"
                         f"#{compact_json({'record_id': str(prim_rec), 'state_code': str(st), 'year': int(fy)})}"
                     )
-                    pre_obs_keys = set(entity_obs_by_key.keys())
+                    pre_obs_len = len(entity_obs_by_key)
                     firm_anchor = _anchor_state_org(
                         "slob-firm", "state_lobbying_firm", "state_lobbying_firm",
                         str(st), str(firm_id), str(firm_nm), str(firm_ch) or None,
@@ -1015,9 +1015,9 @@ class StateLobbyingAndTravelConnector:
                     firm_canon = (entity_obs_by_key.get(firm_anchor[1]) or {}).get("canonical_name") or str(firm_nm)
                     cli_canon = (entity_obs_by_key.get(cli_anchor[1]) or {}).get("canonical_name") or str(cli_nm)
                     if firm_anchor == cli_anchor or _self_loop_org_key(firm_canon) == _self_loop_org_key(cli_canon):
-                        # Roll back any newly minted entity_obs so suppressed self-loops never leave orphans.
-                        for new_k in set(entity_obs_by_key.keys()) - pre_obs_keys:
-                            entity_obs_by_key.pop(new_k, None)
+                        # O(1) rollback of any newly inserted entity_obs so suppressed self-loops never leave orphans.
+                        while len(entity_obs_by_key) > pre_obs_len:
+                            entity_obs_by_key.popitem()
                         continue
                     lkey = (firm_anchor[0], firm_anchor[1], cli_anchor[0], cli_anchor[1], v_from)
                     cur = lobbies_for_pk.get(lkey)

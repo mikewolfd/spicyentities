@@ -68,6 +68,12 @@ import spicy_docs_persons as sdp
 
 from spicyentities import guards
 from spicyentities.connectors import _io as connector_io
+from spicyentities.names import (
+    normalize_name,
+    normalized_sql,
+    registered_key,
+    registered_sql,
+)
 from spicyentities.paths import REPO_ROOT
 from spicyentities.precision import (
     ALPHA,
@@ -82,8 +88,20 @@ from spicyentities.report import CHALLENGE_PATH, load_challenge
 ACTOR = "person-corroboration@v1"
 EVIDENCE_GRADE = "E4"
 DEFAULT_AUDIENCE = "internal_evidence_only"
-DEFAULT_EMIT_MODE: Literal["review_queue", "internal_judgements"] = "review_queue"
-ALLOWED_EMIT_MODES: frozenset[str] = frozenset({"review_queue", "internal_judgements"})
+DEFAULT_EMIT_MODE: Literal["review_queue", "internal_judgements", "publishable_ratified"] = "review_queue"
+ALLOWED_EMIT_MODES: frozenset[str] = frozenset(
+    {"review_queue", "internal_judgements", "publishable_ratified"}
+)
+
+# Owner-ratified Wave 2C witness strata (ss-0f84, 2026-12-25 A1 decision; 309/309 100%-census SAME).
+RATIFIED_WAVE2C_STRATA: frozenset[str] = frozenset(
+    f"person:ct_witness_appearance~{right_sys}@{mv}"
+    for right_sys, mv, _ in guards.WAVE2C_RATIFIED_WITNESS_STRATA
+)
+RATIFIED_WAVE2C_FRAME_CAPS: Mapping[str, int] = {
+    f"person:ct_witness_appearance~{right_sys}@{mv}": cap
+    for right_sys, mv, cap in guards.WAVE2C_RATIFIED_WITNESS_STRATA
+}
 
 DEFAULT_TIGHT_GAP_YEARS = 5.0
 DEFAULT_MAX_TEMPORAL_GAP_YEARS = 20.0
@@ -104,6 +122,16 @@ CATEGORY_COMPONENT_CONFLICT = "person-corroboration-component-conflict"
 CATEGORY_UNDATED = "person-corroboration-undated"
 CATEGORY_TEMPORAL_GAP = "person-corroboration-temporal-gap"
 CATEGORY_PROPOSED = "person-corroboration-proposed"
+
+# Review queue categories & defaults for Wave 3 upstream witness org-affiliation matching (KILL-6 Part 2).
+WITNESS_ORG_MATCH_METHOD_VERSION = "witness-org-affiliation-match@v1"
+WITNESS_ORG_ALLOWED_EMIT_MODES: frozenset[str] = frozenset({"review_queue", "internal_candidates"})
+WITNESS_ORG_ALLOWED_REL_TYPES: frozenset[str] = frozenset(
+    {"listed_affiliation_at_hearing", "testified_representing"}
+)
+CATEGORY_WITNESS_ORG_CANDIDATE = "witness-org-affiliation-proposed"
+CATEGORY_WITNESS_ORG_AMBIGUOUS = "witness-org-ambiguous-tie"
+CATEGORY_WITNESS_ORG_DISPUTED_UEI = "witness-org-disputed-uei-hold"
 
 # Judicial security guard (Daniel Anderl Judicial Security Act).
 JUDICIAL_SYSTEMS: frozenset[str] = frozenset({"fjc", "courtlistener_person", "scdb_justice"})
@@ -444,11 +472,19 @@ class CatalogTables:
 
 @dataclass(frozen=True, slots=True)
 class CorroborationConfig:
-    """Configuration for ``run_person_corroboration`` (fail-closed defaults)."""
+    """Configuration for ``run_person_corroboration`` (fail-closed defaults).
+
+    Defaults strictly to ``emit_mode="review_queue"`` and ``audience="internal_evidence_only"``.
+    Promoting pairs to ``audience="publishable"`` requires explicit caller opt-in via
+    ``emit_mode="publishable_ratified"``, which admits ONLY the 10 owner-ratified Wave 2C
+    strata (``RATIFIED_WAVE2C_STRATA``) with ``actor == 'person-corroboration@v1'``,
+    ``evidence_grade == 'E4'``, ``exclude_people_touching_holds=True``, and both endpoints
+    publishable (holding all unratified strata and private/internal witnesses in ``review_queue``).
+    """
 
     as_of: date = DEFAULT_AS_OF
     created_at: datetime = field(default_factory=lambda: datetime(2026, 12, 25, 0, 0, tzinfo=UTC))
-    emit_mode: Literal["review_queue", "internal_judgements"] = DEFAULT_EMIT_MODE
+    emit_mode: Literal["review_queue", "internal_judgements", "publishable_ratified"] = DEFAULT_EMIT_MODE
     audience: str = DEFAULT_AUDIENCE
     tight_gap_years: float = DEFAULT_TIGHT_GAP_YEARS
     max_temporal_gap_years: float = DEFAULT_MAX_TEMPORAL_GAP_YEARS
@@ -461,14 +497,35 @@ class CorroborationConfig:
     evidence_grade: str = EVIDENCE_GRADE
 
     def __post_init__(self) -> None:
-        if self.audience != DEFAULT_AUDIENCE:
-            raise ValueError(
-                f"Fail-closed privacy invariant violated: person_corroboration may only emit "
-                f"audience={DEFAULT_AUDIENCE!r}, got {self.audience!r}"
-            )
         if self.emit_mode not in ALLOWED_EMIT_MODES:
             raise ValueError(
                 f"Invalid emit_mode {self.emit_mode!r}; expected one of {sorted(ALLOWED_EMIT_MODES)}"
+            )
+        if self.emit_mode == "publishable_ratified":
+            if self.audience not in (DEFAULT_AUDIENCE, "publishable"):
+                raise ValueError(
+                    f"Invalid audience {self.audience!r} for emit_mode='publishable_ratified'; "
+                    f"expected {DEFAULT_AUDIENCE!r} or 'publishable'"
+                )
+            if self.actor != ACTOR:
+                raise ValueError(
+                    f"Fail-closed ratification invariant violated: emit_mode='publishable_ratified' "
+                    f"requires actor={ACTOR!r}, got {self.actor!r}"
+                )
+            if self.evidence_grade != EVIDENCE_GRADE:
+                raise ValueError(
+                    f"Fail-closed ratification invariant violated: emit_mode='publishable_ratified' "
+                    f"requires evidence_grade={EVIDENCE_GRADE!r}, got {self.evidence_grade!r}"
+                )
+            if not self.exclude_people_touching_holds:
+                raise ValueError(
+                    "Fail-closed ratification invariant violated: emit_mode='publishable_ratified' "
+                    "requires exclude_people_touching_holds=True"
+                )
+        elif self.audience != DEFAULT_AUDIENCE:
+            raise ValueError(
+                f"Fail-closed privacy invariant violated: person_corroboration may only emit "
+                f"audience={DEFAULT_AUDIENCE!r}, got {self.audience!r}"
             )
         if self.tight_gap_years < 0 or self.max_temporal_gap_years < self.tight_gap_years:
             raise ValueError(
@@ -2687,11 +2744,56 @@ def run_person_corroboration(
                 )
 
         proposed_judgements_tbl = _proposals_to_judgements_table(proposals, cfg)
-        emitted_judgements_tbl = (
-            proposed_judgements_tbl
-            if cfg.emit_mode == "internal_judgements"
-            else _empty_judgements_table()
-        )
+        ratified_promoted_total = 0
+        ratified_held_total = 0
+        if cfg.emit_mode == "internal_judgements":
+            emitted_judgements_tbl = proposed_judgements_tbl
+        elif cfg.emit_mode == "publishable_ratified":
+            promoted_tbl, held_tbl = ratify_publishable_strata(
+                proposed_judgements_tbl,
+                ratified_strata=RATIFIED_WAVE2C_STRATA,
+                quarantined_keys=frozenset(quarantined_keys),
+                negative_pairs=frozenset(existing_neg_key_pairs),
+                allow_non_ratified_hold=True,
+            )
+            emitted_judgements_tbl = promoted_tbl
+            ratified_promoted_total = promoted_tbl.num_rows
+            ratified_held_total = held_tbl.num_rows
+            # Route any unratified or private-witness proposals back to review_queue so nothing leaks.
+            held_jids = set(held_tbl["judgement_id"].to_pylist()) if held_tbl.num_rows else set()
+            for prop in proposals:
+                if prop.judgement_id not in held_jids:
+                    continue
+                left_side = (prop.left_source_system, prop.left_source_identifier)
+                right_side = (prop.right_source_system, prop.right_source_identifier)
+                reason = (
+                    f"Org+Time pair held from publishable_ratified emission "
+                    f"(private_witness_guard={prop.private_witness_guard}, "
+                    f"stratum={prop.left_source_system}~{prop.right_source_system}@{prop.method_version})"
+                )
+                queue_entries.append(
+                    QueueEntry(
+                        queue_id=_queue_id(CATEGORY_PROPOSED, left_side, right_side, prop.method_version),
+                        category=CATEGORY_PROPOSED,
+                        reason=reason,
+                        left_source_system=left_side[0],
+                        left_source_identifier=left_side[1],
+                        right_source_system=right_side[0],
+                        right_source_identifier=right_side[1],
+                        proposed="positive",
+                        evidence_grade=cfg.evidence_grade,
+                        method_version=prop.method_version,
+                        locator=f"{prop.witness_evidence_locator} | {prop.target_evidence_locator}",
+                        detail=prop.rationale_json,
+                        source_sha256=_sha256_str(
+                            f"{prop.witness_evidence_locator}|{prop.target_evidence_locator}"
+                        ),
+                        disposition="open",
+                        ruling="pending-review",
+                    )
+                )
+        else:
+            emitted_judgements_tbl = _empty_judgements_table()
         review_queue_tbl = _queue_entries_to_table(queue_entries)
 
         by_stratum: Counter[str] = Counter()
@@ -2708,13 +2810,24 @@ def run_person_corroboration(
 
         summary: dict[str, Any] = {
             "actor": cfg.actor,
-            "audience": DEFAULT_AUDIENCE,
+            "audience": (
+                "publishable_ratified_only"
+                if cfg.emit_mode == "publishable_ratified"
+                else DEFAULT_AUDIENCE
+            ),
             "emit_mode": cfg.emit_mode,
+            "ratification_ruling": (
+                guards.WAVE2C_CORROB_RATIFICATION_RULING
+                if cfg.emit_mode == "publishable_ratified"
+                else None
+            ),
             "as_of": cfg.as_of.isoformat(),
             "tight_gap_years": cfg.tight_gap_years,
             "max_temporal_gap_years": cfg.max_temporal_gap_years,
             "proposals_total": len(proposals),
             "emitted_judgements_total": emitted_judgements_tbl.num_rows,
+            "emitted_publishable_ratified_total": ratified_promoted_total,
+            "held_from_ratified_publication_total": ratified_held_total,
             "review_queue_total": review_queue_tbl.num_rows,
             "distinct_witness_people_unified": len({p.witness_person_id for p in proposals}),
             "distinct_target_people_unified": len({p.target_person_id for p in proposals}),
@@ -2732,6 +2845,1499 @@ def run_person_corroboration(
             queue_entries=queue_entries,
             proposed_judgements=proposed_judgements_tbl,
             judgements=emitted_judgements_tbl,
+            review_queue=review_queue_tbl,
+            summary=summary,
+        )
+    finally:
+        con.close()
+
+
+# --- Owner-Ratified Wave 2C Publishable Promotion Helper (ss-0f84) --------------------------------
+
+
+def ratify_publishable_strata(
+    proposals: pa.Table | CorroborationResult,
+    *,
+    ratified_strata: frozenset[str] = RATIFIED_WAVE2C_STRATA,
+    quarantined_keys: frozenset[tuple[str, str]] = frozenset(),
+    negative_pairs: frozenset[tuple[tuple[str, str], tuple[str, str]]] = frozenset(),
+    allow_non_ratified_hold: bool = True,
+) -> tuple[pa.Table, pa.Table]:
+    """Fail-closed promotion filter for the 10 owner-ratified Wave 2C witness strata.
+
+    Returns ``(promoted_publishable_table, held_internal_table)`` in ``ENTITY_JUDGEMENTS_SCHEMA``:
+    - Refuses (``ValueError``) any caller supplying a stratum outside ``RATIFIED_WAVE2C_STRATA``.
+    - Promotes a row to ``audience="publishable"`` ONLY when:
+      1. ``entity_kind == "person"``, ``judgement == "positive"``, ``retracted_at is None``,
+         ``actor == "person-corroboration@v1"``, ``evidence_grade == "E4"``,
+         ``left_source_system == "ct_witness_appearance"``, and ``left < right``;
+      2. Its stratum key ``person:<left>~<right>@<method_version>`` belongs to ``ratified_strata``;
+      3. Neither endpoint touches ``guards.WITNESS_REVISION_HOLDS``, ``guards.REPRESENTATION_HOLDS``,
+         ``quarantined_keys``, or ``negative_pairs``;
+      4. Its JSON rationale confirms both ``witness_audience == "publishable"`` and
+         ``target_audience == "publishable"`` with ``private_witness_guard is False`` (private-citizen /
+         ``internal_evidence_only`` witnesses are NEVER promoted).
+    - When ``allow_non_ratified_hold=False``, raises ``ValueError`` on the first ineligible row;
+      otherwise keeps ineligible rows strictly in ``held_internal_table`` at
+      ``audience="internal_evidence_only"``.
+    """
+    invalid_strata = set(ratified_strata) - set(RATIFIED_WAVE2C_STRATA)
+    if invalid_strata:
+        raise ValueError(
+            f"Refusing unratified witness strata in ratify_publishable_strata: {sorted(invalid_strata)}"
+        )
+
+    tbl = proposals.proposed_judgements if isinstance(proposals, CorroborationResult) else proposals
+    if tbl.num_rows == 0:
+        return _empty_judgements_table(), _empty_judgements_table()
+
+    revision_holds = frozenset(guards.WITNESS_REVISION_HOLDS)
+    rep_holds = frozenset(guards.REPRESENTATION_HOLDS)
+    all_witness_holds = revision_holds | rep_holds
+    norm_neg_pairs = frozenset(tuple(sorted(pair)) for pair in negative_pairs)
+
+    promoted_rows: list[dict[str, Any]] = []
+    held_rows: list[dict[str, Any]] = []
+
+    for row in tbl.to_pylist():
+        rejection: str | None = None
+        ls = str(row.get("left_source_system") or "")
+        li = str(row.get("left_source_identifier") or "")
+        rs = str(row.get("right_source_system") or "")
+        ri = str(row.get("right_source_identifier") or "")
+        mv = str(row.get("method_version") or "")
+        pair_sorted = tuple(sorted(((ls, li), (rs, ri))))
+
+        if row.get("entity_kind") != "person" or row.get("judgement") != "positive":
+            rejection = "not an active positive person judgement"
+        elif row.get("retracted_at") is not None:
+            rejection = "retracted judgement cannot be promoted"
+        elif row.get("actor") != ACTOR or row.get("evidence_grade") != EVIDENCE_GRADE:
+            rejection = (
+                f"actor/grade mismatch (got actor={row.get('actor')!r}, "
+                f"grade={row.get('evidence_grade')!r}; expected {ACTOR!r}/{EVIDENCE_GRADE!r})"
+            )
+        elif ls != "ct_witness_appearance" or (ls, li) >= (rs, ri):
+            rejection = f"invalid witness pair ordering ({ls}:{li} vs {rs}:{ri})"
+        elif li in all_witness_holds:
+            rejection = f"witness key {li!r} is in WITNESS_REVISION_HOLDS or REPRESENTATION_HOLDS"
+        elif (ls, li) in quarantined_keys or (rs, ri) in quarantined_keys:
+            rejection = f"pair touches an open quarantine hold ({ls}:{li} ~ {rs}:{ri})"
+        elif pair_sorted in norm_neg_pairs:
+            rejection = f"pair contradicts an existing negative judgement ({ls}:{li} ~ {rs}:{ri})"
+        else:
+            stratum_key = f"person:{ls}~{rs}@{mv}"
+            if stratum_key not in ratified_strata:
+                rejection = f"stratum {stratum_key!r} is not in ratified Wave 2C strata"
+            else:
+                raw_rat = row.get("rationale")
+                try:
+                    rat = json.loads(raw_rat) if isinstance(raw_rat, str) else None
+                except (TypeError, ValueError):
+                    rat = None
+                if not isinstance(rat, Mapping):
+                    rejection = "missing or malformed JSON rationale"
+                elif bool(rat.get("private_witness_guard", True)):
+                    rejection = "private_witness_guard is True (internal_evidence_only participant)"
+                elif rat.get("witness_audience") != "publishable" or rat.get("target_audience") != "publishable":
+                    rejection = (
+                        f"participant audience not publishable "
+                        f"(witness={rat.get('witness_audience')!r}, target={rat.get('target_audience')!r})"
+                    )
+
+        if rejection is not None:
+            if not allow_non_ratified_hold:
+                raise ValueError(
+                    f"Cannot promote judgement {row.get('judgement_id')!r} to publishable: {rejection}"
+                )
+            held_row = dict(row)
+            held_row["audience"] = DEFAULT_AUDIENCE
+            held_rows.append(held_row)
+        else:
+            pub_row = dict(row)
+            pub_row["audience"] = "publishable"
+            promoted_rows.append(pub_row)
+
+    promoted_tbl = (
+        pa.Table.from_pylist(promoted_rows, schema=ENTITY_JUDGEMENTS_SCHEMA)
+        if promoted_rows
+        else _empty_judgements_table()
+    )
+    held_tbl = (
+        pa.Table.from_pylist(held_rows, schema=ENTITY_JUDGEMENTS_SCHEMA)
+        if held_rows
+        else _empty_judgements_table()
+    )
+    return promoted_tbl, held_tbl
+
+
+# --- Wave 3 Upstream Witness Org-Affiliation Matching (KILL-6 Part 2) -----------------------------
+
+_ORG_MATCH_LEGAL_ENDINGS: tuple[str, ...] = (" inc", " llc", " corp", " ltd", " llp")
+_US_DEPT_PREFIX_RE = re.compile(
+    r"^(?:the\s+)?(?:u\.?\s*s\.?|united\s+states)\s+department\s+of\s+(?:the\s+)?(.+)$",
+    re.IGNORECASE,
+)
+_US_ORG_PREFIX_RE = re.compile(
+    r"^(?:the\s+)?(?:u\.?\s*s\.?|united\s+states)\s+(.+)$",
+    re.IGNORECASE,
+)
+_PERSONAL_CAPACITY_RE = re.compile(
+    r"(?i)\b(?:personal\s+capacity|private\s+capacity|individual\s+capacity|"
+    r"his\s+own\s+capacity|her\s+own\s+capacity|speaking\s+on\s+behalf\s+of|"
+    r"representing\s+(?:himself|herself|themselves))\b"
+)
+_ACCOMPANIED_BY_TAIL_RE = re.compile(r"(?i)(?:[,;]\s*|\s+)accompanied\s+by\b.*$")
+_COMMA_LEGAL_SUFFIX_RE = re.compile(
+    r",\s*((?:inc|incorporated|l\.?l\.?c|l\.?l\.?p|l\.?p|corp|corporation|"
+    r"ltd|limited|n\.?a|p\.?c|p\.?a|p\.?l\.?l\.?c|plc)\b\.?)",
+    re.IGNORECASE,
+)
+_GEO_REGION_AND_COUNTRY_KEYS: frozenset[str] = frozenset(
+    {
+        # Canadian provinces / territories & major international countries appearing in hearing org tails
+        "ontario", "quebec", "british columbia", "alberta", "manitoba", "saskatchewan",
+        "nova scotia", "new brunswick", "newfoundland", "prince edward island",
+        "canada", "united kingdom", "u k", "uk", "england", "scotland", "wales", "ireland",
+        "france", "germany", "italy", "spain", "netherlands", "belgium", "switzerland",
+        "sweden", "norway", "denmark", "finland", "austria", "poland", "israel", "japan",
+        "china", "south korea", "korea", "india", "australia", "new zealand", "mexico",
+        "brazil", "singapore", "hong kong", "taiwan",
+    }
+)
+
+_US_STATE_NAMES_AND_ABBRS: frozenset[str] = frozenset(
+    {
+        "alabama", "alaska", "arizona", "arkansas", "california", "colorado", "connecticut",
+        "delaware", "florida", "georgia", "hawaii", "idaho", "illinois", "indiana", "iowa",
+        "kansas", "kentucky", "louisiana", "maine", "maryland", "massachusetts", "michigan",
+        "minnesota", "mississippi", "missouri", "montana", "nebraska", "nevada", "new hampshire",
+        "new jersey", "new mexico", "new york", "north carolina", "north dakota", "ohio",
+        "oklahoma", "oregon", "pennsylvania", "rhode island", "south carolina", "south dakota",
+        "tennessee", "texas", "utah", "vermont", "virginia", "washington", "west virginia",
+        "wisconsin", "wyoming", "district of columbia", "puerto rico", "guam",
+        "american samoa", "virgin islands", "u s virgin islands", "northern mariana islands",
+        "al", "ak", "az", "ar", "ca", "co", "ct", "de", "fl", "ga", "hi", "id", "il", "in", "ia",
+        "ks", "ky", "la", "me", "md", "ma", "mi", "mn", "ms", "mo", "mt", "ne", "nv", "nh", "nj",
+        "nm", "ny", "nc", "nd", "oh", "ok", "or", "pa", "ri", "sc", "sd", "tn", "tx", "ut", "vt",
+        "va", "wa", "wv", "wi", "wy", "dc", "d c", "pr", "gu", "vi", "as", "mp",
+    }
+)
+
+_WITNESS_ORG_NOISE_AND_GEO_KEYS: frozenset[str] = (
+    _US_STATE_NAMES_AND_ABBRS
+    | MEGA_CHAMBER_NORMALIZED_NAMES
+    | frozenset(
+        {
+            # Common bare city / geo pairs
+            "washington dc", "washington d c", "new york ny", "new york new york",
+            "new york city", "los angeles ca", "chicago il", "boston ma", "houston tx",
+            "dallas tx", "atlanta ga", "san francisco ca", "seattle wa", "denver co",
+            "miami fl", "philadelphia pa", "phoenix az", "detroit mi", "minneapolis mn",
+            "united states", "u s", "us", "usa", "u s a", "america",
+            # Credentials, honorifics, bare legal suffixes
+            "m d", "md", "ph d", "phd", "j d", "jd", "esq", "jr", "sr", "cpa", "mba", "mph",
+            "pe", "rn", "dvm", "dds", "ll m", "llm", "m s", "b s", "b a",
+            "inc", "incorporated", "llc", "l l c", "llp", "l l p", "lp", "corp", "corporation",
+            "ltd", "limited", "co", "company", "pc", "p c", "pa", "p a", "pllc", "plc", "na", "n a",
+            # Unaffiliated citizens & congressional XML parser noise
+            "themselves", "himself", "herself", "self", "myself", "private citizen", "citizen",
+            "individual", "none", "unaffiliated", "independent", "retired", "unknown", "other",
+            "prepared statement", "written statement", "oral statement", "statement",
+            "to be introduced by", "introduced by", "panel", "witness", "witnesses",
+            "senate", "house", "house of representatives", "congress", "members of congress",
+            # Generic agency-less sub-offices & board titles
+            "office of inspector general", "office of the inspector general", "inspector general",
+            "office of general counsel", "office of the general counsel", "general counsel",
+            "board of directors", "executive board", "executive committee", "advisory board",
+            "advisory committee", "steering committee", "subcommittee", "committee",
+            "department", "division", "bureau", "office", "agency", "administration",
+        }
+    )
+)
+
+# Standalone role/title segments skipped during comma-segment extraction.
+_WITNESS_ORG_ROLE_ONLY_SEGMENTS: frozenset[str] = frozenset(
+    {
+        "president", "vice president", "senior vice president", "executive vice president",
+        "chief executive officer", "ceo", "chief operating officer", "coo",
+        "chief financial officer", "cfo", "chief technology officer", "cto",
+        "chief legal officer", "chief counsel", "general counsel", "counsel", "senior counsel",
+        "chairman", "chairwoman", "chairperson", "chair", "co chair", "vice chair", "vice chairman",
+        "director", "executive director", "managing director", "deputy director", "associate director",
+        "acting director", "senior director", "fellow", "senior fellow", "visiting fellow",
+        "research fellow", "professor", "associate professor", "assistant professor",
+        "distinguished professor", "clinical professor", "professor of law", "dean", "provost",
+        "chancellor", "attorney", "partner", "managing partner", "founder", "co founder",
+        "owner", "principal", "member", "board member", "trustee", "secretary", "treasurer",
+        "governor", "lieutenant governor", "mayor", "senator", "representative", "congressman",
+        "congresswoman", "judge", "justice", "commissioner", "administrator", "acting administrator",
+        "deputy administrator", "chief of staff", "deputy secretary", "under secretary",
+        "assistant secretary", "deputy assistant secretary", "special assistant", "senior advisor",
+        "advisor", "consultant", "analyst", "senior analyst", "economist", "chief economist",
+        "researcher", "scientist", "engineer", "physician", "doctor", "nurse", "teacher",
+        "farmer", "rancher", "veteran", "student", "author", "journalist", "editor",
+        "board of directors", "executive committee",
+    }
+)
+
+# Institutional keywords distinguishing an organization from a bare "<City>, <State>" hometown.
+_INSTITUTIONAL_CITY_STATE_KEYWORDS: frozenset[str] = frozenset(
+    {
+        "institute", "university", "college", "school", "academy", "foundation", "association",
+        "corporation", "corp", "company", "inc", "llc", "llp", "ltd", "bank", "bancorp",
+        "credit", "council", "commission", "department", "agency", "bureau", "authority",
+        "board", "center", "centre", "union", "federation", "society", "coalition", "alliance",
+        "group", "partners", "hospital", "clinic", "health", "healthcare", "medical", "museum",
+        "library", "church", "tribe", "tribal", "nation", "community", "district", "port",
+        "chamber", "league", "fund", "trust", "network", "system", "systems", "services",
+        "solutions", "technologies", "technology", "industries", "energy", "power", "utilities",
+        "utility", "electric", "gas", "water", "airlines", "railroad", "railway", "motors",
+        "pharmaceuticals", "labs", "laboratories", "research", "press", "media", "broadcasting",
+        "publishing", "tribune", "journal", "times", "post", "news", "police", "fire",
+        "sheriff", "transit", "housing", "development", "economic", "environmental", "legal",
+        "law", "defense", "alliance", "committee", "conference", "forum", "project", "program",
+        "clinic", "center", "federation", "guild", "brotherhood", "order", "legion", "club",
+        "action", "watch", "initiative", "campaign", "advocates", "advocacy", "cooperative",
+        "coop", "mutual", "insurance", "financial", "capital", "ventures", "holdings",
+        "manufacturing", "construction", "engineering", "consulting", "advisors", "communications",
+        "telecom", "wireless", "semiconductor", "software", "bio", "biotech", "therapeutics",
+        "city of", "county of", "state of", "town of", "village of", "borough of",
+    }
+)
+
+_HEARING_ORG_ANCHOR_PRIORITY: Mapping[str, int] = {
+    "federal_agencies": 0,
+    "house_committee": 1,
+    "courtlistener_court": 2,
+    "congressional_institution": 3,
+    "sec": 4,
+    "sam": 5,
+    "ipeds_unitid": 6,
+    "ipeds_system": 7,
+    "fdic_cert": 8,
+    "ror": 9,
+    "fec_committee": 10,
+    "irs_eo_bmf": 11,
+}
+
+WITNESS_ORG_AFFILIATION_SCHEMA = pa.schema(
+    [
+        pa.field("candidate_id", pa.string(), nullable=False),
+        pa.field("witness_person_id", pa.string(), nullable=False),
+        pa.field("witness_key", pa.string(), nullable=False),
+        pa.field("relationship_type", pa.string(), nullable=False),
+        pa.field("matched_org_id", pa.string(), nullable=False),
+        pa.field("matched_org_canonical_name", pa.string(), nullable=True),
+        pa.field("object_system", pa.string(), nullable=True),
+        pa.field("object_identifier", pa.string(), nullable=True),
+        pa.field("match_tier", pa.string(), nullable=False),
+        pa.field("raw_org_text", pa.string(), nullable=False),
+        pa.field("matched_text", pa.string(), nullable=False),
+        pa.field("source_field", pa.string(), nullable=False),
+        pa.field("evidence_locator", pa.string(), nullable=False),
+        pa.field("method_version", pa.string(), nullable=False),
+        pa.field("actor", pa.string(), nullable=False),
+        pa.field("audience", pa.string(), nullable=False),
+    ]
+)
+
+
+def _witness_org_label_key(text: str | None) -> str:
+    """Canonical Ring-1 organization lookup key (exact twin of ``resolver.label_key``)."""
+    if not text:
+        return ""
+    return registered_key(normalize_name(text.replace("&", " and ")))
+
+
+def _expand_legal_ending_keys(norm_k: str) -> tuple[str, ...]:
+    """Expand a suffix-free organization key with legal forms without ever conflating two suffixes."""
+    if not norm_k:
+        return ()
+    if norm_k.endswith(_ORG_MATCH_LEGAL_ENDINGS):
+        return (norm_k,)
+    return (norm_k, *(norm_k + ending for ending in _ORG_MATCH_LEGAL_ENDINGS))
+
+
+def _is_pure_city_state_geo(raw_s: str) -> bool:
+    """Return True iff ``raw_s`` is a bare ``<City>, <US State>`` geographic string lacking org tokens."""
+    if "," not in raw_s:
+        return False
+    parts = [p.strip() for p in raw_s.split(",") if p.strip()]
+    if len(parts) != 2:
+        return False
+    part0_k = _witness_org_label_key(parts[0])
+    part1_k = _witness_org_label_key(parts[1])
+    if part1_k not in _US_STATE_NAMES_AND_ABBRS:
+        return False
+    if not part0_k or part0_k in _WITNESS_ORG_NOISE_AND_GEO_KEYS:
+        return True
+    tokens = part0_k.split()
+    if len(tokens) > 4:
+        return False
+    if any(tok in _INSTITUTIONAL_CITY_STATE_KEYWORDS for tok in tokens):
+        return False
+    for phrase in ("city of", "county of", "state of", "town of", "village of", "borough of"):
+        if part0_k.startswith(phrase + " "):
+            return False
+    return True
+
+
+def _classify_witness_org_noise(raw_s: str, norm_k: str) -> str | None:
+    """Return a noise/geo classification reason if ``raw_s`` must NEVER be org-matched, else None."""
+    if not norm_k or len(norm_k) < 3:
+        return "blank_or_too_short"
+    if norm_k.replace(" ", "").isdigit():
+        return "numeric_or_punctuation"
+    if _PERSONAL_CAPACITY_RE.search(raw_s):
+        return "personal_capacity"
+    if norm_k in _WITNESS_ORG_NOISE_AND_GEO_KEYS:
+        return "noise_state_chamber_cred"
+    if _is_pure_city_state_geo(raw_s):
+        return "pure_geo_city_state"
+    return None
+
+
+@dataclass(frozen=True, slots=True)
+class WitnessOrgMatchConfig:
+    """Fail-closed configuration for Wave 3 upstream witness org-affiliation matching."""
+
+    as_of: date = DEFAULT_AS_OF
+    emit_mode: Literal["review_queue", "internal_candidates"] = "review_queue"
+    audience: str = DEFAULT_AUDIENCE
+    include_comma_segments: bool = True
+    include_wcc_prelinked: bool = True
+    unreached_only: bool = True
+    exclude_people_touching_holds: bool = True
+    default_relationship_type: Literal["listed_affiliation_at_hearing", "testified_representing"] = (
+        "listed_affiliation_at_hearing"
+    )
+    actor: str = ACTOR
+    method_version: str = WITNESS_ORG_MATCH_METHOD_VERSION
+
+    def __post_init__(self) -> None:
+        if self.audience != DEFAULT_AUDIENCE:
+            raise ValueError(
+                f"Fail-closed privacy invariant violated: match_witness_org_affiliations may only emit "
+                f"audience={DEFAULT_AUDIENCE!r}, got {self.audience!r}"
+            )
+        if self.emit_mode not in WITNESS_ORG_ALLOWED_EMIT_MODES:
+            raise ValueError(
+                f"Invalid emit_mode {self.emit_mode!r}; expected one of "
+                f"{sorted(WITNESS_ORG_ALLOWED_EMIT_MODES)}"
+            )
+        if self.default_relationship_type not in WITNESS_ORG_ALLOWED_REL_TYPES:
+            raise ValueError(
+                f"Invalid default_relationship_type {self.default_relationship_type!r}; "
+                f"expected one of {sorted(WITNESS_ORG_ALLOWED_REL_TYPES)}"
+            )
+        if not _METHOD_VERSION_RE.fullmatch(self.method_version):
+            raise ValueError(
+                f"Invalid method_version {self.method_version!r}; must match guards.METHOD_VERSION_PATTERN"
+            )
+
+
+@dataclass(frozen=True, slots=True)
+class WitnessOrgAffiliationCandidate:
+    """One unambiguous 1-to-1 Ring-1 witness-to-organization affiliation candidate (internal_evidence_only)."""
+
+    candidate_id: str
+    witness_person_id: str
+    witness_key: str
+    relationship_type: str
+    matched_org_id: str
+    matched_org_canonical_name: str | None
+    object_system: str | None
+    object_identifier: str | None
+    match_tier: str
+    raw_org_text: str
+    matched_text: str
+    source_field: str
+    evidence_locator: str
+    method_version: str
+    actor: str
+    audience: str = DEFAULT_AUDIENCE
+
+
+@dataclass(slots=True)
+class WitnessOrgMatchResult:
+    """Outputs of ``match_witness_org_affiliations`` (zero ledger writes, fail-closed internal default)."""
+
+    config: WitnessOrgMatchConfig
+    candidates: list[WitnessOrgAffiliationCandidate]
+    queue_entries: list[QueueEntry]
+    candidate_links: pa.Table
+    emitted_links: pa.Table
+    review_queue: pa.Table
+    summary: dict[str, Any]
+
+    def write_outputs(self, output_dir: Path | str) -> dict[str, str]:
+        """Write Parquet and JSON summary artifacts strictly outside ``REPO_ROOT``."""
+        out = Path(output_dir).resolve()
+        repo_resolved = REPO_ROOT.resolve()
+        if out == repo_resolved or repo_resolved in out.parents:
+            raise ValueError(
+                f"Refusing to write witness org-match outputs inside repository root {repo_resolved}: {out}"
+            )
+        out.mkdir(parents=True, exist_ok=True)
+        cand_path = out / "witness-org-candidates.parquet"
+        emitted_path = out / "witness-org-emitted.parquet"
+        queue_path = out / "witness-org-review-queue.parquet"
+        summary_path = out / "witness-org-summary.json"
+
+        pq.write_table(self.candidate_links, cand_path, compression="zstd")
+        pq.write_table(self.emitted_links, emitted_path, compression="zstd")
+        pq.write_table(self.review_queue, queue_path, compression="zstd")
+        summary_path.write_text(
+            json.dumps(self.summary, indent=2, sort_keys=True) + "\n",
+            encoding="utf-8",
+        )
+        return {
+            "candidate_links": str(cand_path),
+            "emitted_links": str(emitted_path),
+            "review_queue": str(queue_path),
+            "summary": str(summary_path),
+        }
+
+
+def _empty_witness_org_table() -> pa.Table:
+    return pa.Table.from_pylist([], schema=WITNESS_ORG_AFFILIATION_SCHEMA)
+
+
+def _candidates_to_table(candidates: Sequence[WitnessOrgAffiliationCandidate]) -> pa.Table:
+    if not candidates:
+        return _empty_witness_org_table()
+    rows = [
+        {
+            "candidate_id": c.candidate_id,
+            "witness_person_id": c.witness_person_id,
+            "witness_key": c.witness_key,
+            "relationship_type": c.relationship_type,
+            "matched_org_id": c.matched_org_id,
+            "matched_org_canonical_name": c.matched_org_canonical_name,
+            "object_system": c.object_system,
+            "object_identifier": c.object_identifier,
+            "match_tier": c.match_tier,
+            "raw_org_text": c.raw_org_text,
+            "matched_text": c.matched_text,
+            "source_field": c.source_field,
+            "evidence_locator": c.evidence_locator,
+            "method_version": c.method_version,
+            "actor": c.actor,
+            "audience": DEFAULT_AUDIENCE,
+        }
+        for c in candidates
+    ]
+    return pa.Table.from_pylist(rows, schema=WITNESS_ORG_AFFILIATION_SCHEMA)
+
+
+def match_witness_org_affiliations(
+    catalog: CatalogTables | Path | str,
+    *,
+    ct_witnesses: Path | str | pa.Table | None = None,
+    ct_witness_organizations: Path | str | pa.Table | None = None,
+    witness_career_claims: Path | str | pa.Table | None = None,
+    config: WitnessOrgMatchConfig | None = None,
+) -> WitnessOrgMatchResult:
+    """Deterministic, fail-closed Wave 3 upstream witness org-affiliation matcher (KILL-6 Part 2).
+
+    Resolves raw congressional hearing witness affiliation strings against active publishable
+    Ring-1 canonical organizations without writing to ``ledger/`` or minting entity IDs:
+    - Strictly ``1-to-1`` unambiguous Ring-1 canonical ``org_id`` resolution; multi-Ring-1
+      homonym ties route to ``review_queue`` with ``ambiguous_org_tie`` (never guessing).
+    - Strict exact/normalized corporate & federal-department matching plus optional non-geo
+      comma-segment extraction (``include_comma_segments=True``), filtering blank, pure city/state,
+      credential, legal-suffix, mega-chamber, personal-capacity, and parser-noise tokens.
+    - Respects ``guards.WITNESS_REVISION_HOLDS``, ``guards.REPRESENTATION_HOLDS``, open
+      ``identity-review-quarantine`` holds, and ``guards.DISPUTED_HEARING_UEIS``.
+    - Defaults strictly to ``audience="internal_evidence_only"`` and ``emit_mode="review_queue"``
+      (zero auto-promotion to ``publishable``).
+    """
+    cfg = config or WitnessOrgMatchConfig()
+    tables = CatalogTables.from_dir(catalog) if isinstance(catalog, (Path, str)) else catalog
+    if tables.organizations is None:
+        raise ValueError("match_witness_org_affiliations requires catalog.organizations table")
+
+    for ext_src in (ct_witnesses, ct_witness_organizations, witness_career_claims):
+        if isinstance(ext_src, (Path, str)):
+            _assert_no_corpfam_path(ext_src)
+            _validate_local_parquet_file(ext_src)
+
+    revision_holds = frozenset(guards.WITNESS_REVISION_HOLDS)
+    representation_holds = frozenset(guards.REPRESENTATION_HOLDS)
+    all_witness_holds = revision_holds | representation_holds
+    disputed_ueis = frozenset(u.strip().upper() for u in guards.DISPUTED_HEARING_UEIS)
+
+    stats: Counter[str] = Counter()
+    con = duckdb.connect()
+
+    try:
+        # 1. Canonical entity resolution maps (1-hop redirects + entity_resolution).
+        person_current: dict[str, str] = {}
+        org_current: dict[str, str] = {}
+        retired_entities: set[str] = set()
+
+        if tables.entity_resolution is not None:
+            _register_source(con, "v_er", tables.entity_resolution)
+            for eid, kind, status, res_status, curr_id in con.execute(
+                """
+                SELECT entity_id, entity_kind, status, resolution_status, current_entity_id
+                FROM v_er
+                WHERE current_entity_id <> entity_id
+                   OR status IN ('split', 'withdrawn', 'rekinded')
+                   OR resolution_status IN ('split', 'withdrawn')
+                """
+            ).fetchall():
+                if status in INACTIVE_ENTITY_STATUSES or res_status in ("split", "withdrawn"):
+                    retired_entities.add(str(eid))
+                if curr_id:
+                    if kind == "person":
+                        person_current[str(eid)] = str(curr_id)
+                    elif kind == "organization":
+                        org_current[str(eid)] = str(curr_id)
+        if tables.entity_redirects is not None:
+            _register_source(con, "v_redir", tables.entity_redirects)
+            for sup_id, kind, curr_id in con.execute(
+                "SELECT superseded_id, entity_kind, current_id FROM v_redir"
+            ).fetchall():
+                if kind == "person" and str(sup_id) not in person_current:
+                    person_current[str(sup_id)] = str(curr_id)
+                elif kind == "organization" and str(sup_id) not in org_current:
+                    org_current[str(sup_id)] = str(curr_id)
+
+        def _canon_person(pid: str | None) -> str | None:
+            if not pid:
+                return None
+            c = person_current.get(pid, pid)
+            return None if c in retired_entities else c
+
+        def _canon_org(oid: str | None) -> str | None:
+            if not oid:
+                return None
+            c = org_current.get(oid, oid)
+            return None if c in retired_entities else c
+
+        # 2. Load open quarantine holds.
+        quarantined_witness_keys: set[str] = set()
+        if tables.review_queue is not None:
+            _register_source(con, "v_rq", tables.review_queue)
+            for ls, li, rs, ri in con.execute(
+                """
+                SELECT left_source_system, left_source_identifier,
+                       right_source_system, right_source_identifier
+                FROM v_rq
+                WHERE category = 'identity-review-quarantine'
+                  AND (COALESCE(disposition, '') <> 'closed'
+                       OR COALESCE(ruling, '') <> 'owner-witness-v2-ratified-minted')
+                """
+            ).fetchall():
+                if ls == "ct_witness_appearance" and li:
+                    quarantined_witness_keys.add(str(li))
+                if rs == "ct_witness_appearance" and ri:
+                    quarantined_witness_keys.add(str(ri))
+
+        # 3. Load active witness people & ct_witness_appearance keys, applying hold exclusions.
+        _register_source(con, "v_people", tables.people)
+        _register_source(con, "v_ids", tables.entity_identifiers)
+        _register_source(con, "v_proj", tables.projected_relationships)
+        _register_source(con, "v_orgs", tables.organizations)
+        _register_source(con, "v_labels", tables.entity_labels)
+
+        inactive_people: set[str] = {
+            str(r[0])
+            for r in con.execute(
+                "SELECT person_id FROM v_people WHERE status IN ('split', 'withdrawn', 'rekinded')"
+            ).fetchall()
+            if r[0]
+        }
+        retired_entities.update(inactive_people)
+
+        all_wk_rows = con.execute(
+            """
+            SELECT DISTINCT source_identifier, person_id
+            FROM v_ids
+            WHERE entity_kind = 'person'
+              AND person_id IS NOT NULL
+              AND source_system = 'ct_witness_appearance'
+            """
+        ).fetchall()
+
+        person_touches_hold: set[str] = set()
+        wk_to_person_raw: dict[str, str] = {}
+        all_witness_people: set[str] = set()
+        for wk_raw, pid_raw in all_wk_rows:
+            wk = str(wk_raw)
+            cpid = _canon_person(str(pid_raw))
+            if not cpid:
+                continue
+            all_witness_people.add(cpid)
+            if wk in all_witness_holds or wk in quarantined_witness_keys:
+                person_touches_hold.add(cpid)
+                continue
+            wk_to_person_raw[wk] = cpid
+
+        # Determine already-reached witness people in projected_relationships.
+        reached_people: set[str] = set()
+        for (spid,) in con.execute(
+            """
+            SELECT DISTINCT subject_entity_id
+            FROM v_proj
+            WHERE relationship_type IN (
+                'testified_representing',
+                'listed_affiliation_at_hearing',
+                'employed_by',
+                'fiduciary_of'
+            )
+              AND subject_entity_id IS NOT NULL
+              AND (starts_with(object_entity_id, 'org:') OR starts_with(object_entity_id, 'ref_org:'))
+            """
+        ).fetchall():
+            cpid = _canon_person(str(spid))
+            if cpid and cpid in all_witness_people:
+                reached_people.add(cpid)
+
+        if cfg.unreached_only:
+            target_people = all_witness_people - reached_people
+        else:
+            target_people = set(all_witness_people)
+
+        # Filter witness keys to target scope and exclude holds.
+        active_wk_to_pid: dict[str, str] = {}
+        excluded_hold_people: set[str] = set()
+        for wk_raw, pid_raw in all_wk_rows:
+            wk = str(wk_raw)
+            cpid = _canon_person(str(pid_raw))
+            if not cpid or cpid not in target_people:
+                continue
+            if wk in all_witness_holds:
+                stats["excluded_witness_revision_or_rep_hold_keys"] += 1
+                excluded_hold_people.add(cpid)
+                continue
+            if wk in quarantined_witness_keys:
+                stats["excluded_quarantined_witness_keys"] += 1
+                excluded_hold_people.add(cpid)
+                continue
+            if cfg.exclude_people_touching_holds and cpid in person_touches_hold:
+                stats["excluded_witness_person_touching_hold_keys"] += 1
+                excluded_hold_people.add(cpid)
+                continue
+            active_wk_to_pid[wk] = cpid
+
+        scoped_people = target_people - (excluded_hold_people if cfg.exclude_people_touching_holds else set())
+        stats["total_witness_people"] = len(all_witness_people)
+        stats["already_reached_witness_people"] = len(reached_people)
+        stats["scoped_witness_people"] = len(scoped_people)
+        stats["scoped_witness_keys"] = len(active_wk_to_pid)
+
+        # 4. Identify DISPUTED_HEARING_UEIS canonical org_ids across ALL entity_identifiers!
+        disp_sql = ", ".join(f"'{u}'" for u in sorted(disputed_ueis))
+        disputed_org_ids: set[str] = set()
+        for (oid_raw,) in con.execute(
+            f"""
+            SELECT DISTINCT org_id
+            FROM v_ids
+            WHERE entity_kind = 'organization'
+              AND org_id IS NOT NULL
+              AND source_system = 'sam'
+              AND UPPER(TRIM(source_identifier)) IN ({disp_sql})
+            """
+        ).fetchall():
+            coid = _canon_org(str(oid_raw))
+            if coid:
+                disputed_org_ids.add(coid)
+        stats["disputed_hearing_uei_orgs_indexed"] = len(disputed_org_ids)
+
+        # 5. Collect raw affiliation rows & optional WCC prelinked org IDs for scoped witness keys.
+        # Record shape: (person_id, witness_key, raw_org_text, source_field, rel_type, locator)
+        raw_affiliations: list[tuple[str, str, str, str, str, str]] = []
+        # Prelinked WCC records: (person_id, witness_key, org_id, raw_org_text, locator)
+        wcc_prelinked_rows: list[tuple[str, str, str, str, str]] = []
+
+        if active_wk_to_pid:
+            wk_tbl = pa.table(
+                {
+                    "witness_key": pa.array(sorted(active_wk_to_pid.keys()), type=pa.string()),
+                }
+            )
+            con.register("v_scoped_wks", wk_tbl)
+
+            # Determine effective ct_witnesses source (explicit param or fallback to catalog.ct_witness_appearances).
+            eff_ct_witnesses = ct_witnesses
+            if eff_ct_witnesses is None and tables.ct_witness_appearances is not None:
+                wapp_cols = set(_table_columns(tables.ct_witness_appearances))
+                if wapp_cols & {"organization", "on_behalf_of", "raw_text"}:
+                    eff_ct_witnesses = tables.ct_witness_appearances
+
+            if eff_ct_witnesses is not None:
+                cw_cols = set(_table_columns(eff_ct_witnesses))
+                if "witness_key" in cw_cols:
+                    _register_source(con, "v_ct_wit_src", eff_ct_witnesses)
+                    org_expr = "w.organization" if "organization" in cw_cols else "NULL::VARCHAR"
+                    obh_expr = "w.on_behalf_of" if "on_behalf_of" in cw_cols else "NULL::VARCHAR"
+                    raw_expr = "w.raw_text" if "raw_text" in cw_cols else "NULL::VARCHAR"
+                    loc_expr = (
+                        "COALESCE(w.source_locator, w.occasion, 'ct_witnesses:' || w.witness_key)"
+                        if ("source_locator" in cw_cols and "occasion" in cw_cols)
+                        else (
+                            "COALESCE(w.source_locator, 'ct_witnesses:' || w.witness_key)"
+                            if "source_locator" in cw_cols
+                            else "'ct_witnesses:' || w.witness_key"
+                        )
+                    )
+                    filter_parts = []
+                    if "testified" in cw_cols:
+                        filter_parts.append("COALESCE(w.testified, TRUE) = TRUE")
+                    if "superseded_by" in cw_cols:
+                        filter_parts.append("w.superseded_by IS NULL")
+                    where_extra = (" AND " + " AND ".join(filter_parts)) if filter_parts else ""
+                    for wk, org_s, obh_s, rt_s, loc_s in con.execute(
+                        f"""
+                        SELECT w.witness_key, {org_expr}, {obh_expr}, {raw_expr}, {loc_expr}
+                        FROM v_ct_wit_src w
+                        JOIN v_scoped_wks s ON s.witness_key = w.witness_key
+                        WHERE 1=1 {where_extra}
+                        """
+                    ).fetchall():
+                        wk_s = str(wk)
+                        pid = active_wk_to_pid[wk_s]
+                        loc_str = str(loc_s or f"ct_witnesses:{wk_s}")
+                        if org_s and str(org_s).strip():
+                            raw_affiliations.append(
+                                (
+                                    pid,
+                                    wk_s,
+                                    str(org_s).strip(),
+                                    "organization",
+                                    cfg.default_relationship_type,
+                                    f"ct_witnesses:organization:{loc_str}",
+                                )
+                            )
+                        if obh_s and str(obh_s).strip():
+                            raw_affiliations.append(
+                                (
+                                    pid,
+                                    wk_s,
+                                    str(obh_s).strip(),
+                                    "on_behalf_of",
+                                    "testified_representing",
+                                    f"ct_witnesses:on_behalf_of:{loc_str}",
+                                )
+                            )
+                        if rt_s and str(rt_s).strip():
+                            raw_affiliations.append(
+                                (
+                                    pid,
+                                    wk_s,
+                                    str(rt_s).strip(),
+                                    "raw_text",
+                                    cfg.default_relationship_type,
+                                    f"ct_witnesses:raw_text:{loc_str}",
+                                )
+                            )
+
+            if ct_witness_organizations is not None:
+                cwo_cols = set(_table_columns(ct_witness_organizations))
+                if {"witness_key", "raw_text"}.issubset(cwo_cols):
+                    _register_source(con, "v_ct_worg_src", ct_witness_organizations)
+                    field_expr = "wo.field" if "field" in cwo_cols else "'raw_text'"
+                    for wk, raw_s, fld_s in con.execute(
+                        f"""
+                        SELECT DISTINCT wo.witness_key, wo.raw_text, {field_expr}
+                        FROM v_ct_worg_src wo
+                        JOIN v_scoped_wks s ON s.witness_key = wo.witness_key
+                        WHERE wo.raw_text IS NOT NULL AND TRIM(wo.raw_text) <> ''
+                        """
+                    ).fetchall():
+                        wk_s = str(wk)
+                        pid = active_wk_to_pid[wk_s]
+                        fld = str(fld_s or "raw_text")
+                        rel_t = (
+                            "testified_representing"
+                            if fld == "on_behalf_of"
+                            else cfg.default_relationship_type
+                        )
+                        raw_affiliations.append(
+                            (
+                                pid,
+                                wk_s,
+                                str(raw_s).strip(),
+                                f"ct_witness_organizations.{fld}",
+                                rel_t,
+                                f"ct_witness_organizations:{wk_s}:{fld}",
+                            )
+                        )
+
+            if witness_career_claims is not None:
+                wcc_cols = set(_table_columns(witness_career_claims))
+                if "witness_key" in wcc_cols:
+                    _register_source(con, "v_wcc_src", witness_career_claims)
+                    oid_expr = "c.spicyentities_org_id" if "spicyentities_org_id" in wcc_cols else "NULL::VARCHAR"
+                    org_expr = "c.organization" if "organization" in wcc_cols else "NULL::VARCHAR"
+                    cid_expr = "c.claim_id" if "claim_id" in wcc_cols else "c.witness_key"
+                    for wk, pre_oid, org_s, cid in con.execute(
+                        f"""
+                        SELECT DISTINCT c.witness_key, {oid_expr}, {org_expr}, {cid_expr}
+                        FROM v_wcc_src c
+                        JOIN v_scoped_wks s ON s.witness_key = c.witness_key
+                        """
+                    ).fetchall():
+                        wk_s = str(wk)
+                        pid = active_wk_to_pid[wk_s]
+                        org_text = str(org_s).strip() if org_s and str(org_s).strip() else ""
+                        loc = f"witness_career_claims:{cid}"
+                        if cfg.include_wcc_prelinked and pre_oid and str(pre_oid).strip():
+                            coid = _canon_org(str(pre_oid).strip())
+                            if coid:
+                                wcc_prelinked_rows.append(
+                                    (pid, wk_s, coid, org_text or coid, loc)
+                                )
+                        if org_text:
+                            raw_affiliations.append(
+                                (
+                                    pid,
+                                    wk_s,
+                                    org_text,
+                                    "witness_career_claims.organization",
+                                    cfg.default_relationship_type,
+                                    loc,
+                                )
+                            )
+
+        # Deduplicate raw affiliation strings and generate exact normalized query keys for DuckDB semi-join.
+        distinct_raw_strings = sorted({r[2] for r in raw_affiliations})
+        stats["distinct_raw_org_strings"] = len(distinct_raw_strings)
+
+        def _extract_string_variants(
+            raw_s: str,
+        ) -> tuple[
+            str | None,  # noise_reason
+            tuple[str, ...],  # exact_keys
+            tuple[str, ...],  # the_stripped_keys (checked jointly with exact for ambiguity!)
+            tuple[str, ...],  # us_dept_or_prefix_keys
+            list[tuple[str, tuple[str, ...], tuple[str, ...]]],  # comma segments: (seg_raw, seg_keys, seg_alt_keys)
+        ]:
+            s_clean = raw_s.strip().rstrip(":;, ")
+            k0 = _witness_org_label_key(s_clean)
+            noise_reason = _classify_witness_org_noise(s_clean, k0)
+            if noise_reason is not None:
+                return noise_reason, (), (), (), []
+
+            exact_keys = _expand_legal_ending_keys(k0)
+            the_keys: tuple[str, ...] = ()
+            if k0.startswith("the ") and len(k0) > 7:
+                no_the = k0[4:].strip()
+                if _classify_witness_org_noise(no_the, no_the) is None:
+                    the_keys = _expand_legal_ending_keys(no_the)
+
+            us_alt_set: list[str] = []
+            m_dept = _US_DEPT_PREFIX_RE.match(s_clean)
+            if m_dept:
+                dept_body = m_dept.group(1).strip()
+                for form in (f"{dept_body} Department", f"Department of {dept_body}"):
+                    fk = _witness_org_label_key(form)
+                    if fk and _classify_witness_org_noise(form, fk) is None:
+                        for ek in _expand_legal_ending_keys(fk):
+                            if ek not in us_alt_set:
+                                us_alt_set.append(ek)
+            m_pref = _US_ORG_PREFIX_RE.match(s_clean)
+            if m_pref:
+                rest_raw = m_pref.group(1).strip()
+                rest_k = _witness_org_label_key(rest_raw)
+                if (
+                    len(rest_k) >= 10
+                    and len(rest_k.split()) >= 2
+                    and _classify_witness_org_noise(rest_raw, rest_k) is None
+                ):
+                    for ek in _expand_legal_ending_keys(rest_k):
+                        if ek not in us_alt_set:
+                            us_alt_set.append(ek)
+
+            comma_segs: list[tuple[str, tuple[str, ...], tuple[str, ...]]] = []
+            if cfg.include_comma_segments and "," in s_clean:
+                # Strip trailing "accompanied by ..." and keep ", Inc." / ", LLC" / ", N.A." attached to their org.
+                s_for_split = _ACCOMPANIED_BY_TAIL_RE.sub("", s_clean).strip().rstrip(":;, ")
+                s_for_split = _COMMA_LEGAL_SUFFIX_RE.sub(r" \1", s_for_split)
+                raw_parts = [p.strip().rstrip(":;, ") for p in s_for_split.split(",") if p.strip()]
+                region_keys = _US_STATE_NAMES_AND_ABBRS | _GEO_REGION_AND_COUNTRY_KEYS
+                for idx_seg, seg in enumerate(raw_parts):
+                    if len(seg) < 4:
+                        continue
+                    sk = _witness_org_label_key(seg)
+                    if not sk or sk in _WITNESS_ORG_ROLE_ONLY_SEGMENTS or sk in region_keys:
+                        continue
+                    if _classify_witness_org_noise(seg, sk) is not None:
+                        continue
+                    tokens = sk.split()
+                    # Skip bare city segments (idx_seg >= 1) immediately followed by a US state,
+                    # Canadian province, or country (e.g. "Toronto, Ontario, Canada" or
+                    # "New York, New York" or "Washington, DC") unless the segment carries an
+                    # explicit institutional keyword. (Pure 2-part "City, State" strings are
+                    # already rejected upstream by _is_pure_city_state_geo.)
+                    next_seg = raw_parts[idx_seg + 1] if idx_seg + 1 < len(raw_parts) else ""
+                    next_k = _witness_org_label_key(next_seg) if next_seg else ""
+                    if (
+                        idx_seg >= 1
+                        and next_k in region_keys
+                        and len(tokens) <= 3
+                        and not any(tok in _INSTITUTIONAL_CITY_STATE_KEYWORDS for tok in tokens)
+                    ):
+                        continue
+                    if len(tokens) == 1:
+                        # Single-token comma segments (e.g. "Lobel" in "Lobel, Novins and Lamont")
+                        # must NEVER receive legal-suffix expansion ("lobel" -> "lobel llc") and must
+                        # NEVER be extracted from a partnership list ("A, B and C" / "A, B & C").
+                        if re.search(r"(?i)(?:\band\b|&)", next_seg):
+                            continue
+                        is_acronym = seg.replace("-", "").replace(".", "").isupper() and len(sk) >= 3
+                        if not is_acronym and len(sk) < 7:
+                            continue
+                        seg_exact: tuple[str, ...] = (sk,)
+                        seg_alts: list[str] = []
+                    else:
+                        seg_exact = _expand_legal_ending_keys(sk)
+                        seg_alts = []
+                        if sk.startswith("the ") and len(sk) > 7:
+                            s_no_the = sk[4:].strip()
+                            if (
+                                s_no_the not in _WITNESS_ORG_ROLE_ONLY_SEGMENTS
+                                and _classify_witness_org_noise(s_no_the, s_no_the) is None
+                            ):
+                                seg_alts.extend(_expand_legal_ending_keys(s_no_the))
+                        m_sdept = _US_DEPT_PREFIX_RE.match(seg)
+                        if m_sdept:
+                            sd_body = m_sdept.group(1).strip()
+                            sd_k = _witness_org_label_key(f"{sd_body} Department")
+                            if sd_k and _classify_witness_org_noise(sd_k, sd_k) is None:
+                                seg_alts.extend(_expand_legal_ending_keys(sd_k))
+                    comma_segs.append((seg, seg_exact, tuple(dict.fromkeys(seg_alts))))
+
+            return None, exact_keys, the_keys, tuple(us_alt_set), comma_segs
+
+        parsed_strings: dict[str, tuple[str | None, tuple[str, ...], tuple[str, ...], tuple[str, ...], list[tuple[str, tuple[str, ...], tuple[str, ...]]]]] = {}
+        all_query_keys: set[str] = set()
+        for raw_s in distinct_raw_strings:
+            pv = _extract_string_variants(raw_s)
+            parsed_strings[raw_s] = pv
+            if pv[0] is not None:
+                continue
+            all_query_keys.update(pv[1])
+            all_query_keys.update(pv[2])
+            all_query_keys.update(pv[3])
+            for _, skeys, salts in pv[4]:
+                all_query_keys.update(skeys)
+                all_query_keys.update(salts)
+
+        # 6. Build Ring-1 active publishable org lookup via one vectorized DuckDB semi-join!
+        key_to_ring1_orgs: dict[str, set[str]] = defaultdict(set)
+        ring1_org_meta: dict[str, tuple[str | None, str | None]] = {}
+        wcc_valid_ring1_orgs: set[str] = set()
+
+        # Register redirect map table in DuckDB for canonical org resolution.
+        redir_items = sorted(org_current.items())
+        con.register(
+            "v_org_redir_map",
+            pa.table(
+                {
+                    "sup_id": pa.array([k for k, _ in redir_items], type=pa.string()),
+                    "curr_id": pa.array([v for _, v in redir_items], type=pa.string()),
+                }
+            ),
+        )
+        excluded_org_kinds_sql = ", ".join(
+            f"'{k}'" for k in sorted(MEGA_CHAMBER_ORG_KINDS | EXCLUDED_SEC_ORG_KINDS)
+        )
+        mega_names_sql = ", ".join(f"'{n}'" for n in sorted(MEGA_CHAMBER_NORMALIZED_NAMES))
+
+        # Materialize Ring-1 active publishable organization table once inside DuckDB.
+        con.execute(
+            f"""
+            CREATE TEMP TABLE _ring1_orgs AS
+            WITH pr_orgs AS (
+                SELECT DISTINCT subject_entity_id AS oid FROM v_proj
+                WHERE audience = 'publishable'
+                  AND (starts_with(subject_entity_id, 'org:') OR starts_with(subject_entity_id, 'ref_org:'))
+                UNION
+                SELECT DISTINCT object_entity_id AS oid FROM v_proj
+                WHERE audience = 'publishable'
+                  AND (starts_with(object_entity_id, 'org:') OR starts_with(object_entity_id, 'ref_org:'))
+            ),
+            non_sc_orgs AS (
+                SELECT DISTINCT org_id AS oid FROM v_ids
+                WHERE entity_kind = 'organization'
+                  AND org_id IS NOT NULL
+                  AND source_system <> 'state_charter'
+            )
+            SELECT
+                o.org_id,
+                o.canonical_name,
+                o.org_kind
+            FROM v_orgs o
+            WHERE o.audience = 'publishable'
+              AND COALESCE(o.status, 'active') NOT IN ('split', 'withdrawn', 'rekinded')
+              AND COALESCE(o.org_kind, '') NOT IN ({excluded_org_kinds_sql})
+              AND trim(regexp_replace(lower(COALESCE(o.canonical_name, '')), '[^a-z0-9]+', ' ', 'g'))
+                  NOT IN ({mega_names_sql})
+              AND (
+                  starts_with(o.org_id, 'org:')
+                  OR o.org_id IN (SELECT oid FROM pr_orgs)
+                  OR o.org_id IN (SELECT oid FROM non_sc_orgs)
+              )
+            """
+        )
+
+        # Validate WCC prelinked org IDs against Ring-1 active publishable orgs.
+        wcc_candidate_oids = sorted({r[2] for r in wcc_prelinked_rows})
+        if wcc_candidate_oids:
+            con.register("v_wcc_oids", pa.table({"oid": pa.array(wcc_candidate_oids, type=pa.string())}))
+            for oid, cname, okind in con.execute(
+                """
+                SELECT r.org_id, r.canonical_name, r.org_kind
+                FROM _ring1_orgs r
+                JOIN v_wcc_oids w ON w.oid = r.org_id
+                """
+            ).fetchall():
+                oid_s = str(oid)
+                wcc_valid_ring1_orgs.add(oid_s)
+                ring1_org_meta[oid_s] = (str(cname) if cname else None, str(okind) if okind else None)
+
+        if all_query_keys:
+            con.register(
+                "v_query_keys",
+                pa.table({"k": pa.array(sorted(all_query_keys), type=pa.string())}),
+            )
+            key_expr_o = registered_sql(normalized_sql("replace(COALESCE(o.canonical_name, ''), '&', ' and ')"))
+            key_expr_l = registered_sql(normalized_sql("replace(COALESCE(l.label, ''), '&', ' and ')"))
+            for k_val, oid, cname, okind in con.execute(
+                f"""
+                WITH hits AS (
+                    SELECT {key_expr_o} AS k, o.org_id
+                    FROM _ring1_orgs o
+                    WHERE o.canonical_name IS NOT NULL AND {key_expr_o} IN (SELECT k FROM v_query_keys)
+                    UNION
+                    SELECT {key_expr_l} AS k, COALESCE(rm.curr_id, l.entity_id) AS org_id
+                    FROM v_labels l
+                    LEFT JOIN v_org_redir_map rm ON rm.sup_id = l.entity_id
+                    WHERE l.entity_kind = 'organization'
+                      AND LOWER(COALESCE(l.label_kind, '')) <> 'matching_alias'
+                      AND l.label IS NOT NULL
+                      AND {key_expr_l} IN (SELECT k FROM v_query_keys)
+                )
+                SELECT DISTINCT h.k, r.org_id, r.canonical_name, r.org_kind
+                FROM hits h
+                JOIN _ring1_orgs r ON r.org_id = h.org_id
+                """
+            ).fetchall():
+                oid_s = str(oid)
+                key_to_ring1_orgs[str(k_val)].add(oid_s)
+                ring1_org_meta[oid_s] = (str(cname) if cname else None, str(okind) if okind else None)
+
+        def _lookup_owners(keys: Sequence[str]) -> set[str]:
+            owners: set[str] = set()
+            for k in keys:
+                if k in key_to_ring1_orgs:
+                    owners.update(key_to_ring1_orgs[k])
+            return owners
+
+        # Resolve each distinct raw org string deterministically.
+        # Outcome shape: (status, matched_org_id_or_None, matched_text, tie_org_ids_tuple)
+        string_outcomes: dict[str, tuple[str, str | None, str, tuple[str, ...]]] = {}
+        for raw_s in distinct_raw_strings:
+            noise_reason, exact_keys, the_keys, us_alt_keys, comma_segs = parsed_strings[raw_s]
+            if noise_reason is not None:
+                string_outcomes[raw_s] = ("noise_state_chamber_cred", None, "", ())
+                continue
+
+            exact_owners = _lookup_owners(exact_keys)
+            the_owners = _lookup_owners(the_keys) if the_keys else set()
+            combined_t1 = exact_owners | the_owners
+
+            if len(combined_t1) >= 2:
+                string_outcomes[raw_s] = (
+                    "ambiguous_org_tie",
+                    None,
+                    raw_s.strip().rstrip(":;, "),
+                    tuple(sorted(combined_t1)),
+                )
+                continue
+            if len(exact_owners) == 1:
+                oid = next(iter(exact_owners))
+                string_outcomes[raw_s] = ("exact_or_norm_org", oid, raw_s.strip().rstrip(":;, "), (oid,))
+                continue
+            if len(the_owners) == 1:
+                oid = next(iter(the_owners))
+                string_outcomes[raw_s] = (
+                    "strip_leading_the_or_us_dept",
+                    oid,
+                    raw_s.strip().rstrip(":;, "),
+                    (oid,),
+                )
+                continue
+
+            # Tier 2: U.S. Department / United States prefix normalization.
+            if us_alt_keys:
+                us_owners = _lookup_owners(us_alt_keys)
+                if len(us_owners) == 1:
+                    oid = next(iter(us_owners))
+                    string_outcomes[raw_s] = (
+                        "strip_leading_the_or_us_dept",
+                        oid,
+                        raw_s.strip().rstrip(":;, "),
+                        (oid,),
+                    )
+                    continue
+                if len(us_owners) >= 2:
+                    string_outcomes[raw_s] = (
+                        "ambiguous_org_tie",
+                        None,
+                        raw_s.strip().rstrip(":;, "),
+                        tuple(sorted(us_owners)),
+                    )
+                    continue
+
+            # Tier 3: Optional non-geo comma-segment extraction (fail-closed on multi-org ties).
+            if cfg.include_comma_segments and comma_segs:
+                seg_matched_orgs: dict[str, str] = {}
+                seg_ambig_orgs: set[str] = set()
+                for seg_raw, seg_exact, seg_alts in comma_segs:
+                    seg_own = _lookup_owners(seg_exact) | _lookup_owners(seg_alts)
+                    if len(seg_own) >= 2:
+                        seg_ambig_orgs.update(seg_own)
+                    elif len(seg_own) == 1:
+                        oid = next(iter(seg_own))
+                        seg_matched_orgs.setdefault(oid, seg_raw)
+                if seg_ambig_orgs or len(seg_matched_orgs) >= 2:
+                    all_ties = sorted(seg_ambig_orgs | set(seg_matched_orgs.keys()))
+                    string_outcomes[raw_s] = (
+                        "ambiguous_org_tie",
+                        None,
+                        raw_s.strip().rstrip(":;, "),
+                        tuple(all_ties),
+                    )
+                    continue
+                if len(seg_matched_orgs) == 1:
+                    oid, seg_txt = next(iter(seg_matched_orgs.items()))
+                    string_outcomes[raw_s] = ("comma_segment_unique_org", oid, seg_txt, (oid,))
+                    continue
+
+            string_outcomes[raw_s] = ("unmatched_org_str", None, "", ())
+
+        # 7. Fetch preferred canonical (object_system, object_identifier) anchor for all matched org_ids.
+        matched_oids = sorted(
+            {
+                outcome[1]
+                for outcome in string_outcomes.values()
+                if outcome[1] is not None
+            }
+            | wcc_valid_ring1_orgs
+        )
+        org_anchor: dict[str, tuple[str | None, str | None]] = {}
+        if matched_oids:
+            con.register("v_matched_oids", pa.table({"oid": pa.array(matched_oids, type=pa.string())}))
+            anchors_by_oid: dict[str, list[tuple[int, int, str, str]]] = defaultdict(list)
+            for oid, ssys, sid, is_prim in con.execute(
+                """
+                SELECT i.org_id, i.source_system, i.source_identifier, COALESCE(i.is_primary, FALSE)
+                FROM v_ids i
+                JOIN v_matched_oids m ON m.oid = i.org_id
+                WHERE i.entity_kind = 'organization'
+                  AND COALESCE(i.audience, 'publishable') = 'publishable'
+                """
+            ).fetchall():
+                ssys_s = str(ssys)
+                sid_s = str(sid)
+                prio = _HEARING_ORG_ANCHOR_PRIORITY.get(ssys_s, 99)
+                anchors_by_oid[str(oid)].append((prio, 0 if is_prim else 1, ssys_s, sid_s))
+            for oid, items in anchors_by_oid.items():
+                items.sort()
+                org_anchor[oid] = (items[0][2], items[0][3])
+
+        # 8. Emit candidates, disputed-UEI holds, ambiguous-tie holds, and person-level rollup.
+        tier_priority = (
+            "wcc_prelinked_dark_value",
+            "exact_or_norm_org",
+            "strip_leading_the_or_us_dept",
+            "comma_segment_unique_org",
+            "disputed_hearing_uei_held",
+            "ambiguous_org_tie",
+            "unmatched_org_str",
+            "noise_state_chamber_cred",
+            "no_org_string_blank",
+        )
+        tier_rank = {t: idx for idx, t in enumerate(tier_priority)}
+
+        dedup_candidates: dict[tuple[str, str, str], WitnessOrgAffiliationCandidate] = {}
+        queue_entries: list[QueueEntry] = []
+        person_best_tier: dict[str, str] = {}
+
+        def _record_person_tier(pid: str, tier: str) -> None:
+            prev = person_best_tier.get(pid)
+            if prev is None or tier_rank[tier] < tier_rank[prev]:
+                person_best_tier[pid] = tier
+
+        def _register_candidate_or_disputed(
+            *,
+            pid: str,
+            wk: str,
+            rel_type: str,
+            oid: str,
+            tier: str,
+            raw_text: str,
+            matched_text: str,
+            source_field: str,
+            locator: str,
+        ) -> None:
+            if oid in disputed_org_ids:
+                stats["held_disputed_hearing_uei"] += 1
+                _record_person_tier(pid, "disputed_hearing_uei_held")
+                obj_sys, obj_id = org_anchor.get(oid, ("org_id", oid))
+                detail = json.dumps(
+                    {
+                        "matched_org_id": oid,
+                        "matched_org_canonical_name": ring1_org_meta.get(oid, (None, None))[0],
+                        "match_tier": tier,
+                        "raw_org_text": raw_text,
+                        "source_field": source_field,
+                        "reason": "DISPUTED_HEARING_UEIS",
+                    },
+                    sort_keys=True,
+                    separators=(",", ":"),
+                )
+                queue_entries.append(
+                    QueueEntry(
+                        queue_id=_queue_id(
+                            CATEGORY_WITNESS_ORG_DISPUTED_UEI,
+                            ("ct_witness_appearance", wk),
+                            (obj_sys or "org_id", obj_id or oid),
+                            cfg.method_version,
+                        ),
+                        category=CATEGORY_WITNESS_ORG_DISPUTED_UEI,
+                        reason="candidate org holds a DISPUTED_HEARING_UEIS SAM UEI; held fail-closed",
+                        left_source_system="ct_witness_appearance",
+                        left_source_identifier=wk,
+                        right_source_system=obj_sys or "org_id",
+                        right_source_identifier=obj_id or oid,
+                        proposed="hold",
+                        evidence_grade=None,
+                        method_version=cfg.method_version,
+                        locator=locator,
+                        detail=detail,
+                        source_sha256=_sha256_str(f"{locator}|{oid}"),
+                        disposition="open",
+                        ruling="pending-review",
+                    )
+                )
+                return
+
+            _record_person_tier(pid, tier)
+            cname = ring1_org_meta.get(oid, (None, None))[0]
+            obj_sys, obj_id = org_anchor.get(oid, (None, None))
+            cid = "woa-" + sha256(f"{wk}|{rel_type}|{oid}|{tier}".encode("utf-8")).hexdigest()[:16]
+            cand = WitnessOrgAffiliationCandidate(
+                candidate_id=cid,
+                witness_person_id=pid,
+                witness_key=wk,
+                relationship_type=rel_type,
+                matched_org_id=oid,
+                matched_org_canonical_name=cname,
+                object_system=obj_sys,
+                object_identifier=obj_id,
+                match_tier=tier,
+                raw_org_text=raw_text,
+                matched_text=matched_text,
+                source_field=source_field,
+                evidence_locator=locator,
+                method_version=cfg.method_version,
+                actor=cfg.actor,
+                audience=DEFAULT_AUDIENCE,
+            )
+            dedup_key = (wk, rel_type, oid)
+            prev = dedup_candidates.get(dedup_key)
+            if prev is None or tier_rank[tier] < tier_rank[prev.match_tier]:
+                dedup_candidates[dedup_key] = cand
+
+        # Process WCC prelinked dark value first.
+        for pid, wk, coid, raw_text, locator in sorted(wcc_prelinked_rows):
+            if coid not in wcc_valid_ring1_orgs:
+                stats["skipped_wcc_non_ring1_org"] += 1
+                continue
+            _register_candidate_or_disputed(
+                pid=pid,
+                wk=wk,
+                rel_type=cfg.default_relationship_type,
+                oid=coid,
+                tier="wcc_prelinked_dark_value",
+                raw_text=raw_text,
+                matched_text=raw_text,
+                source_field="witness_career_claims.spicyentities_org_id",
+                locator=locator,
+            )
+
+        # Process raw affiliation strings.
+        for pid, wk, raw_s, source_field, rel_type, locator in sorted(raw_affiliations):
+            status, matched_oid, matched_text, tie_oids = string_outcomes[raw_s]
+            if status in ("exact_or_norm_org", "strip_leading_the_or_us_dept", "comma_segment_unique_org"):
+                assert matched_oid is not None
+                _register_candidate_or_disputed(
+                    pid=pid,
+                    wk=wk,
+                    rel_type=rel_type,
+                    oid=matched_oid,
+                    tier=status,
+                    raw_text=raw_s,
+                    matched_text=matched_text,
+                    source_field=source_field,
+                    locator=locator,
+                )
+            elif status == "ambiguous_org_tie":
+                stats["held_ambiguous_org_tie_rows"] += 1
+                _record_person_tier(pid, "ambiguous_org_tie")
+                tie_hash = _sha256_str("|".join(tie_oids))[:16]
+                detail = json.dumps(
+                    {
+                        "reason": "ambiguous_org_tie",
+                        "raw_org_text": raw_s,
+                        "source_field": source_field,
+                        "candidate_org_ids": list(tie_oids[:10]),
+                        "candidate_org_count": len(tie_oids),
+                    },
+                    sort_keys=True,
+                    separators=(",", ":"),
+                )
+                queue_entries.append(
+                    QueueEntry(
+                        queue_id=_queue_id(
+                            CATEGORY_WITNESS_ORG_AMBIGUOUS,
+                            ("ct_witness_appearance", wk),
+                            ("org_tie", tie_hash),
+                            cfg.method_version,
+                        ),
+                        category=CATEGORY_WITNESS_ORG_AMBIGUOUS,
+                        reason=f"ambiguous_org_tie: matched {len(tie_oids)} Ring-1 canonical organizations",
+                        left_source_system="ct_witness_appearance",
+                        left_source_identifier=wk,
+                        right_source_system="org_mention",
+                        right_source_identifier=tie_hash,
+                        proposed="hold",
+                        evidence_grade=None,
+                        method_version=cfg.method_version,
+                        locator=locator,
+                        detail=detail,
+                        source_sha256=_sha256_str(f"{locator}|{raw_s}"),
+                        disposition="open",
+                        ruling="pending-review",
+                    )
+                )
+            elif status == "noise_state_chamber_cred":
+                stats["skipped_noise_or_geo_rows"] += 1
+                _record_person_tier(pid, "noise_state_chamber_cred")
+            else:
+                stats["unmatched_org_rows"] += 1
+                _record_person_tier(pid, "unmatched_org_str")
+
+        candidates = sorted(
+            dedup_candidates.values(),
+            key=lambda c: (c.witness_person_id, c.witness_key, c.relationship_type, c.matched_org_id),
+        )
+
+        # In default emit_mode == "review_queue", queue every candidate link for audit!
+        if cfg.emit_mode == "review_queue":
+            for cand in candidates:
+                detail = json.dumps(
+                    {
+                        "candidate_id": cand.candidate_id,
+                        "witness_person_id": cand.witness_person_id,
+                        "relationship_type": cand.relationship_type,
+                        "matched_org_id": cand.matched_org_id,
+                        "matched_org_canonical_name": cand.matched_org_canonical_name,
+                        "match_tier": cand.match_tier,
+                        "raw_org_text": cand.raw_org_text,
+                        "matched_text": cand.matched_text,
+                        "source_field": cand.source_field,
+                        "audience": DEFAULT_AUDIENCE,
+                    },
+                    sort_keys=True,
+                    separators=(",", ":"),
+                )
+                queue_entries.append(
+                    QueueEntry(
+                        queue_id=_queue_id(
+                            CATEGORY_WITNESS_ORG_CANDIDATE,
+                            ("ct_witness_appearance", cand.witness_key),
+                            (cand.object_system or "org_id", cand.object_identifier or cand.matched_org_id),
+                            f"{cfg.method_version}:{cand.relationship_type}",
+                        ),
+                        category=CATEGORY_WITNESS_ORG_CANDIDATE,
+                        reason=(
+                            f"1-to-1 Ring-1 witness org affiliation candidate ({cand.match_tier}, "
+                            f"{cand.relationship_type}) awaiting audit"
+                        ),
+                        left_source_system="ct_witness_appearance",
+                        left_source_identifier=cand.witness_key,
+                        right_source_system=cand.object_system or "org_id",
+                        right_source_identifier=cand.object_identifier or cand.matched_org_id,
+                        proposed="review",
+                        evidence_grade=None,
+                        method_version=cfg.method_version,
+                        locator=cand.evidence_locator,
+                        detail=detail,
+                        source_sha256=_sha256_str(f"{cand.evidence_locator}|{cand.matched_org_id}"),
+                        disposition="open",
+                        ruling="pending-review",
+                    )
+                )
+
+        person_rollup = {t: 0 for t in tier_priority}
+        for pid in scoped_people:
+            tier = person_best_tier.get(pid, "no_org_string_blank")
+            person_rollup[tier] += 1
+
+        cand_by_tier = Counter(c.match_tier for c in candidates)
+        cand_by_rel = Counter(c.relationship_type for c in candidates)
+        strict_people = (
+            person_rollup["wcc_prelinked_dark_value"]
+            + person_rollup["exact_or_norm_org"]
+            + person_rollup["strip_leading_the_or_us_dept"]
+        )
+        total_matched_people = strict_people + person_rollup["comma_segment_unique_org"]
+
+        candidate_links_tbl = _candidates_to_table(candidates)
+        emitted_links_tbl = (
+            candidate_links_tbl
+            if cfg.emit_mode == "internal_candidates"
+            else _empty_witness_org_table()
+        )
+        review_queue_tbl = _queue_entries_to_table(queue_entries)
+        queue_by_cat = Counter(review_queue_tbl["category"].to_pylist()) if review_queue_tbl.num_rows else Counter()
+
+        summary: dict[str, Any] = {
+            "actor": cfg.actor,
+            "audience": DEFAULT_AUDIENCE,
+            "emit_mode": cfg.emit_mode,
+            "method_version": cfg.method_version,
+            "as_of": cfg.as_of.isoformat(),
+            "include_comma_segments": cfg.include_comma_segments,
+            "include_wcc_prelinked": cfg.include_wcc_prelinked,
+            "unreached_only": cfg.unreached_only,
+            "candidate_links_total": len(candidates),
+            "emitted_links_total": emitted_links_tbl.num_rows,
+            "review_queue_total": review_queue_tbl.num_rows,
+            "distinct_witness_people_matched": len({c.witness_person_id for c in candidates}),
+            "distinct_witness_people_strict": strict_people,
+            "distinct_witness_people_with_comma": total_matched_people,
+            "distinct_orgs_matched": len({c.matched_org_id for c in candidates}),
+            "person_rollup": person_rollup,
+            "candidates_by_tier": dict(sorted(cand_by_tier.items())),
+            "candidates_by_relationship_type": dict(sorted(cand_by_rel.items())),
+            "review_queue_by_category": dict(sorted(queue_by_cat.items())),
+            "diagnostics": dict(sorted(stats.items())),
+        }
+
+        return WitnessOrgMatchResult(
+            config=cfg,
+            candidates=candidates,
+            queue_entries=queue_entries,
+            candidate_links=candidate_links_tbl,
+            emitted_links=emitted_links_tbl,
             review_queue=review_queue_tbl,
             summary=summary,
         )

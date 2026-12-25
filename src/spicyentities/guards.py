@@ -1599,16 +1599,68 @@ SELECT
     return rules
 
 
+# Wave 2C (ss-0f84, 2026-12-25 owner A1 ratification): 10 census-audited person-corroboration@v1 witness strata
+# (309/309 SAME = 129 LittleSis precheck + 180/180 blind census, 0 conflicts, 0 challenge violations; exact
+# finite-pop hypergeometric 95% LB = 1.0000 per stratum, pooled Wilson 95% LB = 0.99132 >= 0.99).
+WAVE2C_CORROB_ACTOR = "person-corroboration@v1"
+WAVE2C_CORROB_EVIDENCE_GRADE = "E4"
+WAVE2C_CORROB_RATIFICATION_RULING = "owner-witness-wave2c-ratification@2026-12-25"
+WAVE2C_RATIFIED_WITNESS_STRATA: tuple[tuple[str, str, int], ...] = (
+    ("lda_lobbyist", "person-corrob-lda_lobbyist-gap_6_to_20y@v1", 8),
+    ("lda_lobbyist", "person-corrob-lda_lobbyist-overlap_or_gap_le_5y@v1", 10),
+    ("opm_plum_appointee", "person-corrob-opm_plum-gap_6_to_20y@v1", 8),
+    ("opm_plum_appointee", "person-corrob-opm_plum-overlap_or_gap_le_5y@v1", 183),
+    ("sec_person", "person-corrob-sec_s16-gap_6_to_20y@v1", 18),
+    ("sec_person", "person-corrob-sec_s16-overlap_or_gap_le_5y@v1", 71),
+    ("senate_nomination", "person-corrob-senate_nom-gap_6_to_20y@v1", 1),
+    ("senate_nomination", "person-corrob-senate_nom-overlap_or_gap_le_5y@v1", 7),
+    ("state_lobbyist", "person-corrob-state_lobbyist-gap_6_to_20y@v1", 1),
+    ("state_lobbyist", "person-corrob-state_lobbyist-overlap_or_gap_le_5y@v1", 2),
+)
+WAVE2C_RATIFIED_METHOD_BY_RIGHT_SYSTEM: Mapping[str, tuple[str, ...]] = {
+    "lda_lobbyist": (
+        "person-corrob-lda_lobbyist-gap_6_to_20y@v1",
+        "person-corrob-lda_lobbyist-overlap_or_gap_le_5y@v1",
+    ),
+    "opm_plum_appointee": (
+        "person-corrob-opm_plum-gap_6_to_20y@v1",
+        "person-corrob-opm_plum-overlap_or_gap_le_5y@v1",
+    ),
+    "sec_person": (
+        "person-corrob-sec_s16-gap_6_to_20y@v1",
+        "person-corrob-sec_s16-overlap_or_gap_le_5y@v1",
+    ),
+    "senate_nomination": (
+        "person-corrob-senate_nom-gap_6_to_20y@v1",
+        "person-corrob-senate_nom-overlap_or_gap_le_5y@v1",
+    ),
+    "state_lobbyist": (
+        "person-corrob-state_lobbyist-gap_6_to_20y@v1",
+        "person-corrob-state_lobbyist-overlap_or_gap_le_5y@v1",
+    ),
+}
+
+
 def _audited_cross_source_witness_predicate(alias: str = "") -> str:
-    """SQL predicate matching ONLY the 14 blind-audited cross-system witness strata (one side is a
+    """SQL predicate matching ONLY the blind-audited cross-system witness strata (one side is a
     non-witness external identifier system):
     - 3 Wave 3C CT-OFFICIALS strata (``ct-official-witnesses@v1`` on ``bioguide``, ``fjc``, ``senate_nomination``)
     - 6 Wave 2A WITNESS-LINKS-V2 strata (``witness-links-v2@v2`` on ``bioguide`` [E2/E4], ``senate_nomination``,
       ``courtlistener_person``, ``lda_lobbyist``, ``fec_candidate``)
     - 2 Wave 3 WITNESS-BIO-EXPANSION Slice 3A cross-system strata (``witness-bio-expansion@v1`` on ``lda_lobbyist`` at E4)
     - 3 Wave 4 WITNESS-ALL-PUBLIC-MINT Pass 1 cross-system strata (``witness-all-public-mint@v1`` on ``bioguide``,
-      ``lda_lobbyist``, ``senate_nomination`` at E4)."""
+      ``lda_lobbyist``, ``senate_nomination`` at E4)
+    - 8 Wave 5 WITNESS-CLEANUP-RECOVERY cross-system strata
+    - 12 Wave 6 WITNESS-FULL-CONSOLIDATION cross-system strata + 1 record-review stratum
+    - 5 Wave 7 WITNESS-ORG-CONSOLIDATION cross-system strata
+    - 10 Wave 2C PERSON-CORROBORATION census-audited cross-system strata (``person-corroboration@v1`` at E4 on
+      ``lda_lobbyist``, ``opm_plum_appointee``, ``sec_person``, ``senate_nomination``, ``state_lobbyist``,
+      excluding ``WITNESS_REVISION_HOLDS``)."""
     p = f"{alias}." if alias else ""
+    wave2c_clauses = " OR ".join(
+        f"({p}right_source_system = '{right_sys}' AND {p}method_version IN ({_in(methods)}))"
+        for right_sys, methods in WAVE2C_RATIFIED_METHOD_BY_RIGHT_SYSTEM.items()
+    )
     return (
         "("
         # Wave 3C (CT-OFFICIALS, seed-v33, 3 strata)
@@ -1680,6 +1732,11 @@ def _audited_cross_source_witness_predicate(alias: str = "") -> str:
         f" OR ({p}left_source_system = 'ct_witness_appearance' AND {p}right_source_system = 'senate_nomination'"
         f" AND {p}method_version = 'witness-v40-cabinet-ext@v1')"
         "))"
+        # Wave 2C (PERSON-CORROBORATION, ss-0f84, owner A1 ratification 2026-12-25, 10 census-audited cross-system strata)
+        f" OR ({p}actor = '{WAVE2C_CORROB_ACTOR}' AND {p}evidence_grade = '{WAVE2C_CORROB_EVIDENCE_GRADE}'"
+        f" AND {p}left_source_system = 'ct_witness_appearance'"
+        f" AND {p}left_source_identifier NOT IN ({_in(WITNESS_REVISION_HOLDS)})"
+        f" AND ({wave2c_clauses}))"
         ")"
     )
 
@@ -1835,20 +1892,26 @@ wk_eligibility AS (
         " AND wl.is_ct_bridge_eligible = 1 AND wr.is_ct_bridge_eligible = 1)"
     )
     strata_summary = (
-        "source-reviewed witness decisions and 55 blind-audited automated witness strata (3 Wave 3C CT-OFFICIALS, 6 Wave 2A WITNESS-LINKS-V2, "
+        "source-reviewed witness decisions and 65 blind-audited automated witness strata (3 Wave 3C CT-OFFICIALS, 6 Wave 2A WITNESS-LINKS-V2, "
         f"2 Wave 2B WITNESS-PUBLIC-MINT intra-witness dedupe strata, 6 Wave 3 WITNESS-BIO-EXPANSION strata, "
         f"5 Wave 4 WITNESS-ALL-PUBLIC-MINT strata, 11 Wave 5 WITNESS-CLEANUP-RECOVERY witness strata, "
-        f"16 Wave 6 WITNESS-FULL-CONSOLIDATION witness strata, and 6 Wave 7 WITNESS-ORG-CONSOLIDATION witness strata; "
+        f"16 Wave 6 WITNESS-FULL-CONSOLIDATION witness strata, 6 Wave 7 WITNESS-ORG-CONSOLIDATION witness strata, "
+        f"and 10 Wave 2C PERSON-CORROBORATION witness strata; "
         f"with ct_witness_appearance~ct_witness_appearance bridges requiring a {WITNESS_PUBLICATION_V3} admission "
         "or a non-witness primary anchor)"
     )
     return [
         _rule(
             "guard:witness-positive-owner-only",
-            f"No current positive judgement names a ct_witness_appearance unless the owner recorded it (actor owner:...) or it belongs to one of the {strata_summary}: an unratified model or matcher never merges witnesses.",
+            f"No current positive judgement names a ct_witness_appearance unless the owner recorded it (actor owner:...) or it belongs to one of the {strata_summary} touching no unratified quarantine hold: an unratified model or matcher never merges witnesses.",
             f"""
-WITH valid_admissions AS (
+WITH {quarantined_cte},
+valid_admissions AS (
   {valid_admissions_sql}
+    AND NOT EXISTS (
+      SELECT 1 FROM quarantined AS q
+      WHERE q.s = {system} AND q.v = anchor_witness_key
+    )
 ),
 {wk_eligibility_cte}
 SELECT COUNT(*) AS violations
@@ -1861,9 +1924,14 @@ WHERE j.retracted_at IS NULL
   AND j.judgement = 'positive'
   AND {system} IN (j.left_source_system, j.right_source_system)
   AND NOT starts_with(j.actor, 'owner:')
-  AND NOT {cross_j}
-  AND NOT {ct_bridge_ok}
-  AND NOT {wpm_ok}
+  AND NOT (
+    ({cross_j} OR {ct_bridge_ok} OR {wpm_ok})
+    AND NOT EXISTS (
+      SELECT 1 FROM quarantined AS q
+      WHERE (q.s = j.left_source_system AND q.v = j.left_source_identifier)
+         OR (q.s = j.right_source_system AND q.v = j.right_source_identifier)
+    )
+  )
 """,
         ),
         _rule(
@@ -1913,7 +1981,7 @@ WHERE j.retracted_at IS NULL
         ),
         _rule(
             "guard:witness-publication-ratified-only",
-            f"The owner's publication rules ({WITNESS_PUBLICATION}, {WITNESS_PUBLICATION_V3}) publish ratified witness links, audited link-only witness strata (Wave 3C, Wave 2A, Wave 3 Slice 3A, Wave 4 Pass 1), and clean human congressional witnesses backed by L1 witness-public-mint-admissions only: every admission row is internal_evidence_only under {WITNESS_PUBLICATION_V3} touching no unratified quarantine hold; every publishable judgement naming a ct_witness_appearance is a current owner E5 positive or one of the {strata_summary} touching no quarantine hold; every publishable ct_witness_appearance identifier is either named by such a publishable positive or is the primary anchor of a hearing_witness in valid_admissions (never an unbacked secondary appearance); no publishable witness person touches any unratified quarantine hold; an answer row is publishable only with its pair's publishable owner E5 positive; the imported events, CT appearances, and admission receipts stay internal_evidence_only.",
+            f"The owner's publication rules ({WITNESS_PUBLICATION}, {WITNESS_PUBLICATION_V3}, {WAVE2C_CORROB_RATIFICATION_RULING}) publish ratified witness links, audited link-only witness strata (Wave 3C, Wave 2A, Wave 3 Slice 3A, Wave 4 Pass 1, Wave 2C PERSON-CORROBORATION), and clean human congressional witnesses backed by L1 witness-public-mint-admissions only: every admission row is internal_evidence_only under {WITNESS_PUBLICATION_V3} touching no unratified quarantine hold; every publishable judgement naming a ct_witness_appearance is a current owner E5 positive or one of the {strata_summary} touching no quarantine hold; every publishable ct_witness_appearance identifier is either named by such a publishable positive or is the primary anchor of a hearing_witness in valid_admissions (never an unbacked secondary appearance); no publishable witness person touches any unratified quarantine hold; an answer row is publishable only with its pair's publishable owner E5 positive; the imported events, CT appearances, and admission receipts stay internal_evidence_only.",
             f"""
 WITH {quarantined_cte},
 valid_admissions AS (

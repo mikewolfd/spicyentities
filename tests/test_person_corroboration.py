@@ -2768,3 +2768,461 @@ def test_ct_meetings_io_hardening_glob_isolation_and_ambiguity_branches(tmp_path
     res_bad_src = pc.run_person_corroboration(cat_bad_src)
     assert res_bad_src.summary["diagnostics"]["ct_detail_sources_or_links_missing_columns"] == 1
     assert "person:w_2c" not in {p.witness_person_id for p in res_bad_src.proposals}
+
+
+# --- 8. Wave 2C Owner-Ratified Publishable Promotion & Wave 3 Witness Org-Affiliation Matching ----
+
+
+def test_publishable_ratified_emit_mode_and_ratify_helper_fail_closed() -> None:
+    """emit_mode='publishable_ratified' promotes ONLY the 10 owner-ratified Wave 2C strata with
+    publishable endpoints; unratified strata, private witnesses, and holds stay out."""
+    import duckdb
+
+    org_id = "org:0000000000000101"
+    org_sec = "0009090901"
+
+    # Config validation: publishable_ratified refuses bad actor, bad grade, or disabled hold exclusions.
+    with pytest.raises(ValueError, match="actor"):
+        pc.CorroborationConfig(emit_mode="publishable_ratified", actor="rogue@v1")
+    with pytest.raises(ValueError, match="evidence_grade"):
+        pc.CorroborationConfig(emit_mode="publishable_ratified", evidence_grade="E3")
+    with pytest.raises(ValueError, match="exclude_people_touching_holds"):
+        pc.CorroborationConfig(emit_mode="publishable_ratified", exclude_people_touching_holds=False)
+    with pytest.raises(ValueError, match="internal_evidence_only"):
+        pc.CorroborationConfig(emit_mode="internal_judgements", audience="publishable")
+
+    # Build a catalog with:
+    # 1. Clean ratified Wave 2C pair (opm_plum @ tight, both publishable) -> PROMOTED to publishable!
+    # 2. Private-witness ratified Wave 2C pair (witness audience='internal_evidence_only') -> HELD!
+    # 3. Unratified pool pair (irs990_part7, both publishable) -> HELD!
+    cat = _catalog(
+        people=[
+            _person("person:w_ok", "Elena Rostova", audience="publishable"),
+            _person("person:t_ok", "ELENA ROSTOVA", primary_role="executive_official", audience="publishable"),
+            _person("person:w_priv", "Marcus Vance", audience="internal_evidence_only"),
+            _person("person:t_priv", "MARCUS VANCE", primary_role="executive_official", audience="publishable"),
+            _person("person:w_990", "Clara Oswald", audience="publishable"),
+            _person("person:t_990", "CLARA OSWALD", primary_role="nonprofit_officer", audience="publishable"),
+        ],
+        identifiers=[
+            _ident("federal_agencies", "doe", org_id=org_id, entity_kind="organization"),
+            _ident("sec", org_sec, org_id=org_id, entity_kind="organization"),
+            _ident("ct_witness_appearance", "c100000000000001", person_id="person:w_ok", audience="publishable"),
+            _ident("opm_plum_appointee", "plum:2024:c100000000000001", person_id="person:t_ok", audience="publishable"),
+            _ident("ct_witness_appearance", "c100000000000002", person_id="person:w_priv", audience="internal_evidence_only"),
+            _ident("opm_plum_appointee", "plum:2024:c100000000000002", person_id="person:t_priv", audience="publishable"),
+            _ident("ct_witness_appearance", "c100000000000003", person_id="person:w_990", audience="publishable"),
+            _ident("person_mention", "irs990-part7:c100000000000003", person_id="person:t_990", audience="publishable"),
+        ],
+        organizations=[_org(org_id, "Energy Department")],
+        projected_relationships=[
+            _rel("ct_witness_appearance", "c100000000000001", "person:w_ok", "testified_representing", "federal_agencies", "doe", org_id),
+            _rel("opm_plum_appointee", "plum:2024:c100000000000001", "person:t_ok", "appointed_to", "federal_agencies", "doe", org_id),
+            _rel("ct_witness_appearance", "c100000000000002", "person:w_priv", "testified_representing", "federal_agencies", "doe", org_id, audience="internal_evidence_only"),
+            _rel("opm_plum_appointee", "plum:2024:c100000000000002", "person:t_priv", "appointed_to", "federal_agencies", "doe", org_id),
+            _rel("ct_witness_appearance", "c100000000000003", "person:w_990", "testified_representing", "federal_agencies", "doe", org_id),
+            _rel("person_mention", "irs990-part7:c100000000000003", "person:t_990", "nonprofit_officer_or_director_of", "federal_agencies", "doe", org_id),
+        ],
+    )
+
+    # Default mode still keeps judgements empty and internal_evidence_only.
+    res_default = pc.run_person_corroboration(cat)
+    assert res_default.judgements.num_rows == 0
+    assert res_default.proposed_judgements.num_rows == 3
+
+    # Explicit opt-in publishable_ratified promotes ONLY the 1 ratified publishable pair!
+    res_rat = pc.run_person_corroboration(cat, pc.CorroborationConfig(emit_mode="publishable_ratified"))
+    assert res_rat.judgements.num_rows == 1
+    assert res_rat.summary["emitted_publishable_ratified_total"] == 1
+    assert res_rat.summary["held_from_ratified_publication_total"] == 2
+    assert res_rat.summary["ratification_ruling"] == guards.WAVE2C_CORROB_RATIFICATION_RULING
+    jrow = res_rat.judgements.to_pylist()[0]
+    assert jrow["left_source_identifier"] == "c100000000000001"
+    assert jrow["audience"] == "publishable"
+    assert res_rat.review_queue.num_rows == 2
+
+    # Direct SQL verification of the emitted publishable judgement against all 3 witness guards!
+    rules = {r["name"]: r["query"] for r in guards.witness_guards(0, 0)}
+    con = duckdb.connect(":memory:")
+    con.register("people", cat.people)
+    con.register("entity_identifiers", cat.entity_identifiers)
+    con.register("entity_judgements", res_rat.judgements)
+    con.register("review_queue", res_rat.review_queue)
+    con.register(
+        "witness_public_mint_admissions",
+        pa.table(
+            {
+                "anchor_witness_key": pa.array([], pa.string()),
+                "audience": pa.array([], pa.string()),
+                "ruling": pa.array([], pa.string()),
+                "primary_role": pa.array([], pa.string()),
+                "method_version": pa.array([], pa.string()),
+                "actor": pa.array([], pa.string()),
+                "admission_tier": pa.array([], pa.string()),
+            }
+        ),
+    )
+    con.register(
+        "identity_review_events",
+        pa.table(
+            {
+                "decision": pa.array([], pa.string()),
+                "witness_key": pa.array([], pa.string()),
+                "external_native_id": pa.array([], pa.string()),
+                "audience": pa.array([], pa.string()),
+            }
+        ),
+    )
+    con.register("ct_witness_appearances", pa.table({"audience": pa.array([], pa.string())}))
+    con.register(
+        "witness_appearance_decisions",
+        pa.table(
+            {
+                "audience": pa.array([], pa.string()),
+                "witness_key": pa.array([], pa.string()),
+                "lda_lobbyist_id": pa.array([], pa.string()),
+            }
+        ),
+    )
+    # Exclude the 2 un-promoted witness keys from entity_identifiers to check only the promoted pair's entity.
+    con.register(
+        "entity_identifiers",
+        pa.Table.from_pylist(
+            [
+                _ident("ct_witness_appearance", "c100000000000001", person_id="person:w_ok", audience="publishable"),
+                _ident("opm_plum_appointee", "plum:2024:c100000000000001", person_id="person:t_ok", audience="publishable"),
+            ],
+            schema=_IDENT_SCHEMA,
+        ),
+    )
+    for gname in (
+        "guard:witness-positive-owner-only",
+        "guard:witness-positive-is-ratified",
+        "guard:witness-publication-ratified-only",
+    ):
+        sql = rules[gname].replace("${object}", "witness_appearance_decisions")
+        assert int(con.execute(sql).fetchone()[0]) == 0, gname
+    con.close()
+
+    # ratify_publishable_strata refuses smuggling an unratified stratum, and refuses WITNESS_REVISION_HOLDS / quarantine / negative!
+    with pytest.raises(ValueError, match="unratified witness strata"):
+        pc.ratify_publishable_strata(
+            res_default,
+            ratified_strata=frozenset({"person:ct_witness_appearance~opm_plum_appointee@person-corrob-opm_plum-gap_exceeds_max@v1"}),
+        )
+
+    # Plant WITNESS_REVISION_HOLDS, quarantine, and negative pairs into a synthetic proposals table.
+    ts = datetime(2026, 12, 25, 0, 0, tzinfo=UTC)
+    pub_rat = json.dumps({"private_witness_guard": False, "witness_audience": "publishable", "target_audience": "publishable"})
+    planted = pa.Table.from_pylist(
+        [
+            {
+                "judgement_id": "jdg-rev-1",
+                "entity_kind": "person",
+                "left_source_system": "ct_witness_appearance",
+                "left_source_identifier": guards.WITNESS_REVISION_HOLDS[0],
+                "right_source_system": "opm_plum_appointee",
+                "right_source_identifier": "plum:2024:1",
+                "judgement": "positive",
+                "evidence_grade": "E4",
+                "method_version": "person-corrob-opm_plum-overlap_or_gap_le_5y@v1",
+                "actor": pc.ACTOR,
+                "created_at": ts,
+                "retracted_at": None,
+                "rationale": pub_rat,
+                "audience": pc.DEFAULT_AUDIENCE,
+            },
+            {
+                "judgement_id": "jdg-quar-1",
+                "entity_kind": "person",
+                "left_source_system": "ct_witness_appearance",
+                "left_source_identifier": "c100000000000091",
+                "right_source_system": "lda_lobbyist",
+                "right_source_identifier": "777001",
+                "judgement": "positive",
+                "evidence_grade": "E4",
+                "method_version": "person-corrob-lda_lobbyist-overlap_or_gap_le_5y@v1",
+                "actor": pc.ACTOR,
+                "created_at": ts,
+                "retracted_at": None,
+                "rationale": pub_rat,
+                "audience": pc.DEFAULT_AUDIENCE,
+            },
+            {
+                "judgement_id": "jdg-neg-1",
+                "entity_kind": "person",
+                "left_source_system": "ct_witness_appearance",
+                "left_source_identifier": "c100000000000092",
+                "right_source_system": "sec_person",
+                "right_source_identifier": "0001234567",
+                "judgement": "positive",
+                "evidence_grade": "E4",
+                "method_version": "person-corrob-sec_s16-overlap_or_gap_le_5y@v1",
+                "actor": pc.ACTOR,
+                "created_at": ts,
+                "retracted_at": None,
+                "rationale": pub_rat,
+                "audience": pc.DEFAULT_AUDIENCE,
+            },
+        ],
+        schema=pc.ENTITY_JUDGEMENTS_SCHEMA,
+    )
+    prom, held = pc.ratify_publishable_strata(
+        planted,
+        quarantined_keys=frozenset({("ct_witness_appearance", "c100000000000091")}),
+        negative_pairs=frozenset({(("ct_witness_appearance", "c100000000000092"), ("sec_person", "0001234567"))}),
+        allow_non_ratified_hold=True,
+    )
+    assert prom.num_rows == 0
+    assert held.num_rows == 3
+    with pytest.raises(ValueError, match="WITNESS_REVISION_HOLDS"):
+        pc.ratify_publishable_strata(planted, allow_non_ratified_hold=False)
+
+
+def test_match_witness_org_affiliations_strict_comma_ties_noise_and_holds(tmp_path: Path) -> None:
+    """Wave 3 upstream witness org-affiliation matching: strict + non-geo comma segments,
+    pure geo/noise/partnership filtering, 1-to-1 homonym tie holds, DISPUTED_HEARING_UEIS &
+    WITNESS_REVISION_HOLDS blocking, and fail-closed internal_evidence_only / review_queue default."""
+    # Config fail-closed checks
+    with pytest.raises(ValueError, match="internal_evidence_only"):
+        pc.WitnessOrgMatchConfig(audience="publishable")
+    with pytest.raises(ValueError, match="emit_mode"):
+        pc.WitnessOrgMatchConfig(emit_mode="publishable")  # type: ignore[arg-type]
+
+    disputed_uei = guards.DISPUTED_HEARING_UEIS[0]
+    rev_hold_wk = guards.WITNESS_REVISION_HOLDS[0]
+    quar_wk = "d000000000000099"
+
+    orgs = [
+        _org("org:aei", "American Enterprise Institute", org_kind="nonprofit"),
+        _org("org:treasury", "Treasury Department", org_kind="federal_agency"),
+        _org("org:mit", "Massachusetts Institute of Technology (MIT)", org_kind="institution"),
+        _org("org:citibank", "CITIBANK, N.A.", org_kind="bank"),
+        _org("org:aarp", "AARP", org_kind="nonprofit"),
+        _org("org:wcc_org", "Brookings Institution", org_kind="nonprofit"),
+        # Ambiguous multi-Ring-1 homonym pair (two distinct active Ring-1 orgs sharing "Cato Institute" / "National Association")
+        _org("org:cato_1", "Cato Institute", org_kind="nonprofit"),
+        _org("org:cato_2", "Cato Institute Inc.", org_kind="nonprofit"),
+        _org("org:nahb_1", "The National Association of Home Builders", org_kind="nonprofit"),
+        _org("org:nahb_2", "National Association of Home Builders", org_kind="nonprofit"),
+        # Disputed hearing UEI org (must NEVER emit candidate link -> routed to disputed-uei hold!)
+        _org("org:disputed", "Disputed Hearing Org LLC", org_kind="sam_registrant"),
+        # Decoy orgs that must NEVER be false-matched by geo/noise/partnership single-surname segments!
+        _org("org:lobel_llc", "LOBEL, LLC", org_kind="sam_registrant"),
+        _org("org:salt_lake", "Salt Lake City, Utah", org_kind="sam_registrant"),
+        _org("org:toronto", "toronto", org_kind="sam_registrant"),
+        _org("org:senate", "United States Senate", org_kind="legislative_body"),
+    ]
+    identifiers = [
+        _ident("sam", "AEI000000001", org_id="org:aei", entity_kind="organization"),
+        _ident("federal_agencies", "treasury-department", org_id="org:treasury", entity_kind="organization"),
+        _ident("ipeds_unitid", "166683", org_id="org:mit", entity_kind="organization"),
+        _ident("fdic_cert", "7213", org_id="org:citibank", entity_kind="organization"),
+        _ident("sam", "AARP00000001", org_id="org:aarp", entity_kind="organization"),
+        _ident("sam", "BRK000000001", org_id="org:wcc_org", entity_kind="organization"),
+        _ident("sam", "CATO00000001", org_id="org:cato_1", entity_kind="organization"),
+        _ident("sam", "CATO00000002", org_id="org:cato_2", entity_kind="organization"),
+        _ident("sam", "NAHB00000001", org_id="org:nahb_1", entity_kind="organization"),
+        _ident("sam", "NAHB00000002", org_id="org:nahb_2", entity_kind="organization"),
+        _ident("sam", disputed_uei, org_id="org:disputed", entity_kind="organization"),
+        _ident("sam", "LOBEL0000001", org_id="org:lobel_llc", entity_kind="organization"),
+        _ident("sam", "SLC000000001", org_id="org:salt_lake", entity_kind="organization"),
+        _ident("sam", "TOR000000001", org_id="org:toronto", entity_kind="organization"),
+    ]
+    people = []
+    # Witness people covering every case!
+    witness_cases = [
+        ("person:w_exact", "d000000000000001", "Alice Exact", "American Enterprise Institute", None),
+        ("person:w_the", "d000000000000002", "Bob LeadingThe", "The American Enterprise Institute", None),
+        ("person:w_dept", "d000000000000003", "Carol Dept", "U.S. Department of the Treasury", None),
+        ("person:w_obh", "d000000000000004", "Dan Behalf", None, "American Enterprise Institute"),
+        ("person:w_comma_geo", "d000000000000005", "Eve CommaGeo", "American Enterprise Institute, Washington, DC", None),
+        ("person:w_comma_acr", "d000000000000006", "Frank Acronym", "Board of Directors, AARP", None),
+        ("person:w_comma_citi", "d000000000000007", "Grace Citi", "Citibank, N.A., New York, New York", None),
+        ("person:w_tie_cato", "d000000000000008", "Henry TieCato", "Cato Institute", None),
+        ("person:w_tie_the", "d000000000000009", "Irene TieThe", "the National Association of Home Builders", None),
+        ("person:w_tie_multi_seg", "d000000000000010", "Jack MultiSeg", "American Enterprise Institute, AARP", None),
+        ("person:w_disputed", "d000000000000011", "Karen Disputed", "Disputed Hearing Org LLC", None),
+        ("person:w_geo_slc", "d000000000000012", "Leo SaltLake", "Salt Lake City, Utah", None),
+        ("person:w_geo_tor", "d000000000000013", "Mona Toronto", "Jacques Little Barristers and Solicitors, Toronto, Ontario, Canada", None),
+        ("person:w_partner", "d000000000000014", "Nate Partner", "Lobel, Novins and Lamont, Washington, DC", None),
+        ("person:w_noise", "d000000000000015", "Olga Noise", "Office of the Inspector General", None),
+        ("person:w_personal", "d000000000000016", "Paul Personal", "American Enterprise Institute (Appearing in a Personal Capacity)", None),
+        ("person:w_blank", "d000000000000017", "Quinn Blank", None, None),
+        ("person:w_wcc", "d000000000000018", "Rita CareerClaim", None, None),
+        ("person:w_reached", "d000000000000019", "Sam AlreadyReached", "American Enterprise Institute", None),
+        ("person:w_rev_hold", rev_hold_wk, "Tina RevHold", "American Enterprise Institute", None),
+        ("person:w_quar", quar_wk, "Uma Quarantined", "American Enterprise Institute", None),
+    ]
+    ct_wit_rows = []
+    for pid, wk, name, org_s, obh_s in witness_cases:
+        people.append(_person(pid, name))
+        identifiers.append(_ident("ct_witness_appearance", wk, person_id=pid))
+        ct_wit_rows.append(
+            {
+                "witness_key": wk,
+                "organization": org_s,
+                "on_behalf_of": obh_s,
+                "source_locator": f"hearing:{wk}",
+                "testified": True,
+                "superseded_by": None,
+            }
+        )
+
+    ct_wit_tbl = pa.Table.from_pylist(
+        ct_wit_rows,
+        schema=pa.schema(
+            [
+                ("witness_key", pa.string()),
+                ("organization", pa.string()),
+                ("on_behalf_of", pa.string()),
+                ("source_locator", pa.string()),
+                ("testified", pa.bool_()),
+                ("superseded_by", pa.string()),
+            ]
+        ),
+    )
+    wcc_tbl = pa.Table.from_pylist(
+        [
+            {
+                "claim_id": "wcc-1",
+                "witness_key": "d000000000000018",
+                "organization": "Brookings Institution",
+                "spicyentities_org_id": "org:wcc_org",
+            }
+        ],
+        schema=pa.schema(
+            [
+                ("claim_id", pa.string()),
+                ("witness_key", pa.string()),
+                ("organization", pa.string()),
+                ("spicyentities_org_id", pa.string()),
+            ]
+        ),
+    )
+
+    cat = _catalog(
+        people=people,
+        identifiers=identifiers,
+        organizations=orgs,
+        projected_relationships=[
+            # Mark person:w_reached as already having a witness-org edge in L4
+            _rel("ct_witness_appearance", "d000000000000019", "person:w_reached", "testified_representing", "sam", "AEI000000001", "org:aei"),
+        ],
+        review_queue=[
+            _queue_row(
+                "identity-review-quarantine",
+                ("ct_witness_appearance", quar_wk),
+                ("lda_lobbyist", "888888"),
+                disposition="held",
+                ruling="owner-witness-quarantine-held",
+            )
+        ],
+    )
+
+    # 1. Strict mode (include_comma_segments=False)
+    res_strict = pc.match_witness_org_affiliations(
+        cat,
+        ct_witnesses=ct_wit_tbl,
+        witness_career_claims=wcc_tbl,
+        config=pc.WitnessOrgMatchConfig(include_comma_segments=False),
+    )
+    assert res_strict.config.audience == "internal_evidence_only"
+    assert res_strict.config.emit_mode == "review_queue"
+    assert res_strict.emitted_links.num_rows == 0
+    assert set(res_strict.candidate_links["audience"].to_pylist()) == {"internal_evidence_only"}
+    strict_by_pid = {c.witness_person_id: c for c in res_strict.candidates}
+    assert set(strict_by_pid.keys()) == {
+        "person:w_exact",
+        "person:w_the",
+        "person:w_dept",
+        "person:w_obh",
+        "person:w_wcc",
+    }
+    assert strict_by_pid["person:w_exact"].match_tier == "exact_or_norm_org"
+    assert strict_by_pid["person:w_exact"].relationship_type == "listed_affiliation_at_hearing"
+    assert strict_by_pid["person:w_the"].match_tier == "strip_leading_the_or_us_dept"
+    assert strict_by_pid["person:w_dept"].matched_org_id == "org:treasury"
+    assert strict_by_pid["person:w_obh"].relationship_type == "testified_representing"
+    assert strict_by_pid["person:w_wcc"].match_tier == "wcc_prelinked_dark_value"
+
+    # 2. Comma-segment mode (include_comma_segments=True, default!)
+    res_comma = pc.match_witness_org_affiliations(
+        cat,
+        ct_witnesses=ct_wit_tbl,
+        witness_career_claims=wcc_tbl,
+        config=pc.WitnessOrgMatchConfig(include_comma_segments=True),
+    )
+    assert res_comma.emitted_links.num_rows == 0
+    assert sum(res_comma.summary["review_queue_by_category"].values()) == res_comma.summary["review_queue_total"]
+    comma_by_pid = {c.witness_person_id: c for c in res_comma.candidates}
+    assert set(comma_by_pid.keys()) == {
+        "person:w_exact",
+        "person:w_the",
+        "person:w_dept",
+        "person:w_obh",
+        "person:w_wcc",
+        "person:w_comma_geo",
+        "person:w_comma_acr",
+        "person:w_comma_citi",
+    }
+    assert comma_by_pid["person:w_comma_geo"].matched_org_id == "org:aei"
+    assert comma_by_pid["person:w_comma_geo"].match_tier == "comma_segment_unique_org"
+    assert comma_by_pid["person:w_comma_acr"].matched_org_id == "org:aarp"
+    assert comma_by_pid["person:w_comma_citi"].matched_org_id == "org:citibank"
+
+    # Verify geo / noise / partnership / personal-capacity / blank / holds / reached NEVER emitted!
+    for forbidden_pid in (
+        "person:w_tie_cato",
+        "person:w_tie_the",
+        "person:w_tie_multi_seg",
+        "person:w_disputed",
+        "person:w_geo_slc",
+        "person:w_geo_tor",
+        "person:w_partner",
+        "person:w_noise",
+        "person:w_personal",
+        "person:w_blank",
+        "person:w_reached",
+        "person:w_rev_hold",
+        "person:w_quar",
+    ):
+        assert forbidden_pid not in comma_by_pid, f"Unexpected match emitted for {forbidden_pid}"
+
+    # Verify all 3 ambiguous tie cases routed to review_queue with ambiguous_org_tie!
+    rq_rows = res_comma.review_queue.to_pylist()
+    ambig_wks = {
+        r["left_source_identifier"]
+        for r in rq_rows
+        if r["category"] == pc.CATEGORY_WITNESS_ORG_AMBIGUOUS and "ambiguous_org_tie" in r["reason"]
+    }
+    assert ambig_wks == {"d000000000000008", "d000000000000009", "d000000000000010"}
+
+    # Verify DISPUTED_HEARING_UEIS match routed to disputed-uei hold in review_queue!
+    disputed_wks = {
+        r["left_source_identifier"]
+        for r in rq_rows
+        if r["category"] == pc.CATEGORY_WITNESS_ORG_DISPUTED_UEI
+    }
+    assert disputed_wks == {"d000000000000011"}
+
+    # Verify WITNESS_REVISION_HOLDS and quarantine keys were hard-excluded!
+    assert res_comma.summary["diagnostics"]["excluded_witness_revision_or_rep_hold_keys"] == 1
+    assert res_comma.summary["diagnostics"]["excluded_quarantined_witness_keys"] == 1
+
+    # 3. internal_candidates mode emits internal_evidence_only links and write_outputs refuses REPO_ROOT.
+    res_ic = pc.match_witness_org_affiliations(
+        cat,
+        ct_witnesses=ct_wit_tbl,
+        witness_career_claims=wcc_tbl,
+        config=pc.WitnessOrgMatchConfig(emit_mode="internal_candidates"),
+    )
+    assert res_ic.emitted_links.num_rows == 8
+    assert set(res_ic.emitted_links["audience"].to_pylist()) == {"internal_evidence_only"}
+    with pytest.raises(ValueError, match="repository root"):
+        res_ic.write_outputs(REPO_ROOT / "forbidden_org_out")
+    written = res_ic.write_outputs(tmp_path / "org_match_out")
+    assert Path(written["candidate_links"]).is_file()
+    assert Path(written["emitted_links"]).is_file()
+    assert Path(written["review_queue"]).is_file()
+    assert Path(written["summary"]).is_file()

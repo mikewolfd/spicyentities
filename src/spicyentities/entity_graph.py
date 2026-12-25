@@ -12,7 +12,7 @@ import argparse
 from collections import defaultdict
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 from hashlib import file_digest, sha256
 import heapq
 import json
@@ -70,6 +70,16 @@ PERIODIC_FILING_PREDICATES: frozenset[str] = frozenset(
     pred for pred, temp in _PREDICATE_TEMPORALITY.items() if temp == "periodic_filing"
 )
 GRANTS_PAYMENTS_PREDICATES: frozenset[str] = _FAMILY_PREDICATES["grants_payments"]
+_FORBIDDEN_INTERNAL_TABLES: frozenset[str] = schema_contract.forbidden_internal_tables()
+_FORBIDDEN_TABLE_PREFIXES: tuple[str, ...] = schema_contract.forbidden_table_prefixes()
+
+# Periodic filing predicates where the reporting/filing entity is the object endpoint
+# (e.g. SEC Exhibit 21: subject=subsidiary, object=10-K parent filer).
+_OBJECT_FILER_PERIODIC_PREDICATES: frozenset[str] = frozenset(
+    {
+        "pudl_ex21_subsidiary_of",
+    }
+)
 
 
 def classify_relationship_family(rel_type: str) -> str | None:
@@ -109,9 +119,9 @@ CSR_MAX_FUTURE_YEARS = 10
 GrantBridgeMode = Literal["none", "civic_bridges", "2core_100k", "2core_all"]
 GRANT_BRIDGE_MODES: tuple[str, ...] = ("none", "civic_bridges", "2core_100k", "2core_all")
 DEFAULT_RECENT_CIVIC_MONTHS = 36
+MAX_RECENT_CIVIC_MONTHS = 1200  # 100-year upper bound preventing calendar overflow
 DEFAULT_GRANT_BRIDGE_MIN_USD = 100_000.0
 RECENT_CIVIC_CSR_SCOPE = "recent_36m_civic"
-_MAX_2CORE_ITERS = 64
 
 # Strict KILL-4 DAF conduit pattern complementing classify_hub_class(daf_conduit) so
 # opt-in grant-bridge CSR exports never introduce DAF pass-through shortcuts.
@@ -271,6 +281,31 @@ def _subtract_months_clamped(d: date, months: int) -> date:
             day -= 1
 
 
+def _coerce_date_value(value: Any, *, field_name: str, allow_iso_str: bool = True) -> date | None:
+    """Coerce ``date`` / ``datetime`` (and optionally ISO ``str``) to ``date`` fail-closed."""
+    if value is None:
+        return None
+    if isinstance(value, bool):
+        raise TypeError(f"{field_name}: expected date/datetime, got bool {value!r}")
+    # Check datetime BEFORE date because datetime is a subclass of date in Python.
+    if isinstance(value, datetime):
+        return value.date()
+    if isinstance(value, date):
+        return value
+    if allow_iso_str and isinstance(value, str):
+        text = value.strip()
+        if not text:
+            return None
+        try:
+            return date.fromisoformat(text)
+        except ValueError:
+            try:
+                return datetime.fromisoformat(text.replace("Z", "+00:00")).date()
+            except ValueError as exc:
+                raise ValueError(f"{field_name}: invalid ISO date string {value!r}") from exc
+    raise TypeError(f"{field_name}: unsupported date value {value!r} ({type(value).__name__})")
+
+
 def _scrub_sentinel_date(value: date | None, *, as_of: date | None) -> date | None:
     """Scrub absurd ancient (< 1900-01-01) or far-future (> as_of + 10y) sentinel dates to None."""
     if value is None:
@@ -290,27 +325,33 @@ def _estimate_csr_array_bytes(num_nodes: int, num_edges: int) -> int:
 def latest_filing_active(
     edges: pa.Table,
     *,
-    as_of: date | None = None,
+    as_of: date | datetime | None = None,
     cadence_tolerance_days: int = 0,
 ) -> pa.Table:
     """Tag source-cadence periodic freshness (``latest_filing_active: bool``) on an edge table.
 
     Applies strictly to ``periodic_filing`` predicates from ``schema_contract.predicate_temporality()``
-    (standing and ``dated_event`` predicates always receive ``False``) and never resurrects conflicted
-    edges (``conflict=True`` -> ``False``). Scrubs sentinel dates (``< 1900-01-01`` or
-    ``> as_of + 10 years``) prior to period aggregation.
+    (standing and ``dated_event`` predicates always receive ``False``) and fails closed on every
+    conflict/quarantine indicator (``conflict``, ``source_conflict``, ``cycle_quarantined``,
+    ``(flags & HARD_NEVER_TRAVERSE_MASK) != 0``, and ``NULL`` flags). Scrubs sentinel dates
+    (``< 1900-01-01`` or ``> as_of + 10 years``) prior to period aggregation; rows with scrubbed
+    sentinel dates can never be marked active even when ``is_current=True``.
 
     Valid control against zombie edges:
       - When a source ``(predicate, asserted_by)`` advances to a newer completed filing period
-        ``T2 > T1``, any edge with ``valid_through < T2 - cadence_tolerance_days`` is deactivated.
-      - When the same filer ``(predicate, asserted_by, subject)`` files a newer period ``T_subj > vt``
-        omitting an earlier edge, that earlier edge is deactivated even if ``T_subj > as_of`` or
-        within ``cadence_tolerance_days``.
+        ``T2 > T1``, any edge with ``valid_through < T2 - cadence_tolerance_days`` is deactivated
+        (even if ``is_current=True``).
+      - When the same filer ``(predicate, asserted_by, filer_entity)`` files a newer period
+        ``T_filer > vt`` omitting an earlier edge, that earlier edge is deactivated even if
+        ``T_filer > as_of`` or within ``cadence_tolerance_days``. For object-as-filer periodic
+        predicates (e.g. ``pudl_ex21_subsidiary_of``), ``filer_entity`` keys on ``object_entity_id``
+        / ``dst_index`` rather than the subsidiary subject.
     """
     if not _is_non_bool_int(cadence_tolerance_days) or cadence_tolerance_days < 0:
         raise ValueError(
             f"cadence_tolerance_days must be a non-negative integer, got {cadence_tolerance_days!r}"
         )
+    resolved_as_of = _coerce_date_value(as_of, field_name="as_of", allow_iso_str=False)
 
     cols = set(edges.column_names)
     pred_col = "relationship_type" if "relationship_type" in cols else ("kind" if "kind" in cols else None)
@@ -323,47 +364,90 @@ def latest_filing_active(
     if n_rows == 0:
         flag_arr = pa.array([], type=pa.bool_())
         if "latest_filing_active" in cols:
-            return edges.set_column(edges.schema.get_field_index("latest_filing_active"), "latest_filing_active", flag_arr)
+            return edges.set_column(
+                edges.schema.get_field_index("latest_filing_active"),
+                "latest_filing_active",
+                flag_arr,
+            )
         return edges.append_column("latest_filing_active", flag_arr)
 
-    resolved_as_of = as_of
     if resolved_as_of is None and "as_of" in cols:
-        as_of_vals = [v for v in edges["as_of"].to_pylist() if isinstance(v, date)]
+        as_of_vals = [
+            coerced
+            for raw_ao in edges["as_of"].to_pylist()
+            if (coerced := _coerce_date_value(raw_ao, field_name="as_of", allow_iso_str=True)) is not None
+        ]
         if as_of_vals:
             resolved_as_of = max(as_of_vals)
 
     preds = edges[pred_col].to_pylist()
-    raw_vts = edges["valid_through"].to_pylist()
+    raw_vts = [
+        _coerce_date_value(vt, field_name="valid_through", allow_iso_str=True)
+        for vt in edges["valid_through"].to_pylist()
+    ]
     sources = edges["asserted_by"].to_pylist() if "asserted_by" in cols else [""] * n_rows
     is_currents = edges["is_current"].to_pylist() if "is_current" in cols else [False] * n_rows
     conflicts = edges["conflict"].to_pylist() if "conflict" in cols else [False] * n_rows
+    src_conflicts = edges["source_conflict"].to_pylist() if "source_conflict" in cols else [False] * n_rows
+    cyc_quars = edges["cycle_quarantined"].to_pylist() if "cycle_quarantined" in cols else [False] * n_rows
+    raw_flags = edges["flags"].to_pylist() if "flags" in cols else None
+
     subj_col = (
         "subject_entity_id"
         if "subject_entity_id" in cols
         else ("src_index" if "src_index" in cols else None)
     )
+    obj_col = (
+        "object_entity_id"
+        if "object_entity_id" in cols
+        else ("dst_index" if "dst_index" in cols else None)
+    )
     subjects = edges[subj_col].to_pylist() if subj_col is not None else [None] * n_rows
+    objects = edges[obj_col].to_pylist() if obj_col is not None else [None] * n_rows
 
+    def _is_row_excluded(idx: int) -> bool:
+        # Fail closed on True OR NULL conflict/quarantine flags and hard-never-traverse bits.
+        c = conflicts[idx]
+        if c is None or bool(c):
+            return True
+        sc_flag = src_conflicts[idx]
+        if sc_flag is None or bool(sc_flag):
+            return True
+        cq_flag = cyc_quars[idx]
+        if cq_flag is None or bool(cq_flag):
+            return True
+        if raw_flags is not None:
+            fval = raw_flags[idx]
+            if fval is None or isinstance(fval, bool) or (int(fval) & HARD_NEVER_TRAVERSE_MASK) != 0:
+                return True
+        return False
+
+    excluded_rows = [_is_row_excluded(i) for i in range(n_rows)]
     scrubbed_vts: list[date | None] = [
-        _scrub_sentinel_date(vt if isinstance(vt, date) else None, as_of=resolved_as_of)
-        for vt in raw_vts
+        _scrub_sentinel_date(vt, as_of=resolved_as_of) for vt in raw_vts
+    ]
+    had_sentinel_vts: list[bool] = [
+        raw_vt is not None and scrubbed_vt is None
+        for raw_vt, scrubbed_vt in zip(raw_vts, scrubbed_vts, strict=True)
     ]
 
     # Pass 1: Compute per-(predicate, source) latest observed period (preferring completed <= as_of
     # when present so sparse early-filed next-quarter rows do not wipe out the latest completed
-    # corpus period for other filers) AND per-(predicate, source, subject) latest observed period
-    # across ALL non-sentinel valid periods (so a filer who filed early and omitted an edge STILL
-    # immediately deactivates that omitted edge!).
+    # corpus period for other filers) AND per-(predicate, source, filer) latest observed period
+    # across ALL non-excluded, non-sentinel valid periods.
     source_latest_completed: dict[tuple[str, str], date] = {}
     source_latest_any: dict[tuple[str, str], date] = {}
     entity_latest: dict[tuple[str, str, Any], date] = {}
 
-    for pred, src, subj, vt, conflict in zip(preds, sources, subjects, scrubbed_vts, conflicts, strict=True):
-        if conflict or not isinstance(pred, str) or pred not in PERIODIC_FILING_PREDICATES:
+    for i in range(n_rows):
+        pred = preds[i]
+        if excluded_rows[i] or not isinstance(pred, str) or pred not in PERIODIC_FILING_PREDICATES:
             continue
+        vt = scrubbed_vts[i]
         if vt is None:
             continue
-        src_key = (pred, str(src) if src is not None else "")
+        src_str = str(sources[i]) if sources[i] is not None else ""
+        src_key = (pred, src_str)
         prev_any = source_latest_any.get(src_key)
         if prev_any is None or vt > prev_any:
             source_latest_any[src_key] = vt
@@ -371,36 +455,42 @@ def latest_filing_active(
             prev_comp = source_latest_completed.get(src_key)
             if prev_comp is None or vt > prev_comp:
                 source_latest_completed[src_key] = vt
-        if subj is not None:
-            ent_key = (pred, src_key[1], subj)
+        filer = objects[i] if (pred in _OBJECT_FILER_PERIODIC_PREDICATES and obj_col is not None) else subjects[i]
+        if filer is not None:
+            ent_key = (pred, src_str, filer)
             prev_ent = entity_latest.get(ent_key)
             if prev_ent is None or vt > prev_ent:
                 entity_latest[ent_key] = vt
 
     tol = timedelta(days=cadence_tolerance_days)
     out_flags: list[bool] = []
-    for pred, src, subj, vt, is_cur, conflict in zip(
-        preds, sources, subjects, scrubbed_vts, is_currents, conflicts, strict=True
-    ):
-        if conflict or not isinstance(pred, str) or pred not in PERIODIC_FILING_PREDICATES:
+    for i in range(n_rows):
+        pred = preds[i]
+        if excluded_rows[i] or not isinstance(pred, str) or pred not in PERIODIC_FILING_PREDICATES:
             out_flags.append(False)
             continue
-        src_str = str(src) if src is not None else ""
-        ent_max = entity_latest.get((pred, src_str, subj)) if subj is not None else None
-        # Valid control: if this filer already filed a strictly newer period omitting this edge,
-        # deactivate it unconditionally (0 zombie edges).
+        if had_sentinel_vts[i]:
+            out_flags.append(False)
+            continue
+        src_str = str(sources[i]) if sources[i] is not None else ""
+        filer = objects[i] if (pred in _OBJECT_FILER_PERIODIC_PREDICATES and obj_col is not None) else subjects[i]
+        ent_max = entity_latest.get((pred, src_str, filer)) if filer is not None else None
+        src_key = (pred, src_str)
+        src_max = source_latest_completed.get(src_key) or source_latest_any.get(src_key)
+        vt = scrubbed_vts[i]
+        # Valid control: a strictly newer filer period or newer source period deactivates stale
+        # rows unconditionally (even when is_current=True).
         if vt is not None and ent_max is not None and vt < ent_max:
             out_flags.append(False)
             continue
-        if bool(is_cur):
-            out_flags.append(True)
-            continue
-        if vt is None:
+        if vt is not None and src_max is not None and vt < (src_max - tol):
             out_flags.append(False)
             continue
-        src_key = (pred, src_str)
-        src_max = source_latest_completed.get(src_key) or source_latest_any.get(src_key)
-        if src_max is None:
+        is_cur = is_currents[i]
+        if is_cur is not None and bool(is_cur):
+            out_flags.append(True)
+            continue
+        if vt is None or src_max is None:
             out_flags.append(False)
             continue
         out_flags.append(vt >= (src_max - tol))
@@ -525,13 +615,11 @@ def _safe_v2_rel_path(raw: Any, *, label: str) -> str:
 def _is_forbidden_table_name(name: str) -> bool:
     low = name.strip().lower()
     alt = low.replace("-", "_")
-    if low in ddk_sidecar.FORBIDDEN_SIDECAR_NAMES or alt in ddk_sidecar.FORBIDDEN_SIDECAR_NAMES:
-        return True
-    if low in publish_public.FORBIDDEN_INTERNAL_TABLES or alt in publish_public.FORBIDDEN_INTERNAL_TABLES:
+    if low in _FORBIDDEN_INTERNAL_TABLES or alt in _FORBIDDEN_INTERNAL_TABLES:
         return True
     return any(
         low.startswith(pref) or alt.startswith(pref)
-        for pref in publish_public.FORBIDDEN_TABLE_PREFIXES
+        for pref in _FORBIDDEN_TABLE_PREFIXES
     )
 
 
@@ -1015,9 +1103,20 @@ def _write_graph(
     con.execute(
         """
         CREATE TABLE graph_source AS
-        SELECT ? AS release_id, ? AS lock_sha256, ? AS relationships_sha256, ? AS parent_predicates
+        SELECT
+            ? AS release_id,
+            ? AS lock_sha256,
+            ? AS relationships_sha256,
+            ? AS parent_predicates,
+            ? AS ownership_scc_predicates
     """,
-        [publication.release_id, publication.lock_sha256, entry.sha256, list(PARENT_PREDICATES)],
+        [
+            publication.release_id,
+            publication.lock_sha256,
+            entry.sha256,
+            list(PARENT_PREDICATES),
+            list(OWNERSHIP_SCC_PREDICATES),
+        ],
     )
 
 
@@ -1396,7 +1495,7 @@ def export_csr_parquet(
     output_dir: Path,
     *,
     emit_family_shards: bool = True,
-    emit_active_csr: bool = True,
+    emit_active_csr: bool = False,
     emit_recent_civic_csr: bool = False,
     recent_civic_months: int = DEFAULT_RECENT_CIVIC_MONTHS,
     grant_bridge_mode: GrantBridgeMode = "civic_bridges",
@@ -1404,7 +1503,7 @@ def export_csr_parquet(
     include_latest_filing_active: bool = False,
     max_family_shard_bytes: int = FAMILY_SHARD_MAX_BYTES,
 ) -> dict[str, Any]:
-    """Export compact ``csr-v2`` CSR Parquet files: full, lean active, 6 family shards, and opt-in recent civic CSR.
+    """Export compact ``csr-v2`` CSR Parquet files: full, 6 family shards, and opt-in active / recent civic CSR.
 
     Shares `_write_graph()` and `_cycle_edges()` so 15-predicate oriented Tarjan SCC quarantine,
     `source_conflict`, `assumed_open`, `links`, and `strict_links` semantics are guaranteed identical
@@ -1415,17 +1514,32 @@ def export_csr_parquet(
     computes deterministic `hub_class` tags, and verifies Dead-End `#33` directory sentinels fail-closed
     prior to atomic file install.
 
-    When ``emit_recent_civic_csr=True``, additionally emits ``graph_topology_recent_36m_civic.parquet``
-    and ``graph_nodes_recent_36m_civic.parquet`` implementing the KILL-4 ``B2`` / ``C3`` / ``A3``
-    recent-civic + non-DAF grant-bridge CSR (``grant_bridge_mode`` in
-    ``"none" | "civic_bridges" | "2core_100k" | "2core_all"``).
+    When ``emit_active_csr=True``, emits lean ``graph_topology_active.parquet`` and
+    ``graph_nodes_active.parquet``. When ``emit_recent_civic_csr=True``, additionally emits
+    ``graph_topology_recent_36m_civic.parquet`` and ``graph_nodes_recent_36m_civic.parquet``
+    implementing the KILL-4 ``B2`` / ``C3`` / ``A3`` recent-civic + non-DAF grant-bridge CSR
+    (``grant_bridge_mode`` in ``"none" | "civic_bridges" | "2core_100k" | "2core_all"``).
     """
+    for flag_name, flag_val in (
+        ("emit_family_shards", emit_family_shards),
+        ("emit_active_csr", emit_active_csr),
+        ("emit_recent_civic_csr", emit_recent_civic_csr),
+        ("include_latest_filing_active", include_latest_filing_active),
+    ):
+        if not isinstance(flag_val, bool):
+            raise ValueError(f"{flag_name} must be a bool, got {flag_val!r}")
     if grant_bridge_mode not in GRANT_BRIDGE_MODES:
         raise ValueError(
             f"Unsupported grant_bridge_mode {grant_bridge_mode!r}; expected one of {GRANT_BRIDGE_MODES!r}"
         )
-    if not _is_non_bool_int(recent_civic_months) or recent_civic_months < 0:
-        raise ValueError(f"recent_civic_months must be a non-negative integer, got {recent_civic_months!r}")
+    if (
+        not _is_non_bool_int(recent_civic_months)
+        or recent_civic_months <= 0
+        or recent_civic_months > MAX_RECENT_CIVIC_MONTHS
+    ):
+        raise ValueError(
+            f"recent_civic_months must be an integer in [1, {MAX_RECENT_CIVIC_MONTHS}], got {recent_civic_months!r}"
+        )
     if (
         not isinstance(grant_bridge_min_usd, (int, float))
         or isinstance(grant_bridge_min_usd, bool)
@@ -1434,6 +1548,10 @@ def export_csr_parquet(
     ):
         raise ValueError(
             f"grant_bridge_min_usd must be a finite non-negative number, got {grant_bridge_min_usd!r}"
+        )
+    if not _is_non_bool_int(max_family_shard_bytes) or max_family_shard_bytes <= 0:
+        raise ValueError(
+            f"max_family_shard_bytes must be a positive integer, got {max_family_shard_bytes!r}"
         )
 
     resolved_out = Path(output_dir).resolve()
@@ -2067,9 +2185,13 @@ def export_csr_parquet(
                         e.kind AS relationship_type,
                         e.asserted_by,
                         e.src_index AS src_index,
+                        e.dst_index AS dst_index,
                         e.is_current,
                         e.conflict,
-                        t.valid_through,
+                        e.source_conflict,
+                        e.cycle_quarantined,
+                        t.flags,
+                        e.valid_through,
                         e.as_of
                     FROM csr_topology_ext t
                     JOIN csr_edges e ON e.edge_index = t.orig_edge_idx
@@ -2090,35 +2212,68 @@ def export_csr_parquet(
                 pa.table({"edge_idx": pa.array(lfa_edge_idxs, type=pa.int32())}),
             )
 
-            # Enriched non-conflict edge pool with grant flag and parsed total_cash_usd from role_detail.
+            # Enriched non-conflict edge pool with grant flag and strict boundary-anchored / JSON
+            # monetary parser (total_cash_usd | total_usd; rejects <= 0 / NaN / inf; fails closed
+            # on NULL for cash-thresholded 2core_100k bridges).
             con.execute(
                 """
                 CREATE TEMP TABLE _rc_pool AS
+                WITH parsed AS (
+                    SELECT
+                        t.edge_idx,
+                        t.src_idx,
+                        t.dst_idx,
+                        t.rel_type_id,
+                        t.flags,
+                        t.valid_from,
+                        t.valid_through,
+                        t.episode_count,
+                        (t.rel_type_id IN (SELECT unnest(?)::SMALLINT)) AS is_grant,
+                        (lfa.edge_idx IS NOT NULL) AS is_latest_filing_active,
+                        CASE
+                            WHEN e.role_detail IS NULL OR trim(e.role_detail) = '' THEN NULL
+                            WHEN left(trim(e.role_detail), 1) = '{' AND json_valid(e.role_detail) THEN
+                                CASE
+                                    WHEN json_type(e.role_detail, '$.total_cash_usd') IN ('UBIGINT', 'BIGINT', 'DOUBLE', 'VARCHAR')
+                                    THEN TRY_CAST(json_extract_string(e.role_detail, '$.total_cash_usd') AS DOUBLE)
+                                    WHEN json_type(e.role_detail, '$.total_usd') IN ('UBIGINT', 'BIGINT', 'DOUBLE', 'VARCHAR')
+                                    THEN TRY_CAST(json_extract_string(e.role_detail, '$.total_usd') AS DOUBLE)
+                                    ELSE NULL
+                                END
+                            ELSE
+                                TRY_CAST(
+                                    NULLIF(
+                                        regexp_extract(
+                                            e.role_detail,
+                                            '(?:^|[;\\s,])(?:total_cash_usd|total_usd)=([^;\\s,]+)',
+                                            1
+                                        ),
+                                        ''
+                                    ) AS DOUBLE
+                                )
+                        END AS raw_usd
+                    FROM csr_topology_ext t
+                    JOIN csr_edges e ON e.edge_index = t.orig_edge_idx
+                    LEFT JOIN _lfa_active_edges lfa ON lfa.edge_idx = t.edge_idx
+                    WHERE (t.flags & 156) = 0
+                )
                 SELECT
-                    t.edge_idx,
-                    t.src_idx,
-                    t.dst_idx,
-                    t.rel_type_id,
-                    t.flags,
-                    t.valid_from,
-                    t.valid_through,
-                    t.episode_count,
-                    (t.rel_type_id IN (SELECT unnest(?)::SMALLINT)) AS is_grant,
-                    (lfa.edge_idx IS NOT NULL) AS is_latest_filing_active,
-                    TRY_CAST(
-                        NULLIF(
-                            regexp_extract(
-                                coalesce(e.role_detail, ''),
-                                'total_cash_usd=([0-9]+(?:\\.[0-9]+)?)',
-                                1
-                            ),
-                            ''
-                        ) AS DOUBLE
-                    ) AS cash_usd
-                FROM csr_topology_ext t
-                JOIN csr_edges e ON e.edge_index = t.orig_edge_idx
-                LEFT JOIN _lfa_active_edges lfa ON lfa.edge_idx = t.edge_idx
-                WHERE (t.flags & 156) = 0
+                    edge_idx,
+                    src_idx,
+                    dst_idx,
+                    rel_type_id,
+                    flags,
+                    valid_from,
+                    valid_through,
+                    episode_count,
+                    is_grant,
+                    is_latest_filing_active,
+                    CASE
+                        WHEN raw_usd IS NOT NULL AND isfinite(raw_usd) AND raw_usd > 0
+                        THEN raw_usd
+                        ELSE NULL
+                    END AS cash_usd
+                FROM parsed
             """,
                 [grant_rtids],
             )
@@ -2171,8 +2326,9 @@ def export_csr_parquet(
                 )
             else:
                 # KILL-4 C3 ("2core_100k") or A3 ("2core_all"): iterative 2-core leaf pruning on grant-only nodes.
+                # Fail CLOSED on cash_usd IS NULL in 2core_100k (strictly requires verified positive cash_usd >= min).
                 min_usd_filter = (
-                    "AND (g.cash_usd >= ?::DOUBLE OR g.cash_usd IS NULL)"
+                    "AND g.cash_usd IS NOT NULL AND g.cash_usd >= ?::DOUBLE"
                     if grant_bridge_mode == "2core_100k"
                     else ""
                 )
@@ -2192,6 +2348,7 @@ def export_csr_parquet(
                       AND (
                           (g.flags & 32) <> 0
                           OR (?::DATE IS NOT NULL AND g.valid_through IS NOT NULL AND g.valid_through >= ?::DATE)
+                          OR g.is_latest_filing_active
                       )
                       AND g.src_idx NOT IN (SELECT node_idx FROM excluded_daf_nodes)
                       AND g.dst_idx NOT IN (SELECT node_idx FROM excluded_daf_nodes)
@@ -2199,7 +2356,8 @@ def export_csr_parquet(
                 """,
                     seed_params,
                 )
-                for _ in range(_MAX_2CORE_ITERS):
+                # Guaranteed finite termination: each continuing step strictly shrinks row count.
+                while True:
                     n_before = int(con.execute("SELECT count(*) FROM _rc_kcore_cur").fetchone()[0])
                     if n_before == 0:
                         break
@@ -3469,6 +3627,11 @@ def main(argv: Sequence[str] | None = None) -> None:
     p_export.add_argument("--public-dir", required=True, type=Path)
     p_export.add_argument("--output-dir", "--output", dest="output_dir", required=True, type=Path)
     p_export.add_argument(
+        "--emit-active-csr",
+        action="store_true",
+        help="Also emit opt-in lean graph_topology_active.parquet and graph_nodes_active.parquet.",
+    )
+    p_export.add_argument(
         "--emit-recent-civic-csr",
         action="store_true",
         help="Also emit opt-in graph_topology_recent_36m_civic.parquet and graph_nodes_recent_36m_civic.parquet.",
@@ -3508,6 +3671,7 @@ def main(argv: Sequence[str] | None = None) -> None:
         result = export_csr_parquet(
             args.public_dir,
             args.output_dir,
+            emit_active_csr=args.emit_active_csr,
             emit_recent_civic_csr=args.emit_recent_civic_csr,
             grant_bridge_mode=args.grant_bridge_mode,
             recent_civic_months=args.recent_civic_months,

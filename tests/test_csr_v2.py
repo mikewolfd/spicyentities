@@ -3,7 +3,7 @@ Dead-End #33 sentinel validation, 6-family shards, and v73 RefSpec guards/predic
 
 from __future__ import annotations
 
-from datetime import date
+from datetime import date, datetime
 import json
 from pathlib import Path
 import re
@@ -97,7 +97,7 @@ def test_csr_v2_current_first_ordering_active_csr_encoding_and_6_family_shards(t
     _replace(root, "projected_relationships", edges)
 
     csr_dir = tmp_path / "csr_v2_out"
-    res = graph.export_csr_parquet(root, csr_dir)
+    res = graph.export_csr_parquet(root, csr_dir, emit_active_csr=True)
 
     assert res["schema_version"] == "2"
     assert res["csr_version"] == "2"
@@ -253,9 +253,9 @@ def test_csr_v2_current_first_ordering_active_csr_encoding_and_6_family_shards(t
         )
     assert json.loads(buf_py.getvalue()) == json.loads(buf_sql.getvalue())
 
-    # 6. Verify emit_active_csr=False omits active artifacts cleanly.
+    # 6. Verify default emit_active_csr=False omits active artifacts cleanly.
     csr_no_act = tmp_path / "csr_no_active"
-    res_no_act = graph.export_csr_parquet(root, csr_no_act, emit_active_csr=False)
+    res_no_act = graph.export_csr_parquet(root, csr_no_act)
     assert "active" not in res_no_act
     assert not (csr_no_act / "graph_nodes_active.parquet").exists()
     assert not (csr_no_act / "graph_topology_active.parquet").exists()
@@ -268,7 +268,7 @@ def test_export_csr_parquet_empty_active_graph_when_all_edges_historical(tmp_pat
     _replace(root, "projected_relationships", [_edge(1, 2, current=False)])
 
     csr_dir = tmp_path / "csr_hist_only"
-    res = graph.export_csr_parquet(root, csr_dir)
+    res = graph.export_csr_parquet(root, csr_dir, emit_active_csr=True)
     assert res["nodes"]["rows"] == 2
     assert res["topology"]["rows"] == 1
     assert res["active"]["nodes"]["rows"] == 0
@@ -294,7 +294,7 @@ def test_validate_csr_directory_fail_closed_dead_end_33_corruptions(tmp_path: Pa
         ],
     )
     csr_dir = tmp_path / "csr_valid"
-    graph.export_csr_parquet(root, csr_dir)
+    graph.export_csr_parquet(root, csr_dir, emit_active_csr=True)
     act_nodes = pq.read_table(csr_dir / "graph_nodes_active.parquet")
     act_topo = pq.read_table(csr_dir / "graph_topology_active.parquet")
     full_nodes = pq.read_table(csr_dir / "graph_nodes.parquet")
@@ -681,7 +681,7 @@ def test_export_csr_parquet_end_to_end_tags_gov_chamber_and_blocks_in_tier1(tmp_
     _replace(root, "projected_relationships", edges)
 
     csr_dir = tmp_path / "csr_hub_e2e"
-    graph.export_csr_parquet(root, csr_dir)
+    graph.export_csr_parquet(root, csr_dir, emit_active_csr=True)
     act_nodes = pq.read_table(csr_dir / "graph_nodes_active.parquet")
     act_topo = pq.read_table(csr_dir / "graph_topology_active.parquet")
     by_eid = {r["entity_id"]: r for r in act_nodes.to_pylist()}
@@ -1276,7 +1276,9 @@ def test_export_csr_self_loop_only_release_and_latest_filing_active_in_recent_ci
     solo_loop = _edge(1, 1, kind="lobbies_for", current=True)
     solo_loop["as_of"] = date(2026, 12, 24)
     _replace(root_loop, "projected_relationships", [solo_loop])
-    res_loop = graph.export_csr_parquet(root_loop, tmp_path / "csr_loop", emit_recent_civic_csr=True)
+    res_loop = graph.export_csr_parquet(
+        root_loop, tmp_path / "csr_loop", emit_active_csr=True, emit_recent_civic_csr=True
+    )
     assert res_loop["nodes"]["rows"] == 0
     assert res_loop["topology"]["rows"] == 0
     assert res_loop["topology"]["self_loops_suppressed"] == 1
@@ -1285,20 +1287,22 @@ def test_export_csr_self_loop_only_release_and_latest_filing_active_in_recent_ci
 
     # 2. Lagged periodic filing (>36m, e.g. pudl_ex21_subsidiary_of at 2023-10-01 vs as_of 2026-12-24):
     #    excluded by default recent_36m_civic, admitted when include_latest_filing_active=True,
-    #    while omitted earlier period (2022-10-01) stays excluded!
+    #    while omitted earlier period (2022-10-01) for the SAME parent filer (object=org:2) stays excluded!
     root_lfa, _ = _build_realistic_12_table_export(tmp_path / "lfa_rc")
     _replace(
         root_lfa,
         "organizations",
         [
             {"org_id": f"org:{i:016x}", "canonical_name": f"Corp {i}", "audience": "publishable"}
-            for i in range(1, 4)
+            for i in range(1, 5)
         ],
     )
+    # Parent filer is org:2 (object); Sub1 (org:1) is in FY2023 (2023-10-01);
+    # divested Sub3 (org:3) was in FY2022 (2022-10-01) and omitted in FY2023!
     e_latest = _edge(1, 2, kind="pudl_ex21_subsidiary_of", current=False, asserter="sec:pudl-exhibit21")
     e_latest["valid_through"] = date(2023, 10, 1)
     e_latest["as_of"] = date(2026, 12, 24)
-    e_zombie = _edge(1, 3, kind="pudl_ex21_subsidiary_of", current=False, asserter="sec:pudl-exhibit21")
+    e_zombie = _edge(3, 2, kind="pudl_ex21_subsidiary_of", current=False, asserter="sec:pudl-exhibit21")
     e_zombie["valid_through"] = date(2022, 10, 1)
     e_zombie["as_of"] = date(2026, 12, 24)
     _replace(root_lfa, "projected_relationships", [e_latest, e_zombie])
@@ -1319,3 +1323,322 @@ def test_export_csr_self_loop_only_release_and_latest_filing_active_in_recent_ci
     assert set(
         pq.read_table(tmp_path / "csr_with_lfa" / "graph_nodes_recent_36m_civic.parquet")["entity_id"].to_pylist()
     ) == {f"org:{1:016x}", f"org:{2:016x}"}
+
+
+def test_e2e_mixed_orientation_scc_propagates_to_duckdb_and_csr_flags(tmp_path: Path) -> None:
+    """E2E build_graph() + export_csr_parquet() mixed-orientation cycle quarantine test:
+    parent_to_child (cms_direct_owner_of) + child_to_parent (gleif_direct_parent) cycle propagates
+    FLAG_CYCLE_QUARANTINED into full CSR and excludes edges from active & recent_36m_civic CSR,
+    while consistent cross-source corroboration stays unquarantined strict_link."""
+    root, _ = _build_realistic_12_table_export(tmp_path)
+    orgs = [
+        {"org_id": f"org:{i:016x}", "canonical_name": f"Org {i}", "audience": "publishable"}
+        for i in range(1, 5)
+    ]
+    _replace(root, "organizations", orgs)
+    # 1 -> 2 via cms_direct_owner_of (parent_to_child => 2->1)
+    # 1 -> 2 via gleif_direct_parent (child_to_parent => 1->2)
+    # => TRUE cross-source 2-cycle {1, 2}!
+    # 3 -> 4 via cms_direct_owner_of (parent_to_child => 4->3)
+    # 4 -> 3 via gleif_direct_parent (child_to_parent => 4->3)
+    # => CONSISTENT corroboration (both 4->3), ACYCLIC!
+    e_cyc_cms = _edge(1, 2, kind="cms_direct_owner_of", current=True, asserter="cms:pecos-owners")
+    e_cyc_gleif = _edge(1, 2, kind="gleif_direct_parent", current=True, asserter="gleif:rr-cdf")
+    e_ok_cms = _edge(3, 4, kind="cms_direct_owner_of", current=True, asserter="cms:pecos-owners")
+    e_ok_gleif = _edge(4, 3, kind="gleif_direct_parent", current=True, asserter="gleif:rr-cdf")
+    _replace(root, "projected_relationships", [e_cyc_cms, e_cyc_gleif, e_ok_cms, e_ok_gleif])
+
+    # 1. DuckDB build_graph: cycle quarantined + graph_source records ownership_scc_predicates
+    db_path = tmp_path / "mixed_scc.duckdb"
+    graph.build_graph(root, db_path)
+    with duckdb.connect(str(db_path), read_only=True) as con:
+        src_row = con.execute("SELECT parent_predicates, ownership_scc_predicates FROM graph_source").fetchone()
+        assert list(src_row[0]) == list(graph.PARENT_PREDICATES)
+        assert list(src_row[1]) == list(graph.OWNERSHIP_SCC_PREDICATES)
+        facts = {
+            r[0]: (r[1], r[2])
+            for r in con.execute("SELECT evidence, cycle_quarantined, conflict FROM entity_facts").fetchall()
+        }
+        assert facts[e_cyc_cms["relationship_key"]] == (True, True)
+        assert facts[e_cyc_gleif["relationship_key"]] == (True, True)
+        assert facts[e_ok_cms["relationship_key"]] == (False, False)
+        assert facts[e_ok_gleif["relationship_key"]] == (False, False)
+        link_keys = {r[0] for r in con.execute("SELECT evidence FROM strict_links").fetchall()}
+        assert link_keys == {e_ok_cms["relationship_key"], e_ok_gleif["relationship_key"]}
+
+    # 2. CSR export: FLAG_CYCLE_QUARANTINED set on full CSR; quarantined edges omitted from active & recent_36m_civic!
+    csr_dir = tmp_path / "csr_mixed_scc"
+    res = graph.export_csr_parquet(root, csr_dir, emit_active_csr=True, emit_recent_civic_csr=True)
+    assert res["topology"]["cycle_quarantined_edges"] == 2
+    assert res["topology"]["strict_link_edges"] == 2
+    assert res["active"]["topology"]["rows"] == 2
+    assert res["recent_36m_civic"]["topology"]["rows"] == 2
+
+    full_nodes = pq.read_table(csr_dir / "graph_nodes.parquet")
+    full_topo = pq.read_table(csr_dir / "graph_topology.parquet")
+    eids = full_nodes["entity_id"].to_pylist()
+    for s, d, flg in zip(
+        full_topo["src_idx"].to_pylist(),
+        full_topo["dst_idx"].to_pylist(),
+        full_topo["flags"].to_pylist(),
+        strict=True,
+    ):
+        pair = (eids[s], eids[d])
+        if pair == (f"org:{1:016x}", f"org:{2:016x}"):
+            assert (flg & graph.FLAG_CYCLE_QUARANTINED) != 0
+            assert (flg & graph.FLAG_CONFLICT) != 0
+            assert (flg & graph.FLAG_IS_LINK) == 0
+        else:
+            assert (flg & graph.FLAG_CYCLE_QUARANTINED) == 0
+            assert (flg & graph.FLAG_IS_STRICT_LINK) != 0
+
+
+def test_2core_parallel_edges_deep_chain_monetary_parser_and_single_family_self_loop(tmp_path: Path) -> None:
+    """Verify:
+    1. Two parallel grant edges between the same pair (X, A) still leave X at distinct neighbor_deg==1 -> pruned!
+    2. Dead-end grant chain of length 70 (>64) peels completely to fixed point via while True.
+    3. 2core_100k monetary parser: boundary-anchored total_usd=/total_cash_usd= + JSON numeric/string,
+       rejects <=0 / NaN / inf / malformed / NULL / non-monetary manufactures_covered_drug (fail-closed!).
+    4. Single-family 100%-self-loop (E_family == 0 while overall E > 0) produces valid 0-row family shard.
+    5. Leap-day as_of = date(2024, 2, 29) sentinel scrub preserves 2034-02-28 and scrubs 2034-03-01.
+    """
+    # Part A: 2-core parallel edges, 70-node deep chain, monetary edge cases, and single-family self-loop
+    root, _ = _build_realistic_12_table_export(tmp_path / "p_a")
+    as_of = date(2026, 12, 24)
+    # 1, 2: civic edge (ownership_control)
+    # 3: parallel-edge grant-only leaf with TWO grant edges (granted_to + paid_vendor) ONLY to civic org 1 -> MUST prune!
+    # 4: JSON-numeric bridge ($250K to 1 and 2) -> KEPT in 2core_100k!
+    # 5: JSON-string + total_usd= bridge ($150K paid_vendor to 1, $125K JSON string to 2) -> KEPT in 2core_100k!
+    # 6: bad-amount bridge (NULL, negative, 0, NaN, subtotal_usd=500000, malformed JSON, manufactures_covered_drug) -> ALL EXCLUDED in 2core_100k!
+    # 7: lagged grant bridge (>36m, 2022-12-31) admitted ONLY when include_latest_filing_active=True!
+    # 10..79: 70-node dead-end grant-only chain attached to org 1 (10 -> 1, 11 -> 10, ..., 79 -> 78) -> ALL 70 pruned!
+    orgs = [
+        {"org_id": f"org:{i:016x}", "canonical_name": f"Org {i}", "audience": "publishable"}
+        for i in (*range(1, 8), *range(10, 80))
+    ]
+    _replace(root, "organizations", orgs)
+
+    def _g(src: int, dst: int, *, kind: str = "granted_to", detail: str | None, vt: date = date(2025, 12, 31)) -> dict:
+        e = _edge(src, dst, kind=kind, current=False, asserter="irs990:schedule-i-grants")
+        e["valid_through"] = vt
+        e["role_detail"] = detail
+        e["as_of"] = as_of
+        return e
+
+    civic = _edge(1, 2, kind="ultimate_parent", current=True)
+    civic["as_of"] = as_of
+    # Single-family 100%-self-loop in lobbying_fara (overall E > 0, lobbying_fara E == 0!)
+    solo_lobby_loop = _edge(1, 1, kind="lobbies_for", current=True)
+    solo_lobby_loop["as_of"] = as_of
+
+    edges = [
+        civic,
+        solo_lobby_loop,
+        # Parallel edges from grant-only org 3 to SAME single civic neighbor org 1 (distinct nbr_deg == 1!)
+        _g(3, 1, kind="granted_to", detail="total_cash_usd=200000"),
+        _g(3, 1, kind="paid_vendor", detail="total_usd=300000.00"),
+        # Valid JSON numeric bridge (org 4 <-> 1, 2)
+        _g(4, 1, kind="granted_to", detail='{"total_cash_usd": 250000}'),
+        _g(4, 2, kind="granted_to", detail='{"total_cash_usd": 175000.5}'),
+        # Valid boundary-anchored total_usd= & JSON string bridge (org 5 <-> 1, 2)
+        _g(5, 1, kind="paid_vendor", detail="payer_domain=fec;total_usd=150000.00;tx_count=2"),
+        _g(5, 2, kind="election_vendor_paid_by", detail='{"total_usd": "125000.50"}'),
+        # Fail-closed bad/NULL/negative/0/NaN/prefix-spoof/non-monetary edges on org 6 -> NONE survive 2core_100k!
+        _g(6, 1, kind="granted_to", detail=None),
+        _g(6, 2, kind="paid_vendor", detail="subtotal_usd=500000"),
+        _g(6, 1, kind="election_vendor_paid_by", detail="total_usd=-200000"),
+        _g(6, 2, kind="granted_to", detail='{"total_cash_usd": "NaN"}'),
+        _g(6, 1, kind="pharma_payment_to_hospital", detail='{"total_cash_usd": 0}'),
+        _g(6, 2, kind="pharma_payment_to_hospital", detail="{malformed"),
+        _g(6, 1, kind="manufactures_covered_drug", detail="ndc=12345"),
+        _g(6, 2, kind="manufactures_covered_drug", detail=None),
+        # 70-node dead-end grant-only chain (requires 70 peeling passes > old 64 cap!)
+        _g(10, 1, kind="granted_to", detail="total_cash_usd=250000"),
+        *[_g(i + 1, i, kind="granted_to", detail="total_cash_usd=250000") for i in range(10, 79)],
+    ]
+    _replace(root, "projected_relationships", edges)
+
+    out_dir = tmp_path / "csr_2core_edge"
+    res = graph.export_csr_parquet(root, out_dir, emit_recent_civic_csr=True, grant_bridge_mode="2core_100k")
+    # Single-family 100%-self-loop check: lobbying_fara shard has 0 rows while overall E > 0!
+    assert res["topology"]["self_loops_suppressed"] == 1
+    assert res["topology"]["rows"] == len(edges) - 1
+    assert res["family_shards"]["lobbying_fara"]["rows"] == 0
+    assert pq.read_table(out_dir / "graph" / "graph_topology_lobbying_fara.parquet").num_rows == 0
+
+    # 2core_100k keeps ONLY civic {1, 2} + valid $100K+ bridges {4, 5}!
+    # Parallel-edge leaf 3, bad-amount org 6, and ALL 70 chain nodes 10..79 are pruned!
+    rc_nodes = pq.read_table(out_dir / "graph_nodes_recent_36m_civic.parquet")
+    assert set(rc_nodes["entity_id"].to_pylist()) == {
+        f"org:{1:016x}",
+        f"org:{2:016x}",
+        f"org:{4:016x}",
+        f"org:{5:016x}",
+    }
+    assert res["recent_36m_civic"]["civic_edges"] == 1
+    assert res["recent_36m_civic"]["grant_edges"] == 4
+
+    # 2core_all still prunes parallel-edge leaf 3 and 70-node chain 10..79!
+    out_all = tmp_path / "csr_2core_all_edge"
+    res_all = graph.export_csr_parquet(root, out_all, emit_recent_civic_csr=True, grant_bridge_mode="2core_all")
+    all_eids = set(pq.read_table(out_all / "graph_nodes_recent_36m_civic.parquet")["entity_id"].to_pylist())
+    assert f"org:{3:016x}" not in all_eids
+    assert all(f"org:{i:016x}" not in all_eids for i in range(10, 80))
+    assert {f"org:{1:016x}", f"org:{2:016x}", f"org:{4:016x}", f"org:{5:016x}", f"org:{6:016x}"} == all_eids
+    assert res_all["recent_36m_civic"]["civic_edges"] == 1
+
+    # Part B: Grant symmetry for include_latest_filing_active=True on lagged >36m granted_to bridge!
+    root_glfa, _ = _build_realistic_12_table_export(tmp_path / "p_glfa")
+    _replace(
+        root_glfa,
+        "organizations",
+        [{"org_id": f"org:{i:016x}", "canonical_name": f"GOrg {i}", "audience": "publishable"} for i in range(1, 5)],
+    )
+    gciv = _edge(1, 2, kind="ultimate_parent", current=True)
+    gciv["as_of"] = as_of
+    # Foundation 3 gave $250K grants to 1 and 2 in lagged latest period 2022-12-31 (>36m before 2026-12-24)
+    g1 = _g(3, 1, kind="granted_to", detail="total_cash_usd=250000", vt=date(2022, 12, 31))
+    g2 = _g(3, 2, kind="granted_to", detail="total_cash_usd=250000", vt=date(2022, 12, 31))
+    _replace(root_glfa, "projected_relationships", [gciv, g1, g2])
+    r_no = graph.export_csr_parquet(
+        root_glfa, tmp_path / "g_no", emit_recent_civic_csr=True, grant_bridge_mode="2core_100k", include_latest_filing_active=False
+    )
+    assert r_no["recent_36m_civic"]["grant_edges"] == 0
+    r_yes = graph.export_csr_parquet(
+        root_glfa, tmp_path / "g_yes", emit_recent_civic_csr=True, grant_bridge_mode="2core_100k", include_latest_filing_active=True
+    )
+    assert r_yes["recent_36m_civic"]["grant_edges"] == 2
+
+    # Part C: Leap-day as_of = date(2024, 2, 29) sentinel scrub boundary (2034-02-28 kept, 2034-03-01 scrubbed!)
+    root_leap, _ = _build_realistic_12_table_export(tmp_path / "p_leap")
+    _replace(
+        root_leap,
+        "organizations",
+        [{"org_id": f"org:{i:016x}", "canonical_name": f"Leap {i}", "audience": "publishable"} for i in range(1, 4)],
+    )
+    e_ok = _edge(1, 2, kind="excluded_by_agency", current=True)
+    e_ok["as_of"] = date(2024, 2, 29)
+    e_ok["valid_through"] = date(2034, 2, 28)  # exact leap-day + 10y -> KEPT
+    e_bad = _edge(2, 3, kind="excluded_by_agency", current=True)
+    e_bad["as_of"] = date(2024, 2, 29)
+    e_bad["valid_through"] = date(2034, 3, 1)  # +1d over -> SCRUBBED
+    _replace(root_leap, "projected_relationships", [e_ok, e_bad])
+    res_leap = graph.export_csr_parquet(root_leap, tmp_path / "csr_leap")
+    assert res_leap["topology"]["sentinel_dates_scrubbed"] == 1
+    leap_topo = pq.read_table(tmp_path / "csr_leap" / "graph_topology.parquet")
+    assert leap_topo["valid_through"].to_pylist() == [date(2034, 2, 28), None]
+
+
+def test_latest_filing_active_hardening_and_export_csr_param_validation(tmp_path: Path) -> None:
+    """Verify all hardened latest_filing_active edge cases (is_current stale/sentinel zombie prevention,
+    source_conflict/cycle_quarantined/flags/NULL conflict exclusion, datetime & ISO str dates,
+    pudl_ex21_subsidiary_of object-as-filer omission) and strict export_csr_parquet parameter checks."""
+    as_of = date(2026, 12, 24)
+
+    # 1. is_current=True stale/sentinel zombie prevention + conflict/quarantine/NULL flags fail-closed!
+    tbl = pa.table(
+        {
+            "relationship_type": ["sec_13f_manager_of"] * 8,
+            "asserted_by": ["sec:dera-13f"] * 8,
+            "subject_entity_id": [
+                "org:a",  # 0: Q3 normal latest -> True
+                "org:b",  # 1: stale Q2 mistakenly marked is_current=True -> False!
+                "org:c",  # 2: sentinel 2099-12-31 mistakenly marked is_current=True -> False!
+                "org:d",  # 3: source_conflict=True (even at Q4 2026-12-31 -> must NOT advance latest!) -> False!
+                "org:e",  # 4: cycle_quarantined=True -> False!
+                "org:f",  # 5: conflict=None (NULL fail-closed!) -> False!
+                "org:g",  # 6: flags has FLAG_CONFLICT (bit4) -> False!
+                "org:h",  # 7: genuinely open (valid_through=None, is_current=True, clean) -> True!
+            ],
+            "is_current": [False, True, True, True, False, False, False, True],
+            "conflict": [False, False, False, False, False, None, False, False],
+            "source_conflict": [False, False, False, True, False, False, False, False],
+            "cycle_quarantined": [False, False, False, False, True, False, False, False],
+            "flags": [0, 97, 97, 21, 25, 0, 16, 97],
+            "valid_through": [
+                date(2026, 9, 30),
+                date(2026, 6, 30),
+                date(2099, 12, 31),
+                date(2026, 12, 31),
+                date(2026, 9, 30),
+                date(2026, 9, 30),
+                date(2026, 9, 30),
+                None,
+            ],
+        }
+    )
+    res = graph.latest_filing_active(tbl, as_of=datetime(2026, 12, 24, 15, 30))
+    assert res["latest_filing_active"].to_pylist() == [True, False, False, False, False, False, False, True]
+
+    # 2. datetime & ISO string valid_through support + fail-closed on malformed date string & bad as_of!
+    dt_tbl = pa.table(
+        {
+            "relationship_type": ["sec_13f_manager_of", "sec_13f_manager_of"],
+            "asserted_by": ["sec:dera-13f", "sec:dera-13f"],
+            "subject_entity_id": ["org:x", "org:y"],
+            "valid_through": [datetime(2026, 9, 30, 23, 59), datetime(2026, 6, 30, 0, 0)],
+        }
+    )
+    assert graph.latest_filing_active(dt_tbl, as_of=as_of)["latest_filing_active"].to_pylist() == [True, False]
+
+    iso_tbl = pa.table(
+        {
+            "relationship_type": ["sec_13f_manager_of", "sec_13f_manager_of"],
+            "asserted_by": ["sec:dera-13f", "sec:dera-13f"],
+            "subject_entity_id": ["org:x", "org:y"],
+            "valid_through": ["2026-09-30T12:00:00Z", "2026-06-30"],
+        }
+    )
+    assert graph.latest_filing_active(iso_tbl, as_of=as_of)["latest_filing_active"].to_pylist() == [True, False]
+
+    bad_iso = pa.table(
+        {
+            "relationship_type": ["sec_13f_manager_of"],
+            "valid_through": ["not-a-date"],
+        }
+    )
+    with pytest.raises(ValueError, match="invalid ISO date string"):
+        graph.latest_filing_active(bad_iso, as_of=as_of)
+
+    for bad_as_of in ("2026-12-24", 20261224, True):
+        with pytest.raises(TypeError, match="as_of"):
+            graph.latest_filing_active(iso_tbl, as_of=bad_as_of)  # type: ignore[arg-type]
+
+    # 3. Object-as-filer periodic predicate (pudl_ex21_subsidiary_of: subject=sub, object=10-K parent):
+    #    Parent P files FY2023 (2023-10-01) listing Sub1 and omitting divested Sub2 (from FY2022 2022-10-01);
+    #    Parent Q files FY2023 (2023-01-01) listing Sub3. Even with cadence_tolerance_days=365,
+    #    divested Sub2 MUST be deactivated because object=ParentP advanced to 2023-10-01!
+    ex21_tbl = pa.table(
+        {
+            "relationship_type": ["pudl_ex21_subsidiary_of"] * 3,
+            "asserted_by": ["sec:pudl-exhibit21"] * 3,
+            "subject_entity_id": ["org:sub1", "org:sub2_divested", "org:sub3"],
+            "object_entity_id": ["org:parent_p", "org:parent_p", "org:parent_q"],
+            "valid_through": [date(2023, 10, 1), date(2022, 10, 1), date(2023, 1, 1)],
+        }
+    )
+    assert graph.latest_filing_active(ex21_tbl, as_of=as_of, cadence_tolerance_days=365)[
+        "latest_filing_active"
+    ].to_pylist() == [True, False, True]
+
+    # 4. Strict parameter validation in export_csr_parquet()
+    root, _ = _build_realistic_12_table_export(tmp_path / "param_check")
+    out = tmp_path / "param_out"
+    for kwargs, match in (
+        ({"emit_family_shards": 1}, "emit_family_shards must be a bool"),
+        ({"emit_active_csr": "yes"}, "emit_active_csr must be a bool"),
+        ({"emit_recent_civic_csr": 1}, "emit_recent_civic_csr must be a bool"),
+        ({"include_latest_filing_active": 0}, "include_latest_filing_active must be a bool"),
+        ({"recent_civic_months": 0}, "recent_civic_months must be an integer"),
+        ({"recent_civic_months": -5}, "recent_civic_months must be an integer"),
+        ({"recent_civic_months": 1201}, "recent_civic_months must be an integer"),
+        ({"recent_civic_months": True}, "recent_civic_months must be an integer"),
+        ({"max_family_shard_bytes": 0}, "max_family_shard_bytes must be a positive integer"),
+        ({"max_family_shard_bytes": -100}, "max_family_shard_bytes must be a positive integer"),
+        ({"max_family_shard_bytes": True}, "max_family_shard_bytes must be a positive integer"),
+        ({"max_family_shard_bytes": None}, "max_family_shard_bytes must be a positive integer"),
+        ({"grant_bridge_min_usd": float("nan")}, "grant_bridge_min_usd"),
+        ({"grant_bridge_min_usd": -1.0}, "grant_bridge_min_usd"),
+    ):
+        with pytest.raises(ValueError, match=match):
+            graph.export_csr_parquet(root, out, **kwargs)  # type: ignore[arg-type]

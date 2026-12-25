@@ -457,7 +457,7 @@ WAVEC_GUARD_INTEGRATION_NOTES: Mapping[str, tuple[str, ...]] = {
         "src/spicyentities/connector_engine.py (_NON_IDENTITY_HOLD_CATEGORIES += WAVEC_NON_IDENTITY_HOLD_CATEGORIES)",
         "src/spicyentities/publish_public.py:2399 (check_locator reads guards.CONTRIBUTION_TABLE_PATTERNS — updating guards.py updates publish_public.py parity automatically; verify via publish_public tests)",
         "src/spicyentities/rulings.py (RULINGS += WAVEC_RULINGS, CATEGORY_RULINGS += WAVEC_CATEGORY_RULINGS)",
-        "src/spicyentities/entity_graph.py (_FAMILY_PREDICATES += WAVEC_RELATIONSHIP_FAMILY_MAP)",
+        "src/spicyentities/data/schema_contract.v1.json (canonical predicate->family mapping consumed by entity_graph.py & wavec_registry.py)",
     ),
     "permanently_forbidden_52_usc_tables": (
         "fec_receipts",

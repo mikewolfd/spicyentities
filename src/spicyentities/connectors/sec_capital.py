@@ -93,7 +93,6 @@ from spicyentities.sec_owner_kind import (
     KIND_CORP,
     KIND_TRUST,
     PUBLISHABLE,
-    has_corporate_marker,
     has_trust_or_family_marker,
 )
 
@@ -142,14 +141,16 @@ _OTHER_POINTER_RE = re.compile(
     r"(?i)see\s+(?:remark|footnote|explanation|attached|exhibit|note)"
 )
 
-# P0-1 (seed-v72 blind audit): Fail-closed privacy & institutional confirmation guards for
-# SEC Form ADV Schedule A/B DE/FE owners (preventing mis-coded humans, estates, and disclaimers
-# from ever minting as publishable `sec_adv_owner` organizations).
+# P0-1 (seed-v72 blind audit + Gate A hardening): Fail-closed privacy & institutional confirmation
+# guards for SEC Form ADV Schedule A/B DE/FE owners (preventing mis-coded humans, estates, joint
+# couples, and disclaimers from ever minting as publishable `sec_adv_owner` organizations, while
+# preserving legitimate real-estate funds, corporate brands with Mr./Dr. prefixes, and foreign entities).
+_REAL_ESTATE_PHRASE_RE = re.compile(r"(?i)\breal\s+estate\b")
 _ADV_ESTATE_OR_TRUST_RE = re.compile(
     r"(?i)(?:"
     r"\bsuccession\s+of\b"
     r"|\bestate\s+of\b"
-    r"|\bestate\b"
+    r"|(?<!\breal\s)\bestate\b"
     r"|\bexecutrix\b"
     r"|\bexecutor\b"
     r"|\badministratrix\b"
@@ -193,26 +194,55 @@ _ADV_HONORIFIC_RE = re.compile(
     r"|\b(?:lt\.?\s+gen\.?|maj\.?\s+gen\.?|brig\.?\s+gen\.?|gen\.|col\.|lt\.?\s+col\.?|maj\.|capt\.|adm\.|sgt\.)\s+[a-z]"
     r")"
 )
-# Comprehensive domestic & international legal entity / institutional designators for SEC ADV DE/FE owners.
+# Explicit unambiguous corporate/legal suffixes (safe even with leading Mr./Dr. brand names like
+# `MR. COOPER GROUP INC.`, `DR. PEPPER SNAPPLE GROUP, INC.`, `DR. REDDY'S LABORATORIES LTD.`).
+_ADV_OPT_TRAILING_LOC = r"(?:(?:\s*\([^)]{1,48}\))|(?:,\s*[A-Za-z][A-Za-z .-]{1,32}))*\s*$"
+_ADV_STRONG_LEGAL_SUFFIX_RE = re.compile(
+    r"(?i)(?:^|[\s,(])(?:"
+    r"llc|l\.l\.c\.?|pllc|p\.l\.l\.c\.?|inc\.?|incorporated|corp\.?|corporation|"
+    r"llp|l\.l\.p\.?|lllp|l\.l\.l\.p\.?|ltd\.?|limited|plc|p\.l\.c\.?|"
+    r"gmbh|kgaa|ohg|sarl|s\.?a\.?r\.?l\.?|s\.?[àa]\s*r\.?l\.?|"
+    r"sas|s\.a\.s\.?|s\.l\.u\.?|slu|s\.p\.a\.?|s\.r\.l\.?|s\.c\.a\.?|s\.c\.s\.?|"
+    r"scsp|sicav|sicar|icav|dac|raif|sif|ltda\.?|slp|aps|oyj|"
+    r"pty|pte|bhd|sdn|ulc|u\.l\.c\.?|pjsc|jsc|sprl|sapi|sp\.?\s*z\s*o\.?o\.?|"
+    r"anstalt|commv|spc|associes|f\.s\.b\.?|f\.s\.c\.?|pbc|partnership|company|&\s*co\.?|co\."
+    r")(?=\s|$|,|\))" + _ADV_OPT_TRAILING_LOC
+)
+# Trailing-only dotted/slashed 2-letter legal suffixes (`L.P.`, `S.A.`, `A/S`, `A.S.`, `B.V.`, `N.V.`,
+# `C.V.`, `S.L.`, `A.B.`, `P.A.`, `P.C.`, `L.C.`, `N.A.`, `K.K.`). NEVER matches leading initials
+# (`A.B. JONES`, `S.A. SMITH`, `L.P. WILLIAMS`) or bare English `AS` / bare `SA`/`SE`/`NV`/`PA`/`NA`.
+_ADV_TRAILING_DOTTED_2LETTER_RE = re.compile(
+    r"(?i)(?:[\s,])(?:"
+    r"l\.p\.?|s\.a\.?|a/s|a\.s\.?|b\.v\.?|n\.v\.?|c\.v\.?|"
+    r"s\.l\.?|a\.b\.?|p\.a\.?|p\.c\.?|l\.c\.?|n\.a\.?|k\.k\.?"
+    r")(?=\s*$|\s*\([^)]{1,48}\)\s*$|,\s*[A-Za-z][A-Za-z .-]{1,28}\s*$)"
+)
+# Trailing-only undotted 2-letter legal suffixes requiring non-comma-person form AND either >=3 non-initial
+# tokens or an institutional keyword (so `KIM, SE`, `JONES, JOHN NV`, `SA, THOMAS A` are strictly rejected).
+_ADV_TRAILING_LP_RE = re.compile(
+    r"(?i)(?:[\s,])lp(?=\s*$|\s*\([^)]{1,48}\)\s*$)"
+)
+_ADV_TRAILING_EURO_2LETTER_RE = re.compile(
+    r"(?i)(?:[\s,])(?:ag|kg|ug|oy|kk|se)(?=\s*$|\s*\([^)]{1,48}\)\s*$|,\s*[A-Za-z][A-Za-z .-]{1,28}\s*$)"
+)
+# Institutional keywords (excluding bare surname words `bank`, `board`, `holding`, and bare 2-letter tokens).
 _ADV_INSTITUTIONAL_DESIGNATOR_RE = re.compile(
     r"(?i)(?:"
-    r"\b(?:llc|l\.?l\.?c\.?|pllc|p\.?l\.?l\.?c\.?|inc\.?|incorporated|corp\.?|corporation|"
-    r"lp|l\.?p\.?|llp|l\.?l\.?p\.?|lllp|l\.?l\.?l\.?p\.?|l\.?c\.?|p\.?c\.?|p\.?a\.?|"
-    r"ltd\.?|limited|plc|p\.?l\.?c\.?|n\.?a\.?|f\.?s\.?b\.?|f\.?s\.?c\.?|"
-    r"bancorp|bancshares|banque|banca|banco|bank|credit\s+union|savings|reit|etf|sicav|"
+    r"\b(?:bancorp|bancshares|banque|banca|banco|credit\s+union|savings|reit|etf|sicav|"
     r"fund|funds|pension|endowment|retirement\s+system|superannuation|"
-    r"holdings?|capital|management|advisors?|advisers?|partners?|partnership|group|"
+    r"holdings|capital|management|advisors?|advisers?|partners|partnership|group|"
     r"investments?|investors?|ventures?|equity|securities|financial|asset|wealth|"
     r"insurance|assurance|reinsurance|mutual|indemnity|underwriters?|brokerage|"
-    r"company|co\.|associates|consultants?|consulting|services|solutions|systems|"
-    r"technologies|enterprises|industries|properties|realty|development|global|international|"
+    r"company|associates|consultants?|consulting|services|solutions|systems|"
+    r"technologies|enterprises|industries|properties|realty|development|"
     r"authority|university|college|hospital|institute|association|society|federation|"
-    r"foundation|council|commission|board|agency|ministry|government|municipality|"
-    r"gmbh|ag|kgaa|ohg|kg|ug|sarl|s\.?a\.?r\.?l\.?|s\.?[àa]\s*r\.?l\.?|"
-    r"sas|s\.?a\.?s\.?|s\.?a\.?|s\.?l\.?|s\.?l\.?u\.?|s\.?p\.?a\.?|s\.?r\.?l\.?|"
-    r"b\.?v\.?|n\.?v\.?|c\.?v\.?|a/?s|a\.?s\.?|a\.?b\.?|aps|oyj|oy|kk|k\.?k\.?|"
-    r"pty|pte|bhd|sdn|ulc|pjsc|jsc|scsp|sca|scs|se|sp\.?\s*z\s*o\.?o\.?|"
+    r"foundation|council|commission|agency|ministry|government|municipality|cooperative|"
     r"participaciones|gestion|gesti[oó]n|asesores|financieros|inversi[oó]n|fiduciary|custody)\b"
+    r"|\bbank\s+of\b"
+    r"|\b(?:commercial|national|first|community|savings|state|citizens|commerce|"
+    r"investment|merchant|central|reserve|federal)\s+bank\b"
+    r"|\binvestment\s+board\b|\bboard\s+of\b"
+    r"|\bco\.(?=\s|$|,|\))"
     r"|&\s*co\.?(?=\s|$|,|\))"
     r")"
 )
@@ -225,18 +255,71 @@ _ADV_INDIVIDUAL_TITLE_RE = re.compile(
 _ADV_COMMA_PERSON_RE = re.compile(
     r"^[A-Za-z][A-Za-z' .-]{0,40},\s*[A-Za-z][A-Za-z' .-]{0,40}(?:,\s*[A-Za-z][A-Za-z' .-]{0,30})?$"
 )
+_ADV_JOINT_COUPLE_RE = re.compile(
+    r"^(?:[A-Za-z][A-Za-z'.-]*\s+){1,2}(?:&|AND)\s+(?:[A-Za-z][A-Za-z'.-]*\s+){1,2}[A-Za-z][A-Za-z'-]{1,}$",
+    re.IGNORECASE,
+)
+
+
+def _has_adv_trailing_legal_suffix(cleaned: str) -> bool:
+    """Return True iff name ends with a genuine corporate/legal suffix (never bare `AS`/`SA`/`SE`/`NV` or leading initials)."""
+    if _ADV_STRONG_LEGAL_SUFFIX_RE.search(cleaned):
+        return True
+    # Dotted/slashed 2-letter trailing suffixes require a preceding non-initial word (>=2 alpha chars).
+    m_dot = _ADV_TRAILING_DOTTED_2LETTER_RE.search(cleaned)
+    if m_dot:
+        prefix = cleaned[: m_dot.start()].strip(" ,")
+        pre_toks = [t for t in re.split(r"[\s,]+", prefix) if t]
+        if any(len(re.sub(r"[^A-Za-z]", "", t)) >= 2 for t in pre_toks):
+            # Reject comma-person prefix like "SMITH, JOHN L.P."? No, L.P. is LP; still reject single-token "J., L.P."
+            return True
+    # Undotted trailing LP requires >= 2 preceding tokens (or an institutional keyword) and not comma-person.
+    if _ADV_TRAILING_LP_RE.search(cleaned) and not _ADV_COMMA_PERSON_RE.fullmatch(cleaned):
+        prefix = cleaned[: _ADV_TRAILING_LP_RE.search(cleaned).start()].strip(" ,")  # type: ignore[union-attr]
+        pre_toks = [t for t in re.split(r"[\s,]+", prefix) if t]
+        if len(pre_toks) >= 2 or _ADV_INSTITUTIONAL_DESIGNATOR_RE.search(prefix):
+            return True
+    # Undotted trailing AG/KG/UG/OY/KK/SE requires non-comma-person AND (>=3 non-initial tokens OR institutional keyword).
+    m_euro = _ADV_TRAILING_EURO_2LETTER_RE.search(cleaned)
+    if m_euro and not _ADV_COMMA_PERSON_RE.fullmatch(cleaned):
+        prefix = cleaned[: m_euro.start()].strip(" ,")
+        non_init_toks = [
+            t for t in re.split(r"[\s,]+", cleaned) if len(re.sub(r"[^A-Za-z]", "", t)) >= 2
+        ]
+        if len(non_init_toks) >= 3 or _ADV_INSTITUTIONAL_DESIGNATOR_RE.search(prefix):
+            return True
+    return False
+
+
+def _is_adv_comma_person(cleaned: str) -> bool:
+    """Return True iff name has `LAST, FIRST ...` comma-person structure without a trailing legal entity suffix."""
+    if "," not in cleaned:
+        return False
+    if _has_adv_trailing_legal_suffix(cleaned):
+        return False
+    head = cleaned.split(",", 1)[0].strip()
+    # Allow institutional prefix before comma (e.g. "MINISTRY OF FINANCE, JAPAN", "BANK OF MONTREAL, CANADA").
+    if _ADV_INSTITUTIONAL_DESIGNATOR_RE.search(head) or sdp.non_person_reason(head) == "organization":
+        return False
+    return bool(_ADV_COMMA_PERSON_RE.fullmatch(cleaned)) or bool(
+        re.match(r"^[A-Za-z][A-Za-z'-]{0,24},\s+[A-Za-z]", cleaned)
+    )
 
 
 def _is_adv_trust_or_estate(owner_org_name: str) -> bool:
-    """Return True iff ADV owner name denotes a trust, estate, succession, or family vehicle."""
-    return has_trust_or_family_marker(owner_org_name) or bool(
+    """Return True iff ADV owner name denotes a personal trust, probate estate, succession, or family vehicle.
+
+    Explicitly excludes commercial ``REAL ESTATE`` phrases (e.g. ``BLACKSTONE REAL ESTATE PARTNERS IX, L.P.``).
+    """
+    scrubbed = _REAL_ESTATE_PHRASE_RE.sub(" ", owner_org_name)
+    return has_trust_or_family_marker(scrubbed) or bool(
         _ADV_ESTATE_OR_TRUST_RE.search(owner_org_name)
     )
 
 
 def _is_confirmed_adv_institution_name(owner_org_name: str) -> bool:
     """Return True iff ADV DE/FE name carries positive corporate/institutional evidence
-    and passes hard anti-person, anti-estate, and anti-disclaimer screens."""
+    and passes hard anti-person, anti-estate, anti-couple, and anti-disclaimer screens."""
     cleaned = owner_org_name.strip()
     if not cleaned:
         return False
@@ -244,44 +327,61 @@ def _is_confirmed_adv_institution_name(owner_org_name: str) -> bool:
         return False
     if _is_adv_trust_or_estate(cleaned):
         return False
-    if _ADV_HONORIFIC_RE.search(cleaned):
+    has_trailing_legal = _has_adv_trailing_legal_suffix(cleaned)
+    has_strong_corp = bool(_ADV_STRONG_LEGAL_SUFFIX_RE.search(cleaned))
+    # Honorifics (`MR.`, `DR.`, `MS.`, `LT GEN`) block unless backed by an explicit strong corporate suffix
+    # (e.g. `MR. COOPER GROUP INC.`, `DR. PEPPER SNAPPLE GROUP, INC.`, `DR. REDDY'S LABORATORIES LTD.`).
+    if _ADV_HONORIFIC_RE.search(cleaned) and not has_strong_corp:
         return False
-    has_inst = bool(_ADV_INSTITUTIONAL_DESIGNATOR_RE.search(cleaned)) or has_corporate_marker(cleaned)
-    if "," in cleaned and not has_inst:
+    # Comma-person precedence: `LAST, FIRST ...` is rejected unless a trailing legal entity suffix appears at the end.
+    if _is_adv_comma_person(cleaned):
         return False
-    if has_inst:
+    # Joint personal couples (`JOHN & MARY SMITH`, `ROBERT & SUSAN WILLIAMS`) require an explicit legal suffix.
+    if _ADV_JOINT_COUPLE_RE.fullmatch(cleaned) and not has_trailing_legal:
+        return False
+    if has_trailing_legal:
         return True
-    # Only admit spicy_docs_persons non-person confirmation if no comma/honorific/disclaimer/person-title ambiguity.
-    return bool(sdp.is_non_person_or_error_name(cleaned))
+    if _ADV_INSTITUTIONAL_DESIGNATOR_RE.search(cleaned):
+        return True
+    # Only admit spicy_docs_persons when it specifically classifies the name as an "organization"
+    # (never "organization_or_multi_entity" couples, placeholders, or document titles).
+    return sdp.non_person_reason(cleaned) == "organization"
 
 
 def _is_adv_disguised_individual_or_disclaimer(
     owner_org_name: str, *, title_or_status: str = ""
 ) -> bool:
-    """Return True iff an ADV DE/FE row is a mis-coded natural person or confidentiality disclaimer."""
+    """Return True iff an ADV DE/FE row is a mis-coded natural person, joint couple, or disclaimer."""
     cleaned = owner_org_name.strip()
     title = title_or_status.strip()
     if not cleaned:
         return True
     if _ADV_DISCLAIMER_RE.search(cleaned) or (title and _ADV_DISCLAIMER_RE.search(title)):
         return True
-    if _ADV_HONORIFIC_RE.search(cleaned):
+    has_trailing_legal = _has_adv_trailing_legal_suffix(cleaned)
+    has_strong_corp = bool(_ADV_STRONG_LEGAL_SUFFIX_RE.search(cleaned))
+    if _ADV_HONORIFIC_RE.search(cleaned) and not has_strong_corp:
         return True
-    has_inst = bool(_ADV_INSTITUTIONAL_DESIGNATOR_RE.search(cleaned)) or has_corporate_marker(cleaned)
-    if has_inst:
+    # Comma-person precedence BEFORE any floating institutional keyword check!
+    if _is_adv_comma_person(cleaned):
+        return True
+    if _ADV_JOINT_COUPLE_RE.fullmatch(cleaned) and not has_trailing_legal:
+        return True
+    if has_trailing_legal or _ADV_INSTITUTIONAL_DESIGNATOR_RE.search(cleaned):
         return False
-    if _ADV_COMMA_PERSON_RE.fullmatch(cleaned):
-        return True
-    # 2..4 alphabetic word plain human name (e.g. "DANNY CALVIN HILLIARD", "SCOT L. HUNTER")
+    if sdp.non_person_reason(cleaned) == "organization":
+        return False
+    # 2..4 alphabetic word plain human name (e.g. "DANNY CALVIN HILLIARD", "SCOT L. HUNTER", "A.B. JONES")
     # lacking any corporate/institutional designator -> treat as disguised individual!
-    if not sdp.is_non_person_or_error_name(cleaned):
-        toks = [t for t in re.split(r"[\s,]+", cleaned) if t]
-        if 2 <= len(toks) <= 4 and all(re.fullmatch(r"[A-Za-z][A-Za-z'.-]*", t) for t in toks):
-            if title and _ADV_INDIVIDUAL_TITLE_RE.search(title):
-                return True
-            # Also catch standard middle-initial human names ("SCOT L. HUNTER", "AIDAN M. SMITH") even without title.
-            if len(toks) == 3 and re.fullmatch(r"[A-Za-z]\.?", toks[1]):
-                return True
+    toks = [t for t in re.split(r"[\s,]+", cleaned) if t]
+    if 2 <= len(toks) <= 4 and all(re.fullmatch(r"[A-Za-z][A-Za-z'.-]*", t) for t in toks):
+        if title and _ADV_INDIVIDUAL_TITLE_RE.search(title):
+            return True
+        # Catch standard middle-initial ("SCOT L. HUNTER") and leading-initial ("A.B. JONES", "S.A. SMITH") human names.
+        if len(toks) == 3 and re.fullmatch(r"[A-Za-z]\.?", toks[1]):
+            return True
+        if re.fullmatch(r"(?:[A-Za-z]\.){1,3}", toks[0]):
+            return True
     return False
 
 _FORBIDDEN_F345_COLS = frozenset(
@@ -1112,7 +1212,9 @@ class SecCapitalConnector:
 
             def _resolve_pub_corp_by_name(raw_name: str) -> tuple[str, str] | None:
                 """Resolve an unambiguous corporate org name against active publishable sec -> sec_crd -> lei."""
-                if not is_safe_corporate_match_name(raw_name):
+                if _is_adv_trust_or_estate(raw_name) or not is_safe_corporate_match_name(
+                    _REAL_ESTATE_PHRASE_RE.sub(" ", raw_name)
+                ):
                     return None
                 ckey = corp_match_key(raw_name)
                 if not ckey:
@@ -1495,9 +1597,23 @@ class SecCapitalConnector:
 
                     owner_crd = str(row.get("owner_crd_number") or "").strip()
                     owner_lei = str(row.get("owner_lei") or "").strip().upper()
+                    # Resolve known publishable base corporations BEFORE applying the uncorroborated
+                    # disguised-individual hold so bare well-known corporate names (`GOLDMAN SACHS`,
+                    # `MORGAN STANLEY`, `BERKSHIRE HATHAWAY`, `WELLS FARGO`) resolve cleanly while
+                    # disclaimers and `LAST, FIRST` comma-persons remain strictly quarantined.
+                    matched_corp = (
+                        _resolve_pub_corp_by_name(owner_org_name)
+                        if (
+                            not _ADV_DISCLAIMER_RE.search(owner_org_name)
+                            and not (title_or_status and _ADV_DISCLAIMER_RE.search(title_or_status))
+                            and not _is_adv_comma_person(owner_org_name)
+                        )
+                        else None
+                    )
                     has_verified_inst_id = bool(
                         (owner_crd and owner_crd in crd_rel_endpoint_map)
                         or (owner_lei and owner_lei in run_lei_pub)
+                        or (matched_corp is not None)
                     )
                     # Fail-closed P0-1 privacy screen: reject mis-coded DE/FE natural persons &
                     # confidentiality disclaimers before minting ANY org entity or relationship!
@@ -1540,7 +1656,7 @@ class SecCapitalConnector:
                         subj_mention = None
                         assertion_basis = "publisher_stated"
                         edge_aud = PUBLISHABLE if obj_aud == PUBLISHABLE else INTERNAL
-                    elif matched_corp := _resolve_pub_corp_by_name(owner_org_name):
+                    elif matched_corp is not None:
                         subj_sys, subj_id = matched_corp
                         subj_mention = None
                         assertion_basis = "publisher_stated"
@@ -1581,7 +1697,9 @@ class SecCapitalConnector:
                             edge_aud = INTERNAL
                         elif (
                             _is_confirmed_adv_institution_name(owner_org_name)
-                            and is_safe_corporate_match_name(owner_org_name)
+                            and is_safe_corporate_match_name(
+                                _REAL_ESTATE_PHRASE_RE.sub(" ", owner_org_name)
+                            )
                         ):
                             subj_sys = _ADV_OWNER_SYSTEM
                             subj_id = _mention(

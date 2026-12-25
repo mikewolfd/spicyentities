@@ -118,9 +118,13 @@ _CIVIC_CLIENT_TOKENS: frozenset[str] = frozenset({
 _NUM_ONLY_ORG_RE = re.compile(r"^[0-9$,.\s%+-]+$")
 _TRAILING_PAREN_TAG_RE = re.compile(r"\s*\([^)]{1,120}\)\s*$")
 _PRE_COMMA_PAREN_TAG_RE = re.compile(r"\s*\([^)]{1,80}\)(?=\s*,)")
-_TRAILING_ACRONYM_PAREN_RE = re.compile(r"\s*\([^)]{1,24}\)\s*$")
+# Case-sensitive uppercase acronym/abbreviation tags only (`(PCI)`, `(NYS)`, `(AOPA)`),
+# NEVER folding geographic/subsidiary disambiguators like `(California)` vs `(Texas)`.
+_TRAILING_ACRONYM_PAREN_RE = re.compile(r"\s*\([A-Z0-9.&-]{2,12}\)\s*$")
 _CA_ENTITY_ID_PREFIX_RE = re.compile(r"^[CEFP][0-9]", re.I)
 # Tokens that identify organizations, municipalities, firms, committees, or agencies rather than human lobbyists.
+# Excludes common personal names/surnames (`austin`, `washington`, `house`, `law`, `power`, `bank`, `son`,
+# `dewey`, `denver`, `press`), which are handled via contextual multi-word phrases and `sdp.non_person_reason`.
 _NON_PERSON_LOBBYIST_TOKENS: frozenset[str] = frozenset({
     "city", "county", "town", "village", "borough", "municipality", "district",
     "authority", "commission", "committee", "council", "board", "department",
@@ -130,8 +134,8 @@ _NON_PERSON_LOBBYIST_TOKENS: frozenset[str] = frozenset({
     "ventures", "investments", "investors", "services", "solutions", "strategies",
     "consulting", "consultants", "advocacy", "advocates", "relations",
     "communications", "legislative", "policy", "politics", "political",
-    "law", "firm", "firms", "attorneys", "attorney", "counsel", "judges",
-    "network", "center", "centre", "house", "project", "projects", "plaza",
+    "firm", "firms", "attorneys", "attorney", "counsel", "judges",
+    "network", "center", "centre", "project", "projects", "plaza",
     "alliance", "coalition", "majority", "association", "assn", "foundation",
     "institute", "society", "federation", "league", "union", "guild", "chamber",
     "club", "party", "caucus", "campaign", "pac", "superpac", "action",
@@ -140,13 +144,13 @@ _NON_PERSON_LOBBYIST_TOKENS: frozenset[str] = frozenset({
     "enterprises", "industries", "international", "national", "global",
     "citizens", "voters", "taxpayers", "friends", "consumers", "workers",
     "employees", "teachers", "nurses", "hospital", "hospitals", "health",
-    "healthcare", "medical", "energy", "power", "water", "bank", "bancorp",
-    "financial", "insurance", "realty", "properties", "media", "press",
+    "healthcare", "medical", "energy", "water", "bancorp",
+    "financial", "insurance", "realty", "properties", "media",
     "technologies", "technology", "systems", "labs", "pharma", "pharmaceuticals",
-    "therapeutics", "son", "sons", "bros", "brothers", "wyeth", "ingelheim",
-    "boehringer", "tejon", "honeywell", "dewey", "brandberry", "brandeberry",
-    "california", "colorado", "washington", "texas", "minnesota", "alameda",
-    "modesto", "sacramento", "oakland", "seattle", "denver", "austin",
+    "therapeutics", "sons", "bros", "brothers", "wyeth", "ingelheim",
+    "boehringer", "tejon", "honeywell", "brandberry", "brandeberry",
+    "california", "colorado", "texas", "minnesota", "alameda",
+    "modesto", "sacramento", "oakland", "seattle",
 })
 _NON_PERSON_LOBBYIST_PHRASES_RE = re.compile(
     r"(?i)(?:"
@@ -154,10 +158,15 @@ _NON_PERSON_LOBBYIST_PHRASES_RE = re.compile(
     r"|\b(?:yes|no)\s+on\b"
     r"|\bpublic\s+affairs\b"
     r"|\bgovernmental?\s+(?:affairs|relations)\b"
-    r"|\b(?:law|legal)\s+(?:office|offices|firm|group|center|corp)\b"
-    r"|\bl\.?\s*l\.?\s*[cp]\.?\b"
-    r"|\bp\.?\s*[ac]\.?\b"
-    r"|\b&\s*son\b"
+    r"|\b(?:law|legal)\s+(?:office|offices|firm|group|center|corp|partners)\b"
+    r"|\bdewey\s+square\b"
+    r"|\b(?:white|state|clearing|publishing)\s+house\b"
+    r"|\bbank\s+of\b|\b(?:first|national|wells|chase|commerce|savings|federal)\s+bank\b"
+    r"|\b(?:associated|university|printing)\s+press\b"
+    r"|\bpower\s+(?:company|co\.?|corp\.?|authority|group|partners|grid)\b"
+    r"|\bl\.?\s*l\.?\s*[cp]\.?(?=\s|$|,)"
+    r"|\b(?:law|legal|attorneys?|counsel|associates?|group|partners?|firm|cpa)\b.*\bp\.?[ac]\.?(?=\s|$|,)"
+    r"|\b&\s*sons?\b"
     r")"
 )
 
@@ -201,7 +210,7 @@ def _is_valid_state_lobbying_org(
         return False
     if lob_name and norm == normalize_name(lob_name):
         return False
-    if has_corporate_or_institutional_marker(cleaned) or sdp.is_non_person_or_error_name(cleaned):
+    if has_corporate_or_institutional_marker(cleaned) or sdp.non_person_reason(cleaned) == "organization":
         return True
     if is_client:
         toks = set(norm.split())
@@ -717,7 +726,9 @@ class StateLobbyingAndTravelConnector:
             scratch_dir=ctx.scratch_dir,
         )
         base_charters: dict[tuple[str, str], tuple[str, str, str, str]] = {}
-        base_ocd_by_id, base_ocd_by_name_state = _probe_base_openstates_people(base_tables_dict)
+        base_ocd_by_id, base_ocd_by_name_state = _probe_base_openstates_people(
+            base_tables_dict, scratch_dir=ctx.scratch_dir
+        )
         base_state_leg = _probe_base_state_legislatures(base_tables_dict)
         base_senators_by_name, verified_senator_bioguides = _probe_base_senators(base_tables_dict)
         now_utc = datetime(ctx.as_of.year, ctx.as_of.month, ctx.as_of.day, tzinfo=UTC)
@@ -956,10 +967,9 @@ class StateLobbyingAndTravelConnector:
                 )
 
                 # (a) state_lobbies_for (DuckDB grouped!)
-                # P0-2: NEVER emit state_lobbies_for from CA individual/employer/quarterly non-authorization forms
-                # (F601/F603/F604/F606/F607/F615/F625/F635/F645) or any row where client_or_employer_id == lobbyist_id
-                # (which collapses unrelated employers onto a single human lobbyist ID!), and suppress ALL self-loops
-                # by normalized name equality in addition to anchor equality!
+                # P0-2 / Gate A: Allowlist CA firm-client authorization forms (F602) when form type is populated,
+                # exclude rows where client_or_employer_id == lobbyist_id or firm_id == client_id, and suppress
+                # self-loops BEFORE committing any newly minted entity_obs so suppressed loops never mint orphans.
                 for (
                     st, fy, v_from, v_through, firm_id, firm_nm, firm_ch, cli_id, cli_nm, cli_ch,
                     comp_sum, cnt, prim_rec,
@@ -974,7 +984,7 @@ class StateLobbyingAndTravelConnector:
                         MIN(rec_id) AS prim_rec
                     FROM _norm_lob
                     WHERE firm_nm <> '' AND cli_nm <> ''
-                      AND NOT (st = 'CA' AND lvl_type IN ('F601', 'F603', 'F604', 'F606', 'F607', 'F615', 'F625', 'F635', 'F645'))
+                      AND NOT (st = 'CA' AND lvl_type <> '' AND lvl_type <> 'F602')
                       AND NOT (lob_id <> '' AND cli_id <> '' AND lob_id = cli_id)
                       AND NOT (firm_id <> '' AND cli_id <> '' AND firm_id = cli_id)
                     GROUP BY st, fy, v_from, firm_id, firm_nm, firm_charter, cli_id, cli_nm, cli_charter
@@ -984,13 +994,14 @@ class StateLobbyingAndTravelConnector:
                         continue
                     if not _is_valid_state_lobbying_org(cli_nm, is_client=True):
                         continue
-                    # Suppress self-lobbying across distinct slob-firm:/slob-client: namespaces!
+                    # Suppress self-lobbying across distinct slob-firm:/slob-client: namespaces BEFORE anchoring!
                     if _self_loop_org_key(firm_nm) == _self_loop_org_key(cli_nm):
                         continue
                     ev_base = (
                         f"spicy-regs:state_lobbying@sha256:{spin.sha256}"
                         f"#{compact_json({'record_id': str(prim_rec), 'state_code': str(st), 'year': int(fy)})}"
                     )
+                    pre_obs_keys = set(entity_obs_by_key.keys())
                     firm_anchor = _anchor_state_org(
                         "slob-firm", "state_lobbying_firm", "state_lobbying_firm",
                         str(st), str(firm_id), str(firm_nm), str(firm_ch) or None,
@@ -1001,11 +1012,12 @@ class StateLobbyingAndTravelConnector:
                         str(st), str(cli_id), str(cli_nm), str(cli_ch) or None,
                         spin.sha256, ev_base,
                     )
-                    if firm_anchor == cli_anchor:
-                        continue
                     firm_canon = (entity_obs_by_key.get(firm_anchor[1]) or {}).get("canonical_name") or str(firm_nm)
                     cli_canon = (entity_obs_by_key.get(cli_anchor[1]) or {}).get("canonical_name") or str(cli_nm)
-                    if _self_loop_org_key(firm_canon) == _self_loop_org_key(cli_canon):
+                    if firm_anchor == cli_anchor or _self_loop_org_key(firm_canon) == _self_loop_org_key(cli_canon):
+                        # Roll back any newly minted entity_obs so suppressed self-loops never leave orphans.
+                        for new_k in set(entity_obs_by_key.keys()) - pre_obs_keys:
+                            entity_obs_by_key.pop(new_k, None)
                         continue
                     lkey = (firm_anchor[0], firm_anchor[1], cli_anchor[0], cli_anchor[1], v_from)
                     cur = lobbies_for_pk.get(lkey)
@@ -1220,14 +1232,15 @@ class StateLobbyingAndTravelConnector:
                         f"spicy-regs:state_lobbying@sha256:{spin.sha256}"
                         f"#{compact_json({'record_id': str(rec_id), 'state_code': str(st), 'year': int(fy)})}"
                     )
+                    clean_lob_nm = _clean_lobbyist_person_name(lob_nm)
                     target_org = None
-                    if firm_nm and _is_valid_state_lobbying_org(firm_nm, lob_name=str(lob_nm), is_client=False):
+                    if firm_nm and _is_valid_state_lobbying_org(firm_nm, lob_name=clean_lob_nm, is_client=False):
                         target_org = _anchor_state_org(
                             "slob-firm", "state_lobbying_firm", "state_lobbying_firm",
                             str(st), str(firm_id), str(firm_nm), str(firm_ch) or None,
                             spin.sha256, ev_base,
                         )
-                    elif cli_nm and _is_valid_state_lobbying_org(cli_nm, lob_name=str(lob_nm), is_client=True):
+                    elif cli_nm and _is_valid_state_lobbying_org(cli_nm, lob_name=clean_lob_nm, is_client=True):
                         target_org = _anchor_state_org(
                             "slob-client", "state_lobbying_client", "state_lobbying_client",
                             str(st), str(cli_id), str(cli_nm), str(cli_ch) or None,
@@ -1240,8 +1253,8 @@ class StateLobbyingAndTravelConnector:
                     if explicit_ocd and _OCD_PERSON_RE.fullmatch(explicit_ocd):
                         if explicit_ocd in base_ocd_by_id:
                             resolved_ocd = explicit_ocd
-                    elif lob_nm:
-                        norm_l = normalize_name(str(lob_nm))
+                    elif clean_lob_nm:
+                        norm_l = normalize_name(clean_lob_nm)
                         hits = base_ocd_by_name_state.get((norm_l, str(st)), [])
                         if len(hits) == 1:
                             resolved_ocd = hits[0]

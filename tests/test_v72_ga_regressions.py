@@ -1163,3 +1163,905 @@ def test_resolver_pack_two_pass_spill_reproducible_under_tight_memory(
     with Resolver(pack_tight, seal_sha256=res_tight["sealSha256"]) as r:
         assert r.resolve("Hart InterCivic")["entity_id"] == "org:a"
         assert r.resolve(source_system="sam", source_identifier="ACTIVE")["entity_id"] == "org:b"
+
+
+def test_gate_a_sec_capital_end_to_end_extract_privacy_and_corporate_preservation(
+    tmp_path: Path,
+) -> None:
+    """Gate A Findings 1, 2 & 9: end-to-end SecCapitalConnector().extract() blocks ALL disguised-person/couple
+    bypasses while preserving matched base corps, Mr./Dr. corporate brands, commercial real estate, and DACs."""
+    from decimal import Decimal
+
+    from spicyentities.connectors.sec_capital import SecCapitalConnector
+
+    base_dir = tmp_path / "base"
+    base_dir.mkdir(parents=True, exist_ok=True)
+    orgs_p = base_dir / "organizations.parquet"
+    ids_p = base_dir / "entity-identifiers.parquet"
+    pq.write_table(
+        pa.Table.from_pylist(
+            [
+                {
+                    "org_id": "org:0000000000000101",
+                    "canonical_name": "Goldman Sachs",
+                    "normalized_name": "goldman sachs",
+                    "org_kind": "sec_registrant",
+                    "state": "NY",
+                    "country": "US",
+                    "status": "active",
+                    "audience": "publishable",
+                },
+                {
+                    "org_id": "org:0000000000000102",
+                    "canonical_name": "Acme Target Adviser LLC",
+                    "normalized_name": "acme target adviser llc",
+                    "org_kind": "investment_adviser",
+                    "state": "NY",
+                    "country": "US",
+                    "status": "active",
+                    "audience": "publishable",
+                },
+            ]
+        ),
+        orgs_p,
+    )
+    pq.write_table(
+        pa.Table.from_pylist(
+            [
+                {
+                    "entity_kind": "organization",
+                    "org_id": "org:0000000000000101",
+                    "person_id": None,
+                    "source_system": "sec",
+                    "source_identifier": "0000886982",
+                    "valid_from": date(2000, 1, 1),
+                    "valid_through": None,
+                    "is_primary": True,
+                    "audience": "publishable",
+                },
+                {
+                    "entity_kind": "organization",
+                    "org_id": "org:0000000000000102",
+                    "person_id": None,
+                    "source_system": "sec_crd",
+                    "source_identifier": "401001",
+                    "valid_from": date(2020, 1, 1),
+                    "valid_through": None,
+                    "is_primary": True,
+                    "audience": "publishable",
+                },
+            ]
+        ),
+        ids_p,
+    )
+
+    firms_p = tmp_path / "sec_adv_firms.parquet"
+    pq.write_table(
+        pa.Table.from_pylist(
+            [
+                {
+                    "crd_number": "401001",
+                    "adv_file_number": "801-401001",
+                    "adviser_type": "RIA",
+                    "legal_name": "Acme Target Adviser LLC",
+                    "dba_name": None,
+                    "cik": None,
+                    "lei": None,
+                    "state": "NY",
+                    "country": "US",
+                }
+            ]
+        ),
+        firms_p,
+    )
+
+    blocked_names = [
+        "SMITH, JOHN AS OWNER",
+        "SA, THOMAS A",
+        "KIM, SE",
+        "JONES, JOHN NV",
+        "BANK, ROBERT",
+        "BOARD, JOHN",
+        "A.B. JONES",
+        "S.A. SMITH",
+        "L.P. WILLIAMS",
+        "JOHN & MARY SMITH",
+        "ROBERT & SUSAN WILLIAMS",
+        "ANNUAL REPORT",
+    ]
+    preserved_t2_names = [
+        ("DE", "MR. COOPER GROUP INC."),
+        ("DE", "DR. PEPPER SNAPPLE GROUP, INC."),
+        ("FE", "DR. REDDY'S LABORATORIES LTD."),
+        ("DE", "BLACKSTONE REAL ESTATE PARTNERS IX, L.P."),
+        ("DE", "HINES REAL ESTATE HOLDINGS LLC"),
+        ("FE", "BLACKROCK IRELAND DAC"),
+    ]
+    trust_names = [
+        "ALFRED G. BISSET ESTATE",
+        "JOHN DOE REAL ESTATE FAMILY TRUST",
+    ]
+
+    sched_rows: list[dict[str, object]] = []
+    idx = 0
+    for nm in blocked_names:
+        idx += 1
+        sched_rows.append(
+            {
+                "crd_number": "401001",
+                "owner_type_code": "DE",
+                "owner_org_name": nm,
+                "owner_crd_number": None,
+                "owner_record_sha256": f"{idx:064x}",
+                "ownership_code_raw": "C",
+                "ownership_range": "25%-50%",
+                "ownership_min_pct": Decimal("25.00"),
+                "ownership_max_pct": Decimal("50.00"),
+                "control_person": True,
+                "is_natural_person": False,
+                "title_or_status": "OWNER",
+                "observed_at": "2026-12-20T00:00:00Z",
+            }
+        )
+    # Base corporation match (bare well-known name with OWNER title -> must resolve to base sec:0000886982!)
+    idx += 1
+    sched_rows.append(
+        {
+            "crd_number": "401001",
+            "owner_type_code": "DE",
+            "owner_org_name": "GOLDMAN SACHS",
+            "owner_crd_number": None,
+            "owner_record_sha256": f"{idx:064x}",
+            "ownership_code_raw": "E",
+            "ownership_range": ">=75%",
+            "ownership_min_pct": Decimal("75.00"),
+            "ownership_max_pct": Decimal("100.00"),
+            "control_person": True,
+            "is_natural_person": False,
+            "title_or_status": "OWNER",
+            # Future observed_at to verify clamp to ctx.as_of!
+            "observed_at": "2027-06-15T00:00:00Z",
+        }
+    )
+    for otype, nm in preserved_t2_names:
+        idx += 1
+        sched_rows.append(
+            {
+                "crd_number": "401001",
+                "owner_type_code": otype,
+                "owner_org_name": nm,
+                "owner_crd_number": None,
+                "owner_record_sha256": f"{idx:064x}",
+                "ownership_code_raw": "D",
+                "ownership_range": "50%-75%",
+                "ownership_min_pct": Decimal("50.00"),
+                "ownership_max_pct": Decimal("75.00"),
+                "control_person": True,
+                "is_natural_person": False,
+                "title_or_status": "OWNER",
+                "observed_at": "2027-03-01T00:00:00Z",
+            }
+        )
+    for nm in trust_names:
+        idx += 1
+        sched_rows.append(
+            {
+                "crd_number": "401001",
+                "owner_type_code": "DE",
+                "owner_org_name": nm,
+                "owner_crd_number": None,
+                "owner_record_sha256": f"{idx:064x}",
+                "ownership_code_raw": "C",
+                "ownership_range": "25%-50%",
+                "ownership_min_pct": Decimal("25.00"),
+                "ownership_max_pct": Decimal("50.00"),
+                "control_person": True,
+                "is_natural_person": False,
+                "title_or_status": "TRUSTEE",
+                "observed_at": "2026-12-20T00:00:00Z",
+            }
+        )
+
+    sched_p = tmp_path / "sec_adv_schedule_a.parquet"
+    pq.write_table(pa.Table.from_pylist(sched_rows), sched_p)
+
+    as_of = date(2026, 12, 24)
+    conn = SecCapitalConnector()
+    out = conn.extract(
+        ConnectorContext(
+            as_of=as_of,
+            base_tables={"linked/organizations": orgs_p, "linked/entity-identifiers": ids_p},
+            scratch_dir=tmp_path / "sec_cap_s",
+            input_pins={
+                "sec_adv_firms": _pin(firms_p, "sec_crd"),
+                "sec_adv_schedule_a": _pin(sched_p, "sec_crd"),
+            },
+            allow_tier2_mint=True,
+        )
+    )
+
+    obs = out.entity_obs.to_pylist()
+    rels = out.rel_claim.to_pylist()
+    jq = out.judgement_or_queue.to_pylist()
+
+    pub_owner_names = {
+        r["canonical_name"] for r in obs if r["role_or_kind"] == "sec_adv_owner" and r["audience"] == "publishable"
+    }
+    trust_obs_names = {
+        r["canonical_name"]
+        for r in obs
+        if r["role_or_kind"] == "sec_reporting_trust" and r["audience"] == "internal_evidence_only"
+    }
+    all_obs_names = {r["canonical_name"] for r in obs}
+
+    # 1. ALL blocked disguised-person / couple / bare-2-letter bypasses stay OUT of entity_obs and route to held queue!
+    for bad in blocked_names:
+        assert bad not in all_obs_names, f"Blocked name leaked to entity_obs: {bad!r}"
+    held_indiv = [r for r in jq if r["category"] == "sec-adv-individual-owner-held"]
+    assert len(held_indiv) == len(blocked_names)
+
+    # 2. ALL preserved corporate brands / commercial real estate / DACs mint publishable sec_adv_owner!
+    for _otype, good in preserved_t2_names:
+        assert good in pub_owner_names, f"Legitimate institution misrouted: {good!r}"
+
+    # 3. GOLDMAN SACHS resolved BEFORE uncorroborated individual hold -> publishable edge on sec:0000886982!
+    assert any(
+        r["relationship_type"] == "sec_adv_direct_owner_of"
+        and r["subject_system"] == "sec"
+        and r["subject_identifier"] == "0000886982"
+        and r["audience"] == "publishable"
+        for r in rels
+    )
+
+    # 4. Personal estate & real-estate family trust stay strictly internal_evidence_only!
+    for tr in trust_names:
+        assert tr in trust_obs_names, f"Expected internal sec_reporting_trust for {tr!r}"
+        assert tr not in pub_owner_names
+
+    # 5. Future observed_at timestamps clamped to ctx.as_of (2026-12-24)!
+    assert all(r["valid_from"] <= as_of for r in rels if r["valid_from"] is not None)
+
+
+def test_gate_a_state_lobbying_allowlist_surnames_acronyms_and_no_orphan_self_loops(
+    tmp_path: Path,
+) -> None:
+    """Gate A Findings 3 & 8: surname allow, P.A./P.C. initials, ANNUAL REPORT rejection, acronym-only folding,
+    CA F602 allowlist, zero orphan self-loop orgs, and cleaned lob_nm in state_official_dual_employment."""
+    from spicyentities.connectors.state_lobbying_and_travel import (
+        StateLobbyingAndTravelConnector,
+        _is_valid_lobbyist_person_name,
+        _is_valid_state_lobbying_org,
+        _self_loop_org_key,
+    )
+
+    # Common personal names/surnames & middle initials MUST remain valid human lobbyists!
+    for valid_person in (
+        "Austin, John",
+        "Washington, George",
+        "Smith, P. A.",
+        "Johnson, P. C.",
+        "John P. A. Smith",
+        "House, Rebecca",
+        "Law, Sarah",
+        "Power, Michael",
+        "Bank, David",
+        "Dewey, Thomas",
+        "Denver, John",
+        "Press, Rachel",
+        "Son, Min",
+    ):
+        assert _is_valid_lobbyist_person_name(valid_person), f"Valid person falsely blocked: {valid_person!r}"
+
+    # Document titles like ANNUAL REPORT must not mint as orgs.
+    assert not _is_valid_state_lobbying_org("ANNUAL REPORT", is_client=True)
+    # Geographic parentheticals must NOT fold together, while uppercase acronyms do.
+    assert _self_loop_org_key("Acme Corp (California)") != _self_loop_org_key("Acme Corp (Texas)")
+    assert _self_loop_org_key("American Widget Association (AWA)") == _self_loop_org_key(
+        "American Widget Association"
+    )
+
+    # Build minimal base tables with an OpenStates official for dual-employment check.
+    base_dir = tmp_path / "base"
+    base_dir.mkdir(parents=True, exist_ok=True)
+    ppl_p = base_dir / "people.parquet"
+    ids_p = base_dir / "entity-identifiers.parquet"
+    pq.write_table(
+        pa.Table.from_pylist(
+            [
+                {
+                    "person_id": "person:0000000000000701",
+                    "canonical_name": "Jane Official",
+                    "primary_role": "state_legislator",
+                    "state": "CO",
+                    "status": "active",
+                    "audience": "publishable",
+                }
+            ]
+        ),
+        ppl_p,
+    )
+    pq.write_table(
+        pa.Table.from_pylist(
+            [
+                {
+                    "entity_kind": "person",
+                    "person_id": "person:0000000000000701",
+                    "org_id": None,
+                    "source_system": "ocd_person",
+                    "source_identifier": "ocd-person/11111111-2222-3333-4444-555555555555",
+                    "valid_from": date(2020, 1, 1),
+                    "valid_through": None,
+                    "audience": "publishable",
+                }
+            ]
+        ),
+        ids_p,
+    )
+
+    slob_p = tmp_path / "state_lobbying_gate_a.parquet"
+    pq.write_table(
+        pa.Table.from_pylist(
+            [
+                # 1) CA unknown form F999 -> rejected by F602 allowlist!
+                {
+                    "record_id": "r1",
+                    "level_or_type": "F999",
+                    "state_code": "CA",
+                    "filing_year": 2024,
+                    "period_start": date(2024, 1, 1),
+                    "period_end": date(2024, 12, 31),
+                    "lobbyist_id": None,
+                    "lobbyist_name": None,
+                    "firm_id": "f1",
+                    "firm_name": "Alpha Lobbying Group LLC",
+                    "client_or_employer_id": "c1",
+                    "client_or_employer_name": "Beta Widgets Inc",
+                    "official_dual_role": None,
+                    "ocd_person_id": None,
+                },
+                # 2) CA F602 legitimate firm->client authorization -> admitted!
+                {
+                    "record_id": "r2",
+                    "level_or_type": "F602",
+                    "state_code": "CA",
+                    "filing_year": 2024,
+                    "period_start": date(2024, 1, 1),
+                    "period_end": date(2024, 12, 31),
+                    "lobbyist_id": None,
+                    "lobbyist_name": None,
+                    "firm_id": "f2",
+                    "firm_name": "Capitol Advocates LLC",
+                    "client_or_employer_id": "c2",
+                    "client_or_employer_name": "Pacific Energy Corp",
+                    "official_dual_role": None,
+                    "ocd_person_id": None,
+                },
+                # 3) Suppressed self-loop via identical firm & client normalized key -> ZERO orphan entity_obs!
+                {
+                    "record_id": "r3",
+                    "level_or_type": "F602",
+                    "state_code": "CA",
+                    "filing_year": 2024,
+                    "period_start": date(2024, 1, 1),
+                    "period_end": date(2024, 12, 31),
+                    "lobbyist_id": None,
+                    "lobbyist_name": None,
+                    "firm_id": "f3",
+                    "firm_name": "Orphan Self Loop Holdings, Inc.",
+                    "client_or_employer_id": "c3",
+                    "client_or_employer_name": "Orphan Self Loop Holdings Inc (OSLH)",
+                    "official_dual_role": None,
+                    "ocd_person_id": None,
+                },
+                # 4) Dual-employment row with parenthetical employer tag in lobbyist_name -> cleaned & matched!
+                {
+                    "record_id": "r4",
+                    "level_or_type": "REG",
+                    "state_code": "CO",
+                    "filing_year": 2024,
+                    "period_start": date(2024, 1, 1),
+                    "period_end": date(2024, 12, 31),
+                    "lobbyist_id": "l4",
+                    "lobbyist_name": "Jane Official (Mountain Policy LLC)",
+                    "firm_id": "f4",
+                    "firm_name": "Mountain Policy LLC",
+                    "client_or_employer_id": None,
+                    "client_or_employer_name": None,
+                    "official_dual_role": "State Representative",
+                    "ocd_person_id": None,
+                },
+            ]
+        ),
+        slob_p,
+    )
+
+    conn = StateLobbyingAndTravelConnector()
+    out = conn.extract(
+        ConnectorContext(
+            as_of=date(2026, 12, 24),
+            base_tables={"linked/people": ppl_p, "linked/entity-identifiers": ids_p},
+            scratch_dir=tmp_path / "slob_s",
+            input_pins={"state_lobbying": _pin(slob_p, "state_lobbying")},
+            allow_tier2_mint=True,
+        )
+    )
+    obs_names = {r["canonical_name"] for r in out.entity_obs.to_pylist()}
+    rels = out.rel_claim.to_pylist()
+    slob_for = [r for r in rels if r["relationship_type"] == "state_lobbies_for"]
+    dual_rels = [r for r in rels if r["relationship_type"] == "state_official_dual_employment"]
+
+    assert len(slob_for) == 1
+    assert "Alpha Lobbying Group LLC" not in obs_names
+    assert "Orphan Self Loop Holdings, Inc." not in obs_names
+    assert "Orphan Self Loop Holdings Inc (OSLH)" not in obs_names
+    assert len(dual_rels) == 1
+    assert dual_rels[0]["subject_identifier"] == "ocd-person/11111111-2222-3333-4444-555555555555"
+
+
+def test_gate_a_as_of_validation_event_cutoff_and_stage4d_reissued_match_retirement(
+    tmp_path: Path,
+) -> None:
+    """Gate A Finding 4: as_of strict validation, event_cutoff_date preservation, and Stage 4D retiring
+    stale base_matches when a time-scoped identifier expires or is re-issued to another entity."""
+    from datetime import datetime
+
+    from spicyentities.base_snapshot import freeze_base_snapshot, load_base_snapshot
+    from spicyentities.build import build_seed_release, write_catalog_declarations
+    from spicyentities.connector_engine import EngineOptions, run_connectors
+    from spicyentities.fixtures import write_fixture_ledger
+    from tests.test_connector_engine import _OfflineDdkBackend
+
+    root = tmp_path.resolve()
+    project = write_catalog_declarations(root / "datamap")
+    write_fixture_ledger(root / "ledger")
+    fake_docspec = root / "mock-docspec"
+    fake_docspec.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    fake_docspec.chmod(0o755)
+    class _CapturingBackend(_OfflineDdkBackend):
+        def __init__(self) -> None:
+            self.recorded_parameters: list[dict[str, object]] = []
+
+        def execute_job(
+            self,
+            docspec_bin: str,
+            limits: object,
+            *,
+            evidence_dir: Path,
+            timeout: int,
+            job_spec: dict[str, object],
+            input_digests: object,
+            spec_path: Path,
+        ) -> dict[str, object]:
+            for step in job_spec.get("steps", ()):  # type: ignore[union-attr]
+                params = step.get("parameters") if isinstance(step, dict) else None
+                if isinstance(params, dict) and params:
+                    self.recorded_parameters.append(dict(params))
+            return super().execute_job(
+                docspec_bin,
+                limits,
+                evidence_dir=evidence_dir,
+                timeout=timeout,
+                job_spec=job_spec,
+                input_digests=input_digests,
+                spec_path=spec_path,
+            )
+
+    backend = _CapturingBackend()
+
+    # 1. as_of without base_snapshot MUST refuse!
+    with pytest.raises(ValueError, match="requires --base-snapshot"):
+        build_seed_release(
+            root / "bad_no_base",
+            backend=backend,
+            docspec=fake_docspec,
+            project_path=project,
+            first_release=True,
+            fixture_only=True,
+            as_of=date(2026, 12, 24),
+        )
+
+    # Build a small fixture release and freeze its base_snapshot.
+    base_cat = root / "base_cat"
+    base_res = build_seed_release(
+        base_cat,
+        backend=backend,
+        docspec=fake_docspec,
+        project_path=project,
+        first_release=True,
+        fixture_only=True,
+    )
+    snap_dir = root / "snap"
+    freeze_base_snapshot(
+        catalog_dir=base_res.catalog_dir,
+        data_dir=base_res.data_dir,
+        output_dir=snap_dir,
+        ledger_path=root / "ledger/entity-ids.jsonl",
+    )
+    snap = load_base_snapshot(snap_dir)
+    base_as_of = date.fromisoformat(snap.manifest.as_of[:10])
+
+    # 2. Invalid as_of forms MUST refuse (datetime, timestamp string, earlier date)!
+    with pytest.raises(TypeError, match="not datetime"):
+        build_seed_release(
+            root / "bad_dt",
+            backend=backend,
+            docspec=fake_docspec,
+            project_path=project,
+            base_snapshot=snap_dir,
+            as_of=datetime(2026, 12, 24, 12, 0),  # type: ignore[arg-type]
+        )
+    with pytest.raises(ValueError, match="exact YYYY-MM-DD"):
+        build_seed_release(
+            root / "bad_ts",
+            backend=backend,
+            docspec=fake_docspec,
+            project_path=project,
+            base_snapshot=snap_dir,
+            as_of="2026-12-24T00:00:00Z",
+        )
+    with pytest.raises(ValueError, match="cannot be earlier than base snapshot"):
+        build_seed_release(
+            root / "bad_early",
+            backend=backend,
+            docspec=fake_docspec,
+            project_path=project,
+            base_snapshot=snap_dir,
+            as_of=date(base_as_of.year - 1, 1, 1),
+        )
+
+    # 2b. Valid later as_of advances `as_of` & `capture_date` while preserving `event_cutoff_date = base_as_of`!
+    backend.recorded_parameters.clear()
+    build_seed_release(
+        root / "adv_cat",
+        backend=backend,
+        docspec=fake_docspec,
+        project_path=project,
+        base_snapshot=snap_dir,
+        as_of="2026-12-24",
+    )
+    assert backend.recorded_parameters, "Expected captured DocSpec job parameters"
+    seen_keys: set[str] = set()
+    for params in backend.recorded_parameters:
+        seen_keys.update(params.keys())
+        if "as_of" in params:
+            assert params["as_of"] == "2026-12-24"
+        if "capture_date" in params:
+            assert params["capture_date"] == "2026-12-24"
+        if "event_cutoff_date" in params:
+            assert params["event_cutoff_date"] == base_as_of.isoformat()
+    assert {"as_of", "event_cutoff_date"} <= seen_keys
+
+    # 3. Stage 4D re-issued time-scoped identifier test: holder A's expired match MUST retire even when
+    #    the same source_identifier is re-issued to holder B and active at options.as_of!
+    ids_tbl = pq.read_table(snap.tables["linked/entity-identifiers"])
+    matches_tbl = pq.read_table(snap.tables["linked/entity-matches"])
+    people_tbl = pq.read_table(snap.tables["linked/people"])
+    p_rows = people_tbl.to_pylist()
+    assert len(p_rows) >= 2
+    holder_a = p_rows[0]["person_id"]
+    holder_b = p_rows[1]["person_id"]
+
+    # Append a re-issued bioguide identifier (holder_a expired 2026-11-30, holder_b active from 2026-12-01)
+    # and matching base_matches rows for both holders into a cloned in-memory VerifiedBaseSnapshot!
+    from dataclasses import replace
+
+    mod_dir = root / "mod_reissued"
+    mod_dir.mkdir(parents=True, exist_ok=True)
+    id_row_template = dict(ids_tbl.to_pylist()[0])
+    extra_ids = [
+        {
+            **id_row_template,
+            "entity_kind": "person",
+            "person_id": holder_a,
+            "org_id": None,
+            "source_system": "bioguide",
+            "source_identifier": "Z999999",
+            "valid_from": date(2020, 1, 1),
+            "valid_through": date(2026, 11, 30),
+            "is_primary": False,
+            "audience": "publishable",
+        },
+        {
+            **id_row_template,
+            "entity_kind": "person",
+            "person_id": holder_b,
+            "org_id": None,
+            "source_system": "bioguide",
+            "source_identifier": "Z999999",
+            "valid_from": date(2026, 12, 1),
+            "valid_through": None,
+            "is_primary": False,
+            "audience": "publishable",
+        },
+    ]
+    mod_ids_p = mod_dir / "entity-identifiers.parquet"
+    pq.write_table(
+        pa.concat_tables([ids_tbl, pa.Table.from_pylist(extra_ids, schema=ids_tbl.schema)]),
+        mod_ids_p,
+    )
+    m_template = dict(matches_tbl.to_pylist()[0])
+    extra_matches = [
+        {
+            **m_template,
+            "match_id": "match:reissued-holder-a",
+            "entity_id": holder_a,
+            "entity_kind": "person",
+            "source_system": "bioguide",
+            "source_key": "Z999999",
+        },
+        {
+            **m_template,
+            "match_id": "match:reissued-holder-b",
+            "entity_id": holder_b,
+            "entity_kind": "person",
+            "source_system": "bioguide",
+            "source_key": "Z999999",
+        },
+    ]
+    mod_matches_p = mod_dir / "entity-matches.parquet"
+    pq.write_table(
+        pa.concat_tables([matches_tbl, pa.Table.from_pylist(extra_matches, schema=matches_tbl.schema)]),
+        mod_matches_p,
+    )
+    snap_r = replace(
+        snap,
+        tables={
+            **snap.tables,
+            "linked/entity-identifiers": mod_ids_p,
+            "linked/entity-matches": mod_matches_p,
+        },
+    )
+    eng_out = run_connectors(
+        snap_r,
+        (),
+        output_dir=root / "engine_reissued",
+        ledger=root / "ledger/entity-ids.jsonl",
+        options=EngineOptions(as_of=date(2026, 12, 24), run_precision_gate=False),
+    )
+    out_matches = pq.read_table(eng_out.tables_dir / "linked/entity-matches.parquet").to_pylist()
+    z_ids = {r["match_id"] for r in out_matches if r["source_key"] == "Z999999"}
+    assert "match:reissued-holder-a" not in z_ids, "Expired prior holder match was NOT retired!"
+    assert "match:reissued-holder-b" in z_ids, "Active re-issued holder match was wrongly dropped!"
+
+
+def test_gate_a_courtlistener_dedup_1900_year_and_sql_projection_unknown_precision(
+    tmp_path: Path,
+) -> None:
+    """Gate A Finding 5: duplicate cluster_id dedup, degree_year==1900 non-collision, and real DuckDB
+    SQL execution of relationship_episodes.sql + projected_relationships.sql verifying date_precision='unknown' & is_current=False."""
+    from spicyentities.connectors.courtlistener_institutional import CourtListenerInstitutionalConnector
+
+    sch_p = tmp_path / "schools.parquet"
+    edu_p = tmp_path / "edus.parquet"
+    pan_p = tmp_path / "panels.parquet"
+    clu_p = tmp_path / "clusters.parquet"
+
+    pq.write_table(
+        pa.Table.from_pylist([{"school_id": "10", "name": "Harvard Law School", "ein": None, "is_alias_of_id": None}]),
+        sch_p,
+    )
+    pq.write_table(
+        pa.Table.from_pylist(
+            [
+                # Judge with REAL degree_year == 1900 AND another undated degree at same school!
+                {
+                    "education_id": "e1",
+                    "person_id": "2001",
+                    "school_id": "10",
+                    "degree_year": 1900,
+                    "degree_level": "llb",
+                    "degree_detail": "LL.B.",
+                    "dump_date": date(2026, 9, 30),
+                },
+                {
+                    "education_id": "e2",
+                    "person_id": "2001",
+                    "school_id": "10",
+                    "degree_year": None,
+                    "degree_level": "ba",
+                    "degree_detail": "B.A.",
+                    "dump_date": date(2026, 9, 30),
+                },
+                # Judge with ONLY undated degree -> stays snapshot / unknown!
+                {
+                    "education_id": "e3",
+                    "person_id": "2002",
+                    "school_id": "10",
+                    "degree_year": None,
+                    "degree_level": "jd",
+                    "degree_detail": "J.D.",
+                    "dump_date": date(2026, 9, 30),
+                },
+            ]
+        ),
+        edu_p,
+    )
+    pq.write_table(
+        pa.Table.from_pylist(
+            [
+                {"cluster_id": "900", "person_id": "2001", "dump_date": date(2026, 9, 30)},
+                {"cluster_id": "900", "person_id": "2002", "dump_date": date(2026, 9, 30)},
+                {"cluster_id": "901", "person_id": "2001", "dump_date": date(2026, 9, 30)},
+                {"cluster_id": "901", "person_id": "2002", "dump_date": date(2026, 9, 30)},
+            ]
+        ),
+        pan_p,
+    )
+    # Plant DUPLICATE cluster_id rows in court_opinion_clusters!
+    pq.write_table(
+        pa.Table.from_pylist(
+            [
+                {"cluster_id": "900", "date_filed": date(1920, 3, 10)},
+                {"cluster_id": "900", "date_filed": date(1920, 3, 12)},
+                {"cluster_id": "901", "date_filed": date(1925, 6, 15)},
+                {"cluster_id": "901", "date_filed": date(1925, 6, 15)},
+            ]
+        ),
+        clu_p,
+    )
+
+    conn = CourtListenerInstitutionalConnector()
+    out = conn.extract(
+        ConnectorContext(
+            as_of=date(2026, 12, 24),
+            base_tables={},
+            scratch_dir=tmp_path / "cl_gate_a",
+            input_pins={
+                "court_people_schools": _pin(sch_p, "court_people_schools"),
+                "court_people_educations": _pin(edu_p, "court_people_educations"),
+                "court_opinion_cluster_panels": _pin(pan_p, "court_opinion_cluster_panels"),
+                "court_opinion_clusters": _pin(clu_p, "court_opinion_clusters"),
+            },
+        )
+    )
+    rels = out.rel_claim.to_pylist()
+    pan = [r for r in rels if r["relationship_type"] == "panel_colleague_of"][0]
+    # Duplicate cluster rows must NOT double shared_clusters count!
+    assert pan["observation_count"] == 2
+    assert pan["valid_from"] == date(1920, 3, 10)
+    assert pan["valid_through"] == date(1925, 6, 15)
+
+    edus = {r["subject_identifier"]: r for r in rels if r["relationship_type"] == "educated_at"}
+    assert edus["2001"]["validity_basis"] == "stated"
+    assert edus["2001"]["valid_from"] == date(1900, 1, 1)
+    assert edus["2001"]["valid_through"] == date(1900, 12, 31)
+    assert "degree_year=1900" in (edus["2001"]["role_detail"] or "")
+    assert "date_unknown=true" not in (edus["2001"]["role_detail"] or "")
+    assert edus["2002"]["validity_basis"] == "snapshot"
+    assert "date_unknown=true" in (edus["2002"]["role_detail"] or "")
+
+    # Execute real DocSpec SQL (`relationship_episodes.sql` + `projected_relationships.sql`) in DuckDB!
+    import duckdb
+
+    repo_root = Path(__file__).resolve().parents[1]
+    ep_sql = (repo_root / "datamap/answers/sql/relationship_episodes.sql").read_text(encoding="utf-8")
+    pr_sql = (repo_root / "datamap/answers/sql/projected_relationships.sql").read_text(encoding="utf-8")
+    con = duckdb.connect()
+    try:
+        con.execute(
+            """
+            CREATE TABLE entity_relationships AS
+            SELECT * FROM (VALUES
+                ('r1', 'cl:2002|educated_at|sch:10', 'educated_at', 'person', 'courtlistener_person', '2002',
+                 'organization', 'courtlistener_school', '10', DATE '1900-01-01', DATE '1900-12-31', 'snapshot',
+                 CAST(NULL AS DATE), CAST(NULL AS DATE), 1, 'date_unknown=true', 'courtlistener:educations',
+                 'm@1', 'loc1', 'publisher_stated', 'publishable', 'a'),
+                ('r2', 'cl:2001|panel_colleague_of|cl:2002', 'panel_colleague_of', 'person', 'courtlistener_person', '2001',
+                 'person', 'courtlistener_person', '2002', DATE '1900-01-01', DATE '1900-12-31', 'snapshot',
+                 CAST(NULL AS DATE), CAST(NULL AS DATE), 2, 'shared_clusters=2;date_unknown=true', 'courtlistener:panels',
+                 'm@1', 'loc2', 'publisher_stated', 'publishable', 'a'),
+                ('r3', 'cl:2001|panel_colleague_of|cl:2003', 'panel_colleague_of', 'person', 'courtlistener_person', '2001',
+                 'person', 'courtlistener_person', '2003', DATE '1920-03-10', DATE '1925-06-15', 'observed_span',
+                 DATE '1920-03-10', DATE '1925-06-15', 2, 'shared_clusters=2', 'courtlistener:panels',
+                 'm@1', 'loc3', 'publisher_stated', 'publishable', 'a')
+            ) AS t(
+                relationship_id, relationship_key, relationship_type, subject_kind, subject_system, subject_identifier,
+                object_kind, object_system, object_identifier, valid_from, valid_through, validity_basis,
+                first_observed_on, last_observed_on, observation_count, role_detail, asserted_by,
+                method_version, evidence_locator, assertion_basis, audience, source_sha256
+            );
+            CREATE TABLE entity_identifiers AS
+            SELECT * FROM (VALUES
+                ('person', 'person:2001', CAST(NULL AS VARCHAR), 'courtlistener_person', '2001', DATE '1900-01-01', CAST(NULL AS DATE), 'publishable'),
+                ('person', 'person:2002', CAST(NULL AS VARCHAR), 'courtlistener_person', '2002', DATE '1900-01-01', CAST(NULL AS DATE), 'publishable'),
+                ('person', 'person:2003', CAST(NULL AS VARCHAR), 'courtlistener_person', '2003', DATE '1900-01-01', CAST(NULL AS DATE), 'publishable'),
+                ('organization', CAST(NULL AS VARCHAR), 'ref_org:10', 'courtlistener_school', '10', DATE '1900-01-01', CAST(NULL AS DATE), 'publishable')
+            ) AS t(entity_kind, person_id, org_id, source_system, source_identifier, valid_from, valid_through, audience);
+            CREATE TABLE entity_redirects (superseded_id VARCHAR, current_id VARCHAR);
+            CREATE TABLE entity_judgements (
+                left_source_system VARCHAR,
+                left_source_identifier VARCHAR,
+                right_source_system VARCHAR,
+                right_source_identifier VARCHAR,
+                judgement VARCHAR,
+                retracted_at TIMESTAMP
+            );
+            CREATE TABLE people AS
+            SELECT * FROM (VALUES
+                ('person:2001', 'active', 'publishable'),
+                ('person:2002', 'active', 'publishable'),
+                ('person:2003', 'active', 'publishable')
+            ) AS t(person_id, status, audience);
+            CREATE TABLE organizations AS
+            SELECT * FROM (VALUES ('ref_org:10', 'active', 'publishable')) AS t(org_id, status, audience);
+            """
+        )
+        as_of_lit = "DATE '2026-12-24'"
+        con.execute(
+            "CREATE TABLE relationship_episodes AS " + ep_sql.replace("$as_of", as_of_lit).replace("$event_cutoff_date", as_of_lit)
+        )
+        rows = con.execute(
+            "SELECT relationship_key, date_precision, is_current FROM ("
+            + pr_sql.replace("$as_of", as_of_lit).replace("$event_cutoff_date", as_of_lit)
+            + ") ORDER BY relationship_key"
+        ).fetchall()
+    finally:
+        con.close()
+
+    by_key = {k: (dp, ic) for k, dp, ic in rows}
+    assert by_key["cl:2002|educated_at|sch:10"] == ("unknown", False)
+    assert by_key["cl:2001|panel_colleague_of|cl:2002"] == ("unknown", False)
+    assert by_key["cl:2001|panel_colleague_of|cl:2003"] == ("exact_day", False)
+
+
+def test_gate_a_assert_org_only_output_fails_closed_on_null_and_resolver_env_validation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Gate A Findings 6 & 7: assert_org_only_output fails closed on NULL kinds, and resolver_pack
+    validates DuckDB byte-size environment variables strictly."""
+    from spicyentities.connector_engine import StatutoryWallViolationError
+    from spicyentities.connector_spec import CONNECTOR_SCHEMAS, ConnectorOutput
+    from spicyentities.connectors._wavec_common import assert_org_only_output
+    from spicyentities.resolver_pack import _read_duckdb_size_env
+
+    def _empty_out() -> ConnectorOutput:
+        return ConnectorOutput(
+            entity_obs=pa.Table.from_pylist([], schema=CONNECTOR_SCHEMAS["entity_obs"]),
+            id_claim=pa.Table.from_pylist([], schema=CONNECTOR_SCHEMAS["id_claim"]),
+            rel_claim=pa.Table.from_pylist([], schema=CONNECTOR_SCHEMAS["rel_claim"]),
+            label_claim=pa.Table.from_pylist([], schema=CONNECTOR_SCHEMAS["label_claim"]),
+            judgement_or_queue=pa.Table.from_pylist([], schema=CONNECTOR_SCHEMAS["judgement_or_queue"]),
+            source_pins=(),
+        )
+
+    # Finding 6: NULL entity_kind / subject_kind MUST trigger StatutoryWallViolationError (fail closed)!
+    null_obs = pa.table({"entity_kind": pa.array([None], type=pa.string())})
+    out_null_obs = ConnectorOutput(
+        entity_obs=null_obs,
+        id_claim=_empty_out().id_claim,
+        rel_claim=_empty_out().rel_claim,
+        label_claim=_empty_out().label_claim,
+        judgement_or_queue=_empty_out().judgement_or_queue,
+        source_pins=(),
+    )
+    with pytest.raises(StatutoryWallViolationError, match="person entity_obs"):
+        assert_org_only_output(out_null_obs, connector_name="test_null_obs")
+
+    null_rel = pa.table(
+        {
+            "subject_kind": pa.array([None], type=pa.string()),
+            "object_kind": pa.array(["organization"], type=pa.string()),
+            "subject_system": pa.array(["sam"], type=pa.string()),
+            "object_system": pa.array(["sam"], type=pa.string()),
+        }
+    )
+    out_null_rel = ConnectorOutput(
+        entity_obs=_empty_out().entity_obs,
+        id_claim=_empty_out().id_claim,
+        rel_claim=null_rel,
+        label_claim=_empty_out().label_claim,
+        judgement_or_queue=_empty_out().judgement_or_queue,
+        source_pins=(),
+    )
+    with pytest.raises(StatutoryWallViolationError, match="person rel_claim"):
+        assert_org_only_output(out_null_rel, connector_name="test_null_rel")
+
+    # Finding 7: blank/whitespace env falls back to default; invalid sizes raise ValueError!
+    monkeypatch.setenv("SPICYENTITIES_RESOLVER_DUCKDB_MEMORY_LIMIT", "   ")
+    assert _read_duckdb_size_env("SPICYENTITIES_RESOLVER_DUCKDB_MEMORY_LIMIT", "8GB") == "8GB"
+    monkeypatch.setenv("SPICYENTITIES_RESOLVER_DUCKDB_MEMORY_LIMIT", "4.5GiB")
+    assert _read_duckdb_size_env("SPICYENTITIES_RESOLVER_DUCKDB_MEMORY_LIMIT", "8GB") == "4.5GiB"
+    for bad in ("0GB", "-4GB", "4G", "unlimited", "8GB; DROP TABLE x"):
+        monkeypatch.setenv("SPICYENTITIES_RESOLVER_DUCKDB_MEMORY_LIMIT", bad)
+        with pytest.raises(ValueError, match="valid DuckDB byte size"):
+            _read_duckdb_size_env("SPICYENTITIES_RESOLVER_DUCKDB_MEMORY_LIMIT", "8GB")

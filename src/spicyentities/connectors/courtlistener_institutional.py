@@ -392,7 +392,9 @@ class CourtListenerInstitutionalConnector:
                     dlvl = clean_text(dlvl_raw).lower()
                     ddet = clean_text(ddet_raw)[:80]
                     eid = clean_text(eid_raw) or f"{pid}:{sch_id}"
-                    ekey = (pid, obj_sys, obj_id, v_from)
+                    # Include `dyr is None` in key so real degree_year == 1900 never collides with
+                    # the _UNKNOWN_HISTORICAL_DATE sentinel used for undated records!
+                    ekey = (pid, obj_sys, obj_id, v_from, dyr is None)
                     cur = edu_agg.get(ekey)
                     if cur is None:
                         edu_agg[ekey] = {
@@ -418,7 +420,7 @@ class CourtListenerInstitutionalConnector:
 
                 # Merge undated educated_at rows into an existing dated row for the same (judge, school)
                 # so multi-degree merges never emit a spurious undated episode alongside a dated one!
-                dated_by_pair: dict[tuple[str, str, str], tuple[str, str, str, date]] = {}
+                dated_by_pair: dict[tuple[str, str, str], tuple[str, str, str, date, bool]] = {}
                 for ekey, rec in sorted(edu_agg.items()):
                     if rec["dyr"] is not None:
                         dated_by_pair.setdefault((ekey[0], ekey[1], ekey[2]), ekey)
@@ -435,7 +437,7 @@ class CourtListenerInstitutionalConnector:
                                 tgt["primary_eid"] = rec["primary_eid"]
                             del edu_agg[ekey]
 
-                for (pid, obj_sys, obj_id, v_from), rec in sorted(edu_agg.items()):
+                for (pid, obj_sys, obj_id, v_from, _is_undated), rec in sorted(edu_agg.items()):
                     detail_parts: list[str] = []
                     if rec["levels"]:
                         detail_parts.append(f"degree_levels={','.join(sorted(rec['levels']))}")
@@ -494,14 +496,17 @@ class CourtListenerInstitutionalConnector:
                             CREATE OR REPLACE TEMP VIEW cl_cluster_dates AS
                             SELECT
                                 TRIM(CAST(cluster_id AS VARCHAR)) AS cluster_id,
-                                CASE
-                                    WHEN TRY_CAST(SUBSTRING(TRIM(CAST(date_filed AS VARCHAR)), 1, 10) AS DATE)
-                                         BETWEEN DATE '1789-01-01' AND DATE '{ctx.as_of.isoformat()}'
-                                    THEN TRY_CAST(SUBSTRING(TRIM(CAST(date_filed AS VARCHAR)), 1, 10) AS DATE)
-                                    ELSE CAST(NULL AS DATE)
-                                END AS date_filed
+                                MIN(
+                                    CASE
+                                        WHEN TRY_CAST(SUBSTRING(TRIM(CAST(date_filed AS VARCHAR)), 1, 10) AS DATE)
+                                             BETWEEN DATE '1789-01-01' AND DATE '{ctx.as_of.isoformat()}'
+                                        THEN TRY_CAST(SUBSTRING(TRIM(CAST(date_filed AS VARCHAR)), 1, 10) AS DATE)
+                                        ELSE CAST(NULL AS DATE)
+                                    END
+                                ) AS date_filed
                             FROM cl_clusters
                             WHERE NULLIF(TRIM(CAST(cluster_id AS VARCHAR)), '') IS NOT NULL
+                            GROUP BY TRIM(CAST(cluster_id AS VARCHAR))
                             """
                         )
 

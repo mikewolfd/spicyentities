@@ -802,23 +802,35 @@ def assert_no_judicial_pii_in_rows(
 def assert_org_only_output(out: ConnectorOutput, *, connector_name: str) -> None:
     """Layer 2 vectorized privacy assertion guaranteeing ZERO person entities or person_mention endpoints."""
     if out.entity_obs.num_rows > 0:
-        bad = pc.any(pc.not_equal(out.entity_obs["entity_kind"], "organization")).as_py()
+        bad = pc.any(
+            pc.fill_null(pc.not_equal(out.entity_obs["entity_kind"], "organization"), True)
+        ).as_py()
         if bad:
             raise StatutoryWallViolationError(
                 f"Natural-person privacy wall violation: {connector_name} attempted person entity_obs"
             )
     if out.id_claim.num_rows > 0:
-        bad = pc.any(pc.not_equal(out.id_claim["entity_kind"], "organization")).as_py()
+        bad = pc.any(
+            pc.fill_null(pc.not_equal(out.id_claim["entity_kind"], "organization"), True)
+        ).as_py()
         if bad:
             raise StatutoryWallViolationError(
                 f"Natural-person privacy wall violation: {connector_name} attempted person id_claim"
             )
     if out.rel_claim.num_rows > 0:
         bad_rel = (
-            pc.any(pc.not_equal(out.rel_claim["subject_kind"], "organization")).as_py()
-            or pc.any(pc.not_equal(out.rel_claim["object_kind"], "organization")).as_py()
-            or pc.any(pc.equal(out.rel_claim["subject_system"], "person_mention")).as_py()
-            or pc.any(pc.equal(out.rel_claim["object_system"], "person_mention")).as_py()
+            pc.any(
+                pc.fill_null(pc.not_equal(out.rel_claim["subject_kind"], "organization"), True)
+            ).as_py()
+            or pc.any(
+                pc.fill_null(pc.not_equal(out.rel_claim["object_kind"], "organization"), True)
+            ).as_py()
+            or pc.any(
+                pc.fill_null(pc.equal(out.rel_claim["subject_system"], "person_mention"), False)
+            ).as_py()
+            or pc.any(
+                pc.fill_null(pc.equal(out.rel_claim["object_system"], "person_mention"), False)
+            ).as_py()
         )
         if bad_rel:
             raise StatutoryWallViolationError(

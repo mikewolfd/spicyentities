@@ -985,18 +985,73 @@ def _validate_connector_output_duckdb(
 # ---------------------------------------------------------------------------
 
 
+def _active_base_matches_sql(as_of_sql: str) -> str:
+    """Return the active ``base_matches`` SELECT query matching ``guard:match-agrees-with-index`` at ``as_of_sql``."""
+    match_sys_sql = (
+        "CASE bm.source_system "
+        + " ".join(
+            f"WHEN {_sql_quote(reg)} THEN {_sql_quote(sys_k)}"
+            for reg, sys_k in MATCH_IDENTIFIER_SYSTEMS.items()
+        )
+        + " ELSE bm.source_system END"
+    )
+    return f"""
+        SELECT bm.match_id, bm.entity_id, bm.entity_kind, bm.source_system, bm.source_key,
+               bm.match_method, bm.confidence, bm.override_id, bm.judgement_id,
+               bm.evidence_grade, bm.method_version
+        FROM base_matches AS bm
+        WHERE EXISTS (
+            SELECT 1
+            FROM base_identifiers AS bi
+            LEFT JOIN base_redirects AS br
+              ON br.superseded_id = COALESCE(bi.person_id, bi.org_id)
+            WHERE bi.entity_kind = bm.entity_kind
+              AND bi.source_system = {match_sys_sql}
+              AND bi.source_identifier = bm.source_key
+              AND COALESCE(br.current_id, COALESCE(bi.person_id, bi.org_id)) = bm.entity_id
+              AND (bi.valid_from IS NULL OR bi.valid_from <= {as_of_sql})
+              AND (bi.valid_through IS NULL OR bi.valid_through >= {as_of_sql})
+        )
+    """
+
+
 def _run_zero_connectors(
     base: VerifiedBaseSnapshot,
     *,
     output_dir: Path,
+    as_of: date | None = None,
 ) -> EngineBuildResult:
-    """Copy frozen base snapshot L0/L1/L2/L3 + prior/* + l1_holder_index byte-for-byte."""
+    """Copy frozen base snapshot L0/L1/L2/L3 + prior/* + l1_holder_index byte-for-byte.
+
+    When ``as_of`` differs from ``base.manifest.as_of``, retires expired or re-issued
+    ``linked/entity-matches`` rows using the same ``guard:match-agrees-with-index`` predicate
+    as Stage 4D while preserving all other tables verbatim.
+    """
     output_dir.parent.mkdir(parents=True, exist_ok=True)
     stage_dir = output_dir.parent / f".{output_dir.name}.{uuid4().hex[:10]}.tmp"
     stage_dir.mkdir(parents=True)
+    as_of_changed = as_of is not None and as_of.isoformat() != base.manifest.as_of[:10]
     try:
         for alias, src_path in sorted(base.tables.items()):
+            if alias == "linked/entity-matches" and as_of_changed:
+                continue
             _copy_file_verbatim(src_path, stage_dir / "tables" / f"{alias}.parquet")
+        if as_of_changed and "linked/entity-matches" in base.tables:
+            assert as_of is not None
+            as_of_sql = f"DATE {_sql_quote(as_of.isoformat())}"
+            con = duckdb.connect(":memory:")
+            try:
+                _register_parquet(con, "base_matches", base.tables["linked/entity-matches"])
+                _register_parquet(con, "base_identifiers", base.tables["linked/entity-identifiers"])
+                _register_parquet(con, "base_redirects", base.tables["linked/entity-redirects"])
+                _write_query_aligned_parquet(
+                    con,
+                    _active_base_matches_sql(as_of_sql),
+                    pq.read_schema(base.tables["linked/entity-matches"]),
+                    stage_dir / "tables/linked/entity-matches.parquet",
+                )
+            finally:
+                con.close()
         _copy_file_verbatim(base.prior_judgements, stage_dir / "prior/entity-judgements.parquet")
         _copy_file_verbatim(base.prior_review_queue, stage_dir / "prior/review-queue.parquet")
         _copy_file_verbatim(base.l1_holder_index, stage_dir / "provenance/l1_holder_index.parquet")
@@ -1204,9 +1259,10 @@ def run_connectors(
             CrossConnectorReconciler(org_audit_receipts=options.org_audit_receipts)
         )
 
-    # Fast-path zero-connector parity: byte-copy L0/L1/L2/L3 + prior/* untouched.
+    # Fast-path zero-connector parity: byte-copy L0/L1/L2/L3 + prior/* untouched (retiring
+    # expired/re-issued base_matches when options.as_of advances past base.manifest.as_of).
     if not effective_connectors:
-        return _run_zero_connectors(base, output_dir=output_dir)
+        return _run_zero_connectors(base, output_dir=output_dir, as_of=options.as_of)
 
     # ------------------------------------------------------------------
     # Stage 1: Registration & Attestation Gate (fail-closed pre-extract)
@@ -2966,32 +3022,13 @@ def _run_connectors_single_phase(
             )
 
             # Stream merged entity-matches directly to Parquet via out-of-core spillable ANTI JOIN (zero 11M window buffer!).
-            # Filter base_matches to identifiers current at options.as_of so advancing as_of cleanly retires
-            # matches whose underlying base identifier expired prior to as_of (guard:match-agrees-with-index).
-            _match_sys_sql = (
-                "CASE bm.source_system "
-                + " ".join(
-                    f"WHEN {_sql_quote(reg)} THEN {_sql_quote(sys_k)}"
-                    for reg, sys_k in MATCH_IDENTIFIER_SYSTEMS.items()
-                )
-                + " ELSE bm.source_system END"
-            )
+            # Filter base_matches to identifiers current at options.as_of targeting the same resolved entity
+            # so advancing as_of cleanly retires expired or re-issued matches (guard:match-agrees-with-index).
             _write_query_aligned_parquet(
                 con,
                 f"""
                 WITH active_base_matches AS (
-                    SELECT bm.match_id, bm.entity_id, bm.entity_kind, bm.source_system, bm.source_key,
-                           bm.match_method, bm.confidence, bm.override_id, bm.judgement_id,
-                           bm.evidence_grade, bm.method_version
-                    FROM base_matches AS bm
-                    WHERE EXISTS (
-                        SELECT 1 FROM base_identifiers AS bi
-                        WHERE bi.entity_kind = bm.entity_kind
-                          AND bi.source_system = {_match_sys_sql}
-                          AND bi.source_identifier = bm.source_key
-                          AND (bi.valid_from IS NULL OR bi.valid_from <= {as_of_sql})
-                          AND (bi.valid_through IS NULL OR bi.valid_through >= {as_of_sql})
-                    )
+                    {_active_base_matches_sql(as_of_sql)}
                 )
                 SELECT match_id, entity_id, entity_kind, source_system, source_key,
                        match_method, confidence, override_id, judgement_id, evidence_grade, method_version

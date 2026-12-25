@@ -10,6 +10,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import sqlite3
 import tempfile
 
@@ -249,6 +250,21 @@ def challenge(resolver, items):
     return dict(outcomes)
 
 
+_DUCKDB_SIZE_RE = re.compile(
+    r"^[1-9][0-9]*(?:\.[0-9]+)?\s*(?:B|KB|MB|GB|TB|KiB|MiB|GiB|TiB)$"
+)
+
+
+def _read_duckdb_size_env(name: str, default: str) -> str:
+    raw = (os.environ.get(name) or "").strip()
+    val = raw or default
+    if not _DUCKDB_SIZE_RE.fullmatch(val):
+        raise ValueError(
+            f"{name} must be a valid DuckDB byte size (e.g. '8GB', '512MB'), got {val!r}"
+        )
+    return val
+
+
 def build(export: Path, target: Path, *, publication_sha256: str) -> dict:
     """Build to a new directory. A failed build leaves the selected version intact."""
     target = target.absolute()
@@ -256,6 +272,8 @@ def build(export: Path, target: Path, *, publication_sha256: str) -> dict:
         raise FileExistsError(target)
     if target.resolve().is_relative_to(export.resolve()):
         raise ValueError("Keep the pack outside the source export")
+    mem_limit = _read_duckdb_size_env("SPICYENTITIES_RESOLVER_DUCKDB_MEMORY_LIMIT", "8GB")
+    max_temp = _read_duckdb_size_env("SPICYENTITIES_RESOLVER_DUCKDB_MAX_TEMP", "64GB")
     with tempfile.TemporaryDirectory(dir=target.parent) as tmp:
         stage = Path(tmp) / "sealed"
         stage.mkdir()
@@ -264,8 +282,6 @@ def build(export: Path, target: Path, *, publication_sha256: str) -> dict:
         work_dir = Path(tmp)
         with closing(sqlite3.connect(path)) as db:
             with db:
-                mem_limit = os.environ.get("SPICYENTITIES_RESOLVER_DUCKDB_MEMORY_LIMIT", "8GB")
-                max_temp = os.environ.get("SPICYENTITIES_RESOLVER_DUCKDB_MAX_TEMP", "64GB")
                 with duckdb.connect(
                     str(duckdb_path),
                     config={

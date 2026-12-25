@@ -14,6 +14,7 @@ import gc
 import importlib
 import json
 import os
+import re
 import shutil
 from collections import defaultdict
 from collections.abc import Iterator, Mapping, Sequence
@@ -1370,6 +1371,8 @@ def build_seed_release(
         )
     if connectors and base_snapshot is None:
         raise ValueError("--connectors requires --base-snapshot")
+    if as_of is not None and base_snapshot is None:
+        raise ValueError("as_of override requires --base-snapshot")
     if base_snapshot is not None and (
         fixture_only
         or previous_output is not None
@@ -1890,11 +1893,33 @@ def _materialize_from_base_snapshot(
     base_seed_manifest = json.loads(base.seed_manifest.read_bytes())
     is_fixture_snapshot = bool(base_seed_manifest.get("fixtureOnly"))
     base_as_of_str = base.manifest.as_of[:10]
+    base_as_of_date = date.fromisoformat(base_as_of_str)
     if as_of is not None:
-        as_of_str = as_of.isoformat() if isinstance(as_of, date) else str(as_of)[:10]
+        if isinstance(as_of, datetime):
+            raise TypeError(
+                f"as_of must be a datetime.date or exact YYYY-MM-DD string, not datetime ({as_of!r})"
+            )
+        if isinstance(as_of, date):
+            as_of_date = as_of
+            as_of_str = as_of.isoformat()
+        elif isinstance(as_of, str):
+            if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", as_of):
+                raise ValueError(
+                    f"as_of string must be an exact YYYY-MM-DD ISO date without timestamps, got {as_of!r}"
+                )
+            as_of_date = date.fromisoformat(as_of)
+            as_of_str = as_of_date.isoformat()
+        else:
+            raise TypeError(
+                f"as_of must be a datetime.date or exact YYYY-MM-DD string, got {type(as_of).__name__}"
+            )
+        if as_of_date < base_as_of_date:
+            raise ValueError(
+                f"as_of ({as_of_str}) cannot be earlier than base snapshot as_of ({base_as_of_str})"
+            )
     else:
         as_of_str = base_as_of_str
-    as_of_date = date.fromisoformat(as_of_str)
+        as_of_date = base_as_of_date
     selection_observed_at = (
         f"{as_of_str}T00:00:00Z"
         if (as_of is not None or len(base.manifest.as_of) == 10)

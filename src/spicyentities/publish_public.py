@@ -636,6 +636,10 @@ def _store_cached_audit(
         _put_bounded_cache(_AUDIT_CACHE, dir_key, (eff_zstd, eff_search, copy.deepcopy(report)), _AUDIT_CACHE_MAX)
 
 
+_IMMUTABLE_MULTIPART_THRESHOLD = 4 * 1024 * 1024 * 1024  # 4 GiB (< 5 GiB S3/R2 PutObject cap)
+_IMMUTABLE_MULTIPART_PART_SIZE = 128 * 1024 * 1024  # 128 MiB (>= 5 MiB S3 min part size)
+
+
 def _verified_upload_etag(fh: BinaryIO, size: int, digest: str) -> str:
     """Check the opened file against the audit and compute its single-PUT ETag in one pass."""
     proof = sha256()
@@ -647,6 +651,33 @@ def _verified_upload_etag(fh: BinaryIO, size: int, digest: str) -> str:
         raise RuntimeError(f"Local release file changed after verification: {fh.name}")
     fh.seek(0)
     return etag.hexdigest()
+
+
+def _verified_multipart_etags(
+    fh: BinaryIO, size: int, digest: str, part_size: int
+) -> tuple[str, list[bytes]]:
+    """Verify opened file against audit and compute deterministic S3/R2 multipart ETag."""
+    if part_size <= 0:
+        raise ValueError("part_size must be positive")
+    proof = sha256()
+    part_md5s: list[bytes] = []
+    part_hash = hashlib.md5(usedforsecurity=False)
+    part_read = 0
+    for chunk in iter(lambda: fh.read(min(1 << 20, part_size - part_read)), b""):
+        proof.update(chunk)
+        part_hash.update(chunk)
+        part_read += len(chunk)
+        if part_read == part_size:
+            part_md5s.append(part_hash.digest())
+            part_hash = hashlib.md5(usedforsecurity=False)
+            part_read = 0
+    if part_read > 0 or not part_md5s:
+        part_md5s.append(part_hash.digest())
+    if fh.tell() != size or proof.hexdigest() != digest:
+        raise RuntimeError(f"Local release file changed after verification: {fh.name}")
+    fh.seek(0)
+    combined = hashlib.md5(b"".join(part_md5s), usedforsecurity=False).hexdigest()
+    return f"{combined}-{len(part_md5s)}", part_md5s
 
 
 def _utc_now_iso() -> str:
@@ -6190,6 +6221,70 @@ def _head_object_or_none(client: Any, bucket: str, key: str) -> dict[str, Any] |
         raise
 
 
+def _upload_immutable_multipart(
+    client: Any,
+    bucket: str,
+    key: str,
+    fh: BinaryIO,
+    *,
+    size: int,
+    digest: str,
+    release_id: str,
+    content_type: str,
+    part_size: int,
+    part_md5s: list[bytes],
+) -> None:
+    """Stream an immutable object > 4 GiB via S3/R2 Multipart Upload with per-part ETag verification."""
+    created = client.create_multipart_upload(
+        Bucket=bucket,
+        Key=key,
+        ContentType=content_type,
+        CacheControl=CACHE_CONTROL_IMMUTABLE,
+        Metadata={"sha256": digest, "release-id": release_id, "audience": "publishable"},
+    )
+    upload_id = str(created["UploadId"])
+    uploaded_parts: list[dict[str, Any]] = []
+    try:
+        remaining = size
+        for part_num, expected_md5 in enumerate(part_md5s, start=1):
+            to_read = min(part_size, remaining)
+            body = fh.read(to_read)
+            if len(body) != to_read:
+                raise RuntimeError(
+                    f"Short read during multipart upload of {key} part {part_num}: "
+                    f"expected {to_read}, got {len(body)}"
+                )
+            remaining -= len(body)
+            resp = client.upload_part(
+                Bucket=bucket,
+                Key=key,
+                UploadId=upload_id,
+                PartNumber=part_num,
+                Body=body,
+            )
+            part_etag = str(resp.get("ETag") or "").strip('"')
+            if part_etag != expected_md5.hex():
+                raise RuntimeError(
+                    f"Part {part_num} ETag mismatch for {key}: "
+                    f"expected {expected_md5.hex()}, got {part_etag}"
+                )
+            uploaded_parts.append({"PartNumber": part_num, "ETag": resp["ETag"]})
+        if remaining != 0 or fh.read(1):
+            raise RuntimeError(f"Local release file size changed during multipart upload of {key}")
+        client.complete_multipart_upload(
+            Bucket=bucket,
+            Key=key,
+            UploadId=upload_id,
+            MultipartUpload={"Parts": uploaded_parts},
+        )
+    except Exception:
+        try:
+            client.abort_multipart_upload(Bucket=bucket, Key=key, UploadId=upload_id)
+        except Exception:
+            pass
+        raise
+
+
 def _upload_immutable_objects(
     client: Any, bucket: str, release_id: str, objects: list[tuple[str, str, Path, int, str, str]],
 ) -> tuple[list[str], list[str]]:
@@ -6197,16 +6292,37 @@ def _upload_immutable_objects(
     uploaded: list[str] = []
     skipped: list[str] = []
     for _name, key, local_path, size, digest, content_type in objects:
+        use_multipart = size > _IMMUTABLE_MULTIPART_THRESHOLD
         with local_path.open("rb") as fh:
-            etag = _verified_upload_etag(fh, size, digest)
+            if use_multipart:
+                etag, part_md5s = _verified_multipart_etags(
+                    fh, size, digest, _IMMUTABLE_MULTIPART_PART_SIZE
+                )
+            else:
+                etag = _verified_upload_etag(fh, size, digest)
+                part_md5s = []
             head = _head_object_or_none(client, bucket, key)
             exists = head is not None
             if not exists:
-                client.put_object(
-                    Bucket=bucket, Key=key, Body=fh, IfNoneMatch="*",
-                    ContentType=content_type, CacheControl=CACHE_CONTROL_IMMUTABLE,
-                    Metadata={"sha256": digest, "release-id": release_id, "audience": "publishable"},
-                )
+                if use_multipart:
+                    _upload_immutable_multipart(
+                        client,
+                        bucket,
+                        key,
+                        fh,
+                        size=size,
+                        digest=digest,
+                        release_id=release_id,
+                        content_type=content_type,
+                        part_size=_IMMUTABLE_MULTIPART_PART_SIZE,
+                        part_md5s=part_md5s,
+                    )
+                else:
+                    client.put_object(
+                        Bucket=bucket, Key=key, Body=fh, IfNoneMatch="*",
+                        ContentType=content_type, CacheControl=CACHE_CONTROL_IMMUTABLE,
+                        Metadata={"sha256": digest, "release-id": release_id, "audience": "publishable"},
+                    )
                 head = _head_object_or_none(client, bucket, key)
             if (
                 head is None or head.get("ContentLength") != size

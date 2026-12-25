@@ -1280,6 +1280,94 @@ def test_file_changed_after_pack_check_is_refused_before_upload(tmp_path):
 
 
 @mock_aws
+def test_upload_immutable_multipart_for_oversized_objects_verifies_etag_and_skips_retry(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Immutable objects above the 4 GiB single-PUT threshold upload via S3 multipart with ETag + SHA-256 verification."""
+    s3 = boto3.client("s3", region_name="us-east-1")
+    bucket = "spicygov-test"
+    s3.create_bucket(Bucket=bucket)
+
+    # Use S3's real 5 MiB minimum part size with a 6 MiB payload (2 parts: 5 MiB + 1 MiB).
+    part_size = 5 * 1024 * 1024
+    monkeypatch.setattr(pp, "_IMMUTABLE_MULTIPART_THRESHOLD", part_size)
+    monkeypatch.setattr(pp, "_IMMUTABLE_MULTIPART_PART_SIZE", part_size)
+
+    payload = (b"SPICY-MULTIPART!" * (part_size // 16)) + (b"TAIL1234" * (128 * 1024))
+    blob = tmp_path / "resolver.sqlite3"
+    blob.write_bytes(payload)
+    digest = _sha256_file(blob)
+    key = "spicyentities/releases/test/resolver.sqlite3"
+    plan = [(blob.name, key, blob, len(payload), digest, "application/vnd.sqlite3")]
+
+    uploaded, skipped = pp._upload_immutable_objects(s3, bucket, "urn:test:v72", plan)
+    assert uploaded == [key]
+    assert skipped == []
+
+    head = s3.head_object(Bucket=bucket, Key=key)
+    assert head["ContentLength"] == len(payload)
+    assert head["Metadata"]["sha256"] == digest
+    assert head["ETag"].strip('"').endswith("-2")
+    assert s3.get_object(Bucket=bucket, Key=key)["Body"].read() == payload
+
+    # Re-running skips the already-verified immutable multipart object without re-uploading.
+    uploaded2, skipped2 = pp._upload_immutable_objects(s3, bucket, "urn:test:v72", plan)
+    assert uploaded2 == []
+    assert skipped2 == [key]
+
+
+@mock_aws
+def test_upload_immutable_multipart_aborts_cleanly_on_tamper_or_part_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Multipart path fails closed before S3 calls on local tamper and aborts upload on part failure."""
+    s3 = boto3.client("s3", region_name="us-east-1")
+    bucket = "spicygov-test"
+    s3.create_bucket(Bucket=bucket)
+
+    part_size = 5 * 1024 * 1024
+    monkeypatch.setattr(pp, "_IMMUTABLE_MULTIPART_THRESHOLD", part_size)
+    monkeypatch.setattr(pp, "_IMMUTABLE_MULTIPART_PART_SIZE", part_size)
+
+    payload = b"A" * (part_size + 1024)
+    blob = tmp_path / "big.parquet"
+    blob.write_bytes(payload)
+    approved = _sha256_file(blob)
+
+    # 1. Tamper after audit -> aborts BEFORE creating any multipart upload.
+    blob.write_bytes(b"B" * len(payload))
+    key = "spicyentities/releases/test/big.parquet"
+    plan = [(blob.name, key, blob, len(payload), approved, "application/vnd.apache.parquet")]
+    with pytest.raises(RuntimeError, match="changed"):
+        pp._upload_immutable_objects(s3, bucket, "urn:test:v72", plan)
+    assert s3.list_multipart_uploads(Bucket=bucket).get("Uploads", []) == []
+
+    # 2. Restore valid bytes; inject failure on part 2 -> multipart upload is aborted cleanly.
+    blob.write_bytes(payload)
+    orig_upload_part = s3.upload_part
+    aborted: list[str] = []
+    orig_abort = s3.abort_multipart_upload
+
+    def fail_part_two(**kwargs: Any) -> Any:
+        if kwargs["PartNumber"] == 2:
+            raise RuntimeError("injected part 2 transport failure")
+        return orig_upload_part(**kwargs)
+
+    def spy_abort(**kwargs: Any) -> Any:
+        aborted.append(kwargs["UploadId"])
+        return orig_abort(**kwargs)
+
+    monkeypatch.setattr(s3, "upload_part", fail_part_two)
+    monkeypatch.setattr(s3, "abort_multipart_upload", spy_abort)
+
+    with pytest.raises(RuntimeError, match="injected part 2"):
+        pp._upload_immutable_objects(s3, bucket, "urn:test:v72", plan)
+    assert len(aborted) == 1
+    assert s3.list_multipart_uploads(Bucket=bucket).get("Uploads", []) == []
+    assert s3.list_objects_v2(Bucket=bucket)["KeyCount"] == 0
+
+
+@mock_aws
 def test_existing_corrupt_pack_cannot_be_selected_by_metadata_only(tmp_path):
     cat_dir, _ = _build_synthetic_catalog(tmp_path / "compiled")
     export = tmp_path / "export"

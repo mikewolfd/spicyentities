@@ -621,6 +621,11 @@ def test_pluggable_seed_v73_extra_pools_and_org_redirects() -> None:
         ("John A. Smith", "John B. Smith"),
         ("John Alan Smith", "John Brian Smith"),
         ("A. Michael Smith", "B. Michael Smith"),
+        # P1-2: ambiguous sibling nicknames must never merge!
+        ("Ted Smith", "Ned Smith"),
+        ("Ted Smith", "Ed Smith"),
+        ("Hank Smith", "Harry Smith"),
+        ("Kate Smith", "Kathy Smith"),
     ],
 )
 def test_planted_negative_name_and_suffix_controls(witness_name: str, target_name: str) -> None:
@@ -1229,3 +1234,473 @@ def test_cli_run_end_to_end(tmp_path: Path) -> None:
     assert (out_dir / "benchmark-report.json").is_file()
     assert pq.read_table(out_dir / "entity-judgements.parquet").num_rows == 0
     assert pq.read_table(out_dir / "proposed-judgements.parquet").num_rows == 1
+
+
+# --- 5. Blind-Review Regression Tests (P1-1..P1-4, P2-1..P2-3) ------------------------------------
+
+
+@pytest.mark.parametrize(
+    "corp_raw",
+    [
+        "ACME CAPITAL LLC",
+        "GOLDMAN SACHS GROUP INC",
+        "VANGUARD GROUP INC /ADV/",
+    ],
+)
+def test_p1_1_edgar_corporate_strings_remain_non_person(corp_raw: str) -> None:
+    parsed = pc.parse_person_name(corp_raw, edgar_surname_first=True)
+    assert parsed.is_non_person is True
+    assert pc.is_valid_corroboration_name(parsed) is False
+
+
+def test_p1_1_edgar_last_suffix_first_and_first_last_swap_guard() -> None:
+    """Verify LAST JR/III FIRST parses cleanly while mixed-case FIRST LAST does not false-swap."""
+    p_jr = pc.parse_person_name("PHILLIPS JR CHARLES E", edgar_surname_first=True)
+    assert (p_jr.first, p_jr.middle, p_jr.last, p_jr.suffix) == ("charles", "e", "phillips", "jr")
+    assert pc.is_valid_corroboration_name(p_jr) is True
+
+    p_iii = pc.parse_person_name("Ford III Henry", edgar_surname_first=True)
+    assert (p_iii.first, p_iii.last, p_iii.suffix) == ("henry", "ford", "iii")
+    assert pc.is_valid_corroboration_name(p_iii) is True
+
+    # Mixed-case 2-token unambiguous given name must NOT invert into surname-first!
+    p_swap = pc.parse_person_name("Thomas James", edgar_surname_first=True)
+    assert (p_swap.first, p_swap.last) == ("thomas", "james")
+
+    # Leading title/honorific must NOT invert into surname-first!
+    p_dr = pc.parse_person_name("Dr. James Thomas", edgar_surname_first=True)
+    assert (p_dr.first, p_dr.last) == ("james", "thomas")
+
+    org_id = "org:0000000000000060"
+    cat = _catalog(
+        people=[
+            _person("person:w_jr", "Charles E. Phillips Jr."),
+            _person("person:s_jr", "PHILLIPS JR CHARLES E", primary_role="sec_insider"),
+            _person("person:w_swap", "James Thomas"),
+            _person("person:s_swap", "Thomas James", primary_role="sec_insider"),
+            # Non-sec-only profile (holds bioguide + sec_person) must never apply EDGAR inversion!
+            _person("person:w_multi", "Carter Owen"),
+            _person("person:s_multi", "Owen Carter", primary_role="legislator"),
+        ],
+        identifiers=[
+            _ident("ct_witness_appearance", "9300000000000001", person_id="person:w_jr"),
+            _ident("sec_person", "0009300001", person_id="person:s_jr"),
+            _ident("ct_witness_appearance", "9300000000000002", person_id="person:w_swap"),
+            _ident("sec_person", "0009300002", person_id="person:s_swap"),
+            _ident("ct_witness_appearance", "9300000000000003", person_id="person:w_multi"),
+            _ident("sec_person", "0009300003", person_id="person:s_multi"),
+            _ident("bioguide", "C009999", person_id="person:s_multi"),
+        ],
+        organizations=[_org(org_id, "Infor Corp", org_kind="sec_registrant")],
+        projected_relationships=[
+            _rel("ct_witness_appearance", "9300000000000001", "person:w_jr", "testified_representing", "sec", "0009300099", org_id),
+            _rel("sec_person", "0009300001", "person:s_jr", "director_of", "sec", "0009300099", org_id),
+            _rel("ct_witness_appearance", "9300000000000002", "person:w_swap", "testified_representing", "sec", "0009300099", org_id),
+            _rel("sec_person", "0009300002", "person:s_swap", "director_of", "sec", "0009300099", org_id),
+            _rel("ct_witness_appearance", "9300000000000003", "person:w_multi", "testified_representing", "sec", "0009300099", org_id),
+            _rel("sec_person", "0009300003", "person:s_multi", "director_of", "sec", "0009300099", org_id),
+        ],
+    )
+    res = pc.run_person_corroboration(cat)
+    assert [(p.witness_person_id, p.target_person_id) for p in res.proposals] == [("person:w_jr", "person:s_jr")]
+
+
+def test_p1_3_challenge_transitive_existing_positive_and_uf_reparenting(tmp_path: Path) -> None:
+    """Verify challenge replay catches transitive existing-positive chains AND UF reparenting strata."""
+    ts = datetime(2026, 12, 25, 0, 0, tzinfo=UTC)
+    cat = _catalog(
+        people=[
+            _person("person:a1", "Alpha One"),
+            _person("person:b1", "Beta One"),
+            _person("person:z1", "Zeta One"),
+            _person("person:z2", "Zeta Two"),
+        ],
+        identifiers=[
+            _ident("bioguide", "A000001", person_id="person:a1"),
+            _ident("lda_lobbyist", "1001", person_id="person:b1"),
+            _ident("ct_witness_appearance", "9400000000000001", person_id="person:z1"),
+            _ident("opm_plum_appointee", "plum:2024:9400000000000002", person_id="person:z2"),
+        ],
+        # Existing positive bridges a1 <-> b1 (note: b1 is NOT directly named in challenge.jsonl!)
+        judgements=[
+            _judgement(("bioguide", "A000001"), ("lda_lobbyist", "1001"), verdict="positive"),
+        ],
+        organizations=[],
+        projected_relationships=[],
+    )
+
+    # Proposal 1 (stratum_1) unions z1 <-> z2 (root = person:z1).
+    # Proposal 2 (stratum_2) unions b1 <-> z1 (reparents root from person:z1 -> person:a1!).
+    # Together with existing positive (a1 <-> b1), this transitively merges challenge pair (a1, z2)!
+    # Also include unlanded transitive chain (u1 <-> u_mid <-> u2).
+    proposals = pa.Table.from_pylist(
+        [
+            {
+                "judgement_id": guards.judgement_id(
+                    "person", ("ct_witness_appearance", "9400000000000001"), ("opm_plum_appointee", "plum:2024:9400000000000002"), ts
+                ),
+                "entity_kind": "person",
+                "left_source_system": "ct_witness_appearance",
+                "left_source_identifier": "9400000000000001",
+                "right_source_system": "opm_plum_appointee",
+                "right_source_identifier": "plum:2024:9400000000000002",
+                "judgement": "positive",
+                "evidence_grade": "E4",
+                "method_version": "person-corrob-opm_plum-overlap_or_gap_le_5y@v1",
+                "actor": pc.ACTOR,
+                "created_at": ts,
+                "retracted_at": None,
+                "rationale": "{}",
+                "audience": pc.DEFAULT_AUDIENCE,
+            },
+            {
+                "judgement_id": guards.judgement_id(
+                    "person", ("ct_witness_appearance", "9400000000000001"), ("lda_lobbyist", "1001"), ts
+                ),
+                "entity_kind": "person",
+                "left_source_system": "ct_witness_appearance",
+                "left_source_identifier": "9400000000000001",
+                "right_source_system": "lda_lobbyist",
+                "right_source_identifier": "1001",
+                "judgement": "positive",
+                "evidence_grade": "E4",
+                "method_version": "person-corrob-lda_lobbyist-overlap_or_gap_le_5y@v1",
+                "actor": pc.ACTOR,
+                "created_at": ts,
+                "retracted_at": None,
+                "rationale": "{}",
+                "audience": pc.DEFAULT_AUDIENCE,
+            },
+            {
+                "judgement_id": guards.judgement_id(
+                    "person", ("ct_witness_appearance", "9400000000000010"), ("lda_lobbyist", "999001"), ts
+                ),
+                "entity_kind": "person",
+                "left_source_system": "ct_witness_appearance",
+                "left_source_identifier": "9400000000000010",
+                "right_source_system": "lda_lobbyist",
+                "right_source_identifier": "999001",
+                "judgement": "positive",
+                "evidence_grade": "E4",
+                "method_version": "person-corrob-unlanded-overlap_or_gap_le_5y@v1",
+                "actor": pc.ACTOR,
+                "created_at": ts,
+                "retracted_at": None,
+                "rationale": "{}",
+                "audience": pc.DEFAULT_AUDIENCE,
+            },
+            {
+                "judgement_id": guards.judgement_id(
+                    "person", ("lda_lobbyist", "999001"), ("opm_plum_appointee", "plum:2024:9400000000000011"), ts
+                ),
+                "entity_kind": "person",
+                "left_source_system": "lda_lobbyist",
+                "left_source_identifier": "999001",
+                "right_source_system": "opm_plum_appointee",
+                "right_source_identifier": "plum:2024:9400000000000011",
+                "judgement": "positive",
+                "evidence_grade": "E4",
+                "method_version": "person-corrob-unlanded-overlap_or_gap_le_5y@v1",
+                "actor": pc.ACTOR,
+                "created_at": ts,
+                "retracted_at": None,
+                "rationale": "{}",
+                "audience": pc.DEFAULT_AUDIENCE,
+            },
+        ],
+        schema=pc.ENTITY_JUDGEMENTS_SCHEMA,
+    )
+
+    ch_path = tmp_path / "challenge_transitive.jsonl"
+    ch_path.write_text(
+        "\n".join(
+            [
+                json.dumps(
+                    {
+                        "item_id": "ch-transitive-landed",
+                        "category": "planted-transitive",
+                        "entity_kind": "person",
+                        "expected": "different",
+                        "left": {"system": "bioguide", "id": "A000001"},
+                        "right": {"system": "opm_plum_appointee", "id": "plum:2024:9400000000000002"},
+                    }
+                ),
+                json.dumps(
+                    {
+                        "item_id": "ch-transitive-unlanded",
+                        "category": "planted-unlanded-transitive",
+                        "entity_kind": "person",
+                        "expected": "different",
+                        "left": {"system": "ct_witness_appearance", "id": "9400000000000010"},
+                        "right": {"system": "opm_plum_appointee", "id": "plum:2024:9400000000000011"},
+                    }
+                ),
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    rep = pc.evaluate_against_challenge(proposals, cat, challenge_path=ch_path)
+    assert rep["passed"] is False
+    assert rep["violations_count"] == 2
+    assert {v["item_id"] for v in rep["violations"]} == {"ch-transitive-landed", "ch-transitive-unlanded"}
+    assert "person:ct_witness_appearance~opm_plum_appointee@person-corrob-opm_plum-overlap_or_gap_le_5y@v1" in rep["violating_strata"]
+    assert "person:ct_witness_appearance~lda_lobbyist@person-corrob-lda_lobbyist-overlap_or_gap_le_5y@v1" in rep["violating_strata"]
+    assert "person:ct_witness_appearance~lda_lobbyist@person-corrob-unlanded-overlap_or_gap_le_5y@v1" in rep["violating_strata"]
+
+
+def test_p1_4_littlesis_simultaneous_match_and_conflict_fails_closed(tmp_path: Path) -> None:
+    """When LittleSis has BOTH same_org_both AND only_left_org conflict, verdict MUST be 'conflict'."""
+    org_id = "org:0000000000000065"
+    org_sec = "0008887776"
+    cat = _catalog(
+        people=[
+            _person("person:w1", "Robert Jenkins", birth_year=None),
+            _person("person:t1", "ROBERT JENKINS", birth_year=1980, primary_role="executive_official"),
+        ],
+        identifiers=[
+            _ident("sec", org_sec, org_id=org_id, entity_kind="organization"),
+            _ident("ct_witness_appearance", "9500000000000001", person_id="person:w1"),
+            _ident("opm_plum_appointee", "plum:2024:9500000000000001", person_id="person:t1"),
+        ],
+        organizations=[_org(org_id, "Jenkins Industrial Corp", org_kind="sec_registrant")],
+        projected_relationships=[
+            _rel("ct_witness_appearance", "9500000000000001", "person:w1", "testified_representing", "sec", org_sec, org_id),
+            _rel("opm_plum_appointee", "plum:2024:9500000000000001", "person:t1", "appointed_to", "sec", org_sec, org_id),
+        ],
+    )
+    res = pc.run_person_corroboration(cat)
+    assert res.proposed_judgements.num_rows == 1
+
+    ls_dir = tmp_path / "ls_ambig_conflict"
+    ls_dir.mkdir()
+    with gzip.open(ls_dir / "entities.json.gz", "wt", encoding="utf-8") as fh:
+        json.dump(
+            [
+                {
+                    "type": "entities",
+                    "id": 100,
+                    "attributes": {
+                        "id": 100,
+                        "name": "Jenkins Industrial Corp",
+                        "primary_ext": "Org",
+                        "extensions": {"PublicCompany": {"sec_cik": "8887776"}},
+                    },
+                },
+                # LittleSis Person 201 matches both sides (same_org_both)
+                {
+                    "type": "entities",
+                    "id": 201,
+                    "attributes": {
+                        "id": 201,
+                        "name": "Robert Jenkins",
+                        "primary_ext": "Person",
+                        "start_date": "1980-03-01",
+                        "extensions": {"Person": {"name_first": "Robert", "name_last": "Jenkins"}},
+                    },
+                },
+                # LittleSis Person 202 at the SAME org conflicts with target's birth_year=1980 (only_left_org)
+                {
+                    "type": "entities",
+                    "id": 202,
+                    "attributes": {
+                        "id": 202,
+                        "name": "Robert Jenkins",
+                        "primary_ext": "Person",
+                        "start_date": "1948-05-01",
+                        "extensions": {"Person": {"name_first": "Robert", "name_last": "Jenkins"}},
+                    },
+                },
+            ],
+            fh,
+        )
+    with gzip.open(ls_dir / "relationships.json.gz", "wt", encoding="utf-8") as fh:
+        json.dump(
+            [
+                {"type": "relationships", "id": 301, "attributes": {"id": 301, "entity1_id": 201, "entity2_id": 100, "category_id": 1}},
+                {"type": "relationships", "id": 302, "attributes": {"id": 302, "entity1_id": 202, "entity2_id": 100, "category_id": 1}},
+            ],
+            fh,
+        )
+
+    rep = pc.evaluate_against_littlesis(res.proposed_judgements, cat, ls_dir)
+    assert rep["conflicts_total"] == 1
+    assert rep["confirmed_same_total"] == 0
+
+
+def test_p2_1_corpfam_symlink_refused(tmp_path: Path) -> None:
+    """Symlinks pointing into a CorpFam path (dir-level OR file-level) MUST be refused."""
+    corpfam_real = tmp_path / "secret_corpfam_enclave"
+    corpfam_real.mkdir()
+    with gzip.open(corpfam_real / "entities.json.gz", "wt", encoding="utf-8") as fh:
+        json.dump([], fh)
+    with gzip.open(corpfam_real / "relationships.json.gz", "wt", encoding="utf-8") as fh:
+        json.dump([], fh)
+
+    # 1. Directory symlink with benign name pointing to corpfam dir
+    benign_dir_link = tmp_path / "benign_dir"
+    benign_dir_link.symlink_to(corpfam_real)
+    cat = _catalog(people=[], identifiers=[], projected_relationships=[], organizations=[])
+    with pytest.raises(ValueError, match="CorpFam"):
+        pc.evaluate_against_littlesis(pc._empty_judgements_table(), cat, benign_dir_link)
+
+    # 2. Benign dir with symlinked entities.json.gz pointing to corpfam file
+    benign_host = tmp_path / "benign_host"
+    benign_host.mkdir()
+    (benign_host / "entities.json.gz").symlink_to(corpfam_real / "entities.json.gz")
+    (benign_host / "relationships.json.gz").symlink_to(corpfam_real / "relationships.json.gz")
+    with pytest.raises(ValueError, match="CorpFam"):
+        pc._load_littlesis_index(benign_host, target_surnames=frozenset())
+
+
+def test_p2_2_symmetric_hold_exclusion_on_targets_and_extra_pools() -> None:
+    """Target people touching revision/rep/quarantine holds are excluded in built-in AND extra pools."""
+    org_id = "org:0000000000000070"
+    rev_wk = guards.WITNESS_REVISION_HOLDS[1]
+    cat = _catalog(
+        people=[
+            _person("person:w1", "Oliver Queen"),
+            _person("person:t_builtin", "OLIVER QUEEN", primary_role="executive_official"),
+            _person("person:w2", "Felicity Smoak"),
+            _person("person:t_extra", "FELICITY SMOAK", primary_role="executive_official"),
+        ],
+        identifiers=[
+            _ident("ct_witness_appearance", "9600000000000001", person_id="person:w1"),
+            _ident("opm_plum_appointee", "plum:2024:9600000000000001", person_id="person:t_builtin"),
+            # Built-in target person also holds a WITNESS_REVISION_HOLDS witness_key!
+            _ident("ct_witness_appearance", rev_wk, person_id="person:t_builtin"),
+            _ident("ct_witness_appearance", "9600000000000002", person_id="person:w2"),
+            _ident("person_mention", "gsa-faca:9600000000000002", person_id="person:t_extra"),
+            # Extra-pool target person touches an open quarantine hold!
+            _ident("lda_lobbyist", "960002", person_id="person:t_extra"),
+        ],
+        review_queue=[
+            _queue_row(
+                "identity-review-quarantine",
+                ("ct_witness_appearance", "9600000000000099"),
+                ("lda_lobbyist", "960002"),
+                disposition="held",
+                ruling="owner-witness-quarantine-held",
+            )
+        ],
+        organizations=[_org(org_id, "Commerce Department")],
+        projected_relationships=[
+            _rel("ct_witness_appearance", "9600000000000001", "person:w1", "testified_representing", "federal_agencies", "doc", org_id),
+            _rel("opm_plum_appointee", "plum:2024:9600000000000001", "person:t_builtin", "appointed_to", "federal_agencies", "doc", org_id),
+            _rel("ct_witness_appearance", "9600000000000002", "person:w2", "testified_representing", "federal_agencies", "doc", org_id),
+        ],
+    )
+    extra_pool = pc.PersonOrgPool(
+        pool_slug="gsa_faca",
+        source_systems=("person_mention",),
+        relationship_types=("faca_committee_member_of",),
+        affiliations=[
+            pc.PersonOrgAffiliation(
+                person_id="person:t_extra",
+                source_system="person_mention",
+                source_identifier="gsa-faca:9600000000000002",
+                org_id=org_id,
+                relationship_type="faca_committee_member_of",
+                valid_from=date(2024, 5, 1),
+                valid_through=date(2024, 5, 1),
+                canonical_name="FELICITY SMOAK",
+            )
+        ],
+    )
+    res = pc.run_person_corroboration(cat, pc.CorroborationConfig(extra_pools=(extra_pool,)))
+    assert res.proposals == []
+    assert res.summary["diagnostics"]["excluded_target_person_touching_hold"] == 2
+
+
+def test_p2_3_unprojected_observed_span_null_end_is_point_in_time() -> None:
+    """Unprojected observed_span with valid_through=None must NOT be treated as is_current=True."""
+    org_id = "org:0000000000000075"
+    raw_rel_schema = pa.schema(
+        [
+            ("relationship_id", pa.string()),
+            ("relationship_key", pa.string()),
+            ("relationship_type", pa.string()),
+            ("subject_kind", pa.string()),
+            ("subject_system", pa.string()),
+            ("subject_identifier", pa.string()),
+            ("object_kind", pa.string()),
+            ("object_system", pa.string()),
+            ("object_identifier", pa.string()),
+            ("valid_from", pa.date32()),
+            ("valid_through", pa.date32()),
+            ("validity_basis", pa.string()),
+            ("evidence_locator", pa.string()),
+        ]
+    )
+    raw_rels = pa.Table.from_pylist(
+        [
+            # observed_span with vt=None in 1998 vs 2024 witness -> 26y gap -> MUST BE HELD!
+            {
+                "relationship_id": "rel-1",
+                "relationship_key": "opm_plum_appointee:plum:1998:9700000000000001|appointed_to|federal_agencies:doe",
+                "relationship_type": "appointed_to",
+                "subject_kind": "person",
+                "subject_system": "opm_plum_appointee",
+                "subject_identifier": "plum:1998:9700000000000001",
+                "object_kind": "organization",
+                "object_system": "federal_agencies",
+                "object_identifier": "doe",
+                "valid_from": date(1998, 1, 15),
+                "valid_through": None,
+                "validity_basis": "observed_span",
+                "evidence_locator": "opm-plum:1998#1",
+            },
+            # stated open-ended tenure with vt=None in 1998 vs 2024 witness -> is_current=True -> gap=0!
+            {
+                "relationship_id": "rel-2",
+                "relationship_key": "opm_plum_appointee:plum:1998:9700000000000002|appointed_to|federal_agencies:doe",
+                "relationship_type": "appointed_to",
+                "subject_kind": "person",
+                "subject_system": "opm_plum_appointee",
+                "subject_identifier": "plum:1998:9700000000000002",
+                "object_kind": "organization",
+                "object_system": "federal_agencies",
+                "object_identifier": "doe",
+                "valid_from": date(1998, 1, 15),
+                "valid_through": None,
+                "validity_basis": "stated",
+                "evidence_locator": "opm-plum:1998#2",
+            },
+        ],
+        schema=raw_rel_schema,
+    )
+    base_cat = _catalog(
+        people=[
+            _person("person:w_obs", "Victor Stone"),
+            _person("person:t_obs", "VICTOR STONE", primary_role="executive_official"),
+            _person("person:w_st", "Arthur Curry"),
+            _person("person:t_st", "ARTHUR CURRY", primary_role="executive_official"),
+        ],
+        identifiers=[
+            _ident("federal_agencies", "doe", org_id=org_id, entity_kind="organization"),
+            _ident("ct_witness_appearance", "9700000000000001", person_id="person:w_obs"),
+            _ident("opm_plum_appointee", "plum:1998:9700000000000001", person_id="person:t_obs"),
+            _ident("ct_witness_appearance", "9700000000000002", person_id="person:w_st"),
+            _ident("opm_plum_appointee", "plum:1998:9700000000000002", person_id="person:t_st"),
+        ],
+        organizations=[_org(org_id, "Energy Department")],
+        projected_relationships=[
+            _rel("ct_witness_appearance", "9700000000000001", "person:w_obs", "testified_representing", "federal_agencies", "doe", org_id, valid_from=date(2024, 5, 1), valid_through=date(2024, 5, 1)),
+            _rel("ct_witness_appearance", "9700000000000002", "person:w_st", "testified_representing", "federal_agencies", "doe", org_id, valid_from=date(2024, 5, 1), valid_through=date(2024, 5, 1)),
+        ],
+    )
+    cat = pc.CatalogTables(
+        people=base_cat.people,
+        entity_identifiers=base_cat.entity_identifiers,
+        entity_labels=base_cat.entity_labels,
+        entity_judgements=base_cat.entity_judgements,
+        projected_relationships=base_cat.projected_relationships,
+        review_queue=base_cat.review_queue,
+        entity_relationships=raw_rels,
+        organizations=base_cat.organizations,
+    )
+    res = pc.run_person_corroboration(cat)
+    assert [(p.witness_person_id, p.target_person_id) for p in res.proposals] == [("person:w_st", "person:t_st")]
+    gap_holds = [r for r in res.review_queue.to_pylist() if r["category"] == pc.CATEGORY_TEMPORAL_GAP]
+    assert len(gap_holds) == 1

@@ -181,6 +181,11 @@ _SINGLE_PARTICLES: frozenset[str] = frozenset(
     }
 )
 _EDGAR_SLASH_SUFFIX_RE = re.compile(r"\s*/[A-Za-z0-9]{2,6}/\s*$")
+_EDGAR_GENERATIONAL_SUFFIXES: frozenset[str] = frozenset({"jr", "sr", "ii", "iii", "iv", "v", "vi"})
+_KNOWN_GIVEN_NAMES: frozenset[str] = frozenset(
+    tok for pair in sdp.load_nickname_pairs() for tok in pair
+)
+_HONORIFIC_OR_TITLE_TOKENS: frozenset[str] = frozenset(sdp.HONORIFICS) | frozenset(sdp.LEADING_TITLES)
 _ORG_NORM_PUNCT_RE = re.compile(r"[^a-z0-9]+")
 _ORG_LEGAL_SUFFIX_RE = re.compile(
     r"\b(?:inc|incorporated|corp|corporation|co|company|llc|llp|lp|ltd|limited|plc|pc|pa|na|fsb|trust|holdings?|group)\b"
@@ -579,27 +584,52 @@ def parse_person_name(
     """Normalize a person name via ``spicy_docs_persons.normalize_person_name``.
 
     When ``edgar_surname_first=True`` (used for SEC Section 16 Form 4 ``sec_person`` names
-    stored in EDGAR ``LAST FIRST [MIDDLE] [SUFFIX]`` format without commas), inserts a comma
-    after the surname (respecting multi-token surname particles such as ``VAN DER`` / ``DE LA``)
-    before delegating to ``spicy_docs_persons.normalize_person_name``.
+    stored in EDGAR ``LAST [JR/III] FIRST [MIDDLE]`` format without commas):
+    - Checks ``spicy_docs_persons.non_person_reason`` BEFORE inserting any comma so corporate
+      names (e.g. ``ACME CAPITAL LLC``, ``VANGUARD GROUP INC /ADV/``) remain ``is_non_person=True``.
+    - Never inverts strings carrying leading titles/honorifics (e.g. ``Dr. James Thomas``) or
+      mixed-case 2-token strings whose first token is an unambiguous given name (e.g.
+      ``Thomas James``), preventing ``FIRST LAST`` false swaps.
+    - Preserves generational suffixes immediately after the surname (e.g. ``PHILLIPS JR CHARLES E``
+      -> ``PHILLIPS JR, CHARLES E``; ``Ford III Henry`` -> ``Ford III, Henry``) and compound
+      surname particles (``VAN DER``, ``DE LA``, etc.).
     """
     text = (raw or "").strip()
     if not text:
         return sdp.normalize_person_name("")
     if edgar_surname_first:
         cleaned = _EDGAR_SLASH_SUFFIX_RE.sub("", text).strip()
-        if "," not in cleaned:
-            parts = cleaned.split()
-            if len(parts) >= 2:
-                p0 = parts[0].lower().rstrip(".")
-                p1 = parts[1].lower().rstrip(".")
-                if len(parts) >= 4 and (p0, p1) in _DOUBLE_PARTICLES:
-                    cleaned = f"{parts[0]} {parts[1]} {parts[2]}, {' '.join(parts[3:])}"
-                elif len(parts) >= 3 and p0 in _SINGLE_PARTICLES:
-                    cleaned = f"{parts[0]} {parts[1]}, {' '.join(parts[2:])}"
-                else:
-                    cleaned = f"{parts[0]}, {' '.join(parts[1:])}"
-        return sdp.normalize_person_name(cleaned)
+        if sdp.non_person_reason(text) is not None or sdp.non_person_reason(cleaned) is not None:
+            return sdp.normalize_person_name(cleaned)
+        raw_norm = sdp.normalize_person_name(cleaned)
+        if raw_norm.is_non_person:
+            return raw_norm
+        if "," in cleaned:
+            return raw_norm
+        parts = cleaned.split()
+        if len(parts) < 2:
+            return raw_norm
+        p0 = parts[0].lower().rstrip(".")
+        if raw_norm.detected_titles or p0 in _HONORIFIC_OR_TITLE_TOKENS:
+            return raw_norm
+        # Guard against false-swapping mixed-case 2-token `FIRST LAST` strings like "Thomas James".
+        if len(parts) == 2 and not cleaned.isupper() and p0 in _KNOWN_GIVEN_NAMES:
+            return raw_norm
+        p1 = parts[1].lower().rstrip(".")
+        if len(parts) >= 4 and (p0, p1) in _DOUBLE_PARTICLES:
+            sur_end = 3
+        elif len(parts) >= 3 and p0 in _SINGLE_PARTICLES:
+            sur_end = 2
+        else:
+            sur_end = 1
+        # Include generational suffix attached directly to surname (e.g. `PHILLIPS JR CHARLES E`).
+        if (
+            sur_end < len(parts) - 1
+            and parts[sur_end].lower().rstrip(".") in _EDGAR_GENERATIONAL_SUFFIXES
+        ):
+            sur_end += 1
+        reordered = f"{' '.join(parts[:sur_end])}, {' '.join(parts[sur_end:])}"
+        return sdp.normalize_person_name(reordered)
     return sdp.normalize_person_name(text)
 
 
@@ -632,21 +662,18 @@ def surnames_compatible(a: sdp.NormalizedPersonName, b: sdp.NormalizedPersonName
 
 
 def _given_names_match(a_given: str, b_given: str) -> tuple[bool, str]:
-    """Compare normalized effective given names using ``spicy_docs_persons`` nickname tables."""
+    """Compare normalized effective given names strictly via ``spicy_docs_persons.given_names_compatible``."""
     if not a_given or not b_given or len(a_given) < 2 or len(b_given) < 2:
         return False, "invalid_given"
     if a_given == b_given:
         return True, "exact_given_surname"
-    if sdp.given_names_compatible(a_given, b_given):
-        return True, "nickname_given_surname"
-    # Explicit fallback through canonical_given_names / nicknames_for for complete coverage.
-    canon_a = set(sdp.canonical_given_names(a_given)) | {a_given}
-    canon_b = set(sdp.canonical_given_names(b_given)) | {b_given}
-    if canon_a & canon_b:
-        return True, "nickname_given_surname"
-    nicks_a = set(sdp.nicknames_for(a_given))
-    nicks_b = set(sdp.nicknames_for(b_given))
-    if (b_given in nicks_a) or (a_given in nicks_b):
+    if sdp.given_names_compatible(
+        a_given,
+        b_given,
+        allow_nicknames=True,
+        allow_initial=False,
+        allow_prefix=False,
+    ):
         return True, "nickname_given_surname"
     return False, "given_mismatch"
 
@@ -1498,7 +1525,9 @@ def run_person_corroboration(
                     stats["excluded_quarantined_target_edges"] += 1
                     continue
                 prof = profiles[cpid]
-                if cfg.exclude_people_touching_holds and prof.touches_quarantine_hold:
+                if cfg.exclude_people_touching_holds and (
+                    prof.touches_revision_or_rep_hold or prof.touches_quarantine_hold
+                ):
                     stats["excluded_target_person_touching_hold"] += 1
                     continue
                 if (tp.judicial_disallowed or rel_type in JUDICIAL_DISALLOWED_RELATIONSHIPS) and prof.is_judicial:
@@ -1547,7 +1576,8 @@ def run_person_corroboration(
             spid = ident_to_person.get((str(ssys), str(sid)))
             if not spid:
                 continue
-            dp = "unknown" if vbasis == "unknown" else "exact_day"
+            vbasis_norm = str(vbasis or "").strip().lower()
+            dp = "unknown" if vbasis_norm == "unknown" else "exact_day"
             locator = str(eloc) if eloc else f"entity-relationships:{rkey}"
             _ingest_edge(
                 subj_sys=str(ssys),
@@ -1559,7 +1589,7 @@ def run_person_corroboration(
                 rel_type=str(rtype),
                 valid_from=_coerce_date(vf),
                 valid_through=_coerce_date(vt),
-                is_current=(vt is None),
+                is_current=(vt is None and vbasis_norm == "stated"),
                 date_precision=dp,
                 locator=locator,
                 conflict=False,
@@ -1581,10 +1611,18 @@ def run_person_corroboration(
                     continue
                 if not _pool_accepts(tp, aff.source_system, aff.relationship_type, okind, is_witness_pool=False):
                     continue
+                if aff.source_system == "ct_witness_appearance" and aff.source_identifier in all_witness_key_holds:
+                    stats["excluded_witness_revision_or_rep_hold_edges"] += 1
+                    continue
                 if (aff.source_system, aff.source_identifier) in quarantined_keys:
                     stats["excluded_quarantined_target_edges"] += 1
                     continue
                 prof = profiles[cpid]
+                if cfg.exclude_people_touching_holds and (
+                    prof.touches_revision_or_rep_hold or prof.touches_quarantine_hold
+                ):
+                    stats["excluded_target_person_touching_hold"] += 1
+                    continue
                 if (
                     tp.judicial_disallowed or aff.relationship_type in JUDICIAL_DISALLOWED_RELATIONSHIPS
                 ) and prof.is_judicial:
@@ -1635,9 +1673,18 @@ def run_person_corroboration(
         stats["witness_org_bundles"] = len(witness_bundles)
         stats["witness_distinct_orgs"] = len(witness_by_org)
 
+        def _profile_uses_edgar_surname_first(prof: _PersonProfile) -> bool:
+            """Return True iff ``prof`` is purely an EDGAR ``sec_person`` profile with no non-SEC systems."""
+            if not prof.identifiers.get("sec_person"):
+                return False
+            if any(sys_k != "sec_person" for sys_k in prof.identifiers):
+                return False
+            return prof.primary_role in (None, "sec_insider")
+
         # Lazily parse names ONLY for people who participate in a shared org!
         def _parsed_names(prof: _PersonProfile, *, edgar: bool) -> list[sdp.NormalizedPersonName]:
-            cache = prof.parsed_names_edgar if edgar else prof.parsed_names_default
+            use_edgar = bool(edgar and _profile_uses_edgar_surname_first(prof))
+            cache = prof.parsed_names_edgar if use_edgar else prof.parsed_names_default
             if cache:
                 return cache
             raw_list = [prof.canonical_name] + [lbl for lbl in prof.labels if lbl != prof.canonical_name]
@@ -1645,7 +1692,7 @@ def run_person_corroboration(
             for raw in raw_list:
                 if not raw:
                     continue
-                p = parse_person_name(raw, edgar_surname_first=edgar)
+                p = parse_person_name(raw, edgar_surname_first=use_edgar)
                 sig = (p.first, p.middle, p.last, p.suffix)
                 if sig not in seen_keys:
                     seen_keys.add(sig)
@@ -2124,15 +2171,11 @@ def run_person_corroboration(
                 for j in range(i + 1, len(sub_keys)):
                     for pid_a in sub_groups[sub_keys[i]]:
                         pa_prof = profiles[pid_a]
-                        edgar_a = bool(pa_prof.identifiers.get("sec_person")) and not bool(
-                            pa_prof.identifiers.get("ct_witness_appearance")
-                        )
+                        edgar_a = _profile_uses_edgar_surname_first(pa_prof)
                         names_a = _parsed_names(pa_prof, edgar=edgar_a)
                         for pid_b in sub_groups[sub_keys[j]]:
                             pb_prof = profiles[pid_b]
-                            edgar_b = bool(pb_prof.identifiers.get("sec_person")) and not bool(
-                                pb_prof.identifiers.get("ct_witness_appearance")
-                            )
+                            edgar_b = _profile_uses_edgar_surname_first(pb_prof)
                             names_b = _parsed_names(pb_prof, edgar=edgar_b)
                             c_kind = check_person_signal_conflicts(
                                 names_a, names_b, pa_prof.birth_year, pb_prof.birth_year
@@ -2358,7 +2401,9 @@ def run_person_corroboration(
 def _assert_no_corpfam_path(path: Path | str | None) -> None:
     if path is None:
         return
-    if "corpfam" in str(path).lower():
+    raw_str = str(path).lower()
+    resolved_str = str(Path(path).resolve()).lower()
+    if "corpfam" in raw_str or "corpfam" in resolved_str:
         raise ValueError(
             f"Zero-circularity policy violated: person_corroboration evaluator MUST NEVER read CorpFam paths ({path})"
         )
@@ -2389,7 +2434,24 @@ def evaluate_against_challenge(
     tables = CatalogTables.from_dir(catalog) if isinstance(catalog, (Path, str)) else catalog
     items = [it for it in load_challenge(challenge_path) if it.get("entity_kind") == "person"]
 
-    # Collect every identifier named by person challenge items or proposals.
+    # Read existing active judgements FIRST so ALL active positive endpoints are resolved
+    # before querying entity_identifiers (ensuring transitive existing-positive chains never drop).
+    existing_j = _read_table(
+        tables.entity_judgements,
+        columns=[
+            "entity_kind",
+            "left_source_system",
+            "left_source_identifier",
+            "right_source_system",
+            "right_source_identifier",
+            "judgement",
+            "retracted_at",
+        ],
+    )
+    active_neg: set[tuple[tuple[str, str], tuple[str, str]]] = set()
+    active_pos: set[tuple[tuple[str, str], tuple[str, str]]] = set()
+    existing_pos_pairs: list[tuple[tuple[str, str], tuple[str, str]]] = []
+
     wanted_pairs: set[tuple[str, str]] = set()
     for it in items:
         wanted_pairs.add((it["left"]["system"], it["left"]["id"]))
@@ -2398,6 +2460,20 @@ def evaluate_against_challenge(
     for pr in prop_rows:
         wanted_pairs.add((str(pr["left_source_system"]), str(pr["left_source_identifier"])))
         wanted_pairs.add((str(pr["right_source_system"]), str(pr["right_source_identifier"])))
+
+    for row in existing_j.to_pylist():
+        if row.get("entity_kind") != "person" or row.get("retracted_at") is not None:
+            continue
+        left = (str(row["left_source_system"]), str(row["left_source_identifier"]))
+        right = (str(row["right_source_system"]), str(row["right_source_identifier"]))
+        pair = tuple(sorted((left, right)))
+        if row["judgement"] == "positive":
+            active_pos.add(pair)
+            existing_pos_pairs.append((left, right))
+            wanted_pairs.add(left)
+            wanted_pairs.add(right)
+        elif row["judgement"] == "negative":
+            active_neg.add(pair)
 
     con = duckdb.connect()
     try:
@@ -2431,37 +2507,16 @@ def evaluate_against_challenge(
     finally:
         con.close()
 
-    # Build closure over existing entities + existing active positive judgements + proposed positives.
+    # Build closure over existing entities + ALL existing active positive judgements + proposed positives.
     uf = _UnionFind()
-    existing_j = _read_table(
-        tables.entity_judgements,
-        columns=[
-            "entity_kind",
-            "left_source_system",
-            "left_source_identifier",
-            "right_source_system",
-            "right_source_identifier",
-            "judgement",
-            "retracted_at",
-        ],
-    )
-    active_neg: set[tuple[tuple[str, str], tuple[str, str]]] = set()
-    active_pos: set[tuple[tuple[str, str], tuple[str, str]]] = set()
-    for row in existing_j.to_pylist():
-        if row.get("entity_kind") != "person" or row.get("retracted_at") is not None:
-            continue
-        left = (str(row["left_source_system"]), str(row["left_source_identifier"]))
-        right = (str(row["right_source_system"]), str(row["right_source_identifier"]))
-        pair = tuple(sorted((left, right)))
-        if row["judgement"] == "positive":
-            active_pos.add(pair)
-            ea, eb = key_to_entity.get(left), key_to_entity.get(right)
-            if ea and eb:
-                uf.union(ea, eb)
-        elif row["judgement"] == "negative":
-            active_neg.add(pair)
+    for left, right in existing_pos_pairs:
+        ea = key_to_entity.get(left, f"key:{left[0]}:{left[1]}")
+        eb = key_to_entity.get(right, f"key:{right[0]}:{right[1]}")
+        uf.union(ea, eb)
 
-    proposed_by_comp: dict[str, set[str]] = defaultdict(set)
+    # Record (node, stratum_key) first, then map to final roots AFTER all unions complete so
+    # Union-Find reparenting never drops a violating stratum!
+    proposed_nodes_with_strata: list[tuple[str, str]] = []
     for pr in prop_rows:
         if pr.get("entity_kind") != "person" or pr.get("judgement") != "positive" or pr.get("retracted_at") is not None:
             continue
@@ -2471,10 +2526,14 @@ def evaluate_against_challenge(
         active_pos.add(pair)
         ea = key_to_entity.get(left, f"key:{left[0]}:{left[1]}")
         eb = key_to_entity.get(right, f"key:{right[0]}:{right[1]}")
-        root = uf.union(ea, eb)
+        uf.union(ea, eb)
         left_sys, right_sys = sorted((left[0], right[0]))
         stratum_key = f"person:{left_sys}~{right_sys}@{pr['method_version']}"
-        proposed_by_comp[root].add(stratum_key)
+        proposed_nodes_with_strata.append((ea, stratum_key))
+
+    proposed_by_comp: dict[str, set[str]] = defaultdict(set)
+    for node, stratum_key in proposed_nodes_with_strata:
+        proposed_by_comp[uf.find(node)].add(stratum_key)
 
     violations: list[dict[str, Any]] = []
     violating_strata: set[str] = set()
@@ -2486,8 +2545,14 @@ def evaluate_against_challenge(
         eb = key_to_entity.get(right)
         pair = tuple(sorted((left, right)))
         if ea is None or eb is None:
-            if it["expected"] == "different" and pair in active_pos:
-                violations.append({"item_id": it["item_id"], "category": it["category"], "violation": "positive-judgement"})
+            node_a = ea if ea is not None else f"key:{left[0]}:{left[1]}"
+            node_b = eb if eb is not None else f"key:{right[0]}:{right[1]}"
+            if it["expected"] == "different":
+                if uf.find(node_a) == uf.find(node_b):
+                    violations.append({"item_id": it["item_id"], "category": it["category"], "violation": "merged"})
+                    violating_strata.update(proposed_by_comp.get(uf.find(node_a), ()))
+                elif pair in active_pos:
+                    violations.append({"item_id": it["item_id"], "category": it["category"], "violation": "positive-judgement"})
             continue
         checked += 1
         same_comp = uf.find(ea) == uf.find(eb)
@@ -2564,6 +2629,8 @@ def _load_littlesis_index(
     _assert_no_corpfam_path(littlesis_dir)
     ent_path = littlesis_dir / "entities.json.gz"
     rel_path = littlesis_dir / "relationships.json.gz"
+    _assert_no_corpfam_path(ent_path)
+    _assert_no_corpfam_path(rel_path)
     if not ent_path.is_file() or not rel_path.is_file():
         raise FileNotFoundError(
             f"LittleSis enclave files missing under {littlesis_dir} "
@@ -2791,26 +2858,30 @@ def evaluate_against_littlesis(
         pid_info: dict[str, dict[str, Any]] = {}
         if needed_pids:
             con.register("v_pids", pa.table({"pid": pa.array(needed_pids, type=pa.string())}))
-            for pid, cname, byear in con.execute(
-                "SELECT p.person_id, p.canonical_name, p.birth_year FROM v_people p JOIN v_pids x ON x.pid = p.person_id"
+            for pid, cname, byear, prole in con.execute(
+                "SELECT p.person_id, p.canonical_name, p.birth_year, p.primary_role FROM v_people p JOIN v_pids x ON x.pid = p.person_id"
             ).fetchall():
                 pid_info[str(pid)] = {
                     "canonical_name": str(cname or ""),
                     "birth_year": int(byear) if byear is not None else None,
+                    "primary_role": str(prole) if prole else None,
                     "bioguides": set(),
                     "qids": set(),
+                    "systems": set(),
                 }
             for pid, s, v in con.execute(
                 """
                 SELECT i.person_id, i.source_system, i.source_identifier
                 FROM v_ids i JOIN v_pids x ON x.pid = i.person_id
-                WHERE i.entity_kind = 'person' AND i.source_system IN ('bioguide', 'wikidata')
+                WHERE i.entity_kind = 'person'
                 """
             ).fetchall():
+                info = pid_info[str(pid)]
+                info["systems"].add(str(s))
                 if s == "bioguide":
-                    pid_info[str(pid)]["bioguides"].add(str(v).upper())
+                    info["bioguides"].add(str(v).upper())
                 elif s == "wikidata":
-                    pid_info[str(pid)]["qids"].add(str(v).upper())
+                    info["qids"].add(str(v).upper())
 
         org_meta: dict[str, dict[str, Any]] = {
             oid: {"name_keys": set(), "sec_ciks": set(), "lda_regs": set(), "qids": set(), "raw_name": ""}
@@ -2866,8 +2937,18 @@ def evaluate_against_littlesis(
         rpid = key_to_pid.get((rs, ri))
         linfo = pid_info.get(lpid or "", {})
         rinfo = pid_info.get(rpid or "", {})
-        lp = parse_person_name(linfo.get("canonical_name"), edgar_surname_first=(ls == "sec_person"))
-        rp = parse_person_name(rinfo.get("canonical_name"), edgar_surname_first=(rs == "sec_person"))
+        l_edgar = (
+            ls == "sec_person"
+            and linfo.get("systems", set()) <= {"sec_person"}
+            and linfo.get("primary_role") in (None, "sec_insider")
+        )
+        r_edgar = (
+            rs == "sec_person"
+            and rinfo.get("systems", set()) <= {"sec_person"}
+            and rinfo.get("primary_role") in (None, "sec_insider")
+        )
+        lp = parse_person_name(linfo.get("canonical_name"), edgar_surname_first=l_edgar)
+        rp = parse_person_name(rinfo.get("canonical_name"), edgar_surname_first=r_edgar)
         for pn in (lp, rp):
             if pn.last:
                 target_surnames.add(pn.last)
@@ -2974,20 +3055,12 @@ def evaluate_against_littlesis(
             confirmed_same_total += 1
             ls_evidence = {"reason": "shared_littlesis_external_id", "littlesis_person_ids": same_ext_both}
         elif only_left_org or only_right_org:
-            # Explicit LittleSis biographical conflict at the shared org!
-            if same_org_both:
-                # Still conservative: if one LittleSis entity matches both AND another at the same org
-                # conflicts on middle/suffix, treat as conflict only when no unique match exists.
-                verdict = "conflict" if len(same_org_both) == 0 else "confirmed_same"
-                if verdict == "confirmed_same":
-                    confirmed_same_total += 1
-                else:
-                    conflicts_total += 1
-            else:
-                verdict = "conflict"
-                conflicts_total += 1
+            # Fail-closed for the >= 0.99 ratification gate: ANY org-linked biographical conflict
+            # on either side (even alongside a same_org_both match) marks the pair as "conflict".
+            verdict = "conflict"
+            conflicts_total += 1
             ls_evidence = {
-                "reason": "org_linked_biographical_conflict" if verdict == "conflict" else "org_linked_person_match",
+                "reason": "org_linked_biographical_conflict",
                 "same_org_both": sorted(same_org_both),
                 "only_left_org": sorted(only_left_org),
                 "only_right_org": sorted(only_right_org),

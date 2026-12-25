@@ -25,6 +25,7 @@ from spicyentities import build as seed_build
 from spicyentities.base_snapshot import freeze_base_snapshot, load_base_snapshot
 from spicyentities.connector_engine import EngineOptions, run_connectors
 from spicyentities.connector_spec import ConnectorContext, ConnectorInputPin
+from spicyentities.connectors.legiscan_state_bills import LegiScanStateBillsConnector
 from spicyentities.connectors.state_lobbying_and_travel import (
     StateLobbyingAndTravelConnector,
     resolve_base_state_legislatures,
@@ -780,6 +781,687 @@ def test_state_lobbying_co_ny_end_to_end_run_connectors_and_l4_projection(tmp_pa
     assert co_leg_count == 1
 
     # Verify DocSpec guards report 0 violations
+    for rule in relationship_episodes_guards():
+        q = rule["query"].replace("${object}", "relationship_episodes")
+        assert con.execute(q).fetchone()[0] == 0, rule["name"]
+    for rule in relationship_guards():
+        q = rule["query"].replace("${object}", "projected_relationships").replace("$as_of", f"'{AS_OF}'")
+        if "regexp_like" in q or "to_char" in q:
+            continue
+        assert con.execute(q).fetchone()[0] == 0, rule["name"]
+
+
+# ---------------------------------------------------------------------------
+# Round-1 Blind Code Review Regressions (BLOCKER 1, BLOCKER 2, WARNING 3-5, NIT 6)
+# ---------------------------------------------------------------------------
+
+
+def test_redirect_provenance_self_loop_suppression_vs_active_ror_self_loop() -> None:
+    """BLOCKER 1: Self-loop omission follows redirect provenance (not a hardcoded ROR predicate list):
+    (a) Redirected non-ROR historical edges (granted_to, state_charter_merged_into) that collapse to
+        subject_entity_id = object_entity_id omit cleanly with 0 guard:relationship-self-loop violations,
+        while valid lobbies_for in_house self-filers remain allowed even across a redirect.
+    (b) Active non-redirected ror_parent_of self-loops are NOT suppressed and ARE caught by
+        guard:relationship-self-loop.
+    """
+    # Part (a): redirected non-ROR historical self-loops omit cleanly; lobbies_for in_house stays allowed
+    con_a = duckdb.connect()
+    con_a.execute(
+        """
+        CREATE TABLE people (person_id VARCHAR, audience VARCHAR);
+        CREATE TABLE organizations AS SELECT * FROM (VALUES
+            ('org:nyu_active', 'publishable'),
+            ('org:poly_merged', 'publishable')
+        ) AS t(org_id, audience);
+        CREATE TABLE entity_redirects AS SELECT * FROM (VALUES
+            ('org:poly_merged', 'org:nyu_active')
+        ) AS t(superseded_id, current_id);
+        CREATE TABLE entity_identifiers AS SELECT * FROM (VALUES
+            ('organization', 'sam', 'UEINYU000001', NULL::VARCHAR, 'org:nyu_active', NULL::DATE, NULL::DATE, 'publishable'),
+            ('organization', 'ipeds_unitid', '194541', NULL::VARCHAR, 'org:poly_merged', DATE '1900-01-01', DATE '2014-01-01', 'publishable'),
+            ('organization', 'state_charter', 'ny:poly-old', NULL::VARCHAR, 'org:poly_merged', DATE '1900-01-01', DATE '2014-01-01', 'publishable')
+        ) AS t(entity_kind, source_system, source_identifier, person_id, org_id, valid_from, valid_through, audience);
+        CREATE TABLE entity_judgements (
+            entity_kind VARCHAR, left_source_system VARCHAR, left_source_identifier VARCHAR,
+            right_source_system VARCHAR, right_source_identifier VARCHAR,
+            judgement VARCHAR, retracted_at TIMESTAMP
+        );
+        CREATE TABLE entity_relationships AS SELECT * FROM (VALUES
+            -- Redirected non-ROR granted_to (NYU -> merged Polytechnic NYU) -> suppressed
+            ('r1', 'k:redir_grant', 'granted_to', 'organization', 'sam', 'UEINYU000001',
+             'organization', 'ipeds_unitid', '194541',
+             DATE '2012-07-01', DATE '2013-06-30', 'tax_year', NULL::DATE, NULL::DATE,
+             NULL::VARCHAR, 'irs990:schedule-i-grants', 'loc1', 'publishable'),
+            -- Redirected non-ROR state_charter_merged_into (merged charter -> NYU) -> suppressed
+            ('r2', 'k:redir_merge', 'state_charter_merged_into', 'organization', 'state_charter', 'ny:poly-old',
+             'organization', 'sam', 'UEINYU000001',
+             DATE '2014-01-01', DATE '2014-01-01', 'stated', NULL::DATE, NULL::DATE,
+             NULL::VARCHAR, 'ny_dos:mergers', 'loc2', 'publishable'),
+            -- Redirected lobbies_for with role_detail='in_house' -> MUST remain projected (valid self-filer!)
+            ('r3', 'k:redir_inhouse', 'lobbies_for', 'organization', 'ipeds_unitid', '194541',
+             'organization', 'sam', 'UEINYU000001',
+             DATE '2012-01-01', DATE '2012-12-31', 'filing_period', NULL::DATE, NULL::DATE,
+             'in_house', 'lda:filings', 'loc3', 'publishable')
+        ) AS t(relationship_id, relationship_key, relationship_type,
+               subject_kind, subject_system, subject_identifier,
+               object_kind, object_system, object_identifier,
+               valid_from, valid_through, validity_basis, first_observed_on, last_observed_on,
+               role_detail, asserted_by, evidence_locator, audience);
+        """
+    )
+    pr_a = _run_l4(con_a, AS_OF)
+    assert "k:redir_grant" not in pr_a
+    assert "k:redir_merge" not in pr_a
+    assert "k:redir_inhouse" in pr_a
+    assert pr_a["k:redir_inhouse"]["is_current"] is False
+    self_loop_guard = next(r for r in relationship_guards() if r["name"] == "guard:relationship-self-loop")
+    q_a = self_loop_guard["query"].replace("${object}", "projected_relationships").replace("$as_of", f"'{AS_OF}'")
+    assert con_a.execute(q_a).fetchone()[0] == 0
+
+    # Part (b): active non-redirected ror_parent_of self-loop MUST NOT be silently hidden -> caught by guard!
+    con_b = duckdb.connect()
+    con_b.execute(
+        """
+        CREATE TABLE people (person_id VARCHAR, audience VARCHAR);
+        CREATE TABLE organizations AS SELECT * FROM (VALUES
+            ('org:active_ror', 'publishable')
+        ) AS t(org_id, audience);
+        CREATE TABLE entity_redirects (superseded_id VARCHAR, current_id VARCHAR);
+        CREATE TABLE entity_identifiers AS SELECT * FROM (VALUES
+            ('organization', 'ror', 'https://ror.org/01active1', NULL::VARCHAR, 'org:active_ror', NULL::DATE, NULL::DATE, 'publishable'),
+            ('organization', 'ror', 'https://ror.org/01active2', NULL::VARCHAR, 'org:active_ror', NULL::DATE, NULL::DATE, 'publishable')
+        ) AS t(entity_kind, source_system, source_identifier, person_id, org_id, valid_from, valid_through, audience);
+        CREATE TABLE entity_judgements (
+            entity_kind VARCHAR, left_source_system VARCHAR, left_source_identifier VARCHAR,
+            right_source_system VARCHAR, right_source_identifier VARCHAR,
+            judgement VARCHAR, retracted_at TIMESTAMP
+        );
+        CREATE TABLE entity_relationships AS SELECT * FROM (VALUES
+            ('r1', 'k:active_ror_self', 'ror_parent_of', 'organization', 'ror', 'https://ror.org/01active1',
+             'organization', 'ror', 'https://ror.org/01active2',
+             DATE '2025-01-01', NULL::DATE, 'snapshot', NULL::DATE, NULL::DATE,
+             NULL::VARCHAR, 'ror:relationships', 'loc1', 'publishable')
+        ) AS t(relationship_id, relationship_key, relationship_type,
+               subject_kind, subject_system, subject_identifier,
+               object_kind, object_system, object_identifier,
+               valid_from, valid_through, validity_basis, first_observed_on, last_observed_on,
+               role_detail, asserted_by, evidence_locator, audience);
+        """
+    )
+    pr_b = _run_l4(con_b, AS_OF)
+    assert "k:active_ror_self" in pr_b
+    q_b = self_loop_guard["query"].replace("${object}", "projected_relationships").replace("$as_of", f"'{AS_OF}'")
+    assert con_b.execute(q_b).fetchone()[0] == 1
+
+
+def test_committee_member_cm_canonical_preserves_object_current_id_both_directions() -> None:
+    """BLOCKER 2: cm_canonical deduplication must NEVER cross current vs. expired endpoints:
+    (a) Active seat via current org_mention + expired house_committee hsaa00 on the same committee entity
+        must keep the active seat at is_current=True (NOT rewritten onto expired hsaa00!).
+    (b) Expired open-ended org_mention (judged only to expired hsold0) + ended seat on current hszz01
+        on the same committee entity must keep the expired open-ended mention at is_current=False
+        (NOT rewritten onto current hszz01!).
+    (c) Current org_mention + current house_committee hszz02 still collapse onto one canonical key.
+    """
+    con = duckdb.connect()
+    con.execute(
+        """
+        CREATE TABLE people AS SELECT * FROM (VALUES
+            ('person:rep_1', 'publishable')
+        ) AS t(person_id, audience);
+
+        CREATE TABLE organizations AS SELECT * FROM (VALUES
+            ('org:comm_a', 'publishable'),
+            ('org:comm_b', 'publishable'),
+            ('org:comm_c', 'publishable')
+        ) AS t(org_id, audience);
+
+        CREATE TABLE entity_redirects (superseded_id VARCHAR, current_id VARCHAR);
+
+        CREATE TABLE entity_identifiers AS SELECT * FROM (VALUES
+            ('person', 'bioguide', 'R000001', 'person:rep_1', NULL, NULL::DATE, NULL::DATE, 'publishable'),
+            -- Committee A: expired hsaa00 + current hszz00
+            ('organization', 'house_committee', 'hsaa00', NULL, 'org:comm_a', DATE '2015-01-01', DATE '2016-12-31', 'publishable'),
+            ('organization', 'house_committee', 'hszz00', NULL, 'org:comm_a', DATE '2017-01-01', NULL::DATE, 'publishable'),
+            -- Committee B: expired hsold0 + current hszz01
+            ('organization', 'house_committee', 'hsold0', NULL, 'org:comm_b', DATE '2015-01-01', DATE '2016-12-31', 'publishable'),
+            ('organization', 'house_committee', 'hszz01', NULL, 'org:comm_b', DATE '2017-01-01', NULL::DATE, 'publishable'),
+            -- Committee C: current hszz02
+            ('organization', 'house_committee', 'hszz02', NULL, 'org:comm_c', DATE '2017-01-01', NULL::DATE, 'publishable')
+        ) AS t(entity_kind, source_system, source_identifier, person_id, org_id, valid_from, valid_through, audience);
+
+        CREATE TABLE entity_judgements AS SELECT * FROM (VALUES
+            -- m_comm_a -> current hszz00 (current mention!)
+            ('organization', 'org_mention', 'm_comm_a', 'house_committee', 'hszz00', 'positive', NULL::TIMESTAMP),
+            -- m_comm_b_old -> expired hsold0 ONLY (expired mention!)
+            ('organization', 'org_mention', 'm_comm_b_old', 'house_committee', 'hsold0', 'positive', NULL::TIMESTAMP),
+            -- m_comm_c -> current hszz02 (current mention!)
+            ('organization', 'org_mention', 'm_comm_c', 'house_committee', 'hszz02', 'positive', NULL::TIMESTAMP)
+        ) AS t(entity_kind, left_source_system, left_source_identifier,
+               right_source_system, right_source_identifier, judgement, retracted_at);
+
+        CREATE TABLE entity_relationships AS SELECT * FROM (VALUES
+            -- Direction (a): expired hsaa00 historical seat + active current org_mention seat on org:comm_a
+            ('r1', 'k:cm_a_exp', 'committee_member', 'person', 'bioguide', 'R000001',
+             'organization', 'house_committee', 'hsaa00',
+             DATE '2015-01-03', DATE '2016-12-31', 'congress', NULL::DATE, NULL::DATE,
+             NULL::VARCHAR, 'congress:committees', 'loc1', 'publishable'),
+            ('r2', 'k:cm_a_act', 'committee_member', 'person', 'bioguide', 'R000001',
+             'organization', 'org_mention', 'm_comm_a',
+             DATE '2025-01-03', NULL::DATE, 'congress', NULL::DATE, NULL::DATE,
+             NULL::VARCHAR, 'clerk:assignments', 'loc2', 'publishable'),
+
+            -- Direction (b): ended current hszz01 seat + open-ended expired org_mention seat on org:comm_b
+            ('r3', 'k:cm_b_ended_cur', 'committee_member', 'person', 'bioguide', 'R000001',
+             'organization', 'house_committee', 'hszz01',
+             DATE '2017-01-03', DATE '2018-12-31', 'congress', NULL::DATE, NULL::DATE,
+             NULL::VARCHAR, 'congress:committees', 'loc3', 'publishable'),
+            ('r4', 'k:cm_b_open_exp', 'committee_member', 'person', 'bioguide', 'R000001',
+             'organization', 'org_mention', 'm_comm_b_old',
+             DATE '2015-06-01', NULL::DATE, 'congress', NULL::DATE, NULL::DATE,
+             NULL::VARCHAR, 'clerk:legacy', 'loc4', 'publishable'),
+
+            -- Control (c): current org_mention + current house_committee on org:comm_c collapse to hszz02
+            ('r5', 'k:cm_c_hc', 'committee_member', 'person', 'bioguide', 'R000001',
+             'organization', 'house_committee', 'hszz02',
+             DATE '2025-01-03', NULL::DATE, 'congress', NULL::DATE, NULL::DATE,
+             NULL::VARCHAR, 'congress:committees', 'loc5', 'publishable'),
+            ('r6', 'k:cm_c_mention', 'committee_member', 'person', 'bioguide', 'R000001',
+             'organization', 'org_mention', 'm_comm_c',
+             DATE '2025-01-03', NULL::DATE, 'congress', NULL::DATE, NULL::DATE,
+             NULL::VARCHAR, 'clerk:assignments', 'loc6', 'publishable')
+        ) AS t(relationship_id, relationship_key, relationship_type,
+               subject_kind, subject_system, subject_identifier,
+               object_kind, object_system, object_identifier,
+               valid_from, valid_through, validity_basis, first_observed_on, last_observed_on,
+               role_detail, asserted_by, evidence_locator, audience);
+        """
+    )
+
+    pr = _run_l4(con, AS_OF)
+
+    # Direction (a): active seat stayed on m_comm_a with is_current=True; expired hsaa00 stayed is_current=False
+    assert pr["k:cm_a_act"]["object_identifier"] == "m_comm_a"
+    assert pr["k:cm_a_act"]["is_current"] is True
+    assert pr["k:cm_a_exp"]["object_identifier"] == "hsaa00"
+    assert pr["k:cm_a_exp"]["is_current"] is False
+
+    # Direction (b): expired open-ended mention stayed on m_comm_b_old with is_current=False (0 leak!)
+    assert pr["k:cm_b_open_exp"]["object_identifier"] == "m_comm_b_old"
+    assert pr["k:cm_b_open_exp"]["is_current"] is False
+    assert pr["k:cm_b_ended_cur"]["object_identifier"] == "hszz01"
+    assert pr["k:cm_b_ended_cur"]["is_current"] is False
+
+    # Control (c): current org_mention + current house_committee still dedup cleanly onto hszz02
+    assert "k:cm_c_hc" in pr
+    assert "k:cm_c_mention" not in pr
+    assert pr["k:cm_c_hc"]["object_identifier"] == "hszz02"
+    assert pr["k:cm_c_hc"]["is_current"] is True
+
+
+def test_mention_id_pub_scoped_to_current_identifiers() -> None:
+    """WARNING 5: When a mention links to an entity holding both a current publishable ID and an expired
+    internal_evidence_only ID, id_pub evaluates over current IDs so active edges remain publishable;
+    when NO current ID exists, fail-closed audience still evaluates over historical IDs."""
+    con = duckdb.connect()
+    con.execute(
+        """
+        CREATE TABLE people (person_id VARCHAR, audience VARCHAR);
+        CREATE TABLE organizations AS SELECT * FROM (VALUES
+            ('org:subj', 'publishable'),
+            ('org:mixed', 'publishable')
+        ) AS t(org_id, audience);
+        CREATE TABLE entity_redirects (superseded_id VARCHAR, current_id VARCHAR);
+        CREATE TABLE entity_identifiers AS SELECT * FROM (VALUES
+            ('organization', 'sam', 'UEISUBJ00001', NULL::VARCHAR, 'org:subj', NULL::DATE, NULL::DATE, 'publishable'),
+            ('organization', 'sam', 'UEIMIXPUB001', NULL::VARCHAR, 'org:mixed', DATE '2018-01-01', NULL::DATE, 'publishable'),
+            ('organization', 'legacy_id', 'OLDINT001', NULL::VARCHAR, 'org:mixed', DATE '2010-01-01', DATE '2015-12-31', 'internal_evidence_only'),
+            ('organization', 'legacy_id', 'OLDPUB001', NULL::VARCHAR, 'org:mixed', DATE '2010-01-01', DATE '2015-12-31', 'publishable')
+        ) AS t(entity_kind, source_system, source_identifier, person_id, org_id, valid_from, valid_through, audience);
+        CREATE TABLE entity_judgements AS SELECT * FROM (VALUES
+            -- m_mixed links to BOTH current publishable UEIMIXPUB001 and expired internal OLDINT001
+            ('organization', 'org_mention', 'm_mixed', 'sam', 'UEIMIXPUB001', 'positive', NULL::TIMESTAMP),
+            ('organization', 'org_mention', 'm_mixed', 'legacy_id', 'OLDINT001', 'positive', NULL::TIMESTAMP),
+            -- m_hist_only links ONLY to expired OLDPUB001 + expired internal OLDINT001 (0 current IDs)
+            ('organization', 'org_mention', 'm_hist_only', 'legacy_id', 'OLDPUB001', 'positive', NULL::TIMESTAMP),
+            ('organization', 'org_mention', 'm_hist_only', 'legacy_id', 'OLDINT001', 'positive', NULL::TIMESTAMP)
+        ) AS t(entity_kind, left_source_system, left_source_identifier,
+               right_source_system, right_source_identifier, judgement, retracted_at);
+        CREATE TABLE entity_relationships AS SELECT * FROM (VALUES
+            ('r1', 'k:mixed_active', 'lobbies_for', 'organization', 'sam', 'UEISUBJ00001',
+             'organization', 'org_mention', 'm_mixed',
+             DATE '2025-01-01', NULL::DATE, 'filing_period', NULL::DATE, NULL::DATE,
+             NULL::VARCHAR, 'lda:filings', 'loc1', 'publishable'),
+            ('r2', 'k:hist_only', 'lobbies_for', 'organization', 'sam', 'UEISUBJ00001',
+             'organization', 'org_mention', 'm_hist_only',
+             DATE '2012-01-01', DATE '2012-12-31', 'filing_period', NULL::DATE, NULL::DATE,
+             NULL::VARCHAR, 'lda:filings', 'loc2', 'publishable')
+        ) AS t(relationship_id, relationship_key, relationship_type,
+               subject_kind, subject_system, subject_identifier,
+               object_kind, object_system, object_identifier,
+               valid_from, valid_through, validity_basis, first_observed_on, last_observed_on,
+               role_detail, asserted_by, evidence_locator, audience);
+        """
+    )
+
+    pr = _run_l4(con, AS_OF)
+    assert pr["k:mixed_active"]["audience"] == "publishable"
+    assert pr["k:mixed_active"]["is_current"] is True
+    ep_mixed_aud = con.execute(
+        "SELECT audience FROM relationship_episodes WHERE relationship_key = 'k:mixed_active'"
+    ).fetchone()[0]
+    assert ep_mixed_aud == "publishable"
+
+    assert pr["k:hist_only"]["audience"] == "internal_evidence_only"
+    assert pr["k:hist_only"]["is_current"] is False
+
+
+def test_state_legislature_tier1_ocd_whole_legislature_name_guard_and_audience_filter(tmp_path: Path) -> None:
+    """WARNING 3 & NIT 6: Tier-1 ocd_organization candidates enforce the whole-legislature name guard
+    (rejecting single chambers and executive bodies that share org_kind='state_legislative_body', while
+    cleanly selecting the whole legislature from a bicameral 3-org OpenStates triad) and require
+    i.audience = 'publishable' with scratch_dir forwarding."""
+    base_dir = tmp_path / "base_ocd"
+    base_dir.mkdir(parents=True, exist_ok=True)
+    orgs = pa.table({
+        "org_id": [
+            # CO: single chamber + executive ONLY (both org_kind='state_legislative_body' per openstates.py!)
+            "org:co_senate",
+            "org:co_exec",
+            # NY: single chamber ONLY with org_kind='state_legislative_body'
+            "org:ny_assembly_ocd",
+            # WA: full bicameral 3-org OpenStates triad (all org_kind='state_legislative_body')
+            "org:wa_leg",
+            "org:wa_senate",
+            "org:wa_house",
+            # OR: whole legislature name, but identifier has audience='internal_evidence_only' -> rejected!
+            "org:or_leg_internal_id",
+        ],
+        "canonical_name": [
+            "Colorado Senate",
+            "Office of the Governor",
+            "New York State Assembly",
+            "Washington State Legislature",
+            "Washington State Senate",
+            "Washington House of Representatives",
+            "Oregon Legislative Assembly",
+        ],
+        "org_kind": ["state_legislative_body"] * 7,
+        "state": ["CO", "CO", "NY", "WA", "WA", "WA", "OR"],
+        "status": ["active"] * 7,
+        "audience": ["publishable"] * 7,
+    })
+    ids = pa.table({
+        "entity_kind": ["organization"] * 7,
+        "source_system": ["ocd_organization"] * 7,
+        "source_identifier": [
+            "ocd-organization/11111111-1111-4111-8111-111111111111",
+            "ocd-organization/22222222-2222-4222-8222-222222222222",
+            "ocd-organization/33333333-3333-4333-8333-333333333333",
+            "ocd-organization/44444444-4444-4444-8444-444444444444",
+            "ocd-organization/55555555-5555-4555-8555-555555555555",
+            "ocd-organization/66666666-6666-4666-8666-666666666666",
+            "ocd-organization/77777777-7777-4777-8777-777777777777",
+        ],
+        "person_id": pa.array([None] * 7, type=pa.string()),
+        "org_id": orgs["org_id"],
+        "is_primary": [True] * 7,
+        "valid_from": pa.array([None] * 7, type=pa.date32()),
+        "valid_through": pa.array([None] * 7, type=pa.date32()),
+        "audience": [
+            "publishable",
+            "publishable",
+            "publishable",
+            "publishable",
+            "publishable",
+            "publishable",
+            "internal_evidence_only",
+        ],
+    })
+    orgs_p = base_dir / "organizations.parquet"
+    ids_p = base_dir / "entity_identifiers.parquet"
+    pq.write_table(orgs, orgs_p)
+    pq.write_table(ids, ids_p)
+
+    scratch_dir = tmp_path / "duck_scratch"
+    resolved = resolve_base_state_legislatures(
+        {"linked/organizations": orgs_p, "linked/entity-identifiers": ids_p},
+        as_of=AS_OF_DATE,
+        scratch_dir=scratch_dir,
+    )
+
+    assert "CO" not in resolved, "Single chamber / executive must never match whole CO legislature"
+    assert "NY" not in resolved, "Single chamber NY Assembly must never match whole NY legislature"
+    assert "OR" not in resolved, "Non-publishable identifier must not resolve as canonical legislature"
+    assert resolved == {
+        "WA": ("ocd_organization", "ocd-organization/44444444-4444-4444-8444-444444444444"),
+    }
+
+
+def test_legiscan_state_bills_tier2_and_phase1a_to_phase1b_tier3_reuse(tmp_path: Path) -> None:
+    """WARNING 4: Two-phase run_connectors() co-running Phase-1A StateLobbyingAndTravelConnector +
+    Phase-1B LegiScanStateBillsConnector proves:
+    - CO targets existing Tier-2 cisa_dotgov_org:dotgov:coleg.gov in BOTH phases (0 duplicates);
+    - NY mints Tier-3 state_legislature:state-leg:us-ny in Phase 1A and Phase-1B LegiScanStateBillsConnector
+      reuses it cleanly with 0 duplicate entity_obs / obs_conflict / Stage 4C identifier-conflict;
+    - Both CO and NY state_lobbied_bill assertions project 100% to L4 as publishable with 0 guard violations.
+    """
+    project = seed_build.write_catalog_declarations(tmp_path / "datamap")
+    ledger_path = write_fixture_ledger(tmp_path / "ledger")
+    fake_docspec = tmp_path / "mock-docspec"
+    fake_docspec.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    fake_docspec.chmod(0o700)
+    res = seed_build.build_seed_release(
+        tmp_path / "base-cat",
+        backend=_OfflineDdkBackend(),
+        docspec=fake_docspec,
+        project_path=project,
+        first_release=True,
+        fixture_only=True,
+    )
+    snap_dir = tmp_path / "base_snap"
+    snap_manifest = freeze_base_snapshot(
+        catalog_dir=res.catalog_dir,
+        data_dir=res.data_dir,
+        output_dir=snap_dir,
+        ledger_path=ledger_path,
+    )
+    snap = load_base_snapshot(snap_dir, expected_lock_sha256=snap_manifest.lock_sha256)
+
+    # Pick an active publishable base legislator (bioguide) for primary sponsor linkage
+    ppl_rows = pq.read_table(snap.tables["linked/people"]).to_pylist()
+    id_rows_base = pq.read_table(snap.tables["linked/entity-identifiers"]).to_pylist()
+    bio_by_pid = {
+        r["person_id"]: r["source_identifier"]
+        for r in id_rows_base
+        if r["entity_kind"] == "person" and r["source_system"] == "bioguide" and r["person_id"]
+    }
+    leg_cands = [
+        (r["person_id"], bio_by_pid[r["person_id"]], r["canonical_name"])
+        for r in ppl_rows
+        if r["person_id"] in bio_by_pid
+        and r["status"] == "active"
+        and r["audience"] == "publishable"
+        and r["primary_role"] == "legislator"
+    ]
+    assert len(leg_cands) >= 2
+    co_pid, co_bio, co_leg_name = leg_cands[0]
+    ny_pid, ny_bio, ny_leg_name = leg_cands[1]
+
+    # Seed CO whole-legislature cisa_dotgov_org + NY lower-chamber distractor into frozen snapshot
+    orgs_p = snap.tables["linked/organizations"]
+    ids_p = snap.tables["linked/entity-identifiers"]
+    lbls_p = snap.tables["linked/entity-labels"]
+    orgs_tbl = pq.read_table(orgs_p)
+    ids_tbl = pq.read_table(ids_p)
+    lbls_tbl = pq.read_table(lbls_p)
+
+    pq.write_table(
+        pa.concat_tables([
+            orgs_tbl,
+            pa.Table.from_pylist(
+                [
+                    {
+                        "org_id": "ref_org:14d13ddad8bb3134",
+                        "canonical_name": "Colorado General Assembly",
+                        "org_kind": "state_or_local_government",
+                        "parent_org_id": None,
+                        "state": "CO",
+                        "country": "US",
+                        "status": "active",
+                        "audience": "publishable",
+                    },
+                    {
+                        "org_id": "ref_org:52bd5d746d670be5",
+                        "canonical_name": "New York State Assembly",
+                        "org_kind": "state_or_local_government",
+                        "parent_org_id": None,
+                        "state": "NY",
+                        "country": "US",
+                        "status": "active",
+                        "audience": "publishable",
+                    },
+                ],
+                schema=orgs_tbl.schema,
+            ),
+        ]),
+        orgs_p,
+    )
+    pq.write_table(
+        pa.concat_tables([
+            ids_tbl,
+            pa.Table.from_pylist(
+                [
+                    {
+                        "entity_kind": "organization",
+                        "source_system": "cisa_dotgov_org",
+                        "source_identifier": "dotgov:coleg.gov",
+                        "person_id": None,
+                        "org_id": "ref_org:14d13ddad8bb3134",
+                        "is_primary": True,
+                        "valid_from": None,
+                        "valid_through": None,
+                        "audience": "publishable",
+                    },
+                    {
+                        "entity_kind": "organization",
+                        "source_system": "cisa_dotgov_org",
+                        "source_identifier": "dotgov:nyassembly.gov",
+                        "person_id": None,
+                        "org_id": "ref_org:52bd5d746d670be5",
+                        "is_primary": True,
+                        "valid_from": None,
+                        "valid_through": None,
+                        "audience": "publishable",
+                    },
+                ],
+                schema=ids_tbl.schema,
+            ),
+        ]),
+        ids_p,
+    )
+    pq.write_table(
+        pa.concat_tables([
+            lbls_tbl,
+            pa.Table.from_pylist(
+                [
+                    {
+                        "entity_id": "ref_org:14d13ddad8bb3134",
+                        "label_kind": "canonical",
+                        "label": "Colorado General Assembly",
+                        "tenure": 0,
+                        "entity_kind": "organization",
+                        "valid_from": None,
+                        "valid_through": None,
+                    },
+                    {
+                        "entity_id": "ref_org:52bd5d746d670be5",
+                        "label_kind": "canonical",
+                        "label": "New York State Assembly",
+                        "tenure": 0,
+                        "entity_kind": "organization",
+                        "valid_from": None,
+                        "valid_through": None,
+                    },
+                ],
+                schema=lbls_tbl.schema,
+            ),
+        ]),
+        lbls_p,
+    )
+
+    lob_tbl = pa.table({
+        "record_id": ["CO-100", "NY-200"],
+        "filing_id": ["F-CO-100", "F-NY-200"],
+        "jurisdiction": ["US-CO", "US-NY"],
+        "reporting_year": ["2025-2026", "2025 - 2026"],
+        "client_name": ["Xcel Energy Inc.", "Corning Incorporated"],
+        "firm_name": [None, None],
+        "bill_or_subject_id": ["HB25-1054", "State Bill"],
+        "bill_or_subject_text": ["Clean Grid Modernization Act", "A7822"],
+        "position_norm": ["support", "support"],
+        "report_date": [date(2025, 4, 15), date(2025, 5, 20)],
+    })
+    lob_pin = _pin_parquet(tmp_path / "state_lobbying_bill_positions.parquet", lob_tbl, system="spicy-regs")
+
+    ls_ppl_tbl = pa.table({
+        "people_id": [701, 702],
+        "state_abbr": ["CO", "NY"],
+        "role": ["Rep", "Rep"],
+        "party": ["D", "D"],
+        "district": ["HD-001", "AD-010"],
+        "legislator_name": [co_leg_name, ny_leg_name],
+        "suffix": ["", ""],
+        "votesmart_id": [800001, 800002],
+        "ballotpedia": [co_leg_name.replace(" ", "_"), ny_leg_name.replace(" ", "_")],
+        "bioguide_id": [co_bio, ny_bio],
+        "opensecrets_id": [None, None],
+        "committee_sponsor": [0, 0],
+        "first_seen_year": [2020, 2020],
+        "last_seen_year": [2026, 2026],
+    })
+    ls_bills_tbl = pa.table({
+        "bill_id": [991054, 997822],
+        "session_id": [2173, 2174],
+        "state_abbr": ["CO", "NY"],
+        "year_start": [2025, 2025],
+        "year_end": [2025, 2026],
+        "session_special": [0, 0],
+        "bill_number": ["HB1054", "A07822"],
+        "title": ["Clean Grid Modernization Act", "NY Innovation Bill"],
+    })
+    ls_spon_tbl = pa.table({
+        "bill_id": [991054, 997822],
+        "session_id": [2173, 2174],
+        "people_id": [701, 702],
+        "sponsor_type_id": [1, 1],
+        "sponsor_order": [1, 1],
+        "committee_sponsor": [0, 0],
+    })
+
+    eng_out = run_connectors(
+        snap,
+        (StateLobbyingAndTravelConnector(), LegiScanStateBillsConnector()),
+        options=EngineOptions(
+            as_of=AS_OF_DATE,
+            allow_tier2_mint=True,
+            run_precision_gate=False,
+            two_phase=True,
+        ),
+        connector_input_pins={
+            "state_lobbying_and_travel": {"state_lobbying:bill_positions": lob_pin},
+            "legiscan_state_bills": {
+                "legiscan_people": _pin_parquet(tmp_path / "ls_ppl.parquet", ls_ppl_tbl, system="legiscan"),
+                "legiscan_bills": _pin_parquet(tmp_path / "ls_bills.parquet", ls_bills_tbl, system="legiscan"),
+                "legiscan_sponsors": _pin_parquet(tmp_path / "ls_spon.parquet", ls_spon_tbl, system="legiscan"),
+                "state_lobbying_bill_positions": lob_pin,
+            },
+        },
+        output_dir=tmp_path / "stage_out_2phase",
+        ledger=ledger_path,
+    )
+
+    out_rq = pq.read_table(eng_out.tables_dir / "linked/review-queue.parquet").to_pylist()
+    conflicts = [
+        r
+        for r in out_rq
+        if r["category"] in ("identifier-conflict", "obs-conflict", "obs_conflict")
+        or r["ruling"] == "e3-s13-held"
+    ]
+    assert conflicts == [], f"Unexpected Stage 4C conflicts: {conflicts}"
+
+    # Verify Phase-1B LegiScanStateBillsConnector emitted ZERO duplicate entity_obs for state-leg:us-ny
+    # (reusing Phase-1A's minted state_legislature:state-leg:us-ny!) and ZERO for CO!
+    out_orgs = pq.read_table(eng_out.tables_dir / "linked/organizations.parquet").to_pylist()
+    assert sum(1 for o in out_orgs if o["state"] == "CO" and o["canonical_name"] == "Colorado General Assembly") == 1
+    assert sum(1 for o in out_orgs if o["state"] == "NY" and o["canonical_name"] == "New York State Legislature") == 1
+
+    out_ids = pq.read_table(eng_out.tables_dir / "linked/entity-identifiers.parquet").to_pylist()
+    ny_sl_ids = [
+        r for r in out_ids if r["source_system"] == "state_legislature" and r["source_identifier"] == "state-leg:us-ny"
+    ]
+    assert len(ny_sl_ids) == 1
+    ny_leg_org_id = ny_sl_ids[0]["org_id"]
+    assert ny_leg_org_id != "ref_org:52bd5d746d670be5"
+
+    # Verify BOTH Phase-1A (state_lobbying:bill_positions) AND Phase-1B (legiscan:bill-lobbying) emitted
+    # state_lobbied_bill targeting the exact same CO cisa_dotgov_org and NY state_legislature endpoints!
+    out_rels = pq.read_table(eng_out.tables_dir / "linked/entity-relationships.parquet").to_pylist()
+    bill_rels = [r for r in out_rels if r["relationship_type"] == "state_lobbied_bill"]
+    assert any(
+        r["asserted_by"].startswith("legiscan:")
+        and r["object_system"] == "cisa_dotgov_org"
+        and r["object_identifier"] == "dotgov:coleg.gov"
+        for r in bill_rels
+    ), f"Expected Phase-1B LegiScan CO state_lobbied_bill -> dotgov:coleg.gov; got {bill_rels}"
+    assert any(
+        r["asserted_by"].startswith("legiscan:")
+        and r["object_system"] == "state_legislature"
+        and r["object_identifier"] == "state-leg:us-ny"
+        for r in bill_rels
+    ), f"Expected Phase-1B LegiScan NY state_lobbied_bill -> state-leg:us-ny; got {bill_rels}"
+    assert any(
+        r["relationship_type"] == "lobbied_bill_sponsored_by" and r["object_identifier"] == co_bio
+        for r in out_rels
+    )
+    assert any(
+        r["relationship_type"] == "lobbied_bill_sponsored_by" and r["object_identifier"] == ny_bio
+        for r in out_rels
+    )
+
+    # Verify direct Phase-1B LegiScanStateBillsConnector.extract() against the Phase-1A augmented tables
+    # emits ZERO duplicate entity_obs for CO (Tier-2 cisa_dotgov_org) or NY (reused Tier-3 state_legislature)!
+    ls_direct = LegiScanStateBillsConnector().extract(
+        ConnectorContext(
+            as_of=AS_OF_DATE,
+            base_tables={
+                "linked/people": eng_out.tables_dir / "linked/people.parquet",
+                "linked/organizations": eng_out.tables_dir / "linked/organizations.parquet",
+                "linked/entity-identifiers": eng_out.tables_dir / "linked/entity-identifiers.parquet",
+                "linked/entity-redirects": eng_out.tables_dir / "linked/entity-redirects.parquet",
+                "linked/entity-labels": eng_out.tables_dir / "linked/entity-labels.parquet",
+                "linked/review-queue": eng_out.tables_dir / "linked/review-queue.parquet",
+            },
+            scratch_dir=tmp_path / "ls_direct_scratch",
+            input_pins={
+                "legiscan_people": _pin_parquet(tmp_path / "ls_ppl.parquet", ls_ppl_tbl, system="legiscan"),
+                "legiscan_bills": _pin_parquet(tmp_path / "ls_bills.parquet", ls_bills_tbl, system="legiscan"),
+                "legiscan_sponsors": _pin_parquet(tmp_path / "ls_spon.parquet", ls_spon_tbl, system="legiscan"),
+                "state_lobbying_bill_positions": lob_pin,
+            },
+        )
+    )
+    leg_obs = [
+        o for o in ls_direct.entity_obs.to_pylist()
+        if o["anchor_system"] in ("state_legislature", "cisa_dotgov_org", "ocd_organization")
+    ]
+    assert leg_obs == [], f"Phase-1B LegiScan minted unexpected legislature entity_obs: {leg_obs}"
+
+    # Verify 100% L4 projection as publishable and 0 DocSpec guard violations
+    con = duckdb.connect()
+    tdir = eng_out.tables_dir
+    for sql_name, rel_path in (
+        ("people", "linked/people.parquet"),
+        ("organizations", "linked/organizations.parquet"),
+        ("entity_identifiers", "linked/entity-identifiers.parquet"),
+        ("entity_redirects", "linked/entity-redirects.parquet"),
+        ("entity_judgements", "linked/entity-judgements.parquet"),
+        ("entity_relationships", "linked/entity-relationships.parquet"),
+        ("relationship_mentions", "source/relationship-mentions.parquet"),
+    ):
+        con.execute(f"CREATE VIEW {sql_name} AS SELECT * FROM read_parquet('{tdir / rel_path}')")
+
+    pr = _run_l4(con, AS_OF)
+    bill_pr = [row for row in pr.values() if row["relationship_type"] == "state_lobbied_bill"]
+    assert len(bill_pr) == 2
+    by_obj_sys = {str(r["object_system"]): r for r in bill_pr}
+    assert by_obj_sys["cisa_dotgov_org"]["object_entity_id"] == "ref_org:14d13ddad8bb3134"
+    assert by_obj_sys["cisa_dotgov_org"]["audience"] == "publishable"
+    assert "legiscan:" in str(by_obj_sys["cisa_dotgov_org"]["asserted_by"])
+    assert by_obj_sys["state_legislature"]["object_entity_id"] == ny_leg_org_id
+    assert by_obj_sys["state_legislature"]["audience"] == "publishable"
+    assert "legiscan:" in str(by_obj_sys["state_legislature"]["asserted_by"])
+
     for rule in relationship_episodes_guards():
         q = rule["query"].replace("${object}", "relationship_episodes")
         assert con.execute(q).fetchone()[0] == 0, rule["name"]

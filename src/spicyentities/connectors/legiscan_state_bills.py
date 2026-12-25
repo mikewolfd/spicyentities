@@ -33,7 +33,8 @@ duplicate person entities:
      fail-closed 1-to-1 uniqueness (preventing cross-session ``HB 1`` and regular-vs-special
      ``SB 4`` collisions).
    - Emits enriched ``state_lobbied_bill`` edges targeting the corroborated state legislature
-     (``ocd_organization`` / ``org_mention``, never synthetic bill organizations) and
+     (``ocd_organization`` / ``cisa_dotgov_org`` / ``state_legislature`` / ``org_mention``,
+     never synthetic bill organizations) and
      ``lobbied_bill_sponsored_by`` edges linking corporate lobbying actors strictly to
      corroborated publishable non-judicial elected primary sponsors (``ocd_person`` / ``bioguide``,
      ``sponsor_type_id = 1`` and ``committee_sponsor = 0``).
@@ -1369,6 +1370,7 @@ class LegiScanStateBillsConnector:
                     jq_rows=jq_rows,
                     as_of=ctx.as_of,
                     now_utc=now_utc,
+                    scratch_dir=ctx.scratch_dir,
                 )
         finally:
             con.close()
@@ -1569,8 +1571,11 @@ class LegiScanStateBillsConnector:
         jq_rows: list[dict[str, Any]],
         as_of: date,
         now_utc: datetime,
+        scratch_dir: Path | None = None,
     ) -> None:
-        base_state_leg = resolve_base_state_legislatures(base_tables, as_of=as_of)
+        base_state_leg = resolve_base_state_legislatures(
+            base_tables, as_of=as_of, scratch_dir=scratch_dir
+        )
 
         # Register unified bills view across all pinned bill partitions.
         bill_selects: list[str] = []

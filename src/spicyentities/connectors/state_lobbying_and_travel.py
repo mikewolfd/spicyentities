@@ -9,8 +9,8 @@ Consumes:
    - ``state_lobbies_for`` (lobbying firm -> client organization)
    - ``state_lobbyist_at`` (registered public state lobbyist -> lobbying firm / client)
    - ``state_lobbied_bill`` (lobbying client / firm -> state legislature ``ocd_organization`` /
-     ``org_mention`` with bill refs in ``role_detail`` & ``evidence_locator`` — NEVER mints
-     synthetic bills as ``organizations``!, P2-1)
+     ``cisa_dotgov_org`` / ``state_legislature`` / ``org_mention`` with bill refs in ``role_detail``
+     & ``evidence_locator`` — NEVER mints synthetic bills as ``organizations``!, P2-1)
    - ``state_official_dual_employment`` (corroborated ``ocd_person`` state official -> corporate/lobbying org)
 2. Senate Privately Sponsored Travel (normalized ``senate_travel`` Parquet OR raw
    ``senate_travel_xml`` / ``giftruledata.zip`` archive acquired by ``spicy_docs.sources.senate_travel``):
@@ -586,11 +586,14 @@ def resolve_base_state_legislatures(
     base_tables: Mapping[str, Path],
     *,
     as_of: date | None = None,
+    scratch_dir: Path | None = None,
 ) -> dict[str, tuple[str, str]]:
     """Return ``state_code -> (source_system, source_identifier)`` for existing canonical state legislatures.
 
     Precedence per state (fail-closed, zero duplicate minting, zero single-chamber or executive conflation):
-    1. Active publishable OpenStates ``ocd_organization`` with ``org_kind = 'state_legislative_body'``.
+    1. Active publishable OpenStates ``ocd_organization`` with ``org_kind = 'state_legislative_body'``
+       whose canonical name matches the state's exact whole-legislature name allowlist (rejecting
+       single chambers such as Senate/Assembly/House and executive offices).
     2. Active publishable ``state_legislature`` (``state-leg:us-<st>``) already present in ``base_tables``.
     3. Active publishable ``cisa_dotgov_org`` whose canonical name matches the state's exact whole-legislature
        name allowlist AND whose domain is an official whole-legislature portal (e.g., ``dotgov:coleg.gov``
@@ -606,7 +609,7 @@ def resolve_base_state_legislatures(
         or not Path(ids_path).is_file()
     ):
         return {}
-    con = open_duckdb()
+    con = open_duckdb(scratch_dir)
     try:
         ocols = register_parquet_literal(con, "b_orgs", Path(orgs_path))
         icols = register_parquet_literal(con, "b_ids", Path(ids_path))
@@ -627,6 +630,7 @@ def resolve_base_state_legislatures(
                 clauses.append(f"(i.valid_through IS NULL OR i.valid_through >= {as_of_lit})")
             if clauses:
                 date_filter = "AND " + " AND ".join(clauses)
+        id_aud_filter = "AND i.audience = 'publishable'" if "audience" in icols else ""
         org_kind_sel = "COALESCE(o.org_kind, '')" if "org_kind" in ocols else "''"
         canon_sel = "COALESCE(o.canonical_name, '')" if "canonical_name" in ocols else "''"
         rows = con.execute(
@@ -644,6 +648,7 @@ def resolve_base_state_legislatures(
               AND i.is_primary = TRUE
               AND o.status IN ('active', 'inactive')
               AND o.audience = 'publishable'
+              {id_aud_filter}
               {date_filter}
             """
         ).fetchall()
@@ -660,7 +665,15 @@ def resolve_base_state_legislatures(
             sys_name = str(sys_raw)
             if sys_name == "ocd_organization":
                 if "org_kind" not in ocols or str(kind_raw) == "state_legislative_body":
-                    ocd_by_state.setdefault(st_c, set()).add(ident)
+                    clean_nm = clean_text(cname_raw)
+                    accepted = _accepted_whole_legislature_names(st_c)
+                    if clean_nm and accepted:
+                        norm_name = normalize_name(clean_nm)
+                        norm_no_the = normalize_name(re.sub(r"(?i)^the\s+", "", clean_nm))
+                        if norm_name in accepted or norm_no_the in accepted:
+                            ocd_by_state.setdefault(st_c, set()).add(ident)
+                    elif not clean_nm:
+                        ocd_by_state.setdefault(st_c, set()).add(ident)
             elif sys_name == "state_legislature":
                 if ident == f"state-leg:us-{st_c.lower()}":
                     sl_by_state.setdefault(st_c, set()).add(ident)
@@ -1033,7 +1046,9 @@ class StateLobbyingAndTravelConnector:
         base_ocd_by_id, base_ocd_by_name_state = _probe_base_openstates_people(
             base_tables_dict, scratch_dir=ctx.scratch_dir
         )
-        base_state_leg = resolve_base_state_legislatures(base_tables_dict, as_of=ctx.as_of)
+        base_state_leg = resolve_base_state_legislatures(
+            base_tables_dict, as_of=ctx.as_of, scratch_dir=ctx.scratch_dir
+        )
         base_senators_by_name, verified_senator_bioguides = _probe_base_senators(base_tables_dict)
         now_utc = datetime(ctx.as_of.year, ctx.as_of.month, ctx.as_of.day, tzinfo=UTC)
 

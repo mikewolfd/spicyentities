@@ -47,10 +47,20 @@ mention_judgement AS (
   WHERE j.retracted_at IS NULL AND j.judgement = 'positive' AND j.left_source_system IN ('org_mention', 'person_mention')
 ),
 -- One row per (mention, entity): two judgements naming two identifiers of one entity must not double its episodes (R4).
+-- Scope id_pub to current identifiers whenever any current identifier exists so an expired internal ID
+-- on an entity that also holds a current publishable ID never demotes an active edge.
 mention AS (
   SELECT m.source_system, m.source_identifier,
     COALESCE(r.current_id, COALESCE(i.person_id, i.org_id)) AS entity_id,
-    MIN(CASE WHEN i.audience = 'publishable' THEN 1 ELSE 0 END) AS id_pub,
+    CASE
+      WHEN MAX(CASE WHEN (i.valid_from IS NULL OR i.valid_from <= m.cutoff)
+                     AND (i.valid_through IS NULL OR i.valid_through >= m.cutoff)
+                    THEN 1 ELSE 0 END) = 1
+      THEN MIN(CASE WHEN (i.valid_from IS NULL OR i.valid_from <= m.cutoff)
+                     AND (i.valid_through IS NULL OR i.valid_through >= m.cutoff)
+                    THEN CASE WHEN i.audience = 'publishable' THEN 1 ELSE 0 END END)
+      ELSE MIN(CASE WHEN i.audience = 'publishable' THEN 1 ELSE 0 END)
+    END AS id_pub,
     CASE WHEN MIN(CASE WHEN i.valid_from IS NULL THEN 0 ELSE 1 END) = 0
          THEN CAST(NULL AS DATE) ELSE MIN(i.valid_from) END AS id_valid_from,
     CASE WHEN MAX(CASE WHEN i.valid_through IS NULL THEN 1 ELSE 0 END) = 1
@@ -206,7 +216,9 @@ subj_endpoint AS (
 ),
 -- E3 section 2, rule B: a committee naming itself as its connected organization carries no information, so once its
 -- mention resolves (another committee named the same organization) that self-reference projects no edge.
--- Redirected merged ROR parent/successor edges that collapse onto a single surviving entity are similarly omitted.
+-- Likewise, any historical edge whose endpoints collapse onto a single surviving entity through a 1-hop
+-- entity_redirects target (except valid lobbies_for in_house self-filers) is omitted by redirect provenance,
+-- while non-redirected active self-loops remain visible to guard:relationship-self-loop.
 resolved AS (
   SELECT
     e.relationship_key,
@@ -215,10 +227,12 @@ resolved AS (
     e.subject_system,
     e.subject_identifier,
     s.entity_id AS subject_entity_id,
+    s.is_current_id AS subject_current_id,
     e.object_kind,
     e.object_system,
     e.object_identifier,
     e.object_entity_id,
+    e.object_current_id,
     e.valid_from,
     e.valid_through,
     e.first_observed_on,
@@ -240,8 +254,18 @@ resolved AS (
     CASE WHEN e.audience = 'publishable' AND s.is_pub = 1 AND e.object_pub = 1 THEN 1 ELSE 0 END AS ep_pub
   FROM subj_endpoint AS s
   JOIN obj_resolved AS e ON e.subject_system = s.source_system AND e.subject_identifier = s.source_identifier
-  WHERE NOT (e.relationship_type IN ('connected_organization', 'ror_parent_of', 'ror_successor_of')
-             AND s.entity_id = e.object_entity_id)
+  WHERE NOT (
+    s.entity_id = e.object_entity_id
+    AND NOT (
+      e.relationship_type = 'lobbies_for'
+      AND COALESCE(CAST(e.role_detail AS VARCHAR), '') = 'in_house'
+    )
+    AND (
+      e.relationship_type = 'connected_organization'
+      OR s.is_redirected = 1
+      OR e.object_is_redirected = 1
+    )
+  )
     -- Fail closed on expired anchors when edge dates are missing/unknown or when the identifier started
     -- strictly after the historical edge ended; allow interval overlap or 1-hop merged redirect.
     AND (
@@ -263,8 +287,10 @@ resolved AS (
       )
     )
 ),
--- Projection-only committee_member deduplication: collapse org_mention and house_committee assertions
--- for the same (subject_entity_id, object_entity_id) onto one canonical key preferring house_committee.
+-- Projection-only committee_member deduplication: collapse current-endpoint org_mention and house_committee
+-- assertions for the same (subject_entity_id, object_entity_id) onto one canonical current key preferring
+-- house_committee; expired-endpoint assertions keep their expired object identifier so projected_relationships
+-- never flips is_current in either direction across current vs. expired endpoints.
 cm_canonical AS (
   SELECT
     subject_entity_id,
@@ -298,6 +324,8 @@ cm_canonical AS (
         object_identifier
       FROM resolved
       WHERE relationship_type = 'committee_member'
+        AND subject_current_id = 1
+        AND object_current_id = 1
     ) AS cm_keys
   ) AS ranked
   WHERE rn = 1
@@ -329,6 +357,8 @@ normalized AS (
   FROM resolved AS r
   LEFT JOIN cm_canonical AS c
     ON r.relationship_type = 'committee_member'
+   AND r.subject_current_id = 1
+   AND r.object_current_id = 1
    AND c.subject_entity_id = r.subject_entity_id
    AND c.object_entity_id = r.object_entity_id
 ),

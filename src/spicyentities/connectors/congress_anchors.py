@@ -55,12 +55,6 @@ from spicyentities.names import normalize_name
 CONGRESS_ANCHORS_METHOD_VERSION = "congress-anchors@v1"
 CONGRESS_ANCHORS_ACTOR = "connector:congress-anchors"
 CONGRESSIONAL_INSTITUTION_PATTERN = re.compile(r"^(?:us-congress|us-senate|us-house-of-representatives)$")
-DUCKDB_LIMITS_SQL = (
-    "SET memory_limit = '2GB'; "
-    "SET threads = 3; "
-    "SET preserve_insertion_order = false; "
-    "SET TimeZone = 'UTC';"
-)
 
 # Canonical mention keys verified in LDA-LOBBYISTS/out/former_official_mentions.parquet.
 SENATE_MENTION_ID = "lda-covered-office:b96bb61f9d0aa9ae"

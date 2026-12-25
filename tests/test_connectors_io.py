@@ -6,6 +6,7 @@ import ast
 from datetime import UTC, date, datetime
 from pathlib import Path
 
+import duckdb
 import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
@@ -103,12 +104,116 @@ def test_open_bounded_duckdb_on_disk_db_path_and_validation(tmp_path: Path) -> N
         open_bounded_duckdb(threads=0)
     with pytest.raises(ValueError, match="threads"):
         open_bounded_duckdb(threads=True)  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="preserve_insertion_order"):
+        open_bounded_duckdb(preserve_insertion_order="false")  # type: ignore[arg-type]
     with pytest.raises(ValueError, match="memory_limit"):
         open_bounded_duckdb(memory_limit="   ")
+    with pytest.raises(ValueError, match="memory_limit"):
+        open_bounded_duckdb(memory_limit=512)  # type: ignore[arg-type]
     with pytest.raises(ValueError, match="timezone"):
         open_bounded_duckdb(timezone="")
+    with pytest.raises(ValueError, match="timezone"):
+        open_bounded_duckdb(timezone=123)  # type: ignore[arg-type]
+
+
+def test_open_bounded_duckdb_symlinks_non_destructive_and_sql_injection(tmp_path: Path) -> None:
+    # Existing db_path must NOT be destroyed if temp_dir validation fails.
+    existing_db = tmp_path / "keep.duckdb"
+    existing_db.write_bytes(b"SENTINEL_BYTES")
+
     with pytest.raises(ValueError, match="remote URI"):
-        open_bounded_duckdb(temp_dir="s3://bucket/tmp")
+        open_bounded_duckdb(temp_dir="s3://bucket/tmp", db_path=existing_db)
+    assert existing_db.read_bytes() == b"SENTINEL_BYTES"
+
+    existing_file_as_temp = tmp_path / "not_a_dir"
+    existing_file_as_temp.write_text("file", encoding="utf-8")
+    with pytest.raises(ValueError, match="not a directory"):
+        open_bounded_duckdb(temp_dir=existing_file_as_temp, db_path=existing_db)
+    assert existing_db.read_bytes() == b"SENTINEL_BYTES"
+
+    # Symlinked db_path, WAL, and temp_dir are all refused fail-closed without mutating targets.
+    real_target = tmp_path / "real.db"
+    real_target.write_bytes(b"DO_NOT_DELETE")
+    sym_db = tmp_path / "link.duckdb"
+    sym_db.symlink_to(real_target)
+    with pytest.raises(ValueError, match="symlink db_path"):
+        open_bounded_duckdb(db_path=sym_db)
+    assert real_target.read_bytes() == b"DO_NOT_DELETE"
+
+    wal_db = tmp_path / "with_sym_wal.duckdb"
+    wal_link = Path(f"{wal_db}.wal")
+    wal_link.symlink_to(real_target)
+    with pytest.raises(ValueError, match="symlink db_path WAL"):
+        open_bounded_duckdb(db_path=wal_db)
+    assert real_target.read_bytes() == b"DO_NOT_DELETE"
+
+    real_dir = tmp_path / "real_spill"
+    real_dir.mkdir()
+    sym_temp = tmp_path / "sym_spill"
+    sym_temp.symlink_to(real_dir)
+    with pytest.raises(ValueError, match="symlink temp_dir"):
+        open_bounded_duckdb(temp_dir=sym_temp, db_path=existing_db)
+    assert existing_db.read_bytes() == b"SENTINEL_BYTES"
+
+    # Directory passed as db_path is refused.
+    with pytest.raises(ValueError, match="directory db_path"):
+        open_bounded_duckdb(db_path=real_dir)
+
+    # SQL-injection payloads in memory_limit/timezone are escaped (not executed) and rejected cleanly
+    # while unlinking any freshly created on-disk db_path.
+    inj_db = tmp_path / "inj.duckdb"
+    with pytest.raises(duckdb.Error):
+        open_bounded_duckdb(
+            memory_limit="1GB'; CREATE TABLE pwned(x INT); --",
+            db_path=inj_db,
+        )
+    assert not inj_db.exists()
+
+    inj_tz_db = tmp_path / "inj_tz.duckdb"
+    with pytest.raises(duckdb.Error):
+        open_bounded_duckdb(
+            timezone="UTC'; CREATE TABLE pwned(x INT); --",
+            db_path=inj_tz_db,
+        )
+    assert not inj_tz_db.exists()
+
+
+@pytest.mark.parametrize(
+    "uri",
+    [
+        "https://example.com/data.parquet",
+        " http://example.com/data.parquet",
+        "   https://example.com/data.parquet",
+        "s3://bucket/a.parquet",
+        "s3a://bucket/a.parquet",
+        "s3n://bucket/a.parquet",
+        "r2://bucket/a.parquet",
+        "gs://bucket/a.parquet",
+        "gcs://bucket/a.parquet",
+        "hf://datasets/org/repo/data.parquet",
+        "az://container/a.parquet",
+        "abfs://container@acct.dfs.core.windows.net/a.parquet",
+        "abfss://container@acct.dfs.core.windows.net/a.parquet",
+        "file:///etc/passwd",
+        "md:my_db",
+        "motherduck:my_db",
+        "  MD:my_db",
+    ],
+)
+def test_remote_uri_schemes_blocked_across_io_helpers(uri: str) -> None:
+    with pytest.raises(ValueError, match="remote URI"):
+        open_bounded_duckdb(temp_dir=uri)
+    with pytest.raises(ValueError, match="remote URI"):
+        open_bounded_duckdb(db_path=uri)
+
+    con = open_bounded_duckdb(threads=1)
+    try:
+        with pytest.raises(ValueError, match="remote URI"):
+            register_parquet_view(con, "v", uri)
+        with pytest.raises(ValueError, match="remote URI"):
+            register_parquet_glob(con, "v", uri)
+    finally:
+        con.close()
 
 
 def test_register_parquet_view_handles_glob_metacharacters_and_guards(tmp_path: Path) -> None:
@@ -116,6 +221,7 @@ def test_register_parquet_view_handles_glob_metacharacters_and_guards(tmp_path: 
     normal_file = _write_parquet(tmp_path / "plain.parquet", [{"id": 2, "name": "Beta"}])
     dir_root = tmp_path / "partitioned"
     _write_parquet(dir_root / "year=2025" / "part.parquet", [{"id": 3, "name": "Gamma"}])
+    outside_file = _write_parquet(tmp_path / "outside.parquet", [{"id": 99, "name": "Escape"}])
 
     con = open_bounded_duckdb(threads=1)
     try:
@@ -130,27 +236,73 @@ def test_register_parquet_view_handles_glob_metacharacters_and_guards(tmp_path: 
         with pytest.raises(ValueError, match="non-file"):
             register_parquet_view(con, "dir_req_file", dir_root, require_file=True)
 
-        register_parquet_view(con, "dir_hive", dir_root, allow_dir=True, hive_partitioning=True)
+        register_parquet_view(
+            con, "dir_hive", dir_root, allow_dir=True, hive_partitioning=True, reject_symlinks=True
+        )
         assert con.execute("SELECT id, name, year FROM dir_hive").fetchall() == [(3, "Gamma", 2025)]
 
         register_parquet_view(con, "dir_flat", dir_root, allow_dir=True, hive_partitioning=False)
         cols = [r[0] for r in con.execute("DESCRIBE dir_flat").fetchall()]
         assert cols == ["id", "name"]
 
+        # Non-bool flags are rejected strictly.
+        with pytest.raises(ValueError, match="allow_dir"):
+            register_parquet_view(con, "bad_bool", dir_root, allow_dir="true")  # type: ignore[arg-type]
+        with pytest.raises(ValueError, match="reject_symlinks"):
+            register_parquet_view(con, "bad_bool2", normal_file, reject_symlinks=0)  # type: ignore[arg-type]
+
+        # Leaf symlink refused.
         link = tmp_path / "link.parquet"
         link.symlink_to(normal_file)
         with pytest.raises(ValueError, match="symlink"):
             register_parquet_view(con, "sym_v", link, reject_symlinks=True)
 
-        with pytest.raises(ValueError, match="remote URI"):
-            register_parquet_view(con, "rem_v", "https://example.com/a.parquet")
+        # Directory child symlink refused when reject_symlinks=True.
+        dir_with_child_link = tmp_path / "dir_child_sym"
+        _write_parquet(dir_with_child_link / "ok.parquet", [{"id": 1}])
+        (dir_with_child_link / "escape.parquet").symlink_to(outside_file)
+        with pytest.raises(ValueError, match="symlink inside Parquet directory"):
+            register_parquet_view(
+                con, "dir_child_sym_v", dir_with_child_link, allow_dir=True, reject_symlinks=True
+            )
+
+        # Directory child symlinked subdirectory refused when reject_symlinks=True.
+        dir_with_subdir_link = tmp_path / "dir_subdir_sym"
+        dir_with_subdir_link.mkdir()
+        (dir_with_subdir_link / "linked_sub").symlink_to(dir_root)
+        with pytest.raises(ValueError, match="symlink inside Parquet directory"):
+            register_parquet_view(
+                con, "dir_subdir_sym_v", dir_with_subdir_link, allow_dir=True, reject_symlinks=True
+            )
+
+        # Optional root_dir confinement + intermediate symlink check for single files.
+        register_parquet_view(
+            con,
+            "confined_ok",
+            dir_root / "year=2025" / "part.parquet",
+            reject_symlinks=True,
+            root_dir=dir_root,
+        )
+        with pytest.raises(ValueError, match="escaping root_dir"):
+            register_parquet_view(
+                con, "confined_escape", outside_file, reject_symlinks=True, root_dir=dir_root
+            )
+        with pytest.raises(ValueError, match="symlink directory"):
+            register_parquet_view(
+                con,
+                "confined_inter_sym",
+                dir_with_subdir_link / "linked_sub" / "year=2025" / "part.parquet",
+                reject_symlinks=True,
+                root_dir=dir_with_subdir_link,
+            )
+
         with pytest.raises(ValueError, match="Invalid view_name"):
             register_parquet_view(con, "bad; DROP TABLE x", normal_file)
     finally:
         con.close()
 
 
-def test_register_parquet_union_with_and_without_tag_col(tmp_path: Path) -> None:
+def test_register_parquet_union_with_and_without_tag_col_and_reregistration(tmp_path: Path) -> None:
     p1 = _write_parquet(tmp_path / "part[0].parquet", [{"id": 1, "a": "x"}])
     p2 = _write_parquet(tmp_path / "part[1].parquet", [{"id": 2, "b": "y"}])
 
@@ -166,6 +318,17 @@ def test_register_parquet_union_with_and_without_tag_col(tmp_path: Path) -> None
         rows = con.execute("SELECT id, a, b, source_sha256 FROM combined ORDER BY id").fetchall()
         assert rows == [(1, "x", None, "sha_one"), (2, None, "y", "sha_two")]
 
+        # Idempotent re-registration on the same view name replaces cleanly.
+        register_parquet_union(
+            con,
+            "combined",
+            [(p2, "sha_updated"), (p1, "sha_first")],
+            tag_col="source_sha256",
+            require_file=True,
+        )
+        rows2 = con.execute("SELECT id, source_sha256 FROM combined ORDER BY id").fetchall()
+        assert rows2 == [(1, "sha_first"), (2, "sha_updated")]
+
         register_parquet_union(con, "single_untagged", [(p1, None)], require_file=True)
         assert con.execute("SELECT id, a FROM single_untagged").fetchall() == [(1, "x")]
 
@@ -177,11 +340,16 @@ def test_register_parquet_union_with_and_without_tag_col(tmp_path: Path) -> None
         con.close()
 
 
-def test_register_parquet_glob_safe_expansion_and_guards(tmp_path: Path) -> None:
+def test_register_parquet_glob_safe_expansion_hive_consistency_and_guards(tmp_path: Path) -> None:
     root = tmp_path / "data[v1]"
     _write_parquet(root / "a.parquet", [{"id": 1}])
     _write_parquet(root / "b.parquet", [{"id": 2}])
     outside = _write_parquet(tmp_path / "outside.parquet", [{"id": 99}])
+
+    # Hive-partitioned directory for 1-file vs 2-file schema parity check.
+    hive_root = tmp_path / "hive_root"
+    _write_parquet(hive_root / "year=2024" / "part.parquet", [{"id": 10}])
+    _write_parquet(hive_root / "year=2025" / "part.parquet", [{"id": 20, "extra": "ok"}])
 
     con = open_bounded_duckdb(threads=1)
     try:
@@ -189,7 +357,38 @@ def test_register_parquet_glob_safe_expansion_and_guards(tmp_path: Path) -> None
         assert [p.name for p in matched] == ["a.parquet", "b.parquet"]
         assert con.execute("SELECT id FROM glob_v ORDER BY id").fetchall() == [(1,), (2,)]
 
-        # union_by_name across mismatched schemas
+        # 1-file and 2-file hive_partitioning=True produce consistent partition columns.
+        register_parquet_glob(
+            con, "hive_one", hive_root, "year=2024/*.parquet", hive_partitioning=True
+        )
+        assert con.execute("SELECT id, year FROM hive_one").fetchall() == [(10, 2024)]
+
+        hive_same_schema = tmp_path / "hive_same"
+        _write_parquet(hive_same_schema / "year=2024" / "p.parquet", [{"id": 10}])
+        _write_parquet(hive_same_schema / "year=2025" / "p.parquet", [{"id": 20}])
+        register_parquet_glob(
+            con, "hive_two", hive_same_schema, "year=*/*.parquet", hive_partitioning=True
+        )
+        assert con.execute("SELECT id, year FROM hive_two ORDER BY id").fetchall() == [
+            (10, 2024),
+            (20, 2025),
+        ]
+
+        # union_by_name=True + hive_partitioning=True preserves partition columns across mismatched schemas.
+        register_parquet_glob(
+            con,
+            "hive_union",
+            hive_root,
+            "year=*/*.parquet",
+            union_by_name=True,
+            hive_partitioning=True,
+        )
+        assert con.execute("SELECT id, extra, year FROM hive_union ORDER BY id").fetchall() == [
+            (10, None, 2024),
+            (20, "ok", 2025),
+        ]
+
+        # union_by_name across flat files
         _write_parquet(root / "c.parquet", [{"id": 3, "extra": "ok"}])
         register_parquet_glob(con, "glob_union", root, "*.parquet", union_by_name=True)
         assert con.execute("SELECT id, extra FROM glob_union ORDER BY id").fetchall() == [
@@ -205,8 +404,21 @@ def test_register_parquet_glob_safe_expansion_and_guards(tmp_path: Path) -> None
             register_parquet_glob(con, "bad_abs", root, "/tmp/*.parquet")
         with pytest.raises(FileNotFoundError, match="No Parquet files matched"):
             register_parquet_glob(con, "no_match", root, "*.nope")
+        with pytest.raises(ValueError, match="union_by_name"):
+            register_parquet_glob(con, "bad_flag", root, "*.parquet", union_by_name="yes")  # type: ignore[arg-type]
 
-        # Symlink inside glob refused fail-closed by default
+        # Intermediate symlink directory inside glob refused fail-closed.
+        inter_root = tmp_path / "inter_glob"
+        inter_root.mkdir()
+        outside_dir = tmp_path / "outside_dir"
+        _write_parquet(outside_dir / "leak.parquet", [{"id": 77}])
+        (inter_root / "sub").symlink_to(outside_dir)
+        with pytest.raises(ValueError, match="symlink directory"):
+            register_parquet_glob(con, "inter_sym_glob", inter_root, "sub/*.parquet")
+        with pytest.raises(ValueError, match="symlink directory"):
+            register_parquet_glob(con, "inter_sym_glob_wc", inter_root, "*/*.parquet")
+
+        # Leaf symlink inside glob refused fail-closed by default
         (root / "z_link.parquet").symlink_to(outside)
         with pytest.raises(ValueError, match="symlink"):
             register_parquet_glob(con, "sym_glob", root, "*.parquet")
@@ -233,6 +445,9 @@ def test_compact_json_determinism_and_ensure_ascii() -> None:
     utf8_out = compact_json(payload, ensure_ascii=False)
     assert utf8_out == '{"a":"café","nested":{"a":null,"b":true},"z":1}'
 
+    with pytest.raises(ValueError, match="ensure_ascii"):
+        compact_json(payload, ensure_ascii="false")  # type: ignore[arg-type]
+
 
 def test_parse_iso_date_and_parse_date_edge_cases() -> None:
     assert parse_iso_date(None) is None
@@ -240,13 +455,17 @@ def test_parse_iso_date_and_parse_date_edge_cases() -> None:
     assert parse_iso_date("   ") is None
     assert parse_iso_date("not-a-date") is None
     assert parse_iso_date("2024-02-30") is None
+    assert parse_iso_date("2023-02-29") is None
+    assert parse_iso_date("2024-02-29") == date(2024, 2, 29)
     assert parse_iso_date(date(2024, 5, 1)) == date(2024, 5, 1)
     assert parse_iso_date(datetime(2024, 5, 1, 14, 30, tzinfo=UTC)) == date(2024, 5, 1)
     assert parse_iso_date("2024-05-01T14:30:00Z") == date(2024, 5, 1)
     assert parse_iso_date("  2024-05-01\xa0") == date(2024, 5, 1)
 
-    # Compact YYYYMMDD is opt-in only (preserves strict ISO parity for non-EDGAR connectors)
+    # Compact YYYYMMDD is opt-in only (deliberately stricter than Python 3.12 date.fromisoformat)
     assert parse_iso_date("20240501") is None
+    assert parse_iso_date("20240229", allow_compact_yyyymmdd=True) == date(2024, 2, 29)
+    assert parse_iso_date("20230229", allow_compact_yyyymmdd=True) is None
     assert parse_iso_date("20240501", allow_compact_yyyymmdd=True) == date(2024, 5, 1)
     assert parse_iso_date("20249999", allow_compact_yyyymmdd=True) is None
 
@@ -268,13 +487,16 @@ def test_parse_iso_date_and_parse_date_edge_cases() -> None:
         == date(2024, 1, 15)
     )
 
-    # parse_date calendar formats
+    # parse_date calendar formats including >10-char custom formats and single-digit slash timestamps
     assert parse_date(None) is None
     assert parse_date("") is None
     assert parse_date("2024-07-04T00:00:00Z") == date(2024, 7, 4)
     assert parse_date("07/04/2024") == date(2024, 7, 4)
+    assert parse_date("1/5/2025 00:00:00") == date(2025, 1, 5)
     assert parse_date("2024/07/04") == date(2024, 7, 4)
     assert parse_date("20240704") is None
+    assert parse_date("15-Jan-2024", formats=("%d-%b-%Y",)) == date(2024, 1, 15)
+    assert parse_date("15-Jan-2024 12:30:00", formats=("%d-%b-%Y",)) == date(2024, 1, 15)
     assert parse_date(datetime(2024, 7, 4, 9, 0, tzinfo=UTC)) == date(2024, 7, 4)
     assert parse_date("1999-01-01", min_date=date(2000, 1, 1)) is None
 
@@ -297,3 +519,5 @@ def test_table_from_rows_empty_nonempty_and_chunked() -> None:
 
     with pytest.raises(ValueError, match="chunk_size"):
         table_from_rows(rows, schema, chunk_size=0)
+    with pytest.raises(ValueError, match="chunk_size"):
+        table_from_rows(rows, schema, chunk_size=True)  # type: ignore[arg-type]

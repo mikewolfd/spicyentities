@@ -668,19 +668,8 @@ class StateChartersConnector:
             duck_dir = Path(duck_dir_str)
             tmp_db = duck_dir / "state_charters.duckdb"
             tmp_spill = duck_dir / "duckdb_spill"
-            tmp_spill.mkdir(parents=True, exist_ok=True)
-            tmp_db.unlink(missing_ok=True)
-            Path(f"{tmp_db}.wal").unlink(missing_ok=True)
-            con = duckdb.connect(str(tmp_db))
+            con = _open_duckdb(temp_dir=tmp_spill, db_path=tmp_db)
             try:
-                con.execute("SET memory_limit = '2GB'")
-                con.execute("SET threads = 3")
-                con.execute("SET preserve_insertion_order = false")
-                con.execute("SET TimeZone = 'UTC'")
-                con.execute(
-                    f"SET temp_directory = '{str(tmp_spill).replace(chr(39), chr(39)*2)}'"
-                )
-
                 # Register one or more concrete Parquet charter pins with strict VARCHAR charter_number_raw guard.
                 part_selects: list[str] = []
                 for idx, (cpin, csha) in enumerate(charter_pins):

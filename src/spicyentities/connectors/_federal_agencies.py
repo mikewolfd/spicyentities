@@ -38,6 +38,7 @@ import duckdb
 
 from spicyentities.connectors._io import (
     clean_text,
+    open_bounded_duckdb,
 )
 from spicyentities.connectors._io import (
     register_parquet_view as _register_parquet_literal,
@@ -747,10 +748,7 @@ def load_federal_agency_index(
 
     owns_con = con is None
     if con is None:
-        con = duckdb.connect(":memory:")
-        con.execute("SET memory_limit = '512MB'")
-        con.execute("SET threads = 2")
-        con.execute("SET preserve_insertion_order = false")
+        con = open_bounded_duckdb(memory_limit="512MB", threads=2, timezone=None)
     try:
         _register_parquet_literal(con, "_fa_ref_src", Path(fa_path))
         cols = {

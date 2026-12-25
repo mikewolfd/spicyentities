@@ -1865,3 +1865,359 @@ def test_r1_warning5_warning7_and_nit8_strict_types_nested_host_paths_ancestor_s
     )
     assert res_nit.phase_cache_events[0]["status"] == "rebuilt_after_corruption"
     assert not list(cache_nit.glob(".corrupt.*"))
+
+
+def test_phase_cache_ring2_external_sidecars_and_release_runner_expansion(
+    tmp_path: Path,
+    frozen_env: dict[str, Any],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Zero-copy verified external sidecar protocol for StateChartersConnector(linked_only_ring1=True) + release_runner."""
+    import shutil
+
+    from spicyentities.connectors.state_charters import (
+        RING2_STATE_CHARTERS_MANIFEST_FILENAME,
+        RING2_STATE_CHARTERS_REF_FILENAME,
+        StateChartersConnector,
+    )
+    from tests.test_connector_state_charters import _patch_stream_4a_registries
+
+    _patch_stream_4a_registries(monkeypatch)
+
+    in_dir = tmp_path / "inputs"
+    in_dir.mkdir(parents=True, exist_ok=True)
+    charters_path = in_dir / "charters.parquet"
+    pq.write_table(
+        pa.Table.from_pylist(
+            [
+                {
+                    "state_charter_id": "US-CT|0008801",
+                    "jurisdiction": "US-CT",
+                    "charter_number_raw": "0008801",
+                    "legal_name": "Hartford Edge Parent LLC",
+                    "status_norm": "active",
+                    "formation_date": date(2019, 1, 1),
+                    "dissolution_date": None,
+                    "release_date": AS_OF,
+                    "source_locator_json": "{}",
+                },
+                {
+                    "state_charter_id": "US-CT|0008802",
+                    "jurisdiction": "US-CT",
+                    "charter_number_raw": "0008802",
+                    "legal_name": "Hartford Edge Child LLC",
+                    "status_norm": "active",
+                    "formation_date": date(2020, 1, 1),
+                    "dissolution_date": None,
+                    "release_date": AS_OF,
+                    "source_locator_json": "{}",
+                },
+                {
+                    "state_charter_id": "US-CT|0009991",
+                    "jurisdiction": "US-CT",
+                    "charter_number_raw": "0009991",
+                    "legal_name": "Isolated Ring Two Cafe LLC",
+                    "status_norm": "active",
+                    "formation_date": date(2021, 1, 1),
+                    "dissolution_date": None,
+                    "release_date": AS_OF,
+                    "source_locator_json": "{}",
+                },
+            ]
+        ),
+        charters_path,
+    )
+    managers_path = in_dir / "managers.parquet"
+    pq.write_table(
+        pa.Table.from_pylist(
+            [
+                {
+                    "charter_id": "US-CT|0008802",
+                    "manager_name_raw": "Hartford Edge Parent LLC",
+                    "manager_role_raw": "Managing Member",
+                    "manager_charter_id_optional": "US-CT|0008801",
+                    "source_locator_json": "{}",
+                }
+            ]
+        ),
+        managers_path,
+    )
+    charters_sha = hashlib.sha256(charters_path.read_bytes()).hexdigest()
+    managers_sha = hashlib.sha256(managers_path.read_bytes()).hexdigest()
+    pins = {
+        "state_business_charters": ConnectorInputPin(
+            system="state_charter",
+            provenance="catalog",
+            path=charters_path,
+            sha256=charters_sha,
+            observed_at="2026-12-24T00:00:00Z",
+            scope="test:charters",
+        ),
+        "state_corporate_managers": ConnectorInputPin(
+            system="state_charter",
+            provenance="catalog",
+            path=managers_path,
+            sha256=managers_sha,
+            observed_at="2026-12-24T00:00:00Z",
+            scope="test:managers",
+        ),
+    }
+
+    extract_calls = 0
+    orig_extract = StateChartersConnector.extract
+
+    def _counting_extract(self: StateChartersConnector, ctx: ConnectorContext) -> ConnectorOutput:
+        nonlocal extract_calls
+        extract_calls += 1
+        return orig_extract(self, ctx)
+
+    monkeypatch.setattr(StateChartersConnector, "extract", _counting_extract)
+
+    cache_dir = tmp_path / "phase_cache"
+    ring2_a = tmp_path / "run_a" / "ring2"
+    ring2_b = tmp_path / "run_b" / "ring2"  # Same basename 'ring2', distinct parent!
+
+    conn_a = StateChartersConnector(linked_only_ring1=True, ring2_export_dir=ring2_a)
+    conn_b = StateChartersConnector(linked_only_ring1=True, ring2_export_dir=ring2_b)
+    conn_none = StateChartersConnector(linked_only_ring1=True, ring2_export_dir=None)
+    conn_off = StateChartersConnector(linked_only_ring1=False)
+
+    # Ring-1 phase_key MUST exclude ring2_export_dir while differing on linked_only_ring1!
+    opts = EngineOptions(as_of=AS_OF, allow_tier2_mint=True, run_precision_gate=False)
+    pk_a = plan_connector_phases(
+        base_lock_sha256=frozen_env["base"].manifest.lock_sha256,
+        connectors=(conn_a,),
+        options=opts,
+        ledger=frozen_env["ledger_tail"],
+        input_pins=pins,
+    )[0].phase_key
+    pk_b = plan_connector_phases(
+        base_lock_sha256=frozen_env["base"].manifest.lock_sha256,
+        connectors=(conn_b,),
+        options=opts,
+        ledger=frozen_env["ledger_tail"],
+        input_pins=pins,
+    )[0].phase_key
+    pk_none = plan_connector_phases(
+        base_lock_sha256=frozen_env["base"].manifest.lock_sha256,
+        connectors=(conn_none,),
+        options=opts,
+        ledger=frozen_env["ledger_tail"],
+        input_pins=pins,
+    )[0].phase_key
+    pk_off = plan_connector_phases(
+        base_lock_sha256=frozen_env["base"].manifest.lock_sha256,
+        connectors=(conn_off,),
+        options=opts,
+        ledger=frozen_env["ledger_tail"],
+        input_pins=pins,
+    )[0].phase_key
+    assert pk_a == pk_b == pk_none
+    assert pk_a != pk_off
+
+    # (a) Cold run -> miss, writes run_a/ring2, seals external_sidecars with ZERO host paths!
+    res1 = run_connectors(
+        frozen_env["base"],
+        (conn_a,),
+        output_dir=tmp_path / "out_a1",
+        ledger=frozen_env["ledger_tail"],
+        options=opts,
+        input_pins=pins,
+        phase_cache_dir=cache_dir,
+    )
+    assert res1.phase_cache_events[0]["status"] == "miss"
+    assert extract_calls == 1
+    assert (ring2_a / RING2_STATE_CHARTERS_REF_FILENAME).is_file()
+    assert (ring2_a / RING2_STATE_CHARTERS_MANIFEST_FILENAME).is_file()
+
+    manifest_raw = (
+        Path(res1.phase_cache_events[0]["cacheDir"]) / PHASE_CACHE_MANIFEST_FILENAME
+    ).read_text(encoding="utf-8")
+    assert str(ring2_a) not in manifest_raw
+    assert str(tmp_path) not in manifest_raw
+    manifest_doc = json.loads(manifest_raw)
+    assert "external_sidecars" in manifest_doc
+    sc_entries = manifest_doc["external_sidecars"]["state_charters"]
+    assert {e["filename"] for e in sc_entries} == {
+        RING2_STATE_CHARTERS_REF_FILENAME,
+        RING2_STATE_CHARTERS_MANIFEST_FILENAME,
+    }
+    assert all(set(e.keys()) == {"filename", "sha256", "size_bytes"} for e in sc_entries)
+
+    # (b) Intact run_a/ring2 retry -> ZERO-COPY cache HIT (extract NOT called!)
+    res2 = run_connectors(
+        frozen_env["base"],
+        (conn_a,),
+        output_dir=tmp_path / "out_a2",
+        ledger=frozen_env["ledger_tail"],
+        options=opts,
+        input_pins=pins,
+        phase_cache_dir=cache_dir,
+    )
+    assert res2.phase_cache_events[0]["status"] == "hit"
+    assert extract_calls == 1
+    assert _dir_table_digests(res2.tables_dir) == _dir_table_digests(res1.tables_dir)
+
+    # (c) Wiped run_a/ring2 -> forces cache MISS and cleanly recreates verified Ring-2 files!
+    shutil.rmtree(ring2_a)
+    res3 = run_connectors(
+        frozen_env["base"],
+        (conn_a,),
+        output_dir=tmp_path / "out_a3",
+        ledger=frozen_env["ledger_tail"],
+        options=opts,
+        input_pins=pins,
+        phase_cache_dir=cache_dir,
+    )
+    assert res3.phase_cache_events[0]["status"] == "miss"
+    assert extract_calls == 2
+    assert (ring2_a / RING2_STATE_CHARTERS_REF_FILENAME).is_file()
+    assert [
+        r["state_charter_id"]
+        for r in pq.read_table(ring2_a / RING2_STATE_CHARTERS_REF_FILENAME).to_pylist()
+    ] == ["US-CT|0009991"]
+
+    # (d) Tampered run_a/ring2 parquet -> forces cache MISS and cleanly repairs verified Ring-2 file!
+    (ring2_a / RING2_STATE_CHARTERS_REF_FILENAME).write_bytes(b"tampered-bytes")
+    res4 = run_connectors(
+        frozen_env["base"],
+        (conn_a,),
+        output_dir=tmp_path / "out_a4",
+        ledger=frozen_env["ledger_tail"],
+        options=opts,
+        input_pins=pins,
+        phase_cache_dir=cache_dir,
+    )
+    assert res4.phase_cache_events[0]["status"] == "miss"
+    assert extract_calls == 3
+    assert [
+        r["state_charter_id"]
+        for r in pq.read_table(ring2_a / RING2_STATE_CHARTERS_REF_FILENAME).to_pylist()
+    ] == ["US-CT|0009991"]
+
+    # (e) Distinct parent with same basename (run_b/ring2) -> forces cache MISS & cleanly populates run_b/ring2!
+    res_b1 = run_connectors(
+        frozen_env["base"],
+        (conn_b,),
+        output_dir=tmp_path / "out_b1",
+        ledger=frozen_env["ledger_tail"],
+        options=opts,
+        input_pins=pins,
+        phase_cache_dir=cache_dir,
+    )
+    assert res_b1.phase_cache_events[0]["phaseKey"] == pk_a
+    assert res_b1.phase_cache_events[0]["status"] == "miss"
+    assert extract_calls == 4
+    assert (ring2_b / RING2_STATE_CHARTERS_REF_FILENAME).is_file()
+    assert (ring2_b / RING2_STATE_CHARTERS_MANIFEST_FILENAME).is_file()
+
+    # Subsequent retry on intact run_b/ring2 -> cache HIT!
+    res_b2 = run_connectors(
+        frozen_env["base"],
+        (conn_b,),
+        output_dir=tmp_path / "out_b2",
+        ledger=frozen_env["ledger_tail"],
+        options=opts,
+        input_pins=pins,
+        phase_cache_dir=cache_dir,
+    )
+    assert res_b2.phase_cache_events[0]["status"] == "hit"
+    assert extract_calls == 4
+
+    # (f) Symlinked external sidecar on cache hit fails closed with PhaseCacheCorruptionError!
+    decoy_pq = tmp_path / "decoy_sidecar.parquet"
+    decoy_pq.write_bytes((ring2_b / RING2_STATE_CHARTERS_REF_FILENAME).read_bytes())
+    (ring2_b / RING2_STATE_CHARTERS_REF_FILENAME).unlink()
+    os.symlink(decoy_pq, ring2_b / RING2_STATE_CHARTERS_REF_FILENAME)
+    with pytest.raises(PhaseCacheCorruptionError, match="symbolic link refused"):
+        run_connectors(
+            frozen_env["base"],
+            (conn_b,),
+            output_dir=tmp_path / "out_b_sym",
+            ledger=frozen_env["ledger_tail"],
+            options=opts,
+            input_pins=pins,
+            phase_cache_dir=cache_dir,
+        )
+
+    # (g) release_runner.py expands ${RING2_ROOT}/ring2 template & respects sidecar hit/miss in plan_release()!
+    runner_root = tmp_path / "runner_ws"
+    runner_root.mkdir()
+    rel_cfg_doc = {
+        "release_id": "test-ring2-release",
+        "as_of": AS_OF.isoformat(),
+        "base_snapshot_dir": "${SNAP_DIR}",
+        "output_dir": "out_rel",
+        "phase_cache_dir": "${CACHE_DIR}",
+        "ledger_path": "${LEDGER_PATH}",
+        "two_phase": True,
+        "allow_tier2_mint": True,
+        "run_precision_gate": False,
+        "connectors": [
+            {
+                "name": "state_charters",
+                "options": {
+                    "linked_only_ring1": True,
+                    "ring2_export_dir": "${RING2_PARENT}/ring2",
+                },
+            }
+        ],
+        "pinned_inputs": {
+            "state_charters": {
+                "state_business_charters": {
+                    "system": "state_charter",
+                    "provenance": "catalog",
+                    "path": "${IN_DIR}/charters.parquet",
+                    "sha256": charters_sha,
+                    "observed_at": "2026-12-24T00:00:00Z",
+                    "scope": "test:charters",
+                },
+                "state_corporate_managers": {
+                    "system": "state_charter",
+                    "provenance": "catalog",
+                    "path": "${IN_DIR}/managers.parquet",
+                    "sha256": managers_sha,
+                    "observed_at": "2026-12-24T00:00:00Z",
+                    "scope": "test:managers",
+                },
+            }
+        },
+    }
+    env_map = {
+        "SNAP_DIR": str(frozen_env["snap_dir"]),
+        "CACHE_DIR": str(cache_dir),
+        "LEDGER_PATH": str(frozen_env["ledger_tail"]),
+        "IN_DIR": str(in_dir),
+        "RING2_PARENT": str(tmp_path / "run_a"),
+    }
+    parsed_cfg = parse_release_config(rel_cfg_doc)
+    validated_ctx = validate_release_config(
+        parsed_cfg,
+        base_dir=runner_root,
+        env=env_map,
+        verify_pins=True,
+        verify_base_snapshot=True,
+    )
+    sc_inst = validated_ctx.connectors[0]
+    assert isinstance(sc_inst, StateChartersConnector)
+    assert sc_inst.linked_only_ring1 is True
+    assert sc_inst.ring2_export_dir == ring2_a
+
+    # plan_release reports 'hit' while run_a/ring2 is intact, and 'miss' once wiped!
+    plan_hit = plan_release(validated_ctx)
+    assert plan_hit["phases"][0]["cacheState"] == "hit"
+    shutil.rmtree(ring2_a)
+    plan_miss = plan_release(validated_ctx)
+    assert plan_miss["phases"][0]["cacheState"] == "miss"
+
+    # Contradictory release config (linked_only_ring1=False + ring2_export_dir) fails closed!
+    bad_cfg_doc = json.loads(json.dumps(rel_cfg_doc))
+    bad_cfg_doc["connectors"][0]["options"]["linked_only_ring1"] = False
+    with pytest.raises(ReleaseConfigError, match="ring2_export_dir requires linked_only_ring1=True"):
+        validate_release_config(
+            parse_release_config(bad_cfg_doc),
+            base_dir=runner_root,
+            env=env_map,
+            verify_pins=True,
+            verify_base_snapshot=True,
+        )

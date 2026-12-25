@@ -35,10 +35,11 @@ import json
 import math
 import re
 import tempfile
+import unicodedata
 from collections import Counter, defaultdict
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
-from datetime import date
+from datetime import UTC, date, datetime
 from hashlib import sha256
 from pathlib import Path
 from typing import Any
@@ -81,12 +82,22 @@ from spicyentities.connectors._io import (
     table_from_rows as _table_from_rows,
 )
 from spicyentities.names import normalize_name
+from spicyentities.relationships import mention_identifier
 from spicyentities.rulings import S8_CONFIRMED_PERSONS
 from spicyentities.sec_owner_kind import PORTUGUESE_SA_TRAP_CIKS
 
 PUDL_EX21_METHOD_VERSION = "pudl-ex21-connector@1.0"
+PUDL_EX21_ACTOR = "connector:pudl-ex21"
 PUDL_EX21_SUB_SYSTEM = "pudl_ex21_sub"
 PUDL_EX21_SUB_KEY_RE = re.compile(r"^pudl-ex21-sub:[0-9a-f]{16}$")
+
+CATEGORY_TRUNCATED_STUB = "pudl-ex21-truncated-stub"
+CATEGORY_MUTUAL_COFILER_CYCLE = "pudl-ex21-mutual-cofiler-cycle"
+# Registered rulings in rulings.RULINGS matching each queue category's disposition:
+# - truncated parser-junk stubs are closed deterministically under pudl-ex21-html-garbage-filtered
+# - bidirectional co-registrant 2-cycles are held cleanly on org_mention under e3-s11-upstream-held
+RULING_TRUNCATED_STUB = "pudl-ex21-html-garbage-filtered"
+RULING_MUTUAL_COFILER_CYCLE = "e3-s11-upstream-held"
 
 ALLOWED_EX21_COLUMNS: tuple[str, ...] = (
     "filename_sec10k",
@@ -141,7 +152,147 @@ _BOILERPLATE_PREFIX_RE = re.compile(
 )
 _ASCII_LETTER_RE = re.compile(r"[A-Za-z]")
 _TOKEN_RE = re.compile(r"[a-z]+")
+_ALNUM_TOKEN_RE = re.compile(r"[a-z0-9]+")
 _CIK_DIGITS_RE = re.compile(r"^[0-9]{1,10}$")
+# Collapse multi-word and dotted legal-form abbreviations without splitting mid-acronym
+# (left anchor `(?<![A-Za-z0-9.])` and right anchor `(?![A-Za-z0-9])(?!\.[A-Za-z0-9])`
+# protect "U.S.A.", "A.L.P. Inc", "A.B.V. Inc", "C.V.S. Inc", "G.E. Capital", "S.C. Johnson").
+_MULTIWORD_LEGAL_SUFFIX_RE = re.compile(
+    r"(?i)(?<![A-Za-z0-9.])(?:"
+    r"s\.?\s+de\s+r\.?l\.?(?:\s+de\s+c\.?v\.?)?"
+    r"|s\.a\.?\s+r\.l\.?"
+    r")(?![A-Za-z0-9])(?!\.[A-Za-z0-9])"
+)
+_DOTTED_LEGAL_SUFFIX_RE = re.compile(
+    r"(?i)(?<![A-Za-z0-9.])(?:"
+    r"l\.l\.l\.p|l\.l\.c|l\.l\.p|l\.p|l\.c|"
+    r"s\.a\.r\.l|s\.a\.s|s\.r\.l|s\.p\.a|s\.a|c\.v|b\.v|n\.v|r\.l|"
+    r"p\.l\.c|p\.c|p\.a|n\.a|a\.g|k\.k|u\.s\.a"
+    r")\.?(?![A-Za-z0-9])(?!\.[A-Za-z0-9])"
+)
+
+# Unambiguous trailing legal suffixes and dangling connectors stripped iteratively from the
+# right edge only (preserving leading acronyms like "SCS Corporation", "PA Darby", or "A & A S.R.L.").
+_TRAILING_LEGAL_SUFFIX_TOKENS: frozenset[str] = frozenset(
+    {
+        "inc",
+        "incorporated",
+        "llc",
+        "lc",
+        "pllc",
+        "corp",
+        "corporation",
+        "ltd",
+        "limited",
+        "lp",
+        "llp",
+        "lllp",
+        "plc",
+        "co",
+        "company",
+        "companies",
+        "sa",
+        "nv",
+        "bv",
+        "ag",
+        "gmbh",
+        "mbh",
+        "sarl",
+        "sas",
+        "srl",
+        "pty",
+        "pte",
+        "spa",
+        "oy",
+        "kk",
+        "cv",
+        "ltda",
+        "sro",
+        "kft",
+        "kg",
+        "ulc",
+        "spol",
+        "rl",
+        "pc",
+        "pa",
+        "na",
+        "sderl",
+        "sderldecv",
+        "de",
+        "of",
+        "and",
+    }
+)
+_LEADING_STRIP_TOKENS: frozenset[str] = frozenset(
+    {
+        "the",
+        "of",
+        "and",
+        "de",
+        "inc",
+        "incorporated",
+        "llc",
+        "pllc",
+        "corp",
+        "corporation",
+        "ltd",
+        "limited",
+        "lp",
+        "llp",
+        "lllp",
+        "plc",
+        "company",
+        "companies",
+        "gmbh",
+        "sarl",
+        "srl",
+        "ltda",
+        "mbh",
+        "sderl",
+        "sderldecv",
+    }
+)
+GENERIC_CORPORATE_STUB_WORDS: frozenset[str] = frozenset(
+    {
+        "management",
+        "systems",
+        "group",
+        "holdings",
+        "services",
+        "partners",
+        "properties",
+        "investments",
+        "ventures",
+        "capital",
+        "enterprises",
+        "industries",
+        "international",
+        "solutions",
+        "technologies",
+        "consulting",
+        "financial",
+        "development",
+        "operations",
+        "resources",
+        "corp",
+        "inc",
+        "llc",
+        # Singular forms of the same bare generic corporate nouns
+        "holding",
+        "system",
+        "service",
+        "partner",
+        "property",
+        "investment",
+        "venture",
+        "enterprise",
+        "industry",
+        "solution",
+        "technology",
+        "operation",
+        "resource",
+    }
+)
 
 _PURE_LEGAL_SUFFIX_TOKENS: frozenset[str] = frozenset(
     {
@@ -186,6 +337,9 @@ _PURE_LEGAL_SUFFIX_TOKENS: frozenset[str] = frozenset(
         "a",
         "de",
         "cv",
+        "ltda",
+        "sderl",
+        "sderldecv",
     }
 )
 _PURE_JURISDICTION_TOKENS: frozenset[str] = frozenset(
@@ -386,8 +540,65 @@ def _has_unbalanced_parens(text: str) -> bool:
     return depth != 0
 
 
+def _fold_unicode_accents(text: str) -> str:
+    """Apply NFD accent folding matching ``spicyentities.names.normalize_name()``."""
+    if text.isascii():
+        return text
+    folded = unicodedata.normalize("NFD", unicodedata.normalize("NFC", text))
+    return "".join(ch for ch in folded if not unicodedata.combining(ch))
+
+
+def _collapse_legal_forms_lower(text: str) -> str:
+    """Fold Unicode accents, lowercase, and collapse multi-word/dotted legal forms safely."""
+    folded = _fold_unicode_accents(text).lower()
+    collapsed = _MULTIWORD_LEGAL_SUFFIX_RE.sub(
+        lambda m: re.sub(r"[^a-z]+", "", m.group(0)), folded
+    )
+    return _DOTTED_LEGAL_SUFFIX_RE.sub(
+        lambda m: m.group(0).replace(".", ""), collapsed
+    )
+
+
+def stripped_ex21_core_tokens(raw_name: object) -> tuple[str, ...]:
+    """Return alphanumeric core tokens after Unicode accent folding, punctuation, and legal-suffix stripping.
+
+    Applies NFD accent folding (matching ``names.normalize_name()``), collapses multi-word
+    and dotted legal forms (e.g. ``S. de R.L. de C.V.``, ``S.à r.l.``, ``L.L.C.``, ``P.C.``)
+    with strict left/right anchors so acronyms like ``U.S.A.``, ``C.V.S.``, ``A.L.P.``,
+    ``A.B.V.``, and ``G.E.`` are never split mid-acronym, and iteratively strips trailing
+    legal suffixes plus leading articles / unambiguous leading legal fragments without
+    mangling company prefixes such as ``SCS Corporation``, ``PA Darby``, or ``Ö Management, Inc.``.
+    """
+    text = _clean_text(raw_name)
+    if not text:
+        return ()
+    collapsed = _collapse_legal_forms_lower(text)
+    tokens = _ALNUM_TOKEN_RE.findall(collapsed)
+    while tokens and tokens[-1] in _TRAILING_LEGAL_SUFFIX_TOKENS:
+        tokens.pop()
+    while tokens and tokens[0] in _LEADING_STRIP_TOKENS:
+        tokens.pop(0)
+    while tokens and tokens[-1] in _TRAILING_LEGAL_SUFFIX_TOKENS:
+        tokens.pop()
+    return tuple(tokens)
+
+
+def is_truncated_ex21_stub(raw_name: object) -> bool:
+    """Return True iff ``raw_name`` strips to an empty core or single generic corporate word."""
+    text = _clean_text(raw_name)
+    if not text:
+        return False
+    core = stripped_ex21_core_tokens(text)
+    return not core or (len(core) == 1 and core[0] in GENERIC_CORPORATE_STUB_WORDS)
+
+
+_USA_DOTTED_RE = re.compile(
+    r"(?i)(?<![A-Za-z0-9.])u\.s\.a\.?(?![A-Za-z0-9])(?!\.[A-Za-z0-9])"
+)
+
+
 def classify_ex21_subsidiary_name(raw_name: object) -> tuple[bool, str | None]:
-    """Deterministic HTML/OCR garbage filter matching ``spicy_docs.sources.pudl_ex21``."""
+    """Deterministic HTML/OCR garbage & truncated-stub filter matching ``spicy_docs.sources.pudl_ex21``."""
     text = _clean_text(raw_name)
     if not text:
         return False, "empty_or_blank"
@@ -397,17 +608,120 @@ def classify_ex21_subsidiary_name(raw_name: object) -> tuple[bool, str | None]:
         return False, "unbalanced_parentheses"
     if _BOILERPLATE_PREFIX_RE.search(text):
         return False, "header_or_footnote_boilerplate"
-    if len(text) <= 2 or len(_ASCII_LETTER_RE.findall(text)) < 3:
+    folded = _fold_unicode_accents(text)
+    if len(folded) <= 2 or len(_ASCII_LETTER_RE.findall(folded)) < 3:
         return False, "too_short_or_few_letters"
-    tokens = _TOKEN_RE.findall(text.lower())
+    jur_probe = _USA_DOTTED_RE.sub("usa", folded.lower())
+    tokens = _ALNUM_TOKEN_RE.findall(jur_probe)
     if not tokens:
         return False, "too_short_or_few_letters"
     if not any(
         tok not in _PURE_LEGAL_SUFFIX_TOKENS and tok not in _PURE_JURISDICTION_TOKENS
         for tok in tokens
     ):
-        return False, "pure_legal_suffix_or_jurisdiction"
+        if any(tok in _PURE_JURISDICTION_TOKENS for tok in tokens):
+            return False, "pure_legal_suffix_or_jurisdiction"
+        return False, "truncated_generic_stub"
+    core = stripped_ex21_core_tokens(text)
+    if not core or (len(core) == 1 and core[0] in GENERIC_CORPORATE_STUB_WORDS):
+        return False, "truncated_generic_stub"
     return True, None
+
+
+def _build_truncated_stub_queue_row(
+    *,
+    parent_cik: str,
+    stub_norm_key: str,
+    sample_raw_stub: str,
+    sample_filing: str | None,
+    observation_count: int,
+    now_utc: datetime,
+    pin_sha: str,
+) -> dict[str, Any]:
+    handle = mention_identifier(
+        CATEGORY_TRUNCATED_STUB, f"{parent_cik}|{stub_norm_key}"
+    )
+    locator = (
+        f"spicy-regs:pudl_ex21_subsidiaries@sha256:{pin_sha}"
+        f"#{_compact_json({'filing': sample_filing, 'parent_cik': parent_cik, 'reason': 'truncated_generic_stub', 'stub': sample_raw_stub})}"
+    )
+    return {
+        "record_kind": "review_queue",
+        "entity_kind": "organization",
+        "left_source_system": "org_mention",
+        "left_source_identifier": handle,
+        "right_source_system": None,
+        "right_source_identifier": None,
+        "verdict_or_proposed": "rejected",
+        "evidence_grade": None,
+        "method_version": PUDL_EX21_METHOD_VERSION,
+        "actor": PUDL_EX21_ACTOR,
+        "created_at": now_utc,
+        "retracted_at": None,
+        "rationale_or_detail": (
+            f"parent_cik={parent_cik}; raw_stub={sample_raw_stub}; "
+            f"observation_count={observation_count}"
+        ),
+        "audience": "internal_evidence_only",
+        "category": CATEGORY_TRUNCATED_STUB,
+        "reason": (
+            "Subsidiary name stripped to empty or single generic corporate word "
+            "(truncated Exhibit 21 parser stub)"
+        ),
+        "locator": locator,
+        "disposition": "closed",
+        "ruling": RULING_TRUNCATED_STUB,
+        "source_sha256": pin_sha,
+    }
+
+
+def _build_mutual_cofiler_cycle_queue_row(
+    *,
+    lo_cik: str,
+    hi_cik: str,
+    ab_episodes: int,
+    ba_episodes: int,
+    ab_filing: str | None,
+    ba_filing: str | None,
+    now_utc: datetime,
+    pin_sha: str,
+) -> dict[str, Any]:
+    handle = mention_identifier(
+        CATEGORY_MUTUAL_COFILER_CYCLE, f"{lo_cik}<->{hi_cik}"
+    )
+    locator = (
+        f"spicy-regs:pudl_ex21_subsidiaries@sha256:{pin_sha}"
+        f"#{_compact_json({'cik_a': lo_cik, 'cik_b': hi_cik, 'filing_ab': ab_filing, 'filing_ba': ba_filing, 'reason': 'mutual_cofiler_2cycle'})}"
+    )
+    return {
+        "record_kind": "review_queue",
+        "entity_kind": "organization",
+        "left_source_system": "org_mention",
+        "left_source_identifier": handle,
+        "right_source_system": None,
+        "right_source_identifier": None,
+        "verdict_or_proposed": "unsure",
+        "evidence_grade": None,
+        "method_version": PUDL_EX21_METHOD_VERSION,
+        "actor": PUDL_EX21_ACTOR,
+        "created_at": now_utc,
+        "retracted_at": None,
+        "rationale_or_detail": (
+            f"Mutual co-filer 2-cycle suppressed: sec:{lo_cik} <-> sec:{hi_cik} "
+            f"(ab_episodes={ab_episodes}, ba_episodes={ba_episodes}, "
+            f"filings=[{ab_filing or ''},{ba_filing or ''}])"
+        ),
+        "audience": "internal_evidence_only",
+        "category": CATEGORY_MUTUAL_COFILER_CYCLE,
+        "reason": (
+            "Bidirectional pudl_ex21_subsidiary_of 2-cycle detected "
+            "(co-registrant 10-K filing); both directions suppressed"
+        ),
+        "locator": locator,
+        "disposition": "held",
+        "ruling": RULING_MUTUAL_COFILER_CYCLE,
+        "source_sha256": pin_sha,
+    }
 
 
 def make_parent_scoped_sub_key(
@@ -500,6 +814,63 @@ def _load_base_sec_ciks(
     """Return active, publishable, in-period base SEC CIKs, or None when base_tables lacks identifiers."""
     active_pub, _, _ = _load_base_sec_context(base_tables, as_of=as_of)
     return active_pub
+
+
+def _load_base_pudl_canonical(
+    base_tables: Mapping[str, Path],
+    *,
+    scratch_dir: Path | None = None,
+) -> dict[str, str]:
+    """Return ``pudl_ex21_sub -> canonical_name`` already indexed in ``base_tables`` (1-hop redirect aware)."""
+    b_ids_p = base_tables.get("linked/entity-identifiers")
+    b_orgs_p = base_tables.get("linked/organizations")
+    b_red_p = base_tables.get("linked/entity-redirects")
+    if (
+        not b_ids_p
+        or not b_orgs_p
+        or not Path(b_ids_p).is_file()
+        or not Path(b_orgs_p).is_file()
+    ):
+        return {}
+    if scratch_dir is not None:
+        Path(scratch_dir).mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(
+        dir=scratch_dir, prefix="pudl_ex21_base_sub_"
+    ) as tmp_dir_str:
+        con = _open_duckdb(temp_dir=Path(tmp_dir_str) / "spill")
+        try:
+            _register_parquet_literal(con, "_b_ids_p21", Path(b_ids_p))
+            _register_parquet_literal(con, "_b_orgs_p21", Path(b_orgs_p))
+            b_org_cols = {
+                str(r[0]).lower()
+                for r in con.execute("DESCRIBE _b_orgs_p21").fetchall()
+            }
+            cname_expr = (
+                "o.canonical_name" if "canonical_name" in b_org_cols else "''::VARCHAR"
+            )
+            if b_red_p and Path(b_red_p).is_file():
+                _register_parquet_literal(con, "_b_red_p21", Path(b_red_p))
+                red_j = "LEFT JOIN _b_red_p21 AS r ON r.superseded_id = i.org_id"
+                res_o = "COALESCE(r.current_id, i.org_id)"
+            else:
+                red_j = ""
+                res_o = "i.org_id"
+            out: dict[str, str] = {}
+            for sid_b, cname_b in con.execute(
+                f"""
+                SELECT i.source_identifier, {cname_expr}
+                FROM _b_ids_p21 AS i
+                {red_j}
+                JOIN _b_orgs_p21 AS o ON o.org_id = {res_o}
+                WHERE i.entity_kind = 'organization'
+                  AND i.source_system = '{PUDL_EX21_SUB_SYSTEM}'
+                """
+            ).fetchall():
+                if sid_b is not None:
+                    out[str(sid_b)] = str(cname_b or "")
+            return out
+        finally:
+            con.close()
 
 
 def _iter_allowlisted_rows(path: Path) -> tuple[Iterable[dict[str, Any]], list[str]]:
@@ -799,11 +1170,19 @@ class PudlEx21Connector:
                 for rv in raw_snames:
                     ok, reason = classify_ex21_subsidiary_name(rv)
                     if not ok:
+                        clean_rej = _clean_text(rv)
+                        stub_norm = (
+                            (normalize_name(clean_rej) or clean_rej.lower())
+                            if reason == "truncated_generic_stub" and clean_rej
+                            else None
+                        )
                         sn_raw.append(rv)
                         sn_ok.append(False)
                         sn_reason.append(reason or "invalid_subsidiary_name")
-                        sn_clean.append(None)
-                        sn_norm.append(None)
+                        sn_clean.append(
+                            clean_rej if reason == "truncated_generic_stub" else None
+                        )
+                        sn_norm.append(stub_norm)
                     else:
                         clean_s = _clean_text(rv)
                         norm_s = normalize_name(clean_s)
@@ -938,6 +1317,62 @@ class PudlEx21Connector:
                     if reason_key is not None:
                         rejection_counts[str(reason_key)] = int(cnt)
 
+                # 6b. Collect deduplicated truncated-stub review_queue candidates before dropping stage_base.
+                now_utc = datetime(
+                    ctx.as_of.year, ctx.as_of.month, ctx.as_of.day, tzinfo=UTC
+                )
+                jq_rows: list[dict[str, Any]] = []
+                stub_queue_rows = con.execute(
+                    """
+                    WITH stub_obs AS (
+                        SELECT
+                            s.parent_cik,
+                            s.report_dt,
+                            sn.sub_name AS raw_stub,
+                            sn.norm_sub AS stub_norm_key,
+                            NULLIF(
+                                TRIM(regexp_replace(
+                                    regexp_replace(replace(COALESCE(s.raw_filing, ''), chr(160), ' '), '[[:cntrl:]]+', ' ', 'g'),
+                                    '\\s+', ' ', 'g'
+                                )),
+                                ''
+                            ) AS filename_sec10k
+                        FROM stage_base AS s
+                        JOIN map_sub_name AS sn
+                          ON s.raw_sub_name = sn.raw_val
+                         AND NOT sn.is_clean
+                         AND sn.reject_reason = 'truncated_generic_stub'
+                        WHERE s.parent_cik IS NOT NULL
+                          AND s.parent_in_base
+                          AND s.report_dt IS NOT NULL
+                          AND sn.sub_name IS NOT NULL
+                          AND sn.norm_sub IS NOT NULL
+                    )
+                    SELECT
+                        parent_cik,
+                        stub_norm_key,
+                        arg_max(raw_stub, struct_pack(dt := report_dt, f := COALESCE(filename_sec10k, ''), n := raw_stub)) AS sample_raw_stub,
+                        arg_max(filename_sec10k, struct_pack(dt := report_dt, f := COALESCE(filename_sec10k, ''), n := raw_stub)) AS sample_filing,
+                        CAST(COUNT(*) AS BIGINT) AS obs_count
+                    FROM stub_obs
+                    GROUP BY parent_cik, stub_norm_key
+                    ORDER BY parent_cik ASC, stub_norm_key ASC
+                    """
+                ).fetchall()
+                for p_cik, st_norm, st_raw, st_filing, st_cnt in stub_queue_rows:
+                    jq_rows.append(
+                        _build_truncated_stub_queue_row(
+                            parent_cik=str(p_cik),
+                            stub_norm_key=str(st_norm),
+                            sample_raw_stub=str(st_raw),
+                            sample_filing=str(st_filing) if st_filing is not None else None,
+                            observation_count=int(st_cnt),
+                            now_utc=now_utc,
+                            pin_sha=pin_sha,
+                        )
+                    )
+                truncated_stub_queue_count = len(stub_queue_rows)
+
                 # 7. Materialize clean observations with Case A vs Case B child_system / child_id
                 # plus parent-scoped raw_sub_key and raw subsidiary_cik for subsidiary_cik id_claims.
                 sub_sys_lit = PUDL_EX21_SUB_SYSTEM if ctx.allow_tier2_mint else "org_mention"
@@ -1053,12 +1488,88 @@ class PudlEx21Connector:
                     """
                 )
 
+                # 9b. Detect & suppress bidirectional sec <-> sec mutual co-filer 2-cycles!
+                con.execute(
+                    """
+                    CREATE TABLE mutual_cofiler_pairs AS
+                    WITH sec_pairs AS (
+                        SELECT
+                            child_id AS sub_cik,
+                            parent_cik AS obj_cik,
+                            CAST(COUNT(*) AS BIGINT) AS ep_count,
+                            MAX(sample_filing) AS sample_filing
+                        FROM episodes
+                        WHERE child_system = 'sec'
+                          AND child_id <> parent_cik
+                        GROUP BY child_id, parent_cik
+                    )
+                    SELECT
+                        a.sub_cik AS lo_cik,
+                        a.obj_cik AS hi_cik,
+                        a.ep_count AS ab_episodes,
+                        b.ep_count AS ba_episodes,
+                        a.sample_filing AS ab_filing,
+                        b.sample_filing AS ba_filing
+                    FROM sec_pairs AS a
+                    JOIN sec_pairs AS b
+                      ON a.sub_cik = b.obj_cik
+                     AND a.obj_cik = b.sub_cik
+                     AND a.sub_cik < a.obj_cik
+                    ORDER BY a.sub_cik ASC, a.obj_cik ASC
+                    """
+                )
+                mutual_pair_rows = con.execute(
+                    """
+                    SELECT lo_cik, hi_cik, ab_episodes, ba_episodes, ab_filing, ba_filing
+                    FROM mutual_cofiler_pairs
+                    ORDER BY lo_cik ASC, hi_cik ASC
+                    """
+                ).fetchall()
+                mutual_2cycle_pairs_suppressed = len(mutual_pair_rows)
+                mutual_2cycle_episodes_suppressed = sum(
+                    int(r[2]) + int(r[3]) for r in mutual_pair_rows
+                )
+                for lo_c, hi_c, ab_ep, ba_ep, ab_f, ba_f in mutual_pair_rows:
+                    jq_rows.append(
+                        _build_mutual_cofiler_cycle_queue_row(
+                            lo_cik=str(lo_c),
+                            hi_cik=str(hi_c),
+                            ab_episodes=int(ab_ep),
+                            ba_episodes=int(ba_ep),
+                            ab_filing=str(ab_f) if ab_f is not None else None,
+                            ba_filing=str(ba_f) if ba_f is not None else None,
+                            now_utc=now_utc,
+                            pin_sha=pin_sha,
+                        )
+                    )
+                con.execute(
+                    """
+                    CREATE TABLE suppressed_mutual_directed AS
+                    SELECT lo_cik AS child_id, hi_cik AS parent_cik FROM mutual_cofiler_pairs
+                    UNION ALL
+                    SELECT hi_cik AS child_id, lo_cik AS parent_cik FROM mutual_cofiler_pairs
+                    """
+                )
+                con.execute(
+                    """
+                    DELETE FROM episodes AS e
+                    WHERE e.child_system = 'sec'
+                      AND EXISTS (
+                          SELECT 1
+                          FROM suppressed_mutual_directed AS s
+                          WHERE s.child_id = e.child_id
+                            AND s.parent_cik = e.parent_cik
+                      )
+                    """
+                )
+
                 sha_lit = pin_sha.replace("'", "''")
                 method_lit = PUDL_EX21_METHOD_VERSION.replace("'", "''")
 
                 # 10. Emit subsidiary_cik id_claims cleanly (zero once_per_entity collisions):
                 # - Case A1: sub_cik already resolved to active sec -> attach unique pudl_ex21_sub key
-                #   onto sec org (only when raw_sub_key is not separately minted in sub_meta).
+                #   onto sec org (only when raw_sub_key is not separately minted in sub_meta and the
+                #   directed sec->sec pair was not suppressed as a mutual co-filer 2-cycle).
                 # - Case A2: valid non-self sub_cik not in base sec/sec_person -> attach 1:1 unique
                 #   sec CIK onto the newly minted Tier-2 pudl_ex21_sub org.
                 if ctx.allow_tier2_mint:
@@ -1071,9 +1582,15 @@ class PudlEx21Connector:
                                     MIN(child_id) AS sec_cik,
                                     MIN(parent_cik) AS parent_cik,
                                     MAX(filename_sec10k) AS sample_filing
-                                FROM clean_obs
-                                WHERE child_system = 'sec'
-                                  AND raw_sub_key NOT IN (SELECT child_id FROM sub_meta)
+                                FROM clean_obs AS co
+                                WHERE co.child_system = 'sec'
+                                  AND co.raw_sub_key NOT IN (SELECT child_id FROM sub_meta)
+                                  AND NOT EXISTS (
+                                      SELECT 1
+                                      FROM suppressed_mutual_directed AS smd
+                                      WHERE smd.child_id = co.child_id
+                                        AND smd.parent_cik = co.parent_cik
+                                  )
                                 GROUP BY raw_sub_key
                                 HAVING COUNT(DISTINCT child_id) = 1
                             ),
@@ -1169,6 +1686,9 @@ class PudlEx21Connector:
                     "quarantined_columns": quarantined_cols,
                     "distinct_parent_child_pairs": int(distinct_pairs),
                     "subsidiary_cik_id_claims_emitted": int(id_claim_tbl.num_rows),
+                    "truncated_stub_queue_rows": truncated_stub_queue_count,
+                    "mutual_cofiler_2cycle_pairs_suppressed": mutual_2cycle_pairs_suppressed,
+                    "mutual_cofiler_2cycle_episodes_suppressed": mutual_2cycle_episodes_suppressed,
                 }
                 (ctx.scratch_dir / "pudl_ex21_filter_stats.json").write_text(
                     json.dumps(stats_payload, indent=2, sort_keys=True) + "\n",
@@ -1372,12 +1892,19 @@ class PudlEx21Connector:
         rel_tbl = _ensure_ascii_json_col(rel_tbl, "role_detail", after_hash=False)
         rel_tbl = _ensure_ascii_json_col(rel_tbl, "evidence_locator", after_hash=True)
 
+        jq_rows.sort(
+            key=lambda r: (
+                str(r["category"] or ""),
+                str(r["left_source_identifier"]),
+                str(r["locator"]),
+            )
+        )
         out = ConnectorOutput(
             entity_obs=entity_obs_tbl,
             id_claim=id_claim_tbl,
             rel_claim=rel_tbl,
             label_claim=label_tbl,
-            judgement_or_queue=JUDGEMENT_OR_QUEUE_SCHEMA.empty_table(),
+            judgement_or_queue=_table_from_rows(jq_rows, JUDGEMENT_OR_QUEUE_SCHEMA),
             source_pins=(pin,),
         )
         validate_arrow_table_schema(
@@ -1428,16 +1955,19 @@ class PudlEx21Connector:
         rejection_counts: Counter[str] = Counter()
         total_rows = 0
         clean_rows = 0
+        now_utc = datetime(ctx.as_of.year, ctx.as_of.month, ctx.as_of.day, tzinfo=UTC)
 
         # Group observations by (parent_cik, child_system, child_id)
         grouped_obs: dict[tuple[str, str, str], list[dict[str, Any]]] = defaultdict(
             list
         )
+        # Track deduplicated truncated-stub queue entries keyed by (parent_cik, stub_norm_key)
+        truncated_stubs: dict[tuple[str, str], dict[str, Any]] = {}
         # Track canonical display name & jurisdiction for Tier-2 ref_org / org_mention endpoints
         sub_meta: dict[str, dict[str, Any]] = {}
-        # Track Case A1 (raw_sub_key -> set of sec_cik) and Case A2 (sub_key -> set of sub_cik)
-        case_a1_ciks: dict[str, set[str]] = defaultdict(set)
-        case_a1_meta: dict[str, tuple[str, str | None]] = {}
+        # Track Case A1 observations (parent_cik, child_cik, raw_sub_key, filename_sec10k)
+        # and Case A2 (sub_key -> set of sub_cik)
+        case_a1_obs: list[tuple[str, str, str, str | None]] = []
         case_a2_ciks: dict[str, set[str]] = defaultdict(set)
         case_a2_meta: dict[str, tuple[str, str | None]] = {}
         blocked_sub_ciks = all_base_sec_ciks | all_base_sec_person_ciks
@@ -1461,6 +1991,27 @@ class PudlEx21Connector:
             is_clean, reject_reason = classify_ex21_subsidiary_name(sub_name_raw)
             if not is_clean:
                 rejection_counts[reject_reason or "invalid_subsidiary_name"] += 1
+                if reject_reason == "truncated_generic_stub":
+                    clean_stub = _clean_text(sub_name_raw)
+                    stub_norm = normalize_name(clean_stub) or clean_stub.lower()
+                    if clean_stub and stub_norm:
+                        stub_filing = _clean_text(raw.get("filename_sec10k")) or None
+                        st_key = (parent_cik, stub_norm)
+                        st_rank = (report_dt, stub_filing or "", clean_stub)
+                        prev_st = truncated_stubs.get(st_key)
+                        if prev_st is None:
+                            truncated_stubs[st_key] = {
+                                "sample_raw_stub": clean_stub,
+                                "sample_filing": stub_filing,
+                                "count": 1,
+                                "rank": st_rank,
+                            }
+                        else:
+                            prev_st["count"] += 1
+                            if st_rank > prev_st["rank"]:
+                                prev_st["sample_raw_stub"] = clean_stub
+                                prev_st["sample_filing"] = stub_filing
+                                prev_st["rank"] = st_rank
                 continue
 
             sub_name = _clean_text(sub_name_raw)
@@ -1490,10 +2041,7 @@ class PudlEx21Connector:
                 child_id = sub_cik
                 mention_text = None
                 assertion_basis = "publisher_stated"
-                case_a1_ciks[raw_sub_key].add(sub_cik)
-                prev_m = case_a1_meta.get(raw_sub_key)
-                if prev_m is None or (filename_sec10k or "") > (prev_m[1] or ""):
-                    case_a1_meta[raw_sub_key] = (parent_cik, filename_sec10k)
+                case_a1_obs.append((parent_cik, sub_cik, raw_sub_key, filename_sec10k))
             else:
                 # Case B: parent-CIK-scoped deterministic key preventing cross-parent name collisions!
                 child_id = raw_sub_key
@@ -1533,6 +2081,67 @@ class PudlEx21Connector:
                     "assertion_basis": assertion_basis,
                 }
             )
+
+        # Collapse episodes first so bidirectional sec <-> sec mutual co-filer 2-cycles can be suppressed cleanly.
+        episodes_by_key: dict[tuple[str, str, str], list[dict[str, Any]]] = {
+            key: _collapse_gaps_and_islands(obs_list)
+            for key, obs_list in grouped_obs.items()
+        }
+        sec_directed_pairs = {
+            (child_id, parent_cik)
+            for (parent_cik, child_system, child_id) in episodes_by_key
+            if child_system == "sec" and child_id != parent_cik
+        }
+        suppressed_mutual_directed: set[tuple[str, str]] = {
+            (child_id, parent_cik)
+            for (child_id, parent_cik) in sec_directed_pairs
+            if (parent_cik, child_id) in sec_directed_pairs
+        }
+        mutual_unordered_pairs = sorted(
+            (lo, hi) for (lo, hi) in suppressed_mutual_directed if lo < hi
+        )
+        jq_rows_csv: list[dict[str, Any]] = []
+        for (p_cik, st_norm), st_info in sorted(truncated_stubs.items()):
+            jq_rows_csv.append(
+                _build_truncated_stub_queue_row(
+                    parent_cik=p_cik,
+                    stub_norm_key=st_norm,
+                    sample_raw_stub=st_info["sample_raw_stub"],
+                    sample_filing=st_info["sample_filing"],
+                    observation_count=st_info["count"],
+                    now_utc=now_utc,
+                    pin_sha=pin_sha,
+                )
+            )
+        mutual_2cycle_episodes_suppressed_csv = 0
+        for lo_c, hi_c in mutual_unordered_pairs:
+            ab_eps = episodes_by_key.get((hi_c, "sec", lo_c), [])
+            ba_eps = episodes_by_key.get((lo_c, "sec", hi_c), [])
+            mutual_2cycle_episodes_suppressed_csv += len(ab_eps) + len(ba_eps)
+            ab_filings = [e["sample_filing"] for e in ab_eps if e["sample_filing"]]
+            ba_filings = [e["sample_filing"] for e in ba_eps if e["sample_filing"]]
+            jq_rows_csv.append(
+                _build_mutual_cofiler_cycle_queue_row(
+                    lo_cik=lo_c,
+                    hi_cik=hi_c,
+                    ab_episodes=len(ab_eps),
+                    ba_episodes=len(ba_eps),
+                    ab_filing=max(ab_filings) if ab_filings else None,
+                    ba_filing=max(ba_filings) if ba_filings else None,
+                    now_utc=now_utc,
+                    pin_sha=pin_sha,
+                )
+            )
+
+        case_a1_ciks: dict[str, set[str]] = defaultdict(set)
+        case_a1_meta: dict[str, tuple[str, str | None]] = {}
+        for p_cik, s_cik, raw_sk, s_filing in case_a1_obs:
+            if (s_cik, p_cik) in suppressed_mutual_directed:
+                continue
+            case_a1_ciks[raw_sk].add(s_cik)
+            prev_m = case_a1_meta.get(raw_sk)
+            if prev_m is None or (s_filing or "") > (prev_m[1] or ""):
+                case_a1_meta[raw_sk] = (p_cik, s_filing)
 
         id_claim_rows: list[dict[str, Any]] = []
         if ctx.allow_tier2_mint:
@@ -1610,6 +2219,9 @@ class PudlEx21Connector:
             "quarantined_columns": quarantined_cols,
             "distinct_parent_child_pairs": len(grouped_obs),
             "subsidiary_cik_id_claims_emitted": len(id_claim_rows),
+            "truncated_stub_queue_rows": len(truncated_stubs),
+            "mutual_cofiler_2cycle_pairs_suppressed": len(mutual_unordered_pairs),
+            "mutual_cofiler_2cycle_episodes_suppressed": mutual_2cycle_episodes_suppressed_csv,
         }
         (ctx.scratch_dir / "pudl_ex21_filter_stats.json").write_text(
             json.dumps(stats_payload, indent=2, sort_keys=True) + "\n",
@@ -1620,10 +2232,25 @@ class PudlEx21Connector:
         label_rows: list[dict[str, Any]] = []
         rel_rows: list[dict[str, Any]] = []
         emitted_tier2_keys: set[str] = set()
+        a1_claimed_sub_keys = {
+            str(r["source_identifier"])
+            for r in id_claim_rows
+            if r["source_system"] == PUDL_EX21_SUB_SYSTEM
+        }
+        base_pudl_canonical = (
+            _load_base_pudl_canonical(ctx.base_tables, scratch_dir=ctx.scratch_dir)
+            if ctx.allow_tier2_mint
+            else {}
+        )
 
         for (parent_cik, child_system, child_id), obs_list in sorted(
             grouped_obs.items()
         ):
+            if (
+                child_system == "sec"
+                and (child_id, parent_cik) in suppressed_mutual_directed
+            ):
+                continue
             assertion_basis = obs_list[0]["assertion_basis"]
             # P2-2: deterministic canonical_name from latest report_date (not arbitrary input row order).
             mention_text = (
@@ -1631,7 +2258,7 @@ class PudlEx21Connector:
                 if child_system == "org_mention"
                 else None
             )
-            episodes = _collapse_gaps_and_islands(obs_list)
+            episodes = episodes_by_key[(parent_cik, child_system, child_id)]
 
             if (
                 child_system == PUDL_EX21_SUB_SYSTEM
@@ -1643,40 +2270,48 @@ class PudlEx21Connector:
                     f"spicy-regs:pudl_ex21_subsidiaries@sha256:{pin_sha}"
                     f"#{_compact_json({'parent_cik': parent_cik, 'sub_key': child_id, 'filing': meta['sample_filing']})}"
                 )
-                entity_obs_rows.append(
-                    {
-                        "obs_key": f"pudl_ex21:sub:{child_id}",
-                        "entity_kind": "organization",
-                        "anchor_system": PUDL_EX21_SUB_SYSTEM,
-                        "anchor_identifier": child_id,
-                        "canonical_name": meta["canonical_name"],
-                        "normalized_name": meta["normalized_name"],
-                        "role_or_kind": "sec_exhibit21_subsidiary",
-                        "parent_anchor_system": None,
-                        "parent_anchor_identifier": None,
-                        "state": None,
-                        "country": None,
-                        "birth_year": None,
-                        "status": "active",
-                        "audience": "publishable",
-                        "mint_tier": "tier2_ref",
-                        "source_sha256": pin_sha,
-                        "evidence_locator": obs_loc,
-                    }
-                )
-                label_rows.append(
-                    {
-                        "entity_kind": "organization",
-                        "anchor_system": PUDL_EX21_SUB_SYSTEM,
-                        "anchor_identifier": child_id,
-                        "label_kind": "canonical",
-                        "label": meta["canonical_name"],
-                        "tenure": 0,
-                        "valid_from": None,
-                        "valid_through": None,
-                        "source_sha256": pin_sha,
-                    }
-                )
+                if child_id not in a1_claimed_sub_keys:
+                    entity_obs_rows.append(
+                        {
+                            "obs_key": f"pudl_ex21:sub:{child_id}",
+                            "entity_kind": "organization",
+                            "anchor_system": PUDL_EX21_SUB_SYSTEM,
+                            "anchor_identifier": child_id,
+                            "canonical_name": meta["canonical_name"],
+                            "normalized_name": meta["normalized_name"],
+                            "role_or_kind": "sec_exhibit21_subsidiary",
+                            "parent_anchor_system": None,
+                            "parent_anchor_identifier": None,
+                            "state": None,
+                            "country": None,
+                            "birth_year": None,
+                            "status": "active",
+                            "audience": "publishable",
+                            "mint_tier": "tier2_ref",
+                            "source_sha256": pin_sha,
+                            "evidence_locator": obs_loc,
+                        }
+                    )
+                in_base = child_id in base_pudl_canonical
+                if not (in_base and base_pudl_canonical[child_id] == meta["canonical_name"]):
+                    lbl_kind = (
+                        "alias"
+                        if (child_id in a1_claimed_sub_keys or in_base)
+                        else "canonical"
+                    )
+                    label_rows.append(
+                        {
+                            "entity_kind": "organization",
+                            "anchor_system": PUDL_EX21_SUB_SYSTEM,
+                            "anchor_identifier": child_id,
+                            "label_kind": lbl_kind,
+                            "label": meta["canonical_name"],
+                            "tenure": 0,
+                            "valid_from": None,
+                            "valid_through": None,
+                            "source_sha256": pin_sha,
+                        }
+                    )
 
             for ep in episodes:
                 ev_locator = (
@@ -1741,12 +2376,20 @@ class PudlEx21Connector:
             )
         )
 
+        jq_rows_csv.sort(
+            key=lambda r: (
+                str(r["category"] or ""),
+                str(r["left_source_identifier"]),
+                str(r["locator"]),
+            )
+        )
+
         out = ConnectorOutput(
             entity_obs=_table_from_rows(entity_obs_rows, ENTITY_OBS_SCHEMA),
             id_claim=_table_from_rows(id_claim_rows, ID_CLAIM_SCHEMA),
             rel_claim=_table_from_rows(rel_rows, REL_CLAIM_SCHEMA),
             label_claim=_table_from_rows(label_rows, LABEL_CLAIM_SCHEMA),
-            judgement_or_queue=JUDGEMENT_OR_QUEUE_SCHEMA.empty_table(),
+            judgement_or_queue=_table_from_rows(jq_rows_csv, JUDGEMENT_OR_QUEUE_SCHEMA),
             source_pins=(pin,),
         )
         validate_arrow_table_schema(
@@ -1771,13 +2414,21 @@ class PudlEx21Connector:
 
 __all__ = [
     "ALLOWED_EX21_COLUMNS",
+    "CATEGORY_MUTUAL_COFILER_CYCLE",
+    "CATEGORY_TRUNCATED_STUB",
+    "GENERIC_CORPORATE_STUB_WORDS",
+    "PUDL_EX21_ACTOR",
     "PUDL_EX21_METHOD_VERSION",
     "PUDL_EX21_SUB_KEY_RE",
     "PUDL_EX21_SUB_SYSTEM",
+    "RULING_MUTUAL_COFILER_CYCLE",
+    "RULING_TRUNCATED_STUB",
     "PudlEx21Connector",
     "classify_ex21_subsidiary_name",
     "filter_allowed_ex21_columns",
     "is_forbidden_eia_ferc_column",
+    "is_truncated_ex21_stub",
     "make_parent_scoped_sub_key",
     "normalize_sec_cik",
+    "stripped_ex21_core_tokens",
 ]

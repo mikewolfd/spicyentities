@@ -1358,3 +1358,11 @@ def test_state_charters_coerces_synthetic_0001_placeholder_dates_to_none(
         allow_tier2_mint=True,
     )
     _assert_no_open_held_collision(out)
+
+
+def test_state_charters_default_backward_compat_ring1_mode_unchanged() -> None:
+    """Default StateChartersConnector keeps linked_only_ring1=False and ring2_export_dir=None."""
+    conn = StateChartersConnector()
+    assert conn.linked_only_ring1 is False
+    assert conn.ring2_export_dir is None
+

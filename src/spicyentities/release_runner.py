@@ -50,6 +50,7 @@ from spicyentities.connector_engine import (
     resolve_ledger_head_sha256,
     run_connectors,
     verify_phase_cache_entry,
+    verify_phase_cache_external_sidecars,
 )
 from spicyentities.connector_spec import (
     CONNECTOR_NAME_RE,
@@ -855,6 +856,25 @@ def instantiate_connectors(
         if entry.raw_visual_review_ref is not None:
             kwargs["raw_visual_review_ref"] = entry.raw_visual_review_ref
 
+        if "ring2_export_dir" in kwargs and kwargs["ring2_export_dir"] is not None:
+            raw_ring2 = kwargs["ring2_export_dir"]
+            if not isinstance(raw_ring2, str):
+                raise ReleaseConfigError(
+                    f"connectors[{entry.name!r}].options.ring2_export_dir must be a path string or None"
+                )
+            expanded_ring2 = _expand_path_template(
+                raw_ring2,
+                field_name=f"connectors[{entry.name!r}].options.ring2_export_dir",
+                base_dir=base_dir,
+                env=env,
+            )
+            _reject_symlinks_on_path(
+                expanded_ring2,
+                field_name=f"connectors[{entry.name!r}].options.ring2_export_dir",
+                must_exist=False,
+            )
+            kwargs["ring2_export_dir"] = expanded_ring2
+
         if entry.name == "er-cascade" or cls is ErCascadeConnector:
             forbidden = sorted(set(kwargs.keys()) & _RESERVED_ER_CASCADE_OPTION_KEYS)
             if forbidden:
@@ -903,7 +923,7 @@ def instantiate_connectors(
 
         try:
             inst = cls(**kwargs)
-        except TypeError as exc:
+        except (TypeError, ValueError) as exc:
             raise ReleaseConfigError(
                 f"Failed to instantiate connector {entry.name!r} with options {sorted(kwargs)}: {exc}"
             ) from exc
@@ -1128,14 +1148,22 @@ def plan_release(ctx: ValidatedReleaseContext) -> dict[str, Any]:
                 cache_state = "miss"
             elif ctx.base_table_aliases:
                 try:
-                    verify_phase_cache_entry(
+                    cached_manifest = verify_phase_cache_entry(
                         entry_dir,
                         expected_phase_key=plan.phase_key,
                         expected_table_aliases=ctx.base_table_aliases,
                         phase_cache_root=ctx.phase_cache_dir,
                     )
-                    cache_state = "hit"
-                    cached_hits += 1
+                    sidecars_ok, _ = verify_phase_cache_external_sidecars(
+                        plan.connectors,
+                        cached_manifest,
+                        label=f"phase_cache[{plan.phase_key[:12]}]",
+                    )
+                    if sidecars_ok:
+                        cache_state = "hit"
+                        cached_hits += 1
+                    else:
+                        cache_state = "miss"
                 except Exception as exc:  # noqa: BLE001
                     cache_state = f"invalid:{exc}"
             else:

@@ -618,3 +618,17 @@ def test_pudl_ex21_round2_regressions_self_cik_fraction_boilerplate_base_asof_an
         allowed_source_shas=frozenset(p.sha256 for p in out_nomint.source_pins),
         allow_tier2_mint=False,
     )
+
+
+def test_pudl_ex21_ss_s8or_truncated_stubs_and_valid_controls_smoke() -> None:
+    """Smoke check ss-s8or truncated-stub rejection alongside legitimate named controls."""
+    for bad in ("MANAGEMENT, INC", "SYSTEMS, INC", "GROUP, INC", "HOLDINGS, LLC"):
+        assert classify_ex21_subsidiary_name(bad) == (False, "truncated_generic_stub")
+    for good in (
+        "Alphabet Holdings LLC",
+        "BlackRock Investment Management, Inc.",
+        "Sierra Systems Group Inc.",
+        "GE Capital Services, Inc.",
+    ):
+        assert classify_ex21_subsidiary_name(good) == (True, None)
+

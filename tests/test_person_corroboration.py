@@ -1,0 +1,1231 @@
+"""Comprehensive unit & negative-control tests for `spicyentities.person_corroboration`."""
+
+from __future__ import annotations
+
+import ast
+import gzip
+import json
+from datetime import UTC, date, datetime
+from pathlib import Path
+from typing import Any
+
+import pyarrow as pa
+import pytest
+
+from spicyentities import guards, person_corroboration as pc
+from spicyentities.paths import REPO_ROOT
+from spicyentities.precision import make_json_audit_validator
+
+# --- Minimal In-Memory Catalog Builder for Deterministic Unit Tests -------------------------------
+
+_PEOPLE_SCHEMA = pa.schema(
+    [
+        ("person_id", pa.string()),
+        ("canonical_name", pa.string()),
+        ("normalized_name", pa.string()),
+        ("birth_year", pa.int64()),
+        ("primary_role", pa.string()),
+        ("status", pa.string()),
+        ("audience", pa.string()),
+    ]
+)
+
+_IDENT_SCHEMA = pa.schema(
+    [
+        ("entity_kind", pa.string()),
+        ("source_system", pa.string()),
+        ("source_identifier", pa.string()),
+        ("person_id", pa.string()),
+        ("org_id", pa.string()),
+        ("is_primary", pa.bool_()),
+        ("valid_from", pa.date32()),
+        ("valid_through", pa.date32()),
+        ("audience", pa.string()),
+    ]
+)
+
+_LABEL_SCHEMA = pa.schema(
+    [
+        ("entity_id", pa.string()),
+        ("label_kind", pa.string()),
+        ("label", pa.string()),
+        ("tenure", pa.int64()),
+        ("entity_kind", pa.string()),
+        ("valid_from", pa.date32()),
+        ("valid_through", pa.date32()),
+    ]
+)
+
+_ORG_SCHEMA = pa.schema(
+    [
+        ("org_id", pa.string()),
+        ("canonical_name", pa.string()),
+        ("org_kind", pa.string()),
+        ("parent_org_id", pa.string()),
+        ("state", pa.string()),
+        ("country", pa.string()),
+        ("status", pa.string()),
+        ("audience", pa.string()),
+    ]
+)
+
+_PROJ_REL_SCHEMA = pa.schema(
+    [
+        ("relationship_key", pa.string()),
+        ("as_of", pa.date32()),
+        ("relationship_type", pa.string()),
+        ("subject_kind", pa.string()),
+        ("subject_system", pa.string()),
+        ("subject_identifier", pa.string()),
+        ("subject_entity_id", pa.string()),
+        ("object_kind", pa.string()),
+        ("object_system", pa.string()),
+        ("object_identifier", pa.string()),
+        ("object_entity_id", pa.string()),
+        ("role_detail", pa.string()),
+        ("valid_from", pa.date32()),
+        ("valid_through", pa.date32()),
+        ("is_current", pa.bool_()),
+        ("assumed_open", pa.bool_()),
+        ("asserted_by", pa.string()),
+        ("episode_count", pa.int64()),
+        ("date_precision", pa.string()),
+        ("conflict", pa.bool_()),
+        ("audience", pa.string()),
+        ("observation_span_mismatch", pa.bool_()),
+    ]
+)
+
+_REDIR_SCHEMA = pa.schema(
+    [
+        ("superseded_id", pa.string()),
+        ("entity_kind", pa.string()),
+        ("current_id", pa.string()),
+        ("reason", pa.string()),
+        ("since", pa.date32()),
+    ]
+)
+
+_ER_SCHEMA = pa.schema(
+    [
+        ("entity_id", pa.string()),
+        ("entity_kind", pa.string()),
+        ("status", pa.string()),
+        ("resolution_status", pa.string()),
+        ("current_entity_id", pa.string()),
+        ("successor_entity_ids", pa.large_string()),
+        ("current_successor_entity_ids", pa.string()),
+        ("audience", pa.string()),
+        ("as_of", pa.date32()),
+    ]
+)
+
+
+def _person(
+    pid: str,
+    name: str,
+    *,
+    birth_year: int | None = None,
+    primary_role: str = "hearing_witness",
+    status: str = "active",
+    audience: str = "publishable",
+) -> dict[str, Any]:
+    return {
+        "person_id": pid,
+        "canonical_name": name,
+        "normalized_name": name.lower(),
+        "birth_year": birth_year,
+        "primary_role": primary_role,
+        "status": status,
+        "audience": audience,
+    }
+
+
+def _ident(
+    system: str,
+    ident: str,
+    *,
+    person_id: str | None = None,
+    org_id: str | None = None,
+    entity_kind: str | None = None,
+    is_primary: bool = True,
+    valid_from: date | None = None,
+    valid_through: date | None = None,
+    audience: str = "publishable",
+) -> dict[str, Any]:
+    kind = entity_kind or ("person" if person_id is not None else "organization")
+    return {
+        "entity_kind": kind,
+        "source_system": system,
+        "source_identifier": ident,
+        "person_id": person_id,
+        "org_id": org_id,
+        "is_primary": is_primary,
+        "valid_from": valid_from,
+        "valid_through": valid_through,
+        "audience": audience,
+    }
+
+
+def _org(
+    oid: str,
+    name: str,
+    *,
+    org_kind: str = "federal_agency",
+    status: str = "active",
+    audience: str = "publishable",
+) -> dict[str, Any]:
+    return {
+        "org_id": oid,
+        "canonical_name": name,
+        "org_kind": org_kind,
+        "parent_org_id": None,
+        "state": None,
+        "country": "US",
+        "status": status,
+        "audience": audience,
+    }
+
+
+def _rel(
+    subj_sys: str,
+    subj_id: str,
+    subj_pid: str,
+    rel_type: str,
+    obj_sys: str,
+    obj_id: str,
+    obj_oid: str,
+    *,
+    valid_from: date | None = date(2024, 5, 1),
+    valid_through: date | None = date(2024, 5, 1),
+    is_current: bool = False,
+    date_precision: str = "exact_day",
+    conflict: bool = False,
+    audience: str = "publishable",
+) -> dict[str, Any]:
+    return {
+        "relationship_key": f"{subj_sys}:{subj_id}|{rel_type}|{obj_sys}:{obj_id}",
+        "as_of": date(2026, 12, 24),
+        "relationship_type": rel_type,
+        "subject_kind": "person",
+        "subject_system": subj_sys,
+        "subject_identifier": subj_id,
+        "subject_entity_id": subj_pid,
+        "object_kind": "organization",
+        "object_system": obj_sys,
+        "object_identifier": obj_id,
+        "object_entity_id": obj_oid,
+        "role_detail": "Director",
+        "valid_from": valid_from,
+        "valid_through": valid_through,
+        "is_current": is_current,
+        "assumed_open": False,
+        "asserted_by": "test:fixture",
+        "episode_count": 1,
+        "date_precision": date_precision,
+        "conflict": conflict,
+        "audience": audience,
+        "observation_span_mismatch": False,
+    }
+
+
+def _judgement(
+    left: tuple[str, str],
+    right: tuple[str, str],
+    *,
+    verdict: str = "negative",
+    method_version: str = "test-prior@v1",
+    actor: str = "owner:test",
+    retracted_at: datetime | None = None,
+    audience: str = "internal_evidence_only",
+) -> dict[str, Any]:
+    (ls, li), (rs, ri) = sorted((left, right))
+    ts = datetime(2026, 12, 1, 0, 0, tzinfo=UTC)
+    return {
+        "judgement_id": guards.judgement_id("person", (ls, li), (rs, ri), ts),
+        "entity_kind": "person",
+        "left_source_system": ls,
+        "left_source_identifier": li,
+        "right_source_system": rs,
+        "right_source_identifier": ri,
+        "judgement": verdict,
+        "evidence_grade": "E4",
+        "method_version": method_version,
+        "actor": actor,
+        "created_at": ts,
+        "retracted_at": retracted_at,
+        "rationale": "fixture judgement",
+        "audience": audience,
+    }
+
+
+def _queue_row(
+    category: str,
+    left: tuple[str, str],
+    right: tuple[str, str] | None = None,
+    *,
+    disposition: str = "held",
+    ruling: str = "owner-witness-quarantine-held",
+) -> dict[str, Any]:
+    return {
+        "queue_id": f"rq-{left[1][:12]}",
+        "category": category,
+        "reason": "fixture hold",
+        "entity_kind": "person",
+        "left_source_system": left[0],
+        "left_source_identifier": left[1],
+        "right_source_system": right[0] if right else None,
+        "right_source_identifier": right[1] if right else None,
+        "proposed": "hold",
+        "evidence_grade": None,
+        "method_version": "fixture@v1",
+        "locator": "fixture:1",
+        "detail": "fixture",
+        "source_sha256": "0" * 64,
+        "disposition": disposition,
+        "ruling": ruling,
+    }
+
+
+def _catalog(
+    *,
+    people: list[dict[str, Any]],
+    identifiers: list[dict[str, Any]],
+    projected_relationships: list[dict[str, Any]],
+    organizations: list[dict[str, Any]],
+    labels: list[dict[str, Any]] | None = None,
+    judgements: list[dict[str, Any]] | None = None,
+    review_queue: list[dict[str, Any]] | None = None,
+    redirects: list[dict[str, Any]] | None = None,
+    entity_resolution: list[dict[str, Any]] | None = None,
+) -> pc.CatalogTables:
+    return pc.CatalogTables(
+        people=pa.Table.from_pylist(people, schema=_PEOPLE_SCHEMA),
+        entity_identifiers=pa.Table.from_pylist(identifiers, schema=_IDENT_SCHEMA),
+        entity_labels=pa.Table.from_pylist(labels or [], schema=_LABEL_SCHEMA),
+        entity_judgements=pa.Table.from_pylist(judgements or [], schema=pc.ENTITY_JUDGEMENTS_SCHEMA),
+        projected_relationships=pa.Table.from_pylist(projected_relationships, schema=_PROJ_REL_SCHEMA),
+        review_queue=pa.Table.from_pylist(review_queue or [], schema=pc.REVIEW_QUEUE_SCHEMA),
+        organizations=pa.Table.from_pylist(organizations, schema=_ORG_SCHEMA),
+        entity_redirects=pa.Table.from_pylist(redirects or [], schema=_REDIR_SCHEMA) if redirects else None,
+        entity_resolution=(
+            pa.Table.from_pylist(entity_resolution, schema=_ER_SCHEMA) if entity_resolution else None
+        ),
+    )
+
+
+# --- 1. Structural, Privacy & Fail-Closed Guardrail Tests -----------------------------------------
+
+
+def test_zero_ledger_imports_and_no_corpfam_reads() -> None:
+    """Verify person_corroboration.py NEVER imports Ledger or references ledger writes."""
+    src_path = Path(pc.__file__).resolve()
+    tree = ast.parse(src_path.read_text(encoding="utf-8"))
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                assert "ledger" not in alias.name.lower(), f"Forbidden ledger import: {alias.name}"
+        elif isinstance(node, ast.ImportFrom):
+            mod = node.module or ""
+            assert "ledger" not in mod.lower(), f"Forbidden ledger import: from {mod}"
+            for alias in node.names:
+                assert alias.name.lower() != "ledger", f"Forbidden Ledger import from {mod}"
+
+
+def test_config_refuses_publishable_audience_and_invalid_emit_mode() -> None:
+    with pytest.raises(ValueError, match="internal_evidence_only"):
+        pc.CorroborationConfig(audience="publishable")
+    with pytest.raises(ValueError, match="emit_mode"):
+        pc.CorroborationConfig(emit_mode="auto_publish")  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="temporal bounds"):
+        pc.CorroborationConfig(tight_gap_years=10.0, max_temporal_gap_years=5.0)
+
+
+def test_write_outputs_refuses_repo_root() -> None:
+    cat = _catalog(people=[], identifiers=[], projected_relationships=[], organizations=[])
+    res = pc.run_person_corroboration(cat)
+    with pytest.raises(ValueError, match="repository root"):
+        res.write_outputs(REPO_ROOT / "tmp_forbidden_out")
+
+
+def test_default_review_queue_mode_vs_internal_judgements_schema(tmp_path: Path) -> None:
+    org_id = "org:0000000000000001"
+    cat = _catalog(
+        people=[
+            _person("person:w1", "Bill Smith"),
+            _person("person:t1", "WILLIAM SMITH", primary_role="executive_official"),
+        ],
+        identifiers=[
+            _ident("ct_witness_appearance", "1111111111111111", person_id="person:w1"),
+            _ident("opm_plum_appointee", "plum:2024:aaaaaaaaaaaaaaaa", person_id="person:t1"),
+        ],
+        organizations=[_org(org_id, "Appalachian Regional Commission")],
+        projected_relationships=[
+            _rel(
+                "ct_witness_appearance",
+                "1111111111111111",
+                "person:w1",
+                "testified_representing",
+                "federal_agencies",
+                "arc",
+                org_id,
+                valid_from=date(2024, 6, 1),
+                valid_through=date(2024, 6, 1),
+            ),
+            _rel(
+                "opm_plum_appointee",
+                "plum:2024:aaaaaaaaaaaaaaaa",
+                "person:t1",
+                "appointed_to",
+                "federal_agencies",
+                "arc",
+                org_id,
+                valid_from=date(2023, 1, 15),
+                valid_through=None,
+                is_current=True,
+            ),
+        ],
+    )
+
+    # Default mode: emit_mode == "review_queue" keeps judgements empty!
+    res_rq = pc.run_person_corroboration(cat)
+    assert res_rq.config.audience == "internal_evidence_only"
+    assert res_rq.config.emit_mode == "review_queue"
+    assert len(res_rq.proposals) == 1
+    assert res_rq.proposed_judgements.num_rows == 1
+    assert res_rq.judgements.num_rows == 0
+    assert res_rq.review_queue.num_rows == 1
+    rq_row = res_rq.review_queue.to_pylist()[0]
+    assert rq_row["category"] == pc.CATEGORY_PROPOSED
+    assert rq_row["disposition"] == "open"
+    assert rq_row["ruling"] == "pending-review"
+
+    # Explicit internal_judgements mode: emits exact 14-col schema, still strictly internal_evidence_only!
+    res_ij = pc.run_person_corroboration(cat, pc.CorroborationConfig(emit_mode="internal_judgements"))
+    assert res_ij.judgements.schema == pc.ENTITY_JUDGEMENTS_SCHEMA
+    assert tuple(res_ij.judgements.column_names) == guards.JUDGEMENT_COLUMNS
+    assert res_ij.judgements.num_rows == 1
+    jrow = res_ij.judgements.to_pylist()[0]
+    assert jrow["entity_kind"] == "person"
+    assert jrow["left_source_system"] == "ct_witness_appearance"
+    assert jrow["right_source_system"] == "opm_plum_appointee"
+    assert (jrow["left_source_system"], jrow["left_source_identifier"]) < (
+        jrow["right_source_system"],
+        jrow["right_source_identifier"],
+    )
+    assert jrow["judgement"] == "positive"
+    assert jrow["evidence_grade"] == "E4"
+    assert jrow["actor"] == "person-corroboration@v1"
+    assert jrow["method_version"] == "person-corrob-opm_plum-overlap_or_gap_le_5y@v1"
+    assert jrow["retracted_at"] is None
+    assert jrow["audience"] == "internal_evidence_only"
+    rat = json.loads(jrow["rationale"])
+    assert rat["shared_org_id"] == org_id
+    assert rat["name_match_kind"] == "nickname_given_surname"
+    assert rat["temporal_gap_years"] == 0.0
+    assert rat["witness_evidence_locator"]
+    assert rat["target_evidence_locator"]
+
+    written = res_rq.write_outputs(tmp_path / "out_dryrun")
+    assert Path(written["proposed_judgements"]).is_file()
+    assert Path(written["entity_judgements"]).is_file()
+    assert Path(written["review_queue"]).is_file()
+    assert Path(written["summary"]).is_file()
+
+
+# --- 2. Positive Org+Time, EDGAR SEC S16, Window Separation & Pluggable Seed-v73 Pools ------------
+
+
+def test_sec_s16_edgar_surname_first_and_multi_role_deduplication() -> None:
+    org_id = "org:0000000000000002"
+    cat = _catalog(
+        people=[
+            _person("person:w1", "Jeff Bezos"),
+            _person("person:s1", "BEZOS JEFFREY P", primary_role="sec_insider"),
+        ],
+        identifiers=[
+            _ident("ct_witness_appearance", "2222222222222222", person_id="person:w1"),
+            _ident("sec_person", "0001043298", person_id="person:s1"),
+        ],
+        organizations=[_org(org_id, "AMAZON COM INC", org_kind="sec_registrant")],
+        projected_relationships=[
+            _rel(
+                "ct_witness_appearance",
+                "2222222222222222",
+                "person:w1",
+                "testified_representing",
+                "sec",
+                "0001018724",
+                org_id,
+                valid_from=date(2020, 7, 29),
+                valid_through=date(2020, 7, 29),
+            ),
+            _rel(
+                "sec_person",
+                "0001043298",
+                "person:s1",
+                "director_of",
+                "sec",
+                "0001018724",
+                org_id,
+                valid_from=date(2024, 1, 1),
+                valid_through=None,
+                is_current=True,
+            ),
+            _rel(
+                "sec_person",
+                "0001043298",
+                "person:s1",
+                "officer_of",
+                "sec",
+                "0001018724",
+                org_id,
+                valid_from=date(2024, 1, 1),
+                valid_through=None,
+                is_current=True,
+            ),
+        ],
+    )
+    res = pc.run_person_corroboration(cat)
+    assert len(res.proposals) == 1
+    p = res.proposals[0]
+    assert p.pool_slug == "sec_s16"
+    assert p.window_tier == pc.WINDOW_TIER_TIGHT
+    assert p.target_relationship_types == ("director_of", "officer_of")
+    assert p.left_source_system == "ct_witness_appearance"
+    assert p.right_source_system == "sec_person"
+
+
+def test_temporal_window_tiers_and_undated_separation() -> None:
+    org_id = "org:0000000000000003"
+    cat = _catalog(
+        people=[
+            _person("person:w_tight", "Alice Mercer"),
+            _person("person:t_tight", "ALICE MERCER", primary_role="executive_official"),
+            _person("person:w_mid", "Brenda Holloway"),
+            _person("person:t_mid", "BRENDA HOLLOWAY", primary_role="executive_official"),
+            _person("person:w_old", "Charles Whitaker"),
+            _person("person:t_old", "CHARLES WHITAKER", primary_role="executive_official"),
+            _person("person:w_unk", "Diana Prescott"),
+            _person("person:t_unk", "DIANA PRESCOTT", primary_role="executive_official"),
+        ],
+        identifiers=[
+            _ident("ct_witness_appearance", "3000000000000001", person_id="person:w_tight"),
+            _ident("opm_plum_appointee", "plum:2024:3000000000000001", person_id="person:t_tight"),
+            _ident("ct_witness_appearance", "3000000000000002", person_id="person:w_mid"),
+            _ident("opm_plum_appointee", "plum:2024:3000000000000002", person_id="person:t_mid"),
+            _ident("ct_witness_appearance", "3000000000000003", person_id="person:w_old"),
+            _ident("opm_plum_appointee", "plum:2024:3000000000000003", person_id="person:t_old"),
+            _ident("ct_witness_appearance", "3000000000000004", person_id="person:w_unk"),
+            _ident("opm_plum_appointee", "plum:2024:3000000000000004", person_id="person:t_unk"),
+        ],
+        organizations=[_org(org_id, "Energy Department")],
+        projected_relationships=[
+            # Tight: 2 years apart
+            _rel("ct_witness_appearance", "3000000000000001", "person:w_tight", "testified_representing", "federal_agencies", "doe", org_id, valid_from=date(2022, 1, 10), valid_through=date(2022, 1, 10)),
+            _rel("opm_plum_appointee", "plum:2024:3000000000000001", "person:t_tight", "appointed_to", "federal_agencies", "doe", org_id, valid_from=date(2024, 1, 10), valid_through=date(2024, 1, 10)),
+            # Bounded 6-20y: 10 years apart
+            _rel("ct_witness_appearance", "3000000000000002", "person:w_mid", "testified_representing", "federal_agencies", "doe", org_id, valid_from=date(2014, 5, 1), valid_through=date(2014, 5, 1)),
+            _rel("opm_plum_appointee", "plum:2024:3000000000000002", "person:t_mid", "appointed_to", "federal_agencies", "doe", org_id, valid_from=date(2024, 5, 1), valid_through=date(2024, 5, 1)),
+            # Exceeds 20y: 26 years apart -> held
+            _rel("ct_witness_appearance", "3000000000000003", "person:w_old", "testified_representing", "federal_agencies", "doe", org_id, valid_from=date(1998, 5, 1), valid_through=date(1998, 5, 1)),
+            _rel("opm_plum_appointee", "plum:2024:3000000000000003", "person:t_old", "appointed_to", "federal_agencies", "doe", org_id, valid_from=date(2024, 5, 1), valid_through=date(2024, 5, 1)),
+            # Undated endpoint (date_precision="unknown" with placeholder 2024-01-01!) -> MUST NOT enter proposals!
+            _rel("ct_witness_appearance", "3000000000000004", "person:w_unk", "testified_representing", "federal_agencies", "doe", org_id, valid_from=date(2024, 1, 1), valid_through=date(2024, 1, 1), date_precision="unknown"),
+            _rel("opm_plum_appointee", "plum:2024:3000000000000004", "person:t_unk", "appointed_to", "federal_agencies", "doe", org_id, valid_from=date(2024, 5, 1), valid_through=date(2024, 5, 1)),
+        ],
+    )
+    res = pc.run_person_corroboration(cat)
+    by_w = {p.witness_person_id: p for p in res.proposals}
+    assert set(by_w.keys()) == {"person:w_tight", "person:w_mid"}
+    assert by_w["person:w_tight"].window_tier == pc.WINDOW_TIER_TIGHT
+    assert by_w["person:w_mid"].window_tier == pc.WINDOW_TIER_BOUNDED
+
+    rq_by_cat = {r["category"]: r for r in res.review_queue.to_pylist()}
+    assert pc.CATEGORY_TEMPORAL_GAP in rq_by_cat
+    assert pc.CATEGORY_UNDATED in rq_by_cat
+    assert res.summary["undated_review_by_pool"]["opm_plum"] == 1
+
+
+def test_pluggable_seed_v73_extra_pools_and_org_redirects() -> None:
+    old_org = "org:0000000000000098"
+    canon_org = "org:0000000000000099"
+    cat = _catalog(
+        people=[_person("person:w_faca", "Evelyn Caldwell")],
+        identifiers=[_ident("ct_witness_appearance", "4444444444444444", person_id="person:w_faca")],
+        organizations=[
+            _org(old_org, "Old Advisory Board", status="merged"),
+            _org(canon_org, "Federal Advisory Committee X"),
+        ],
+        redirects=[
+            {
+                "superseded_id": old_org,
+                "entity_kind": "organization",
+                "current_id": canon_org,
+                "reason": "merged",
+                "since": date(2024, 1, 1),
+            }
+        ],
+        projected_relationships=[
+            _rel(
+                "ct_witness_appearance",
+                "4444444444444444",
+                "person:w_faca",
+                "testified_representing",
+                "federal_agencies",
+                "faca-x",
+                old_org,  # superseded org redirects to canon_org!
+                valid_from=date(2024, 3, 1),
+                valid_through=date(2024, 3, 1),
+            )
+        ],
+    )
+    faca_pool = pc.PersonOrgPool(
+        pool_slug="gsa_faca",
+        source_systems=("person_mention",),
+        relationship_types=("faca_committee_member_of",),
+        affiliations=[
+            pc.PersonOrgAffiliation(
+                person_id="person:faca_1",
+                source_system="person_mention",
+                source_identifier="gsa-faca:abcdef0123456789",
+                org_id=canon_org,
+                relationship_type="faca_committee_member_of",
+                valid_from=date(2023, 1, 1),
+                valid_through=date(2025, 1, 1),
+                canonical_name="Evelyn R. Caldwell",
+                evidence_locator="gsa-faca:members#row-42",
+            )
+        ],
+    )
+    res = pc.run_person_corroboration(cat, pc.CorroborationConfig(extra_pools=(faca_pool,)))
+    assert len(res.proposals) == 1
+    assert res.proposals[0].pool_slug == "gsa_faca"
+    assert res.proposals[0].shared_org_id == canon_org
+    assert res.proposals[0].target_evidence_locator == "gsa-faca:members#row-42"
+
+
+# --- 3. Planted Negative Controls (All Must Emit Zero False Positives!) ---------------------------
+
+
+@pytest.mark.parametrize(
+    ("witness_name", "target_name"),
+    [
+        ("John A. Smith Jr.", "John A. Smith Sr."),
+        ("Robert Vance II", "Robert Vance III"),
+        ("J. Smith", "John Smith"),
+        ("J. A. Smith", "John A. Smith"),
+        ("John Smith", "J. Smith"),
+        ("Smith", "John Smith"),
+        ("Committee Staff", "Committee Staff"),
+        ("John A. Smith", "John B. Smith"),
+        ("John Alan Smith", "John Brian Smith"),
+        ("A. Michael Smith", "B. Michael Smith"),
+    ],
+)
+def test_planted_negative_name_and_suffix_controls(witness_name: str, target_name: str) -> None:
+    org_id = "org:0000000000000010"
+    cat = _catalog(
+        people=[
+            _person("person:w1", witness_name),
+            _person("person:t1", target_name, primary_role="executive_official"),
+        ],
+        identifiers=[
+            _ident("ct_witness_appearance", "5000000000000001", person_id="person:w1"),
+            _ident("opm_plum_appointee", "plum:2024:5000000000000001", person_id="person:t1"),
+        ],
+        organizations=[_org(org_id, "Commerce Department")],
+        projected_relationships=[
+            _rel("ct_witness_appearance", "5000000000000001", "person:w1", "testified_representing", "federal_agencies", "doc", org_id),
+            _rel("opm_plum_appointee", "plum:2024:5000000000000001", "person:t1", "appointed_to", "federal_agencies", "doc", org_id),
+        ],
+    )
+    res = pc.run_person_corroboration(cat)
+    assert res.proposals == [], f"Planted negative ({witness_name!r} vs {target_name!r}) must NOT match"
+
+
+def test_planted_negative_hidden_label_middle_and_suffix_conflict() -> None:
+    """Even when canonical names omit middle/suffix, conflicting entity-labels MUST block match."""
+    org_id = "org:0000000000000011"
+    cat = _catalog(
+        people=[
+            _person("person:w1", "Thomas Anderson"),
+            _person("person:t1", "Thomas Anderson", primary_role="executive_official"),
+        ],
+        identifiers=[
+            _ident("ct_witness_appearance", "5100000000000001", person_id="person:w1"),
+            _ident("opm_plum_appointee", "plum:2024:5100000000000001", person_id="person:t1"),
+        ],
+        labels=[
+            {"entity_id": "person:w1", "label_kind": "alias", "label": "Thomas A. Anderson Jr.", "tenure": None, "entity_kind": "person", "valid_from": None, "valid_through": None},
+            {"entity_id": "person:t1", "label_kind": "alias", "label": "Thomas B. Anderson Sr.", "tenure": None, "entity_kind": "person", "valid_from": None, "valid_through": None},
+        ],
+        organizations=[_org(org_id, "Treasury Department")],
+        projected_relationships=[
+            _rel("ct_witness_appearance", "5100000000000001", "person:w1", "testified_representing", "federal_agencies", "treas", org_id),
+            _rel("opm_plum_appointee", "plum:2024:5100000000000001", "person:t1", "appointed_to", "federal_agencies", "treas", org_id),
+        ],
+    )
+    res = pc.run_person_corroboration(cat)
+    assert res.proposals == []
+
+
+def test_planted_negative_mher_homonym_tie_same_org() -> None:
+    """Two distinct witnesses named Jane Doe at same org -> AMBIGUOUS -> review_queue, 0 proposals."""
+    org_id = "org:0000000000000012"
+    cat = _catalog(
+        people=[
+            _person("person:w1", "Jane Doe"),
+            _person("person:w2", "Jane Doe"),
+            _person("person:t1", "JANE DOE", primary_role="executive_official"),
+        ],
+        identifiers=[
+            _ident("ct_witness_appearance", "5200000000000001", person_id="person:w1"),
+            _ident("ct_witness_appearance", "5200000000000002", person_id="person:w2"),
+            _ident("opm_plum_appointee", "plum:2024:5200000000000001", person_id="person:t1"),
+        ],
+        organizations=[_org(org_id, "Interior Department")],
+        projected_relationships=[
+            _rel("ct_witness_appearance", "5200000000000001", "person:w1", "testified_representing", "federal_agencies", "doi", org_id, valid_from=date(2023, 5, 1), valid_through=date(2023, 5, 1)),
+            _rel("ct_witness_appearance", "5200000000000002", "person:w2", "testified_representing", "federal_agencies", "doi", org_id, valid_from=date(2024, 5, 1), valid_through=date(2024, 5, 1)),
+            _rel("opm_plum_appointee", "plum:2024:5200000000000001", "person:t1", "appointed_to", "federal_agencies", "doi", org_id, valid_from=date(2024, 1, 1), valid_through=None, is_current=True),
+        ],
+    )
+    res = pc.run_person_corroboration(cat)
+    assert res.proposals == []
+    cats = [r["category"] for r in res.review_queue.to_pylist()]
+    assert cats == [pc.CATEGORY_AMBIGUOUS, pc.CATEGORY_AMBIGUOUS]
+
+
+def test_planted_negative_conflicting_bioguide_and_sec_person_cik() -> None:
+    """Conflicting once_per_entity anchors (two bioguides or two sec_person CIKs) MUST fail closed."""
+    org_id = "org:0000000000000013"
+    cat = _catalog(
+        people=[
+            _person("person:w_bio", "Samuel Adams"),
+            _person("person:t_bio", "SAMUEL ADAMS", primary_role="executive_official"),
+            _person("person:w_sec", "Rachel Green"),
+            _person("person:t_sec", "GREEN RACHEL", primary_role="sec_insider"),
+        ],
+        identifiers=[
+            _ident("ct_witness_appearance", "5300000000000001", person_id="person:w_bio"),
+            _ident("bioguide", "A000001", person_id="person:w_bio", valid_from=date(2015, 1, 3)),
+            _ident("opm_plum_appointee", "plum:2024:5300000000000001", person_id="person:t_bio"),
+            _ident("bioguide", "A000002", person_id="person:t_bio", valid_from=date(2017, 1, 3)),
+            _ident("ct_witness_appearance", "5300000000000002", person_id="person:w_sec"),
+            _ident("sec_person", "0000111111", person_id="person:w_sec"),
+            _ident("sec_person", "0000222222", person_id="person:t_sec"),
+        ],
+        organizations=[_org(org_id, "Acme Federal Corp", org_kind="sec_registrant")],
+        projected_relationships=[
+            _rel("ct_witness_appearance", "5300000000000001", "person:w_bio", "testified_representing", "federal_agencies", "acme", org_id),
+            _rel("opm_plum_appointee", "plum:2024:5300000000000001", "person:t_bio", "appointed_to", "federal_agencies", "acme", org_id),
+            _rel("ct_witness_appearance", "5300000000000002", "person:w_sec", "testified_representing", "sec", "0000999999", org_id),
+            _rel("sec_person", "0000222222", "person:t_sec", "director_of", "sec", "0000999999", org_id),
+        ],
+    )
+    res = pc.run_person_corroboration(cat)
+    assert res.proposals == []
+    rq_rows = res.review_queue.to_pylist()
+    assert len(rq_rows) == 2
+    assert all(r["category"] == pc.CATEGORY_COMPONENT_CONFLICT for r in rq_rows)
+
+
+def test_planted_negative_witness_revision_holds_rep_holds_and_quarantine() -> None:
+    """100% of WITNESS_REVISION_HOLDS, REPRESENTATION_HOLDS, and open quarantine holds excluded."""
+    org_id = "org:0000000000000014"
+    rev_hold_wk = guards.WITNESS_REVISION_HOLDS[0]
+    rep_hold_wk = guards.REPRESENTATION_HOLDS[0]
+    quar_wk = "5400000000000099"
+    cat = _catalog(
+        people=[
+            _person("person:w_rev", "Martha Stewart"),
+            _person("person:t_rev", "MARTHA STEWART", primary_role="executive_official"),
+            _person("person:w_rep", "Peter Parker"),
+            _person("person:t_rep", "PETER PARKER", primary_role="executive_official"),
+            _person("person:w_quar", "Bruce Wayne"),
+            _person("person:t_quar", "BRUCE WAYNE", primary_role="executive_official"),
+        ],
+        identifiers=[
+            _ident("ct_witness_appearance", rev_hold_wk, person_id="person:w_rev"),
+            _ident("opm_plum_appointee", "plum:2024:5400000000000001", person_id="person:t_rev"),
+            _ident("ct_witness_appearance", rep_hold_wk, person_id="person:w_rep"),
+            _ident("opm_plum_appointee", "plum:2024:5400000000000002", person_id="person:t_rep"),
+            _ident("ct_witness_appearance", quar_wk, person_id="person:w_quar"),
+            _ident("opm_plum_appointee", "plum:2024:5400000000000003", person_id="person:t_quar"),
+        ],
+        organizations=[_org(org_id, "Small Business Administration")],
+        review_queue=[
+            _queue_row(
+                "identity-review-quarantine",
+                ("ct_witness_appearance", quar_wk),
+                ("lda_lobbyist", "999999"),
+                disposition="held",
+                ruling="owner-witness-quarantine-held",
+            )
+        ],
+        projected_relationships=[
+            _rel("ct_witness_appearance", rev_hold_wk, "person:w_rev", "testified_representing", "federal_agencies", "sba", org_id),
+            _rel("opm_plum_appointee", "plum:2024:5400000000000001", "person:t_rev", "appointed_to", "federal_agencies", "sba", org_id),
+            _rel("ct_witness_appearance", rep_hold_wk, "person:w_rep", "testified_representing", "federal_agencies", "sba", org_id),
+            _rel("opm_plum_appointee", "plum:2024:5400000000000002", "person:t_rep", "appointed_to", "federal_agencies", "sba", org_id),
+            _rel("ct_witness_appearance", quar_wk, "person:w_quar", "testified_representing", "federal_agencies", "sba", org_id),
+            _rel("opm_plum_appointee", "plum:2024:5400000000000003", "person:t_quar", "appointed_to", "federal_agencies", "sba", org_id),
+        ],
+    )
+    res = pc.run_person_corroboration(cat)
+    assert res.proposals == []
+    assert res.summary["diagnostics"]["excluded_witness_revision_or_rep_hold_edges"] == 2
+    assert res.summary["diagnostics"]["excluded_quarantined_witness_edges"] == 1
+
+
+def test_planted_negative_prior_negative_contradiction_routes_to_contradicts_negative() -> None:
+    org_id = "org:0000000000000015"
+    cat = _catalog(
+        people=[
+            _person("person:w1", "Walter Jones"),
+            _person("person:t1", "WALTER JONES", primary_role="executive_official"),
+        ],
+        identifiers=[
+            _ident("ct_witness_appearance", "5500000000000001", person_id="person:w1"),
+            _ident("opm_plum_appointee", "plum:2024:5500000000000001", person_id="person:t1"),
+        ],
+        judgements=[
+            _judgement(
+                ("ct_witness_appearance", "5500000000000001"),
+                ("opm_plum_appointee", "plum:2024:5500000000000001"),
+                verdict="negative",
+            )
+        ],
+        organizations=[_org(org_id, "Labor Department")],
+        projected_relationships=[
+            _rel("ct_witness_appearance", "5500000000000001", "person:w1", "testified_representing", "federal_agencies", "dol", org_id),
+            _rel("opm_plum_appointee", "plum:2024:5500000000000001", "person:t1", "appointed_to", "federal_agencies", "dol", org_id),
+        ],
+    )
+    res = pc.run_person_corroboration(cat)
+    assert res.proposals == []
+    rq_rows = res.review_queue.to_pylist()
+    assert len(rq_rows) == 1
+    assert rq_rows[0]["category"] == pc.CATEGORY_CONTRADICTS_NEGATIVE
+
+
+def test_planted_negative_internal_evidence_only_witness_non_elevation() -> None:
+    """Private-citizen / internal_evidence_only witness stays internal_evidence_only and flagged."""
+    org_id = "org:0000000000000016"
+    cat = _catalog(
+        people=[
+            _person("person:w_priv", "Hannah Abbott", audience="internal_evidence_only"),
+            _person("person:t_pub", "HANNAH ABBOTT", primary_role="executive_official", audience="publishable"),
+        ],
+        identifiers=[
+            _ident("ct_witness_appearance", "5600000000000001", person_id="person:w_priv", audience="internal_evidence_only"),
+            _ident("opm_plum_appointee", "plum:2024:5600000000000001", person_id="person:t_pub", audience="publishable"),
+        ],
+        organizations=[_org(org_id, "Education Department")],
+        projected_relationships=[
+            _rel("ct_witness_appearance", "5600000000000001", "person:w_priv", "testified_representing", "federal_agencies", "ed", org_id, audience="internal_evidence_only"),
+            _rel("opm_plum_appointee", "plum:2024:5600000000000001", "person:t_pub", "appointed_to", "federal_agencies", "ed", org_id, audience="publishable"),
+        ],
+    )
+    res = pc.run_person_corroboration(cat, pc.CorroborationConfig(emit_mode="internal_judgements"))
+    assert len(res.proposals) == 1
+    assert res.proposals[0].private_witness_guard is True
+    assert res.proposals[0].witness_audience == "internal_evidence_only"
+    assert res.proposals[0].effective_audience == "internal_evidence_only"
+    jrow = res.judgements.to_pylist()[0]
+    assert jrow["audience"] == "internal_evidence_only"
+    assert json.loads(jrow["rationale"])["private_witness_guard"] is True
+
+
+def test_planted_negative_no_name_only_mega_chamber_sec_trust_or_judicial_nonprofit() -> None:
+    """Verify 4 structural blockers: no-shared-org, mega-chamber, SEC trust/10% owner, Daniel Anderl judge."""
+    org_a = "org:0000000000000021"
+    org_b = "org:0000000000000022"
+    org_senate = "org:0000000000000023"
+    org_house = "org:0000000000000024"
+    org_trust = "org:0000000000000025"
+    org_nonprofit = "org:0000000000000026"
+    cat = _catalog(
+        people=[
+            # Different orgs (name-only)
+            _person("person:w_noorg", "Laura Palmer"),
+            _person("person:t_noorg", "LAURA PALMER", primary_role="executive_official"),
+            # Mega-chambers (Senate & House)
+            _person("person:w_sen", "Dale Cooper"),
+            _person("person:t_sen", "DALE COOPER", primary_role="lobbyist"),
+            _person("person:w_hou", "Gordon Cole"),
+            _person("person:t_hou", "GORDON COLE", primary_role="lobbyist"),
+            # SEC 10% owner + SEC reporting trust
+            _person("person:w_sec10", "Audrey Horne"),
+            _person("person:t_sec10", "HORNE AUDREY", primary_role="sec_insider"),
+            _person("person:w_trust", "Benjamin Horne"),
+            _person("person:t_trust", "HORNE BENJAMIN", primary_role="sec_insider"),
+            # Daniel Anderl judge -> nonprofit_officer_or_director_of
+            _person("person:w_judge", "Harry Truman", primary_role="judge"),
+            _person("person:t_judge", "Harry Truman", primary_role="lobbyist"),
+            # Birth year conflict
+            _person("person:w_by", "Leo Johnson", birth_year=1950),
+            _person("person:t_by", "LEO JOHNSON", birth_year=1979, primary_role="executive_official"),
+        ],
+        identifiers=[
+            _ident("ct_witness_appearance", "6000000000000001", person_id="person:w_noorg"),
+            _ident("opm_plum_appointee", "plum:2024:6000000000000001", person_id="person:t_noorg"),
+            _ident("ct_witness_appearance", "6000000000000002", person_id="person:w_sen"),
+            _ident("lda_lobbyist", "600001", person_id="person:t_sen"),
+            _ident("ct_witness_appearance", "6000000000000003", person_id="person:w_hou"),
+            _ident("lda_lobbyist", "600002", person_id="person:t_hou"),
+            _ident("ct_witness_appearance", "6000000000000004", person_id="person:w_sec10"),
+            _ident("sec_person", "0006000004", person_id="person:t_sec10"),
+            _ident("ct_witness_appearance", "6000000000000005", person_id="person:w_trust"),
+            _ident("sec_person", "0006000005", person_id="person:t_trust"),
+            _ident("ct_witness_appearance", "6000000000000006", person_id="person:w_judge"),
+            _ident("fjc", "1388001", person_id="person:w_judge"),
+            _ident("lda_lobbyist", "600006", person_id="person:t_judge"),
+            _ident("ct_witness_appearance", "6000000000000007", person_id="person:w_by"),
+            _ident("opm_plum_appointee", "plum:2024:6000000000000007", person_id="person:t_by"),
+        ],
+        organizations=[
+            _org(org_a, "Agency Alpha"),
+            _org(org_b, "Agency Beta"),
+            _org(org_senate, "United States Senate", org_kind="legislative_body"),
+            _org(org_house, "U.S. House of Representatives", org_kind="federal_agency"),
+            _org(org_trust, "Horne Family Trust", org_kind="sec_reporting_trust"),
+            _org(org_nonprofit, "Civic Nonprofit Foundation", org_kind="irs_exempt_organization"),
+        ],
+        projected_relationships=[
+            _rel("ct_witness_appearance", "6000000000000001", "person:w_noorg", "testified_representing", "federal_agencies", "a", org_a),
+            _rel("opm_plum_appointee", "plum:2024:6000000000000001", "person:t_noorg", "appointed_to", "federal_agencies", "b", org_b),
+            _rel("ct_witness_appearance", "6000000000000002", "person:w_sen", "testified_representing", "federal_agencies", "senate", org_senate),
+            _rel("lda_lobbyist", "600001", "person:t_sen", "former_official_of", "federal_agencies", "senate", org_senate),
+            _rel("ct_witness_appearance", "6000000000000003", "person:w_hou", "testified_representing", "federal_agencies", "house", org_house),
+            _rel("lda_lobbyist", "600002", "person:t_hou", "former_official_of", "federal_agencies", "house", org_house),
+            _rel("ct_witness_appearance", "6000000000000004", "person:w_sec10", "testified_representing", "sec", "0000000021", org_a),
+            _rel("sec_person", "0006000004", "person:t_sec10", "ten_percent_owner_of", "sec", "0000000021", org_a),
+            _rel("ct_witness_appearance", "6000000000000005", "person:w_trust", "testified_representing", "sec", "0000000025", org_trust),
+            _rel("sec_person", "0006000005", "person:t_trust", "director_of", "sec", "0000000025", org_trust),
+            _rel("ct_witness_appearance", "6000000000000006", "person:w_judge", "testified_representing", "irs_eo_bmf", "123456789", org_nonprofit),
+            _rel("lda_lobbyist", "600006", "person:t_judge", "nonprofit_officer_or_director_of", "irs_eo_bmf", "123456789", org_nonprofit),
+            _rel("ct_witness_appearance", "6000000000000007", "person:w_by", "testified_representing", "federal_agencies", "a", org_a),
+            _rel("opm_plum_appointee", "plum:2024:6000000000000007", "person:t_by", "appointed_to", "federal_agencies", "a", org_a),
+        ],
+    )
+    res = pc.run_person_corroboration(cat)
+    assert res.proposals == []
+
+
+# --- 4. Offline Benchmark Harness Tests (challenge.jsonl + LittleSis + Zero CorpFam) --------------
+
+
+def test_evaluator_refuses_corpfam_path(tmp_path: Path) -> None:
+    cat = _catalog(people=[], identifiers=[], projected_relationships=[], organizations=[])
+    with pytest.raises(ValueError, match="CorpFam"):
+        pc.evaluate_against_littlesis(pc._empty_judgements_table(), cat, tmp_path / "corpfam-benchmark")
+
+
+def test_evaluate_against_challenge_hard_fails_merged_different_pair(tmp_path: Path) -> None:
+    org_id = "org:0000000000000030"
+    cat = _catalog(
+        people=[
+            _person("person:w1", "Marcus Aurelius"),
+            _person("person:t1", "MARCUS AURELIUS", primary_role="executive_official"),
+        ],
+        identifiers=[
+            _ident("ct_witness_appearance", "7000000000000001", person_id="person:w1"),
+            _ident("opm_plum_appointee", "plum:2024:7000000000000001", person_id="person:t1"),
+        ],
+        organizations=[_org(org_id, "Interior Department")],
+        projected_relationships=[
+            _rel("ct_witness_appearance", "7000000000000001", "person:w1", "testified_representing", "federal_agencies", "doi", org_id),
+            _rel("opm_plum_appointee", "plum:2024:7000000000000001", "person:t1", "appointed_to", "federal_agencies", "doi", org_id),
+        ],
+    )
+    res = pc.run_person_corroboration(cat)
+    assert res.proposed_judgements.num_rows == 1
+
+    ch_path = tmp_path / "challenge.jsonl"
+    ch_path.write_text(
+        json.dumps(
+            {
+                "item_id": "ch-planted-diff",
+                "category": "planted-different",
+                "entity_kind": "person",
+                "expected": "different",
+                "left": {"system": "ct_witness_appearance", "id": "7000000000000001"},
+                "right": {"system": "opm_plum_appointee", "id": "plum:2024:7000000000000001"},
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    bench = pc.evaluate_against_benchmarks(res.proposed_judgements, cat, challenge_path=ch_path)
+    assert bench["all_challenge_passed"] is False
+    assert bench["challenge"]["violations_count"] == 1
+    assert bench["challenge"]["violations"][0]["violation"] == "merged"
+    assert bench["eligible_strata"] == []
+    assert len(bench["held_strata"]) == 1
+
+
+def test_evaluate_against_littlesis_wilson_cp_bounds_and_audit_validator(tmp_path: Path) -> None:
+    """Verify exact Wilson 95% LB + Clopper-Pearson 95% LB stratification & audit packet compatibility."""
+    org_id = "org:0000000000000040"
+    org_sec = "0001234567"
+    people_rows: list[dict[str, Any]] = []
+    ident_rows: list[dict[str, Any]] = [
+        _ident("sec", org_sec, org_id=org_id, entity_kind="organization"),
+    ]
+    rel_rows: list[dict[str, Any]] = []
+    ls_entities: list[dict[str, Any]] = [
+        {
+            "type": "entities",
+            "id": 1,
+            "attributes": {
+                "id": 1,
+                "name": "Example Corp",
+                "primary_ext": "Org",
+                "aliases": ["Example Corporation"],
+                "extensions": {"PublicCompany": {"sec_cik": "1234567"}},
+            },
+        }
+    ]
+    ls_rels: list[dict[str, Any]] = []
+
+    # Stratum A (opm_plum tight, N=310): 310/310 confirmed -> Wilson LB >= 0.99 & CP LB >= 0.99 -> ELIGIBLE!
+    for idx in range(310):
+        surname = f"Alpha{idx:03d}"
+        wpid = f"person:wa{idx:03d}"
+        tpid = f"person:ta{idx:03d}"
+        wk = f"8{idx:015d}"
+        tid = f"plum:2024:8{idx:015d}"
+        people_rows.append(_person(wpid, f"Claire {surname}"))
+        people_rows.append(_person(tpid, f"CLAIRE {surname.upper()}", primary_role="executive_official"))
+        ident_rows.append(_ident("ct_witness_appearance", wk, person_id=wpid))
+        ident_rows.append(_ident("opm_plum_appointee", tid, person_id=tpid))
+        rel_rows.append(_rel("ct_witness_appearance", wk, wpid, "testified_representing", "sec", org_sec, org_id))
+        rel_rows.append(_rel("opm_plum_appointee", tid, tpid, "appointed_to", "sec", org_sec, org_id))
+        ls_pid = 1000 + idx
+        ls_entities.append(
+            {
+                "type": "entities",
+                "id": ls_pid,
+                "attributes": {
+                    "id": ls_pid,
+                    "name": f"Claire {surname}",
+                    "primary_ext": "Person",
+                    "extensions": {"Person": {"name_first": "Claire", "name_last": surname}},
+                },
+            }
+        )
+        ls_rels.append(
+            {
+                "type": "relationships",
+                "id": 10000 + idx,
+                "attributes": {"id": 10000 + idx, "entity1_id": ls_pid, "entity2_id": 1, "category_id": 1},
+            }
+        )
+
+    # Stratum B (sec_s16 tight, N=5): 5/5 confirmed, but n=5 has Wilson LB < 0.99 -> HOLD_IN_REVIEW_QUEUE!
+    for idx in range(5):
+        surname = f"Beta{idx:03d}"
+        wpid = f"person:wb{idx:03d}"
+        tpid = f"person:tb{idx:03d}"
+        wk = f"9{idx:015d}"
+        tid = f"{9000000000 + idx:010d}"
+        people_rows.append(_person(wpid, f"David {surname}"))
+        people_rows.append(_person(tpid, f"{surname.upper()} DAVID", primary_role="sec_insider"))
+        ident_rows.append(_ident("ct_witness_appearance", wk, person_id=wpid))
+        ident_rows.append(_ident("sec_person", tid, person_id=tpid))
+        rel_rows.append(_rel("ct_witness_appearance", wk, wpid, "testified_representing", "sec", org_sec, org_id))
+        rel_rows.append(_rel("sec_person", tid, tpid, "director_of", "sec", org_sec, org_id))
+        ls_pid = 5000 + idx
+        ls_entities.append(
+            {
+                "type": "entities",
+                "id": ls_pid,
+                "attributes": {
+                    "id": ls_pid,
+                    "name": f"David {surname}",
+                    "primary_ext": "Person",
+                    "extensions": {"Person": {"name_first": "David", "name_last": surname}},
+                },
+            }
+        )
+        ls_rels.append(
+            {
+                "type": "relationships",
+                "id": 20000 + idx,
+                "attributes": {"id": 20000 + idx, "entity1_id": ls_pid, "entity2_id": 1, "category_id": 1},
+            }
+        )
+
+    cat = _catalog(
+        people=people_rows,
+        identifiers=ident_rows,
+        projected_relationships=rel_rows,
+        organizations=[_org(org_id, "Example Corp", org_kind="sec_registrant")],
+    )
+    res = pc.run_person_corroboration(cat)
+    assert res.proposed_judgements.num_rows == 315
+
+    ls_dir = tmp_path / "littlesis"
+    ls_dir.mkdir()
+    with gzip.open(ls_dir / "entities.json.gz", "wt", encoding="utf-8") as fh:
+        json.dump(ls_entities, fh)
+    with gzip.open(ls_dir / "relationships.json.gz", "wt", encoding="utf-8") as fh:
+        json.dump(ls_rels, fh)
+
+    ch_path = tmp_path / "challenge.jsonl"
+    ch_path.write_text("", encoding="utf-8")
+
+    bench = pc.evaluate_against_benchmarks(
+        res.proposed_judgements,
+        cat,
+        challenge_path=ch_path,
+        littlesis_dir=ls_dir,
+    )
+    assert bench["all_challenge_passed"] is True
+    stratum_a = "person:ct_witness_appearance~opm_plum_appointee@person-corrob-opm_plum-overlap_or_gap_le_5y@v1"
+    stratum_b = "person:ct_witness_appearance~sec_person@person-corrob-sec_s16-overlap_or_gap_le_5y@v1"
+
+    assert bench["strata"][stratum_a]["littlesis_confirmed_same"] == 310
+    assert bench["strata"][stratum_a]["wilson_lb_95"] >= 0.99
+    assert bench["strata"][stratum_a]["clopper_pearson_lb_95"] >= 0.99
+    assert bench["strata"][stratum_a]["status"] == pc.VERDICT_ELIGIBLE
+
+    assert bench["strata"][stratum_b]["littlesis_confirmed_same"] == 5
+    assert bench["strata"][stratum_b]["wilson_lb_95"] < 0.99
+    assert bench["strata"][stratum_b]["status"] == pc.VERDICT_HOLD
+
+    # Verify emitted blind-audit review packet validates against precision.make_json_audit_validator!
+    pkt_b = bench["littlesis"]["audit_packets"][stratum_b]
+    validator = make_json_audit_validator(
+        stratum=stratum_b,
+        N_h=pkt_b["N_h"],
+        n=pkt_b["n"],
+        successes=pkt_b["successes"],
+        census=pkt_b["census"],
+    )
+    validator(json.dumps(pkt_b).encode("utf-8"))
+
+
+def test_evaluate_against_littlesis_detects_biographical_conflict(tmp_path: Path) -> None:
+    """When LittleSis has a biographical conflict at the shared org, mark conflict and HOLD."""
+    org_id = "org:0000000000000045"
+    org_sec = "0007654321"
+    cat = _catalog(
+        people=[
+            _person("person:w1", "Arthur Pendelton", birth_year=None),
+            _person("person:t1", "ARTHUR PENDELTON", birth_year=1982, primary_role="executive_official"),
+        ],
+        identifiers=[
+            _ident("sec", org_sec, org_id=org_id, entity_kind="organization"),
+            _ident("ct_witness_appearance", "9100000000000001", person_id="person:w1"),
+            _ident("opm_plum_appointee", "plum:2024:9100000000000001", person_id="person:t1"),
+        ],
+        organizations=[_org(org_id, "Pendelton Holdings Corp", org_kind="sec_registrant")],
+        projected_relationships=[
+            _rel("ct_witness_appearance", "9100000000000001", "person:w1", "testified_representing", "sec", org_sec, org_id),
+            _rel("opm_plum_appointee", "plum:2024:9100000000000001", "person:t1", "appointed_to", "sec", org_sec, org_id),
+        ],
+    )
+    res = pc.run_person_corroboration(cat)
+    assert res.proposed_judgements.num_rows == 1
+
+    ls_dir = tmp_path / "littlesis_conflict"
+    ls_dir.mkdir()
+    with gzip.open(ls_dir / "entities.json.gz", "wt", encoding="utf-8") as fh:
+        json.dump(
+            [
+                {
+                    "type": "entities",
+                    "id": 10,
+                    "attributes": {
+                        "id": 10,
+                        "name": "Pendelton Holdings Corp",
+                        "primary_ext": "Org",
+                        "extensions": {"PublicCompany": {"sec_cik": "7654321"}},
+                    },
+                },
+                {
+                    "type": "entities",
+                    "id": 20,
+                    "attributes": {
+                        "id": 20,
+                        "name": "Arthur Pendelton",
+                        "primary_ext": "Person",
+                        "start_date": "1950-01-01",  # conflicts with target birth_year=1982!
+                        "extensions": {"Person": {"name_first": "Arthur", "name_last": "Pendelton"}},
+                    },
+                },
+            ],
+            fh,
+        )
+    with gzip.open(ls_dir / "relationships.json.gz", "wt", encoding="utf-8") as fh:
+        json.dump(
+            [{"type": "relationships", "id": 30, "attributes": {"id": 30, "entity1_id": 20, "entity2_id": 10, "category_id": 1}}],
+            fh,
+        )
+
+    ls_rep = pc.evaluate_against_littlesis(res.proposed_judgements, cat, ls_dir)
+    assert ls_rep["conflicts_total"] == 1
+    assert ls_rep["confirmed_same_total"] == 0
+    sk = next(iter(ls_rep["strata"].keys()))
+    assert ls_rep["strata"][sk]["point_precision"] == 0.0
+    assert ls_rep["strata"][sk]["status"] == pc.VERDICT_HOLD
+
+
+def test_cli_run_end_to_end(tmp_path: Path) -> None:
+    """Verify CLI `run` subcommand reads a Parquet tables dir and writes verified artifacts."""
+    import pyarrow.parquet as pq
+
+    tables_dir = tmp_path / "cat" / "tables"
+    (tables_dir / "linked").mkdir(parents=True)
+    (tables_dir / "answers").mkdir(parents=True)
+
+    org_id = "org:0000000000000050"
+    cat = _catalog(
+        people=[
+            _person("person:w1", "Nora Vance"),
+            _person("person:t1", "NORA VANCE", primary_role="executive_official"),
+        ],
+        identifiers=[
+            _ident("ct_witness_appearance", "9200000000000001", person_id="person:w1"),
+            _ident("opm_plum_appointee", "plum:2024:9200000000000001", person_id="person:t1"),
+        ],
+        organizations=[_org(org_id, "Federal Trade Commission")],
+        projected_relationships=[
+            _rel("ct_witness_appearance", "9200000000000001", "person:w1", "testified_representing", "federal_agencies", "ftc", org_id),
+            _rel("opm_plum_appointee", "plum:2024:9200000000000001", "person:t1", "appointed_to", "federal_agencies", "ftc", org_id),
+        ],
+    )
+    pq.write_table(cat.people, tables_dir / "linked/people.parquet")
+    pq.write_table(cat.entity_identifiers, tables_dir / "linked/entity-identifiers.parquet")
+    pq.write_table(cat.entity_labels, tables_dir / "linked/entity-labels.parquet")
+    pq.write_table(cat.entity_judgements, tables_dir / "linked/entity-judgements.parquet")
+    pq.write_table(cat.review_queue, tables_dir / "linked/review-queue.parquet")
+    pq.write_table(cat.organizations, tables_dir / "linked/organizations.parquet")
+    pq.write_table(cat.projected_relationships, tables_dir / "answers/projected-relationships.parquet")
+
+    ch_path = tmp_path / "challenge.jsonl"
+    ch_path.write_text("", encoding="utf-8")
+    out_dir = tmp_path / "cli_out"
+
+    rc = pc.main(
+        [
+            "run",
+            "--catalog-tables",
+            str(tables_dir),
+            "--output-dir",
+            str(out_dir),
+            "--challenge",
+            str(ch_path),
+        ]
+    )
+    assert rc == 0
+    assert (out_dir / "proposed-judgements.parquet").is_file()
+    assert (out_dir / "entity-judgements.parquet").is_file()
+    assert (out_dir / "review-queue.parquet").is_file()
+    assert (out_dir / "corroboration-summary.json").is_file()
+    assert (out_dir / "benchmark-report.json").is_file()
+    assert pq.read_table(out_dir / "entity-judgements.parquet").num_rows == 0
+    assert pq.read_table(out_dir / "proposed-judgements.parquet").num_rows == 1

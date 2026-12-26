@@ -119,6 +119,21 @@ def normalize_olms_file_num(raw: object, *, prefix: str) -> str | None:
     return None
 
 
+def _parse_olms_year(raw: object) -> int | None:
+    if isinstance(raw, bool):
+        return None
+    if isinstance(raw, int):
+        yr = raw
+    elif isinstance(raw, str):
+        s = raw.strip()
+        if not s.isascii() or not s.isdigit():
+            return None
+        yr = int(s)
+    else:
+        return None
+    return yr if 1959 <= yr <= 2100 else None
+
+
 def _parse_epoch_ms_date(raw: object) -> date | None:
     if raw is None or isinstance(raw, bool):
         return None
@@ -192,6 +207,52 @@ def _load_additional_employers(paths: list[Path]) -> dict[str, list[dict[str, st
     return by_rpt
 
 
+def _build_olms_label_probe_sql(
+    *,
+    has_redirects: bool,
+    aud_sql: str,
+    vf_sql: str,
+    vt_sql: str,
+) -> str:
+    l_ckey_sql = corp_match_key_sql("l.label")
+    lbl_redir_join = (
+        "LEFT JOIN b_redir AS rl ON rl.superseded_id = l.entity_id" if has_redirects else ""
+    )
+    lbl_resolved_org = "COALESCE(rl.current_id, l.entity_id)" if has_redirects else "l.entity_id"
+    id_redir_join = (
+        "LEFT JOIN b_redir AS r ON r.superseded_id = i.org_id" if has_redirects else ""
+    )
+    id_resolved_org = "COALESCE(r.current_id, i.org_id)" if has_redirects else "i.org_id"
+    return f"""
+        WITH matched_labels AS (
+            SELECT {lbl_resolved_org} AS resolved_org_id, l.label
+            FROM b_labels AS l
+            {lbl_redir_join}
+            WHERE l.entity_kind = 'organization'
+              AND l.label_kind IN ('canonical', 'dba', 'alias')
+              AND {l_ckey_sql} IN (SELECT k FROM olms_ckeys)
+        ),
+        ids_resolved AS (
+            SELECT {id_resolved_org} AS resolved_org_id,
+                   i.source_system, i.source_identifier
+            FROM b_ids AS i
+            {id_redir_join}
+            WHERE i.entity_kind = 'organization'
+              AND i.is_primary = TRUE
+              AND i.source_system IN ('sec', 'sam', 'state_charter')
+              {aud_sql} {vf_sql} {vt_sql}
+              AND {id_resolved_org} IN (SELECT resolved_org_id FROM matched_labels)
+        )
+        SELECT o.org_id, ml.label, UPPER(COALESCE(o.state, '')) AS st,
+               i.source_system, i.source_identifier
+        FROM matched_labels AS ml
+        JOIN b_orgs AS o ON o.org_id = ml.resolved_org_id
+        JOIN ids_resolved AS i ON i.resolved_org_id = o.org_id
+        WHERE o.status IN ('active', 'inactive')
+          AND o.audience = 'publishable'
+    """
+
+
 def _probe_base_orgs_for_olms(
     base_tables: Mapping[str, Path],
     *,
@@ -200,6 +261,7 @@ def _probe_base_orgs_for_olms(
 ) -> tuple[
     dict[str, list[tuple[str, str, str, str]]],
     dict[tuple[str, str], list[tuple[str, str, str]]],
+    dict[str, set[str]],
 ]:
     orgs_path = base_tables.get("linked/organizations")
     ids_path = base_tables.get("linked/entity-identifiers")
@@ -212,7 +274,7 @@ def _probe_base_orgs_for_olms(
         or not Path(orgs_path).is_file()
         or not Path(ids_path).is_file()
     ):
-        return {}, {}
+        return {}, {}, {}
 
     con = open_bounded_duckdb()
     try:
@@ -283,35 +345,30 @@ def _probe_base_orgs_for_olms(
 
         if labels_path and Path(labels_path).is_file():
             register_parquet_view(con, "b_labels", Path(labels_path), reject_symlinks=True)
-            l_ckey_sql = corp_match_key_sql("l.label")
-            lbl_redir_join = (
-                "LEFT JOIN b_redir AS rl ON rl.superseded_id = l.entity_id"
-                if redir_join
-                else ""
+            label_sql = _build_olms_label_probe_sql(
+                has_redirects=bool(redir_join),
+                aud_sql=aud_sql,
+                vf_sql=vf_sql,
+                vt_sql=vt_sql,
             )
-            lbl_resolved_org = "COALESCE(rl.current_id, l.entity_id)" if redir_join else "l.entity_id"
-            for oid_raw, lbl, st_raw, ssys_raw, sid_raw in con.execute(
-                f"""
-                SELECT o.org_id, l.label, UPPER(COALESCE(o.state, '')) AS st,
-                       i.source_system, i.source_identifier
-                FROM b_labels AS l
-                {lbl_redir_join}
-                JOIN b_orgs AS o ON o.org_id = {lbl_resolved_org}
-                JOIN b_ids AS i ON i.entity_kind = 'organization' AND i.is_primary = TRUE
-                {redir_join}
-                WHERE {resolved_org} = o.org_id
-                  AND l.entity_kind = 'organization'
-                  AND l.label_kind IN ('canonical', 'dba', 'alias')
-                  AND o.status IN ('active', 'inactive')
-                  AND o.audience = 'publishable'
-                  AND i.source_system IN ('sec', 'sam', 'state_charter')
-                  {aud_sql} {vf_sql} {vt_sql}
-                  AND {l_ckey_sql} IN (SELECT k FROM olms_ckeys)
-                """
-            ).fetchall():
+            for oid_raw, lbl, st_raw, ssys_raw, sid_raw in con.execute(label_sql).fetchall():
                 _add(str(lbl or ""), str(oid_raw), str(ssys_raw), str(sid_raw), str(st_raw or ""))
 
-        return by_ckey, by_ckey_state
+        base_olms_owners: dict[str, set[str]] = {}
+        for sid_raw, oid_raw in con.execute(
+            f"""
+            SELECT DISTINCT i.source_identifier, {resolved_org} AS org_id
+            FROM b_ids AS i
+            {redir_join}
+            WHERE i.entity_kind = 'organization'
+              AND i.source_system = 'olms_file_num'
+              AND i.source_identifier IS NOT NULL
+              AND i.org_id IS NOT NULL
+            """
+        ).fetchall():
+            base_olms_owners.setdefault(str(sid_raw), set()).add(str(oid_raw))
+
+        return by_ckey, by_ckey_state, base_olms_owners
     finally:
         con.close()
 
@@ -322,7 +379,7 @@ def _resolve_olms_org(
     *,
     by_ckey: Mapping[str, list[tuple[str, str, str, str]]],
     by_ckey_state: Mapping[tuple[str, str], list[tuple[str, str, str]]],
-) -> tuple[tuple[str, str], str] | None:
+) -> tuple[str, tuple[str, str], str] | None:
     ckey = corp_match_key(name)
     if not ckey:
         return None
@@ -336,8 +393,8 @@ def _resolve_olms_org(
             tier_matches = [h for h in st_hits if h[1] == tier_sys]
             oids = {h[0] for h in tier_matches}
             if len(oids) == 1:
-                _, tsys, tid = tier_matches[0]
-                return (tsys, tid), mode
+                oid, tsys, tid = tier_matches[0]
+                return oid, (tsys, tid), mode
             if len(oids) > 1:
                 return None
 
@@ -350,8 +407,8 @@ def _resolve_olms_org(
             tier_matches = [h for h in all_hits if h[1] == tier_sys]
             oids = {h[0] for h in tier_matches}
             if len(oids) == 1:
-                _, tsys, tid, _ = tier_matches[0]
-                return (tsys, tid), mode
+                oid, tsys, tid, _ = tier_matches[0]
+                return oid, (tsys, tid), mode
             if len(oids) > 1:
                 return None
     return None
@@ -455,8 +512,7 @@ class DolOlmsPersuadersConnector:
             c_state_raw = clean_text(rec.get("state")).upper()
             c_state = c_state_raw if _STATE_2_RE.fullmatch(c_state_raw) else None
 
-            yr_raw = rec.get("yrCovered")
-            yr = int(yr_raw) if isinstance(yr_raw, int) and 1959 <= yr_raw <= 2100 else None
+            yr = _parse_olms_year(rec.get("yrCovered"))
             begin_dt = _parse_epoch_ms_date(rec.get("beginDate"))
             end_dt = _parse_epoch_ms_date(rec.get("endDate"))
             reg_dt = _parse_epoch_ms_date(rec.get("registerDate"))
@@ -518,8 +574,7 @@ class DolOlmsPersuadersConnector:
             e_state_raw = clean_text(rec.get("state")).upper()
             e_state = e_state_raw if _STATE_2_RE.fullmatch(e_state_raw) else None
 
-            yr_raw = rec.get("yrCovered")
-            yr = int(yr_raw) if isinstance(yr_raw, int) and 1959 <= yr_raw <= 2100 else None
+            yr = _parse_olms_year(rec.get("yrCovered"))
             begin_dt = _parse_epoch_ms_date(rec.get("beginDate"))
             end_dt = _parse_epoch_ms_date(rec.get("endDate"))
             reg_dt = _parse_epoch_ms_date(rec.get("registerDate"))
@@ -595,17 +650,20 @@ class DolOlmsPersuadersConnector:
                 if ck:
                     cand_ckeys.add(ck)
 
-        by_ckey, by_ckey_state = _probe_base_orgs_for_olms(
+        by_ckey, by_ckey_state, base_olms_owners = _probe_base_orgs_for_olms(
             ctx.base_tables, as_of=ctx.as_of, cand_ckeys=cand_ckeys
         )
 
         id_claim_rows: list[dict[str, Any]] = []
-        seen_id_claims: set[tuple[str, str, str]] = set()
+        seen_id_claims: set[str] = set()
+        pending_id_claims: list[tuple[str, str, str, str, str, str]] = []
+        batch_olms_oids: dict[str, set[str]] = {}
         rel_agg: dict[tuple[str, str, str, str, date], dict[str, Any]] = {}
         jq_rows: list[dict[str, Any]] = []
         queued_mentions: set[str] = set()
 
-        def _attach_olms_id_claim(
+        def _queue_olms_id_claim(
+            oid: str,
             anchor_sys: str,
             anchor_id: str,
             olms_num: str,
@@ -613,38 +671,21 @@ class DolOlmsPersuadersConnector:
             pin_sha: str,
             loc_meta: Mapping[str, Any],
         ) -> None:
-            key = (anchor_sys, anchor_id, olms_num)
-            if key in seen_id_claims:
-                return
-            seen_id_claims.add(key)
-            id_claim_rows.append(
-                {
-                    "entity_kind": "organization",
-                    "anchor_system": anchor_sys,
-                    "anchor_identifier": anchor_id,
-                    "source_system": "olms_file_num",
-                    "source_identifier": olms_num,
-                    "is_primary": False,
-                    "valid_from": None,
-                    "valid_through": None,
-                    "audience": "publishable",
-                    "evidence_grade": "E3",
-                    "method_version": DOL_OLMS_METHOD_VERSION,
-                    "source_sha256": pin_sha,
-                    "evidence_locator": (
-                        f"dol-olms:dol_olms_persuaders@sha256:{pin_sha}"
-                        f"#{compact_json(loc_meta)}"
-                    ),
-                }
+            batch_olms_oids.setdefault(olms_num, set()).add(oid)
+            ev_loc = (
+                f"dol-olms:dol_olms_persuaders@sha256:{pin_sha}"
+                f"#{compact_json(loc_meta)}"
             )
+            pending_id_claims.append((oid, anchor_sys, anchor_id, olms_num, pin_sha, ev_loc))
 
         for olms_num, cname, st, ftype, pin_sha in filer_records:
             hit = _resolve_olms_org(
                 cname, st, by_ckey=by_ckey, by_ckey_state=by_ckey_state
             )
             if hit is not None:
-                (asys, aid), mode = hit
-                _attach_olms_id_claim(
+                oid, (asys, aid), mode = hit
+                _queue_olms_id_claim(
+                    oid,
                     asys,
                     aid,
                     olms_num,
@@ -681,10 +722,11 @@ class DolOlmsPersuadersConnector:
                 c_name, c_state, by_ckey=by_ckey, by_ckey_state=by_ckey_state
             )
             if c_hit is not None:
-                (subj_sys, subj_id), c_mode = c_hit
+                c_oid, (subj_sys, subj_id), c_mode = c_hit
                 subj_mention: str | None = None
                 if c_olms:
-                    _attach_olms_id_claim(
+                    _queue_olms_id_claim(
+                        c_oid,
                         subj_sys,
                         subj_id,
                         c_olms,
@@ -708,10 +750,11 @@ class DolOlmsPersuadersConnector:
                 e_name, e_state, by_ckey=by_ckey, by_ckey_state=by_ckey_state
             )
             if e_hit is not None:
-                (obj_sys, obj_id), e_mode = e_hit
+                e_oid, (obj_sys, obj_id), e_mode = e_hit
                 obj_mention: str | None = None
                 if e_olms:
-                    _attach_olms_id_claim(
+                    _queue_olms_id_claim(
+                        e_oid,
                         obj_sys,
                         obj_id,
                         e_olms,
@@ -821,6 +864,35 @@ class DolOlmsPersuadersConnector:
                 existing["observation_count"] += 1
                 if last_obs > existing["last_observed_on"]:
                     existing["last_observed_on"] = last_obs
+
+        # Emit secondary olms_file_num id_claims ONLY when 1-entity unique in-batch AND absent from base_identifiers!
+        for _oid, anchor_sys, anchor_id, olms_num, p_sha, ev_loc in sorted(
+            pending_id_claims, key=lambda item: (item[3], item[1], item[2], item[5])
+        ):
+            if len(batch_olms_oids.get(olms_num, ())) > 1:
+                continue
+            if base_olms_owners.get(olms_num):
+                continue
+            if olms_num in seen_id_claims:
+                continue
+            seen_id_claims.add(olms_num)
+            id_claim_rows.append(
+                {
+                    "entity_kind": "organization",
+                    "anchor_system": anchor_sys,
+                    "anchor_identifier": anchor_id,
+                    "source_system": "olms_file_num",
+                    "source_identifier": olms_num,
+                    "is_primary": False,
+                    "valid_from": None,
+                    "valid_through": None,
+                    "audience": "publishable",
+                    "evidence_grade": "E3",
+                    "method_version": DOL_OLMS_METHOD_VERSION,
+                    "source_sha256": p_sha,
+                    "evidence_locator": ev_loc,
+                }
+            )
 
         id_claim_rows.sort(
             key=lambda r: (r["anchor_system"], r["anchor_identifier"], r["source_identifier"])

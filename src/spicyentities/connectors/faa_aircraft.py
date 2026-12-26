@@ -27,6 +27,7 @@ from __future__ import annotations
 import csv
 import io
 import re
+import sys
 import zipfile
 from collections.abc import Iterator, Mapping
 from dataclasses import dataclass, field
@@ -123,6 +124,16 @@ FAA_N_NUMBER_RE = re.compile(
 )
 _STATE_2_RE = re.compile(r"^[A-Z]{2}$")
 _MIN_FAA_DATE = date(1903, 1, 1)
+_MAX_FAA_DATE = date(2100, 12, 31)
+_CSV_FIELD_SIZE_LIMIT = min(sys.maxsize, 10 * 1024 * 1024)
+
+
+def _ensure_csv_field_size_limit() -> None:
+    if csv.field_size_limit() < _CSV_FIELD_SIZE_LIMIT:
+        csv.field_size_limit(_CSV_FIELD_SIZE_LIMIT)
+
+
+_ensure_csv_field_size_limit()
 
 
 def _assert_not_refused_faa_source(name_or_path: str, *, label: str, basename_only: bool = True) -> None:
@@ -158,6 +169,7 @@ def _parse_faa_yyyymmdd(raw: object) -> date | None:
         raw,
         allow_compact_yyyymmdd=True,
         min_date=_MIN_FAA_DATE,
+        max_date=_MAX_FAA_DATE,
     )
 
 
@@ -166,6 +178,7 @@ def _iter_master_csv_rows(
     stats: dict[str, int],
 ) -> Iterator[dict[str, str]]:
     """Yield allowlisted, PII-stripped corporate/government rows from an FAA ``MASTER.txt`` stream."""
+    _ensure_csv_field_size_limit()
     reader = csv.reader(stream)
     raw_header = next(reader, None)
     if not raw_header:
@@ -275,6 +288,52 @@ def iter_faa_master_records(
         yield from _iter_master_csv_rows(handle, sink)
 
 
+def _build_faa_label_probe_sql(
+    *,
+    has_redirects: bool,
+    aud_sql: str,
+    vf_sql: str,
+    vt_sql: str,
+) -> str:
+    l_ckey_sql = corp_match_key_sql("l.label")
+    lbl_redir_join = (
+        "LEFT JOIN b_redir AS rl ON rl.superseded_id = l.entity_id" if has_redirects else ""
+    )
+    lbl_resolved_org = "COALESCE(rl.current_id, l.entity_id)" if has_redirects else "l.entity_id"
+    id_redir_join = (
+        "LEFT JOIN b_redir AS r ON r.superseded_id = i.org_id" if has_redirects else ""
+    )
+    id_resolved_org = "COALESCE(r.current_id, i.org_id)" if has_redirects else "i.org_id"
+    return f"""
+        WITH matched_labels AS (
+            SELECT {lbl_resolved_org} AS resolved_org_id, l.label
+            FROM b_labels AS l
+            {lbl_redir_join}
+            WHERE l.entity_kind = 'organization'
+              AND l.label_kind IN ('canonical', 'dba', 'alias')
+              AND {l_ckey_sql} IN (SELECT k FROM faa_ckeys)
+        ),
+        ids_resolved AS (
+            SELECT {id_resolved_org} AS resolved_org_id,
+                   i.source_system, i.source_identifier
+            FROM b_ids AS i
+            {id_redir_join}
+            WHERE i.entity_kind = 'organization'
+              AND i.is_primary = TRUE
+              AND i.source_system IN ('sec', 'sam', 'lei', 'state_charter')
+              {aud_sql} {vf_sql} {vt_sql}
+              AND {id_resolved_org} IN (SELECT resolved_org_id FROM matched_labels)
+        )
+        SELECT o.org_id, ml.label, UPPER(COALESCE(o.state, '')) AS st,
+               i.source_system, i.source_identifier
+        FROM matched_labels AS ml
+        JOIN b_orgs AS o ON o.org_id = ml.resolved_org_id
+        JOIN ids_resolved AS i ON i.resolved_org_id = o.org_id
+        WHERE o.status IN ('active', 'inactive')
+          AND o.audience = 'publishable'
+    """
+
+
 def _probe_base_orgs_for_faa(
     base_tables: Mapping[str, Path],
     *,
@@ -284,6 +343,8 @@ def _probe_base_orgs_for_faa(
     dict[str, list[tuple[str, str, str, str]]],
     dict[tuple[str, str], list[tuple[str, str, str]]],
     set[tuple[str, str]],
+    dict[tuple[str, str], str],
+    dict[str, set[str]],
 ]:
     """Semi-join candidate FAA corporate/gov names against active publishable base organizations."""
     orgs_path = base_tables.get("linked/organizations")
@@ -296,7 +357,7 @@ def _probe_base_orgs_for_faa(
         or not Path(orgs_path).is_file()
         or not Path(ids_path).is_file()
     ):
-        return {}, {}, set()
+        return {}, {}, set(), {}, {}
 
     con = open_bounded_duckdb()
     try:
@@ -324,10 +385,24 @@ def _probe_base_orgs_for_faa(
             else ""
         )
 
-        base_fa_anchors: set[tuple[str, str]] = set()
-        for (sid_raw,) in con.execute(
+        base_n_num_owners: dict[str, set[str]] = {}
+        for sid_raw, oid_raw in con.execute(
             f"""
-            SELECT DISTINCT i.source_identifier
+            SELECT DISTINCT i.source_identifier, {resolved_org} AS org_id
+            FROM b_ids AS i
+            {redir_join}
+            WHERE i.entity_kind = 'organization'
+              AND i.source_system = 'faa_n_number'
+              AND i.source_identifier IS NOT NULL
+              AND i.org_id IS NOT NULL
+            """
+        ).fetchall():
+            base_n_num_owners.setdefault(str(sid_raw), set()).add(str(oid_raw))
+
+        fa_anchor_oids: dict[tuple[str, str], set[str]] = {}
+        for oid_raw, sid_raw in con.execute(
+            f"""
+            SELECT DISTINCT o.org_id, i.source_identifier
             FROM b_ids AS i
             {redir_join}
             JOIN b_orgs AS o ON o.org_id = {resolved_org}
@@ -340,10 +415,19 @@ def _probe_base_orgs_for_faa(
             """
         ).fetchall():
             if sid_raw:
-                base_fa_anchors.add(("federal_agencies", str(sid_raw)))
+                fa_anchor_oids.setdefault(("federal_agencies", str(sid_raw)), set()).add(
+                    str(oid_raw)
+                )
+
+        base_fa_anchor_to_oid: dict[tuple[str, str], str] = {
+            key: next(iter(oids))
+            for key, oids in fa_anchor_oids.items()
+            if len(oids) == 1
+        }
+        base_fa_anchors: set[tuple[str, str]] = set(base_fa_anchor_to_oid)
 
         if not cand_ckeys:
-            return {}, {}, base_fa_anchors
+            return {}, {}, base_fa_anchors, base_fa_anchor_to_oid, base_n_num_owners
 
         con.register(
             "faa_ckeys",
@@ -388,35 +472,16 @@ def _probe_base_orgs_for_faa(
 
         if labels_path and Path(labels_path).is_file():
             register_parquet_view(con, "b_labels", Path(labels_path), reject_symlinks=True)
-            l_ckey_sql = corp_match_key_sql("l.label")
-            lbl_redir_join = (
-                "LEFT JOIN b_redir AS rl ON rl.superseded_id = l.entity_id"
-                if redir_join
-                else ""
+            label_sql = _build_faa_label_probe_sql(
+                has_redirects=bool(redir_join),
+                aud_sql=aud_sql,
+                vf_sql=vf_sql,
+                vt_sql=vt_sql,
             )
-            lbl_resolved_org = "COALESCE(rl.current_id, l.entity_id)" if redir_join else "l.entity_id"
-            for oid_raw, lbl, st_raw, ssys_raw, sid_raw in con.execute(
-                f"""
-                SELECT o.org_id, l.label, UPPER(COALESCE(o.state, '')) AS st,
-                       i.source_system, i.source_identifier
-                FROM b_labels AS l
-                {lbl_redir_join}
-                JOIN b_orgs AS o ON o.org_id = {lbl_resolved_org}
-                JOIN b_ids AS i ON i.entity_kind = 'organization' AND i.is_primary = TRUE
-                {redir_join}
-                WHERE {resolved_org} = o.org_id
-                  AND l.entity_kind = 'organization'
-                  AND l.label_kind IN ('canonical', 'dba', 'alias')
-                  AND o.status IN ('active', 'inactive')
-                  AND o.audience = 'publishable'
-                  AND i.source_system IN ('sec', 'sam', 'lei', 'state_charter')
-                  {aud_sql} {vf_sql} {vt_sql}
-                  AND {l_ckey_sql} IN (SELECT k FROM faa_ckeys)
-                """
-            ).fetchall():
+            for oid_raw, lbl, st_raw, ssys_raw, sid_raw in con.execute(label_sql).fetchall():
                 _add(str(lbl or ""), str(oid_raw), str(ssys_raw), str(sid_raw), str(st_raw or ""))
 
-        return by_ckey, by_ckey_state, base_fa_anchors
+        return by_ckey, by_ckey_state, base_fa_anchors, base_fa_anchor_to_oid, base_n_num_owners
     finally:
         con.close()
 
@@ -429,8 +494,9 @@ def _resolve_faa_org_anchor(
     by_ckey: Mapping[str, list[tuple[str, str, str, str]]],
     by_ckey_state: Mapping[tuple[str, str], list[tuple[str, str, str]]],
     base_fa_anchors: set[tuple[str, str]],
+    base_fa_anchor_to_oid: Mapping[tuple[str, str], str],
     fa_index: Any,
-) -> tuple[tuple[str, str], str] | None:
+) -> tuple[str, tuple[str, str], str] | None:
     """Resolve an admitted FAA corporate/government registrant strictly via corroborated non-merge-safe anchors."""
     if type_registrant == "5" and base_fa_anchors:
         fa_hit = resolve_federal_agency_anchor(
@@ -443,7 +509,9 @@ def _resolve_faa_org_anchor(
             allow_legislative_judicial=False,
         )
         if fa_hit is not None and fa_hit[0] == "federal_agencies":
-            return fa_hit, "exact_federal_agency"
+            fa_oid = base_fa_anchor_to_oid.get(fa_hit)
+            if fa_oid is not None:
+                return fa_oid, fa_hit, "exact_federal_agency"
 
     ckey = corp_match_key(name)
     if not ckey:
@@ -460,8 +528,8 @@ def _resolve_faa_org_anchor(
             tier_matches = [h for h in st_hits if h[1] == tier_sys]
             oids = {h[0] for h in tier_matches}
             if len(oids) == 1:
-                _, tsys, tid = tier_matches[0]
-                return (tsys, tid), mode
+                oid, tsys, tid = tier_matches[0]
+                return oid, (tsys, tid), mode
             if len(oids) > 1:
                 return None
 
@@ -475,8 +543,8 @@ def _resolve_faa_org_anchor(
             tier_matches = [h for h in all_hits if h[1] == tier_sys]
             oids = {h[0] for h in tier_matches}
             if len(oids) == 1:
-                _, tsys, tid, _ = tier_matches[0]
-                return (tsys, tid), mode
+                oid, tsys, tid, _ = tier_matches[0]
+                return oid, (tsys, tid), mode
             if len(oids) > 1:
                 return None
 
@@ -573,13 +641,17 @@ class FaaAircraftConnector:
             if ckey:
                 cand_ckeys.add(ckey)
 
-        by_ckey, by_ckey_state, base_fa_anchors = _probe_base_orgs_for_faa(
-            ctx.base_tables, as_of=ctx.as_of, cand_ckeys=cand_ckeys
+        by_ckey, by_ckey_state, base_fa_anchors, base_fa_anchor_to_oid, base_n_num_owners = (
+            _probe_base_orgs_for_faa(
+                ctx.base_tables, as_of=ctx.as_of, cand_ckeys=cand_ckeys
+            )
         )
         fa_index = load_federal_agency_index(ctx.base_tables)
 
         id_claim_rows: list[dict[str, Any]] = []
-        seen_claims: set[tuple[str, str, str]] = set()
+        seen_claims: set[str] = set()
+        pending_id_claims: list[tuple[str, str, str, str, date | None, date | None, str, str]] = []
+        batch_n_oids: dict[str, set[str]] = {}
         jq_rows: list[dict[str, Any]] = []
         queued_mentions: set[str] = set()
 
@@ -602,6 +674,7 @@ class FaaAircraftConnector:
                 by_ckey=by_ckey,
                 by_ckey_state=by_ckey_state,
                 base_fa_anchors=base_fa_anchors,
+                base_fa_anchor_to_oid=base_fa_anchor_to_oid,
                 fa_index=fa_index,
             )
             loc_meta: dict[str, Any] = {
@@ -615,31 +688,17 @@ class FaaAircraftConnector:
                 loc_meta["state"] = state
 
             if resolved is not None:
-                (anc_sys, anc_id), mode = resolved
+                oid, (anc_sys, anc_id), mode = resolved
                 loc_meta["corroboration"] = mode
-                claim_key = (anc_sys, anc_id, n_num)
-                if claim_key not in seen_claims:
-                    seen_claims.add(claim_key)
-                    id_claim_rows.append(
-                        {
-                            "entity_kind": "organization",
-                            "anchor_system": anc_sys,
-                            "anchor_identifier": anc_id,
-                            "source_system": "faa_n_number",
-                            "source_identifier": n_num,
-                            "is_primary": False,
-                            "valid_from": cert_date,
-                            "valid_through": exp_date,
-                            "audience": "publishable",
-                            "evidence_grade": "E2" if mode == "exact_federal_agency" else "E3",
-                            "method_version": FAA_AIRCRAFT_METHOD_VERSION,
-                            "source_sha256": pin_sha,
-                            "evidence_locator": (
-                                f"faa:releasable_aircraft_master@sha256:{pin_sha}"
-                                f"#{compact_json(loc_meta)}"
-                            ),
-                        }
-                    )
+                ev_loc = (
+                    f"faa:releasable_aircraft_master@sha256:{pin_sha}"
+                    f"#{compact_json(loc_meta)}"
+                )
+                grade = "E2" if mode == "exact_federal_agency" else "E3"
+                batch_n_oids.setdefault(n_num, set()).add(oid)
+                pending_id_claims.append(
+                    (oid, anc_sys, anc_id, n_num, cert_date, exp_date, grade, ev_loc)
+                )
             else:
                 norm = normalize_name(name)
                 if not norm:
@@ -678,6 +737,36 @@ class FaaAircraftConnector:
                             "source_sha256": pin_sha,
                         }
                     )
+
+        # Emit secondary faa_n_number id_claims ONLY when 1-entity unique in-batch AND absent from base_identifiers!
+        # Sort by (n_num, grade, anchor_sys, anchor_id, ev_loc) so E2 exact_federal_agency is preferred deterministically.
+        for _oid, anc_sys, anc_id, n_num, c_dt, e_dt, grade, ev_loc in sorted(
+            pending_id_claims, key=lambda item: (item[3], item[6], item[1], item[2], item[7])
+        ):
+            if len(batch_n_oids.get(n_num, ())) > 1:
+                continue
+            if base_n_num_owners.get(n_num):
+                continue
+            if n_num in seen_claims:
+                continue
+            seen_claims.add(n_num)
+            id_claim_rows.append(
+                {
+                    "entity_kind": "organization",
+                    "anchor_system": anc_sys,
+                    "anchor_identifier": anc_id,
+                    "source_system": "faa_n_number",
+                    "source_identifier": n_num,
+                    "is_primary": False,
+                    "valid_from": c_dt,
+                    "valid_through": e_dt,
+                    "audience": "publishable",
+                    "evidence_grade": grade,
+                    "method_version": FAA_AIRCRAFT_METHOD_VERSION,
+                    "source_sha256": pin_sha,
+                    "evidence_locator": ev_loc,
+                }
+            )
 
         id_claim_rows.sort(
             key=lambda r: (r["anchor_system"], r["anchor_identifier"], r["source_identifier"])

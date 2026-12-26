@@ -28,6 +28,7 @@ from __future__ import annotations
 import csv
 import io
 import re
+import sys
 from collections.abc import Iterator, Mapping
 from dataclasses import dataclass, field
 from datetime import date
@@ -97,6 +98,17 @@ _EIN_RE = re.compile(r"^[0-9]{9}$")
 _PN_RE = re.compile(r"^[0-9]{3}$")
 _STATE_US_RE = re.compile(r"^[A-Z]{2}$")
 _REMOTE_SCHEME_RE = re.compile(r"(?i)^\s*(?:[a-z][a-z0-9+.-]+:/{1,2}|(?:md|motherduck):)")
+_MIN_VALID_DATE = date(1900, 1, 1)
+_MAX_VALID_DATE = date(2100, 12, 31)
+_CSV_FIELD_SIZE_LIMIT = min(sys.maxsize, 10 * 1024 * 1024)
+
+
+def _ensure_csv_field_size_limit() -> None:
+    if csv.field_size_limit() < _CSV_FIELD_SIZE_LIMIT:
+        csv.field_size_limit(_CSV_FIELD_SIZE_LIMIT)
+
+
+_ensure_csv_field_size_limit()
 
 _PLACEHOLDER_EINS: frozenset[str] = frozenset(
     {
@@ -166,6 +178,7 @@ def _iter_csv_dict(path: Path) -> Iterator[tuple[int, dict[str, str]]]:
 
 
 def _yield_rows(fh: io.TextIOBase) -> Iterator[tuple[int, dict[str, str]]]:
+    _ensure_csv_field_size_limit()
     reader = csv.DictReader(fh)
     if not reader.fieldnames:
         return
@@ -426,13 +439,29 @@ class DolForm5500Connector:
             state = st_raw if _STATE_US_RE.fullmatch(st_raw) else None
             plan_key = f"{spons_ein}-{spons_pn}"
             vf = (
-                parse_iso_date(row.get("FORM_PLAN_YEAR_BEGIN_DATE"))
-                or parse_date(row.get("FORM_PLAN_YEAR_BEGIN_DATE"))
+                parse_iso_date(
+                    row.get("FORM_PLAN_YEAR_BEGIN_DATE"),
+                    min_date=_MIN_VALID_DATE,
+                    max_date=_MAX_VALID_DATE,
+                )
+                or parse_date(
+                    row.get("FORM_PLAN_YEAR_BEGIN_DATE"),
+                    min_date=_MIN_VALID_DATE,
+                    max_date=_MAX_VALID_DATE,
+                )
                 or date(ctx.as_of.year, 1, 1)
             )
             vt = (
-                parse_iso_date(row.get("FORM_TAX_PRD"))
-                or parse_date(row.get("FORM_TAX_PRD"))
+                parse_iso_date(
+                    row.get("FORM_TAX_PRD"),
+                    min_date=_MIN_VALID_DATE,
+                    max_date=_MAX_VALID_DATE,
+                )
+                or parse_date(
+                    row.get("FORM_TAX_PRD"),
+                    min_date=_MIN_VALID_DATE,
+                    max_date=_MAX_VALID_DATE,
+                )
             )
             if vt is not None and vt < vf:
                 vt = vf

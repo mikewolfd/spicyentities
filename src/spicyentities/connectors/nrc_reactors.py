@@ -84,6 +84,8 @@ _CORP_LEFT_AND_SPLIT_RE = re.compile(
     r"(?i)\b(?:llc|inc\.?|corp\.?|corporation|incorporated|co\.?|company|ltd\.?|limited|lp|llp|authority|electric\s+power|power\s+company)\s+and\s+"
 )
 _LOCATION_STATE_RE = re.compile(r",\s*([A-Z]{2})\b")
+_MIN_NRC_DATE = date(1900, 1, 1)
+_MAX_NRC_DATE = date(2100, 12, 31)
 
 
 def _parse_4digit_year(raw: object) -> int | None:
@@ -254,8 +256,16 @@ def iter_nrc_operating_reactors(source_path: Path | str) -> Iterator[dict[str, A
             parent_utility = clean_text(_col(row, "parent company utility name"))
             state = _extract_state_from_location(_col(row, "location"))
             year_update = _parse_4digit_year(_col(row, "year of update"))
-            issued_date = parse_date(_col(row, "operating license issued"))
-            expires_date = parse_date(_col(row, "operating license expires"))
+            issued_date = parse_date(
+                _col(row, "operating license issued"),
+                min_date=_MIN_NRC_DATE,
+                max_date=_MAX_NRC_DATE,
+            )
+            expires_date = parse_date(
+                _col(row, "operating license expires"),
+                min_date=_MIN_NRC_DATE,
+                max_date=_MAX_NRC_DATE,
+            )
 
             yield {
                 "excel_row": row_num,
@@ -273,6 +283,52 @@ def iter_nrc_operating_reactors(source_path: Path | str) -> Iterator[dict[str, A
         wb.close()
 
 
+def _build_nrc_label_probe_sql(
+    *,
+    has_redirects: bool,
+    aud_sql: str,
+    vf_sql: str,
+    vt_sql: str,
+) -> str:
+    l_ckey_sql = corp_match_key_sql("l.label")
+    lbl_redir_join = (
+        "LEFT JOIN b_redir AS rl ON rl.superseded_id = l.entity_id" if has_redirects else ""
+    )
+    lbl_resolved_org = "COALESCE(rl.current_id, l.entity_id)" if has_redirects else "l.entity_id"
+    id_redir_join = (
+        "LEFT JOIN b_redir AS r ON r.superseded_id = i.org_id" if has_redirects else ""
+    )
+    id_resolved_org = "COALESCE(r.current_id, i.org_id)" if has_redirects else "i.org_id"
+    return f"""
+        WITH matched_labels AS (
+            SELECT {lbl_resolved_org} AS resolved_org_id, l.label
+            FROM b_labels AS l
+            {lbl_redir_join}
+            WHERE l.entity_kind = 'organization'
+              AND l.label_kind IN ('canonical', 'dba', 'alias')
+              AND {l_ckey_sql} IN (SELECT k FROM nrc_ckeys)
+        ),
+        ids_resolved AS (
+            SELECT {id_resolved_org} AS resolved_org_id,
+                   i.source_system, i.source_identifier
+            FROM b_ids AS i
+            {id_redir_join}
+            WHERE i.entity_kind = 'organization'
+              AND i.is_primary = TRUE
+              AND i.source_system IN ('ferc_cid', 'sec', 'sam', 'lei')
+              {aud_sql} {vf_sql} {vt_sql}
+              AND {id_resolved_org} IN (SELECT resolved_org_id FROM matched_labels)
+        )
+        SELECT o.org_id, ml.label, UPPER(COALESCE(o.state, '')) AS st,
+               i.source_system, i.source_identifier
+        FROM matched_labels AS ml
+        JOIN b_orgs AS o ON o.org_id = ml.resolved_org_id
+        JOIN ids_resolved AS i ON i.resolved_org_id = o.org_id
+        WHERE o.status IN ('active', 'inactive')
+          AND o.audience = 'publishable'
+    """
+
+
 def _probe_base_orgs_for_nrc(
     base_tables: Mapping[str, Path],
     *,
@@ -281,6 +337,7 @@ def _probe_base_orgs_for_nrc(
 ) -> tuple[
     dict[str, list[tuple[str, str, str, str]]],
     dict[tuple[str, str], list[tuple[str, str, str]]],
+    dict[str, set[str]],
 ]:
     orgs_path = base_tables.get("linked/organizations")
     ids_path = base_tables.get("linked/entity-identifiers")
@@ -293,7 +350,7 @@ def _probe_base_orgs_for_nrc(
         or not Path(orgs_path).is_file()
         or not Path(ids_path).is_file()
     ):
-        return {}, {}
+        return {}, {}, {}
 
     con = open_bounded_duckdb()
     try:
@@ -364,35 +421,30 @@ def _probe_base_orgs_for_nrc(
 
         if labels_path and Path(labels_path).is_file():
             register_parquet_view(con, "b_labels", Path(labels_path), reject_symlinks=True)
-            l_ckey_sql = corp_match_key_sql("l.label")
-            lbl_redir_join = (
-                "LEFT JOIN b_redir AS rl ON rl.superseded_id = l.entity_id"
-                if redir_join
-                else ""
+            label_sql = _build_nrc_label_probe_sql(
+                has_redirects=bool(redir_join),
+                aud_sql=aud_sql,
+                vf_sql=vf_sql,
+                vt_sql=vt_sql,
             )
-            lbl_resolved_org = "COALESCE(rl.current_id, l.entity_id)" if redir_join else "l.entity_id"
-            for oid_raw, lbl, st_raw, ssys_raw, sid_raw in con.execute(
-                f"""
-                SELECT o.org_id, l.label, UPPER(COALESCE(o.state, '')) AS st,
-                       i.source_system, i.source_identifier
-                FROM b_labels AS l
-                {lbl_redir_join}
-                JOIN b_orgs AS o ON o.org_id = {lbl_resolved_org}
-                JOIN b_ids AS i ON i.entity_kind = 'organization' AND i.is_primary = TRUE
-                {redir_join}
-                WHERE {resolved_org} = o.org_id
-                  AND l.entity_kind = 'organization'
-                  AND l.label_kind IN ('canonical', 'dba', 'alias')
-                  AND o.status IN ('active', 'inactive')
-                  AND o.audience = 'publishable'
-                  AND i.source_system IN ('ferc_cid', 'sec', 'sam', 'lei')
-                  {aud_sql} {vf_sql} {vt_sql}
-                  AND {l_ckey_sql} IN (SELECT k FROM nrc_ckeys)
-                """
-            ).fetchall():
+            for oid_raw, lbl, st_raw, ssys_raw, sid_raw in con.execute(label_sql).fetchall():
                 _add(str(lbl or ""), str(oid_raw), str(ssys_raw), str(sid_raw), str(st_raw or ""))
 
-        return by_ckey, by_ckey_state
+        base_docket_owners: dict[str, set[str]] = {}
+        for sid_raw, oid_raw in con.execute(
+            f"""
+            SELECT DISTINCT i.source_identifier, {resolved_org} AS org_id
+            FROM b_ids AS i
+            {redir_join}
+            WHERE i.entity_kind = 'organization'
+              AND i.source_system = 'nrc_docket'
+              AND i.source_identifier IS NOT NULL
+              AND i.org_id IS NOT NULL
+            """
+        ).fetchall():
+            base_docket_owners.setdefault(str(sid_raw), set()).add(str(oid_raw))
+
+        return by_ckey, by_ckey_state, base_docket_owners
     finally:
         con.close()
 
@@ -403,7 +455,7 @@ def _resolve_nrc_licensee_anchor(
     *,
     by_ckey: Mapping[str, list[tuple[str, str, str, str]]],
     by_ckey_state: Mapping[tuple[str, str], list[tuple[str, str, str]]],
-) -> tuple[tuple[str, str], str] | None:
+) -> tuple[str, tuple[str, str], str] | None:
     ckey = corp_match_key(licensee_name)
     if not ckey:
         return None
@@ -418,8 +470,8 @@ def _resolve_nrc_licensee_anchor(
             tier_matches = [h for h in st_hits if h[1] == tier_sys]
             oids = {h[0] for h in tier_matches}
             if len(oids) == 1:
-                _, tsys, tid = tier_matches[0]
-                return (tsys, tid), mode
+                oid, tsys, tid = tier_matches[0]
+                return oid, (tsys, tid), mode
             if len(oids) > 1:
                 return None
 
@@ -434,8 +486,8 @@ def _resolve_nrc_licensee_anchor(
             tier_matches = [h for h in all_hits if h[1] == tier_sys]
             oids = {h[0] for h in tier_matches}
             if len(oids) == 1:
-                _, tsys, tid, _ = tier_matches[0]
-                return (tsys, tid), mode
+                oid, tsys, tid, _ = tier_matches[0]
+                return oid, (tsys, tid), mode
             if len(oids) > 1:
                 return None
     return None
@@ -520,12 +572,14 @@ class NrcReactorsConnector:
                 if ckey:
                     cand_ckeys.add(ckey)
 
-        by_ckey, by_ckey_state = _probe_base_orgs_for_nrc(
+        by_ckey, by_ckey_state, base_docket_owners = _probe_base_orgs_for_nrc(
             ctx.base_tables, as_of=ctx.as_of, cand_ckeys=cand_ckeys
         )
 
         id_claim_rows: list[dict[str, Any]] = []
-        seen_id_claims: set[tuple[str, str, str]] = set()
+        seen_id_claims: set[str] = set()
+        pending_id_claims: list[tuple[str, str, str, str, date, date | None, str]] = []
+        batch_docket_oids: dict[str, set[str]] = {}
         rel_agg: dict[tuple[str, str, str, date], dict[str, Any]] = {}
         jq_rows: list[dict[str, Any]] = []
         queued_mentions: set[str] = set()
@@ -560,33 +614,17 @@ class NrcReactorsConnector:
                     loc_meta["state"] = state
 
                 if resolved is not None:
-                    (subj_sys, subj_id), mode = resolved
+                    oid, (subj_sys, subj_id), mode = resolved
                     subj_mention: str | None = None
                     assertion_basis = "publisher_stated"
                     loc_meta["corroboration"] = mode
-                    id_key = (subj_sys, subj_id, docket)
-                    if id_key not in seen_id_claims:
-                        seen_id_claims.add(id_key)
-                        id_claim_rows.append(
-                            {
-                                "entity_kind": "organization",
-                                "anchor_system": subj_sys,
-                                "anchor_identifier": subj_id,
-                                "source_system": "nrc_docket",
-                                "source_identifier": docket,
-                                "is_primary": False,
-                                "valid_from": valid_from,
-                                "valid_through": valid_through,
-                                "audience": "publishable",
-                                "evidence_grade": "E3",
-                                "method_version": NRC_REACTORS_METHOD_VERSION,
-                                "source_sha256": pin_sha,
-                                "evidence_locator": (
-                                    f"nrc:nrc_operating_reactors@sha256:{pin_sha}"
-                                    f"#{compact_json(loc_meta)}"
-                                ),
-                            }
-                        )
+                    ev_locator = (
+                        f"nrc:nrc_operating_reactors@sha256:{pin_sha}#{compact_json(loc_meta)}"
+                    )
+                    batch_docket_oids.setdefault(docket, set()).add(oid)
+                    pending_id_claims.append(
+                        (oid, subj_sys, subj_id, docket, valid_from, valid_through, ev_locator)
+                    )
                 else:
                     norm = normalize_name(lic_name)
                     if not norm:
@@ -595,6 +633,9 @@ class NrcReactorsConnector:
                     subj_id = mention_identifier("nrc-licensee", f"{norm}|{state or ''}")
                     subj_mention = lic_name
                     assertion_basis = "publisher_stated_name_endpoint"
+                    ev_locator = (
+                        f"nrc:nrc_operating_reactors@sha256:{pin_sha}#{compact_json(loc_meta)}"
+                    )
                     if subj_id not in queued_mentions:
                         queued_mentions.add(subj_id)
                         jq_rows.append(
@@ -618,19 +659,13 @@ class NrcReactorsConnector:
                                 "audience": "internal_evidence_only",
                                 "category": "nrc-licensee-uncorroborated",
                                 "reason": "NRC reactor licensee kept as org_mention without bare-name merge",
-                                "locator": (
-                                    f"nrc:nrc_operating_reactors@sha256:{pin_sha}"
-                                    f"#{compact_json(loc_meta)}"
-                                ),
+                                "locator": ev_locator,
                                 "disposition": "held",
                                 "ruling": NRC_RULING_UNCORROBORATED,
                                 "source_sha256": pin_sha,
                             }
                         )
 
-                ev_locator = (
-                    f"nrc:nrc_operating_reactors@sha256:{pin_sha}#{compact_json(loc_meta)}"
-                )
                 detail_parts = [
                     p
                     for p in (
@@ -670,6 +705,35 @@ class NrcReactorsConnector:
                     }
                 else:
                     existing["observation_count"] += 1
+
+        # Emit secondary nrc_docket id_claims ONLY when 1-entity unique in-batch AND absent from base_identifiers!
+        for _oid, subj_sys, subj_id, docket, v_from, v_through, ev_loc in sorted(
+            pending_id_claims, key=lambda item: (item[3], item[1], item[2], item[6])
+        ):
+            if len(batch_docket_oids.get(docket, ())) > 1:
+                continue
+            if base_docket_owners.get(docket):
+                continue
+            if docket in seen_id_claims:
+                continue
+            seen_id_claims.add(docket)
+            id_claim_rows.append(
+                {
+                    "entity_kind": "organization",
+                    "anchor_system": subj_sys,
+                    "anchor_identifier": subj_id,
+                    "source_system": "nrc_docket",
+                    "source_identifier": docket,
+                    "is_primary": False,
+                    "valid_from": v_from,
+                    "valid_through": v_through,
+                    "audience": "publishable",
+                    "evidence_grade": "E3",
+                    "method_version": NRC_REACTORS_METHOD_VERSION,
+                    "source_sha256": pin_sha,
+                    "evidence_locator": ev_loc,
+                }
+            )
 
         id_claim_rows.sort(
             key=lambda r: (r["anchor_system"], r["anchor_identifier"], r["source_identifier"])

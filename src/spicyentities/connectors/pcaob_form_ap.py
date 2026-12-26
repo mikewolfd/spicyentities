@@ -28,6 +28,7 @@ from __future__ import annotations
 import csv
 import io
 import re
+import sys
 from collections.abc import Iterator, Mapping
 from dataclasses import dataclass, field
 from datetime import date
@@ -91,6 +92,17 @@ PCAOB_STRIPPED_PII_COLUMNS: frozenset[str] = frozenset(
 _PCAOB_FIRM_RE = re.compile(r"^[1-9][0-9]{0,6}$")
 _SEC_CIK_RE = re.compile(r"^[0-9]{10}$")
 _REMOTE_SCHEME_RE = re.compile(r"(?i)^\s*(?:[a-z][a-z0-9+.-]+:/{1,2}|(?:md|motherduck):)")
+_MIN_VALID_DATE = date(1900, 1, 1)
+_MAX_VALID_DATE = date(2100, 12, 31)
+_CSV_FIELD_SIZE_LIMIT = min(sys.maxsize, 10 * 1024 * 1024)
+
+
+def _ensure_csv_field_size_limit() -> None:
+    if csv.field_size_limit() < _CSV_FIELD_SIZE_LIMIT:
+        csv.field_size_limit(_CSV_FIELD_SIZE_LIMIT)
+
+
+_ensure_csv_field_size_limit()
 
 _US_STATE_NAME_TO_ABBR: Mapping[str, str] = {
     "ALABAMA": "AL", "ALASKA": "AK", "ARIZONA": "AZ", "ARKANSAS": "AR",
@@ -215,6 +227,7 @@ def _iter_pcaob_rows(path: Path) -> Iterator[tuple[int, dict[str, str]]]:
 
 
 def _yield_pcaob_reader(fh: io.TextIOBase) -> Iterator[tuple[int, dict[str, str]]]:
+    _ensure_csv_field_size_limit()
     reader = csv.reader(fh)
     try:
         raw_header = next(reader)
@@ -427,11 +440,39 @@ class PcaobFormApConnector:
                 continue
 
             audit_dt = (
-                parse_date(rec.get("AUDIT REPORT DATE"), formats=("%m/%d/%Y", "%Y-%m-%d"))
-                or parse_iso_date(rec.get("AUDIT REPORT DATE"))
-                or parse_date(rec.get("FISCAL PERIOD END DATE"), formats=("%m/%d/%Y", "%Y-%m-%d"))
-                or parse_iso_date(rec.get("FISCAL PERIOD END DATE"))
-                or parse_date(rec.get("FILING DATE"), formats=("%m/%d/%Y", "%Y-%m-%d"))
+                parse_date(
+                    rec.get("AUDIT REPORT DATE"),
+                    formats=("%m/%d/%Y", "%Y-%m-%d"),
+                    min_date=_MIN_VALID_DATE,
+                    max_date=_MAX_VALID_DATE,
+                )
+                or parse_iso_date(
+                    rec.get("AUDIT REPORT DATE"),
+                    min_date=_MIN_VALID_DATE,
+                    max_date=_MAX_VALID_DATE,
+                )
+                or parse_date(
+                    rec.get("FISCAL PERIOD END DATE"),
+                    formats=("%m/%d/%Y", "%Y-%m-%d"),
+                    min_date=_MIN_VALID_DATE,
+                    max_date=_MAX_VALID_DATE,
+                )
+                or parse_iso_date(
+                    rec.get("FISCAL PERIOD END DATE"),
+                    min_date=_MIN_VALID_DATE,
+                    max_date=_MAX_VALID_DATE,
+                )
+                or parse_date(
+                    rec.get("FILING DATE"),
+                    formats=("%m/%d/%Y", "%Y-%m-%d"),
+                    min_date=_MIN_VALID_DATE,
+                    max_date=_MAX_VALID_DATE,
+                )
+                or parse_iso_date(
+                    rec.get("FILING DATE"),
+                    min_date=_MIN_VALID_DATE,
+                    max_date=_MAX_VALID_DATE,
+                )
                 or ctx.as_of
             )
             report_type = clean_text(rec.get("AUDIT REPORT TYPE"))

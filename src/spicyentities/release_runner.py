@@ -67,7 +67,10 @@ from spicyentities.connectors import (
     ALL_CONNECTOR_CLASSES,
     JUICE_TIER0_CONNECTOR_CLASSES,
     LEGISCAN_CONNECTOR_CLASSES,
+    SEED_V73_CONNECTOR_CLASSES,
+    StateLobbying40Connector,
 )
+from spicyentities.connectors.state_lobbying_40 import GovSpotReconciliationReceipt
 from spicyentities.connectors.wavec_registry import WAVEC_CONNECTOR_CLASSES
 from spicyentities.er_cascade.runner import (
     CascadeConfig,
@@ -169,6 +172,7 @@ def _build_connector_registry() -> dict[str, type[ConnectorSpec]]:
         *JUICE_TIER0_CONNECTOR_CLASSES,
         *LEGISCAN_CONNECTOR_CLASSES,
         *WAVEC_CONNECTOR_CLASSES,
+        *SEED_V73_CONNECTOR_CLASSES,
     ):
         inst = cls()
         registry[inst.name] = cls
@@ -856,24 +860,160 @@ def instantiate_connectors(
         if entry.raw_visual_review_ref is not None:
             kwargs["raw_visual_review_ref"] = entry.raw_visual_review_ref
 
-        if "ring2_export_dir" in kwargs and kwargs["ring2_export_dir"] is not None:
-            raw_ring2 = kwargs["ring2_export_dir"]
-            if not isinstance(raw_ring2, str):
-                raise ReleaseConfigError(
-                    f"connectors[{entry.name!r}].options.ring2_export_dir must be a path string or None"
+        for dir_opt_name in ("ring2_export_dir", "attribution_export_dir"):
+            if dir_opt_name in kwargs and kwargs[dir_opt_name] is not None:
+                raw_dir = kwargs[dir_opt_name]
+                if not isinstance(raw_dir, str):
+                    raise ReleaseConfigError(
+                        f"connectors[{entry.name!r}].options.{dir_opt_name} must be a path string or None"
+                    )
+                expanded_dir = _expand_path_template(
+                    raw_dir,
+                    field_name=f"connectors[{entry.name!r}].options.{dir_opt_name}",
+                    base_dir=base_dir,
+                    env=env,
                 )
-            expanded_ring2 = _expand_path_template(
-                raw_ring2,
-                field_name=f"connectors[{entry.name!r}].options.ring2_export_dir",
-                base_dir=base_dir,
-                env=env,
-            )
-            _reject_symlinks_on_path(
-                expanded_ring2,
-                field_name=f"connectors[{entry.name!r}].options.ring2_export_dir",
-                must_exist=False,
-            )
-            kwargs["ring2_export_dir"] = expanded_ring2
+                _reject_symlinks_on_path(
+                    expanded_dir,
+                    field_name=f"connectors[{entry.name!r}].options.{dir_opt_name}",
+                    must_exist=False,
+                )
+                kwargs[dir_opt_name] = expanded_dir
+
+        if entry.name == "state_lobbying_40" or cls is StateLobbying40Connector:
+            if "mirror_pin_keys" in kwargs and kwargs["mirror_pin_keys"] is not None:
+                raw_mpk = kwargs["mirror_pin_keys"]
+                if (
+                    isinstance(raw_mpk, (str, bytes))
+                    or not isinstance(raw_mpk, (list, tuple, set, frozenset))
+                    or not all(isinstance(k, str) and k.strip() and k == k.strip() for k in raw_mpk)
+                ):
+                    raise ReleaseConfigError(
+                        f"connectors[{entry.name!r}].options.mirror_pin_keys must be a list of non-empty trimmed strings"
+                    )
+                kwargs["mirror_pin_keys"] = frozenset(raw_mpk)
+            if "mirror_flags_by_sha256" in kwargs and kwargs["mirror_flags_by_sha256"] is not None:
+                raw_mflags = kwargs["mirror_flags_by_sha256"]
+                if not isinstance(raw_mflags, Mapping) or not all(
+                    isinstance(k, str) and k.strip() and k == k.strip() and isinstance(v, bool)
+                    for k, v in raw_mflags.items()
+                ):
+                    raise ReleaseConfigError(
+                        f"connectors[{entry.name!r}].options.mirror_flags_by_sha256 must be a mapping of str -> bool"
+                    )
+                kwargs["mirror_flags_by_sha256"] = dict(raw_mflags)
+            if (
+                "mirror_reconciliation_receipts" in kwargs
+                and kwargs["mirror_reconciliation_receipts"] is not None
+            ):
+                raw_mrec = kwargs["mirror_reconciliation_receipts"]
+                if not isinstance(raw_mrec, Mapping):
+                    raise ReleaseConfigError(
+                        f"connectors[{entry.name!r}].options.mirror_reconciliation_receipts "
+                        "must be a mapping of key -> receipt path string"
+                    )
+                parsed_receipts: dict[str, GovSpotReconciliationReceipt] = {}
+                for rkey, rval in raw_mrec.items():
+                    if not isinstance(rkey, str) or not rkey.strip() or rkey != rkey.strip():
+                        raise ReleaseConfigError(
+                            f"connectors[{entry.name!r}].options.mirror_reconciliation_receipts "
+                            "keys must be non-empty trimmed strings"
+                        )
+                    if not isinstance(rval, str):
+                        raise ReleaseConfigError(
+                            f"connectors[{entry.name!r}].options.mirror_reconciliation_receipts"
+                            f"[{rkey!r}] must be a path string"
+                        )
+                    rpath = _expand_path_template(
+                        rval,
+                        field_name=(
+                            f"connectors[{entry.name!r}].options."
+                            f"mirror_reconciliation_receipts[{rkey!r}]"
+                        ),
+                        base_dir=base_dir,
+                        env=env,
+                    )
+                    _reject_symlinks_on_path(
+                        rpath,
+                        field_name=(
+                            f"connectors[{entry.name!r}].options."
+                            f"mirror_reconciliation_receipts[{rkey!r}]"
+                        ),
+                        must_exist=True,
+                    )
+                    if not rpath.is_file():
+                        raise ReleaseConfigError(
+                            f"connectors[{entry.name!r}].options."
+                            f"mirror_reconciliation_receipts[{rkey!r}] is not a regular file: {rpath}"
+                        )
+                    try:
+                        raw_receipt = json.loads(rpath.read_text(encoding="utf-8"))
+                    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+                        raise ReleaseConfigError(
+                            f"connectors[{entry.name!r}].options."
+                            f"mirror_reconciliation_receipts[{rkey!r}] unreadable JSON: {exc}"
+                        ) from exc
+                    if not isinstance(raw_receipt, Mapping):
+                        raise ReleaseConfigError(
+                            f"connectors[{entry.name!r}].options."
+                            f"mirror_reconciliation_receipts[{rkey!r}] must contain a JSON object"
+                        )
+                    sample_locs = raw_receipt.get("sample_locators")
+                    if not isinstance(sample_locs, list) or not all(
+                        isinstance(x, str) for x in sample_locs
+                    ):
+                        raise ReleaseConfigError(
+                            f"connectors[{entry.name!r}].options."
+                            f"mirror_reconciliation_receipts[{rkey!r}] requires string list 'sample_locators'"
+                        )
+                    for str_field in (
+                        "feed_key",
+                        "mirror_sha256",
+                        "gov_source_url",
+                        "verified_at",
+                        "verifier",
+                        "status",
+                    ):
+                        if not isinstance(raw_receipt.get(str_field), str):
+                            raise ReleaseConfigError(
+                                f"connectors[{entry.name!r}].options."
+                                f"mirror_reconciliation_receipts[{rkey!r}] requires string {str_field!r}"
+                            )
+                    notes_val = raw_receipt.get("notes", "")
+                    if not isinstance(notes_val, str):
+                        raise ReleaseConfigError(
+                            f"connectors[{entry.name!r}].options."
+                            f"mirror_reconciliation_receipts[{rkey!r}] requires string 'notes'"
+                        )
+                    try:
+                        parsed_receipts[rkey] = GovSpotReconciliationReceipt(
+                            feed_key=raw_receipt["feed_key"],
+                            mirror_sha256=raw_receipt["mirror_sha256"],
+                            gov_source_url=raw_receipt["gov_source_url"],
+                            checked_rows=_require_int_not_bool(
+                                raw_receipt.get("checked_rows"),
+                                field_name=f"mirror_reconciliation_receipts[{rkey!r}].checked_rows",
+                            ),
+                            matched_rows=_require_int_not_bool(
+                                raw_receipt.get("matched_rows"),
+                                field_name=f"mirror_reconciliation_receipts[{rkey!r}].matched_rows",
+                            ),
+                            mismatch_count=_require_int_not_bool(
+                                raw_receipt.get("mismatch_count"),
+                                field_name=f"mirror_reconciliation_receipts[{rkey!r}].mismatch_count",
+                            ),
+                            sample_locators=tuple(x.strip() for x in sample_locs if x.strip()),
+                            verified_at=raw_receipt["verified_at"],
+                            verifier=raw_receipt["verifier"],
+                            status=raw_receipt["status"],
+                            notes=notes_val,
+                        )
+                    except ValueError as exc:
+                        raise ReleaseConfigError(
+                            f"connectors[{entry.name!r}].options."
+                            f"mirror_reconciliation_receipts[{rkey!r}] invalid receipt: {exc}"
+                        ) from exc
+                kwargs["mirror_reconciliation_receipts"] = parsed_receipts
 
         if entry.name == "er-cascade" or cls is ErCascadeConnector:
             forbidden = sorted(set(kwargs.keys()) & _RESERVED_ER_CASCADE_OPTION_KEYS)

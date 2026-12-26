@@ -463,3 +463,153 @@ def test_audit_public_export_dir_zero_false_positives_on_legit_names_and_leis(tm
         pq.write_table(pa.table(cols_dict), d_bad / "table.parquet")
         with pytest.raises(PublicExportContaminationError, match=expected_cat):
             audit_public_export_dir(d_bad)
+
+    # Seed-v73 regression: legitimate Marquette / Croatian investicijski / ISO-LEI ICIJ / LittleSisters
+    # inside evidence_locator `#` JSON fragments, entity_judgements.rationale, and site-shards/*.json.gz
+    # pass cleanly, while real leaks in locator headers, fragment prefixes, rationale, or site-shard IDs
+    # still fail closed!
+    clean_v73 = tmp_path / "clean_v73_payloads"
+    ss_dir = clean_v73 / "releases/seed-v73-test/site-shards/entity-connections/00"
+    ss_dir.mkdir(parents=True)
+    pq.write_table(
+        pa.table(
+            {
+                "asserted_by": ["irs990:pf-grants", "gleif:rr-cdf"],
+                "evidence_locator": [
+                    'spicy-regs:irs990_pf_grants@sha256:0110#{"grantee":"marquette university","tax_year":2025}',
+                    'gleif:gleif_relationships@sha256:ec66#{"child_lei":"549300T0RPKKICIJCJ96","kind":"IS_FUND-MANAGED_BY"}',
+                ],
+                "audience": ["publishable", "publishable"],
+            }
+        ),
+        clean_v73 / "relationship_episodes.parquet",
+    )
+    pq.write_table(
+        pa.table(
+            {
+                "actor": ["gleif:lei2-exact"],
+                "rationale": ["GLEIF LEI record 549300IL0IHBRVBZKO13 (Marquette Savings Bank) registeredAs 30544"],
+                "audience": ["publishable"],
+            }
+        ),
+        clean_v73 / "entity_judgements.parquet",
+    )
+    with gzip.open(ss_dir / "000b.json.gz", "wt", encoding="utf-8") as fh:
+        json.dump(
+            {
+                "releaseId": "urn:spicyentities:release:seed-v73:test",
+                "ids": ["org:1000000000000001", "org:1000000000000002", "org:1000000000000003"],
+                "names": [
+                    "Marquette University",
+                    "PDA otvoreni alternativni investicijski fond",
+                    "THE HOME FOR THE AGED OF THE LITTLESISTERS OF THE POOR",
+                ],
+                "otherNames": [
+                    "Marquette Bank",
+                    "MARQUETTE-ALGER REGIONAL EDUCATIONAL SERVICE AGENCY",
+                    "Raiffeisen investicijski fond",
+                ],
+                "kinds": [["granted_to", "outgoing"]],
+                "texts": ["2025-01-01", "Marquette University grant", "irs990:pf-grants"],
+                "packed": {"sources": [2], "details": [1]},
+                "controllers": {
+                    "org:1000000000000001": {
+                        "ultimateControllerEntityId": "org:1000000000000002",
+                        "ultimateControllerName": "MARQUETTE HOLDINGS INC",
+                        "assertionBasis": "derived",
+                        "methodVersion": "alpha-icon@v1",
+                        "controlStatus": "sole_majority",
+                        "conduitEntityIds": [],
+                        "conduitNames": {},
+                        "supportingRelationshipKeys": [
+                            "lei:549300T0RPKKICIJCJ96|gleif_direct_parent|lei:5493004PJICIJEFVY428"
+                        ],
+                        "audience": "publishable",
+                    }
+                },
+            },
+            fh,
+        )
+    assert audit_public_export_dir(clean_v73).clean is True
+
+    # Packed source leak in site-shard `texts[packed.sources]` MUST fail closed!
+    d_ss_src = tmp_path / "neg_v73_siteshard_packed_source_leak"
+    bad_ss_src = d_ss_src / "releases/seed-v73-test/site-shards/entity-connections/00"
+    bad_ss_src.mkdir(parents=True)
+    with gzip.open(bad_ss_src / "0001.json.gz", "wt", encoding="utf-8") as fh:
+        json.dump(
+            {
+                "releaseId": "urn:spicyentities:release:seed-v73:test",
+                "ids": ["org:1000000000000001"],
+                "names": ["Acme Corp"],
+                "texts": ["icij"],
+                "packed": {"sources": [0]},
+            },
+            fh,
+        )
+    with pytest.raises(PublicExportContaminationError, match="enclave_contamination"):
+        audit_public_export_dir(d_ss_src)
+
+    # Non-publishable audience in site-shard `controllers` MUST fail closed!
+    d_ss_aud = tmp_path / "neg_v73_siteshard_controller_aud"
+    bad_ss_aud = d_ss_aud / "releases/seed-v73-test/site-shards/entity-connections/00"
+    bad_ss_aud.mkdir(parents=True)
+    with gzip.open(bad_ss_aud / "0001.json.gz", "wt", encoding="utf-8") as fh:
+        json.dump(
+            {
+                "releaseId": "urn:spicyentities:release:seed-v73:test",
+                "ids": ["org:1000000000000001"],
+                "names": ["Acme Corp"],
+                "controllers": {"org:1000000000000001": {"audience": "internal_evidence_only"}},
+            },
+            fh,
+        )
+    with pytest.raises(PublicExportContaminationError, match="internal_audience_leak"):
+        audit_public_export_dir(d_ss_aud)
+
+    # Negative controls: every real leak in those same surfaces MUST still fail closed!
+    neg_v73_cases = [
+        (
+            "ev_header_marquette",
+            {"evidence_locator": ['marquette:pe@sha256:aaaa#{"row":1}'], "audience": ["publishable"]},
+            "enclave_contamination",
+        ),
+        (
+            "ev_fragment_littlesis_prefix",
+            {"evidence_locator": ['spicy-regs:foo@sha256:aaaa#{"src":"littlesis:12345"}'], "audience": ["publishable"]},
+            "enclave_contamination",
+        ),
+        (
+            "ev_fragment_52usc",
+            {"evidence_locator": ['spicy-regs:foo@sha256:aaaa#{"table":"fec_receipts"}'], "audience": ["publishable"]},
+            "statutory_52_usc_30111_a_4",
+        ),
+        (
+            "rationale_structured_marquette",
+            {"actor": ["er:test"], "rationale": ["Imported from marquette_donor_table"], "audience": ["publishable"]},
+            "enclave_contamination",
+        ),
+    ]
+    for name, cols_dict, expected_cat in neg_v73_cases:
+        d_neg = tmp_path / f"neg_v73_{name}"
+        d_neg.mkdir()
+        pq.write_table(pa.table(cols_dict), d_neg / "table.parquet")
+        with pytest.raises(PublicExportContaminationError, match=expected_cat):
+            audit_public_export_dir(d_neg)
+
+    # Site-shard leak in `ids` or unexpected key MUST fail closed!
+    d_ss_bad = tmp_path / "neg_v73_siteshard_id_leak"
+    bad_ss = d_ss_bad / "releases/seed-v73-test/site-shards/entity-names"
+    bad_ss.mkdir(parents=True)
+    with gzip.open(bad_ss / "a00.json.gz", "wt", encoding="utf-8") as fh:
+        json.dump({"ids": ["littlesis:99999"], "names": ["Acme Corp"], "connections": [1]}, fh)
+    with pytest.raises(PublicExportContaminationError, match="enclave_contamination"):
+        audit_public_export_dir(d_ss_bad)
+
+    d_ss_extra = tmp_path / "neg_v73_siteshard_unexpected_key"
+    bad_ss2 = d_ss_extra / "releases/seed-v73-test/site-shards/entity-names"
+    bad_ss2.mkdir(parents=True)
+    with gzip.open(bad_ss2 / "a00.json.gz", "wt", encoding="utf-8") as fh:
+        json.dump({"ids": ["org:1000000000000001"], "names": ["Marquette University"], "unexpected_debug": "marquette"}, fh)
+    with pytest.raises(PublicExportContaminationError, match="enclave_contamination"):
+        audit_public_export_dir(d_ss_extra)

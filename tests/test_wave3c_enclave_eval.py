@@ -466,11 +466,18 @@ def test_audit_public_export_dir_zero_false_positives_on_legit_names_and_leis(tm
 
     # Seed-v73 regression: legitimate Marquette / Croatian investicijski / ISO-LEI ICIJ / LittleSisters
     # inside evidence_locator `#` JSON fragments, entity_judgements.rationale, and site-shards/*.json.gz
-    # pass cleanly, while real leaks in locator headers, fragment prefixes, rationale, or site-shard IDs
-    # still fail closed!
+    # pass cleanly, while every fail-closed bypass vector is caught!
+    from spicyentities.enclave_eval import _parquet_audit_column_expr
+
+    # Backward compatibility & case-insensitivity of _parquet_audit_column_expr
+    ev_expr = _parquet_audit_column_expr("evidence_locator", "varchar")
+    assert ev_expr is not None and "split_part" not in ev_expr
+
     clean_v73 = tmp_path / "clean_v73_payloads"
     ss_dir = clean_v73 / "releases/seed-v73-test/site-shards/entity-connections/00"
+    ss_names_dir = clean_v73 / "releases/seed-v73-test/site-shards/entity-names"
     ss_dir.mkdir(parents=True)
+    ss_names_dir.mkdir(parents=True)
     pq.write_table(
         pa.table(
             {
@@ -494,6 +501,19 @@ def test_audit_public_export_dir_zero_false_positives_on_legit_names_and_leis(tm
         ),
         clean_v73 / "entity_judgements.parquet",
     )
+    with gzip.open(ss_names_dir / "examples.json.gz", "wt", encoding="utf-8") as fh:
+        json.dump(
+            {
+                "ids": ["org:1000000000000001", "org:1000000000000002", "org:1000000000000003"],
+                "names": [
+                    "Marquette University",
+                    "THE HOME FOR THE AGED OF THE LITTLESISTERS OF THE POOR",
+                    "ICIJ INC",
+                ],
+                "connections": [5, 2, 1],
+            },
+            fh,
+        )
     with gzip.open(ss_dir / "000b.json.gz", "wt", encoding="utf-8") as fh:
         json.dump(
             {
@@ -504,26 +524,47 @@ def test_audit_public_export_dir_zero_false_positives_on_legit_names_and_leis(tm
                     "PDA otvoreni alternativni investicijski fond",
                     "THE HOME FOR THE AGED OF THE LITTLESISTERS OF THE POOR",
                 ],
+                "groupsPerName": [1, 1, 1],
+                "groupKinds": [0, 0, 0],
+                "groupRows": [1, 1, 1],
+                "groupCounts": [0, 0, 0],
                 "otherNames": [
                     "Marquette Bank",
                     "MARQUETTE-ALGER REGIONAL EDUCATIONAL SERVICE AGENCY",
+                    "Inland Coalition for Immigrant Justice(ICIJ)",
                     "Raiffeisen investicijski fond",
                 ],
+                "others": [0, "org:2000000000000001", 2],
+                "places": [0, 1, 2],
                 "kinds": [["granted_to", "outgoing"]],
                 "texts": ["2025-01-01", "Marquette University grant", "irs990:pf-grants"],
-                "packed": {"sources": [2], "details": [1]},
+                "packed": {
+                    "states": [0],
+                    "froms": [0],
+                    "throughs": [-1],
+                    "episodes": [1],
+                    "precisions": [-1],
+                    "details": [1],
+                    "sources": [2],
+                },
                 "controllers": {
                     "org:1000000000000001": {
                         "ultimateControllerEntityId": "org:1000000000000002",
                         "ultimateControllerName": "MARQUETTE HOLDINGS INC",
                         "assertionBasis": "derived",
                         "methodVersion": "alpha-icon@v1",
+                        "alphaThreshold": 0.5,
+                        "integratedOwnershipShare": 1.0,
                         "controlStatus": "sole_majority",
-                        "conduitEntityIds": [],
-                        "conduitNames": {},
+                        "hopCount": 1,
+                        "crossedCycleScc": False,
+                        "weightsNormalized": True,
+                        "conduitEntityIds": ["org:3000000000000001"],
+                        "conduitNames": {"org:3000000000000001": "Marquette Conduit LLC"},
                         "supportingRelationshipKeys": [
                             "lei:549300T0RPKKICIJCJ96|gleif_direct_parent|lei:5493004PJICIJEFVY428"
                         ],
+                        "asOf": "2026-12-26",
                         "audience": "publishable",
                     }
                 },
@@ -532,61 +573,48 @@ def test_audit_public_export_dir_zero_false_positives_on_legit_names_and_leis(tm
         )
     assert audit_public_export_dir(clean_v73).clean is True
 
-    # Packed source leak in site-shard `texts[packed.sources]` MUST fail closed!
-    d_ss_src = tmp_path / "neg_v73_siteshard_packed_source_leak"
-    bad_ss_src = d_ss_src / "releases/seed-v73-test/site-shards/entity-connections/00"
-    bad_ss_src.mkdir(parents=True)
-    with gzip.open(bad_ss_src / "0001.json.gz", "wt", encoding="utf-8") as fh:
-        json.dump(
-            {
-                "releaseId": "urn:spicyentities:release:seed-v73:test",
-                "ids": ["org:1000000000000001"],
-                "names": ["Acme Corp"],
-                "texts": ["icij"],
-                "packed": {"sources": [0]},
-            },
-            fh,
-        )
-    with pytest.raises(PublicExportContaminationError, match="enclave_contamination"):
-        audit_public_export_dir(d_ss_src)
-
-    # Non-publishable audience in site-shard `controllers` MUST fail closed!
-    d_ss_aud = tmp_path / "neg_v73_siteshard_controller_aud"
-    bad_ss_aud = d_ss_aud / "releases/seed-v73-test/site-shards/entity-connections/00"
-    bad_ss_aud.mkdir(parents=True)
-    with gzip.open(bad_ss_aud / "0001.json.gz", "wt", encoding="utf-8") as fh:
-        json.dump(
-            {
-                "releaseId": "urn:spicyentities:release:seed-v73:test",
-                "ids": ["org:1000000000000001"],
-                "names": ["Acme Corp"],
-                "controllers": {"org:1000000000000001": {"audience": "internal_evidence_only"}},
-            },
-            fh,
-        )
-    with pytest.raises(PublicExportContaminationError, match="internal_audience_leak"):
-        audit_public_export_dir(d_ss_aud)
-
-    # Negative controls: every real leak in those same surfaces MUST still fail closed!
+    # Negative controls: every real leak in Parquet surfaces MUST fail closed!
     neg_v73_cases = [
+        ("ev_header_marquette", {"evidence_locator": ['marquette:pe@sha256:aaaa#{"row":1}'], "audience": ["publishable"]}, "enclave_contamination"),
+        ("ev_leading_hash_marquette", {"evidence_locator": ["#marquette"], "audience": ["publishable"]}, "enclave_contamination"),
+        ("ev_leading_hash_littlesis", {"evidence_locator": ["#littlesis"], "audience": ["publishable"]}, "enclave_contamination"),
+        ("ev_fragment_littlesis_prefix", {"evidence_locator": ['spicy-regs:foo@sha256:aaaa#{"src":"littlesis:12345"}'], "audience": ["publishable"]}, "enclave_contamination"),
+        ("ev_fragment_json_littlesis", {"evidence_locator": ['spicy-regs:foo@sha256:aaaa#{"source":"littlesis"}'], "audience": ["publishable"]}, "enclave_contamination"),
+        ("ev_fragment_json_icij", {"evidence_locator": ['spicy-regs:foo@sha256:aaaa#{"source":"icij"}'], "audience": ["publishable"]}, "enclave_contamination"),
+        ("ev_fragment_json_marquette", {"evidence_locator": ['spicy-regs:foo@sha256:aaaa#{"source":"marquette"}'], "audience": ["publishable"]}, "enclave_contamination"),
+        ("ev_fragment_marquette_pe", {"evidence_locator": ['spicy-regs:foo@sha256:aaaa#{"dataset":"marquette-pe"}'], "audience": ["publishable"]}, "enclave_contamination"),
+        ("ev_fragment_kv_marquette", {"evidence_locator": ["spicy-regs:foo@sha256:aaaa#source=marquette&row=1"], "audience": ["publishable"]}, "enclave_contamination"),
+        ("ev_fragment_url_icij", {"evidence_locator": ['spicy-regs:foo@sha256:aaaa#{"url":"https://offshoreleaks.icij.org/nodes/1"}'], "audience": ["publishable"]}, "enclave_contamination"),
+        ("ev_fragment_url_littlesis", {"evidence_locator": ['spicy-regs:foo@sha256:aaaa#{"url":"https://littlesis.org/org/1"}'], "audience": ["publishable"]}, "enclave_contamination"),
+        ("ev_fragment_file_marquette", {"evidence_locator": ['spicy-regs:foo@sha256:aaaa#{"file":"marquette.xlsx"}'], "audience": ["publishable"]}, "enclave_contamination"),
+        ("ev_fragment_52usc", {"evidence_locator": ['spicy-regs:foo@sha256:aaaa#{"table":"fec_receipts"}'], "audience": ["publishable"]}, "statutory_52_usc_30111_a_4"),
+        ("rationale_structured_marquette", {"actor": ["er:test"], "rationale": ["Imported from marquette_donor_table"], "audience": ["publishable"]}, "enclave_contamination"),
+        ("rationale_prose_littlesis", {"actor": ["er:test"], "rationale": ["Confirmed by LittleSis precheck"], "audience": ["publishable"]}, "enclave_contamination"),
+        ("rationale_prose_icij", {"actor": ["er:test"], "rationale": ["Derived from ICIJ Offshore database"], "audience": ["publishable"]}, "enclave_contamination"),
+        ("rationale_prose_marquette_pe", {"actor": ["er:test"], "rationale": ["Imported from Marquette PE dataset"], "audience": ["publishable"]}, "enclave_contamination"),
+        ("rationale_source_marquette", {"actor": ["er:test"], "rationale": ["Source: Marquette"], "audience": ["publishable"]}, "enclave_contamination"),
         (
-            "ev_header_marquette",
-            {"evidence_locator": ['marquette:pe@sha256:aaaa#{"row":1}'], "audience": ["publishable"]},
+            "struct_locator_hash_bypass",
+            {
+                "evidence_locator": pa.array([{"a": "spicy-regs:x#1", "b": "marquette"}], type=pa.struct([("a", pa.string()), ("b", pa.string())])),
+                "audience": ["publishable"],
+            },
             "enclave_contamination",
         ),
         (
-            "ev_fragment_littlesis_prefix",
-            {"evidence_locator": ['spicy-regs:foo@sha256:aaaa#{"src":"littlesis:12345"}'], "audience": ["publishable"]},
+            "fixed_array_locator_hash_bypass",
+            {
+                "evidence_locator": pa.array([["spicy-regs:x#1", "marquette"]], type=pa.list_(pa.string(), 2)),
+                "audience": ["publishable"],
+            },
             "enclave_contamination",
         ),
         (
-            "ev_fragment_52usc",
-            {"evidence_locator": ['spicy-regs:foo@sha256:aaaa#{"table":"fec_receipts"}'], "audience": ["publishable"]},
-            "statutory_52_usc_30111_a_4",
-        ),
-        (
-            "rationale_structured_marquette",
-            {"actor": ["er:test"], "rationale": ["Imported from marquette_donor_table"], "audience": ["publishable"]},
+            "struct_rationale_bare_marquette",
+            {
+                "rationale": pa.array([{"note": "marquette"}], type=pa.struct([("note", pa.string())])),
+                "audience": ["publishable"],
+            },
             "enclave_contamination",
         ),
     ]
@@ -597,19 +625,36 @@ def test_audit_public_export_dir_zero_false_positives_on_legit_names_and_leis(tm
         with pytest.raises(PublicExportContaminationError, match=expected_cat):
             audit_public_export_dir(d_neg)
 
-    # Site-shard leak in `ids` or unexpected key MUST fail closed!
-    d_ss_bad = tmp_path / "neg_v73_siteshard_id_leak"
-    bad_ss = d_ss_bad / "releases/seed-v73-test/site-shards/entity-names"
-    bad_ss.mkdir(parents=True)
-    with gzip.open(bad_ss / "a00.json.gz", "wt", encoding="utf-8") as fh:
-        json.dump({"ids": ["littlesis:99999"], "names": ["Acme Corp"], "connections": [1]}, fh)
-    with pytest.raises(PublicExportContaminationError, match="enclave_contamination"):
-        audit_public_export_dir(d_ss_bad)
-
-    d_ss_extra = tmp_path / "neg_v73_siteshard_unexpected_key"
-    bad_ss2 = d_ss_extra / "releases/seed-v73-test/site-shards/entity-names"
-    bad_ss2.mkdir(parents=True)
-    with gzip.open(bad_ss2 / "a00.json.gz", "wt", encoding="utf-8") as fh:
-        json.dump({"ids": ["org:1000000000000001"], "names": ["Marquette University"], "unexpected_debug": "marquette"}, fh)
-    with pytest.raises(PublicExportContaminationError, match="enclave_contamination"):
-        audit_public_export_dir(d_ss_extra)
+    # Site-shard negative controls (every Helium + Neon bypass vector MUST fail closed!)
+    ss_neg_cases: list[tuple[str, str, str, str]] = [
+        ("ids_leak", "entity-names/a00.json.gz", json.dumps({"ids": ["littlesis:99999"], "names": ["Acme"], "connections": [1]}), "enclave_contamination"),
+        ("unexpected_top_key", "entity-names/a00.json.gz", json.dumps({"ids": ["org:1"], "names": ["Marquette University"], "unexpected_debug": "marquette"}), "enclave_contamination"),
+        ("others_entity_id_leak", "entity-connections/00/0001.json.gz", json.dumps({"releaseId": "r", "ids": ["org:1"], "others": ["fec_receipts:1", "littlesis:99999"]}), "statutory_52_usc_30111_a_4"),
+        ("places_non_int_leak", "entity-connections/00/0001.json.gz", json.dumps({"releaseId": "r", "ids": ["org:1"], "places": ["financial_disclosure"]}), "statutory_5_usc_13107"),
+        ("connections_non_int_leak", "entity-names/a00.json.gz", json.dumps({"ids": ["org:1"], "names": ["Acme"], "connections": ["oge_278"]}), "statutory_5_usc_13107"),
+        ("packed_extra_subkey_leak", "entity-connections/00/0001.json.gz", json.dumps({"releaseId": "r", "ids": ["org:1"], "packed": {"sources": [], "extra": "pslf_foia"}}), "enclave_contamination"),
+        ("packed_non_dict_leak", "entity-connections/00/0001.json.gz", json.dumps({"releaseId": "r", "ids": ["org:1"], "packed": "fec_receipts"}), "statutory_52_usc_30111_a_4"),
+        ("packed_sources_leak", "entity-connections/00/0001.json.gz", json.dumps({"releaseId": "r", "ids": ["org:1"], "names": ["Acme"], "texts": ["icij"], "packed": {"sources": [0]}}), "enclave_contamination"),
+        ("unreferenced_texts_bare_icij", "entity-connections/00/0001.json.gz", json.dumps({"releaseId": "r", "ids": ["org:1"], "names": ["Acme"], "texts": ["marquette"], "packed": {"sources": [], "details": []}}), "enclave_contamination"),
+        ("controller_aud_leak", "entity-connections/00/0001.json.gz", json.dumps({"releaseId": "r", "ids": ["org:1"], "names": ["Acme"], "controllers": {"org:1": {"audience": "internal_evidence_only"}}}), "internal_audience_leak"),
+        ("controller_extra_key_leak", "entity-connections/00/0001.json.gz", json.dumps({"releaseId": "r", "ids": ["org:1"], "controllers": {"org:1": {"audience": "publishable", "source": "fec_receipts"}}}), "statutory_52_usc_30111_a_4"),
+        ("controller_asof_leak", "entity-connections/00/0001.json.gz", json.dumps({"releaseId": "r", "ids": ["org:1"], "controllers": {"org:1": {"audience": "publishable", "asOf": "oge_278"}}}), "statutory_5_usc_13107"),
+        ("controller_non_mapping_internal", "entity-connections/00/0001.json.gz", json.dumps({"releaseId": "r", "ids": ["org:1"], "controllers": [{"audience": "internal_evidence_only"}]}), "internal_audience_leak"),
+        ("controller_relkey_non_list", "entity-connections/00/0001.json.gz", json.dumps({"releaseId": "r", "ids": ["org:1"], "controllers": {"org:1": {"audience": "publishable", "supportingRelationshipKeys": "littlesis:1"}}}), "enclave_contamination"),
+        ("controller_relkey_middle_type", "entity-connections/00/0001.json.gz", json.dumps({"releaseId": "r", "ids": ["org:1"], "controllers": {"org:1": {"audience": "publishable", "supportingRelationshipKeys": ["lei:1|custom:marquette|lei:2"]}}}), "enclave_contamination"),
+        ("controller_relkey_empty_prefix", "entity-connections/00/0001.json.gz", json.dumps({"releaseId": "r", "ids": ["org:1"], "controllers": {"org:1": {"audience": "publishable", "supportingRelationshipKeys": [":marquette|rel|sam:1"]}}}), "enclave_contamination"),
+        ("controller_conduit_key_leak", "entity-connections/00/0001.json.gz", json.dumps({"releaseId": "r", "ids": ["org:1"], "controllers": {"org:1": {"audience": "publishable", "conduitNames": {"marquette:1": "Acme"}}}}), "enclave_contamination"),
+        ("dup_json_key_ids", "entity-names/a00.json.gz", '{"ids":["fec_receipts"],"ids":["org:1"],"names":["Acme"],"connections":[1]}', "statutory_52_usc_30111_a_4"),
+        ("dup_json_key_controllers", "entity-connections/00/0001.json.gz", '{"releaseId":"r","ids":["org:1"],"controllers":{"org:1":{"audience":"internal_evidence_only"}},"controllers":{}}', "internal_audience_leak"),
+        ("nested_recursion_fallback", "entity-connections/00/0001.json.gz", "[" * 1500 + '"fec_receipts"' + "]" * 1500, "statutory_52_usc_30111_a_4"),
+        ("display_icij_url_leak", "entity-names/a00.json.gz", json.dumps({"ids": ["org:1"], "names": ["https://offshoreleaks.icij.org/node/1"], "connections": [1]}), "enclave_contamination"),
+        ("display_littlesis_word_leak", "entity-names/a00.json.gz", json.dumps({"ids": ["org:1"], "names": ["Matched via LittleSis"], "connections": [1]}), "enclave_contamination"),
+    ]
+    for case_name, rel_sub, raw_payload, expected_cat in ss_neg_cases:
+        d_ss = tmp_path / f"neg_ss_{case_name}"
+        target = d_ss / "releases/seed-v73-test/site-shards" / rel_sub
+        target.parent.mkdir(parents=True, exist_ok=True)
+        with gzip.open(target, "wt", encoding="utf-8") as fh:
+            fh.write(raw_payload)
+        with pytest.raises(PublicExportContaminationError, match=expected_cat):
+            audit_public_export_dir(d_ss)

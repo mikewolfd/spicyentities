@@ -404,6 +404,7 @@ ENCLAVE_CONTAMINATION_MARKERS: tuple[str, ...] = (
     "littlesis",
     "icij",
     "offshore_leaks",
+    "offshoreleaks",
     "full-oldb",
     "duke_discern",
     "discern_2_0_1",
@@ -421,10 +422,13 @@ ENCLAVE_CONTAMINATION_MARKERS: tuple[str, ...] = (
 
 # Bare proper-noun / short-substring enclave tokens ("marquette" -> Marquette University/Bank,
 # "icij" -> ISO LEIs & Croatian "investicijski", "littlesis" -> "LittleSisters of the Poor")
-# are replaced with structured prefix/delimiter forms when scanning free-text prose (`rationale`),
-# `#<row_payload>` fragments of `evidence_locator`, or `site-shards` display-name arrays, while
-# structured provenance columns (`source_system`, `asserted_by`, `actor`, `evidence_locator`
-# before `#`, `site-shards` non-`names` fields) continue scanning every bare marker fail-closed.
+# are replaced in display-text / prose / `#`-payload contexts with:
+#   1. All unambiguous literal markers (excluding only bare marquette/icij/littlesis), PLUS
+#   2. RE2-compatible word-bounded patterns for `littlesis` and `icij` (every legit false positive
+#      is an interior alphanumeric substring, never a standalone token) and provenance-scoped
+#      patterns for `marquette` (JSON keys, KV query params, file/prefix delimiters, PE/donor prose).
+# Structured provenance columns (`source_system`, `asserted_by`, `actor`, scalar `evidence_locator`
+# before `#`, `site-shards` strict metadata/sources/IDs) continue scanning every bare marker fail-closed.
 _AMBIGUOUS_BARE_ENCLAVE_MARKERS: frozenset[str] = frozenset({"marquette", "icij", "littlesis"})
 _STRUCTURED_ENCLAVE_MARKERS: tuple[str, ...] = tuple(
     m for m in ENCLAVE_CONTAMINATION_MARKERS if m not in _AMBIGUOUS_BARE_ENCLAVE_MARKERS
@@ -442,12 +446,69 @@ _STRUCTURED_ENCLAVE_MARKERS: tuple[str, ...] = tuple(
     "littlesis/",
 )
 
-_SITE_SHARD_ALLOWED_KEYS: frozenset[str] = frozenset(
+# RE2-compatible regex patterns evaluated identically in both Python (`re.search`) and DuckDB
+# (`regexp_matches`) whenever `structured_enclave_only=True` on Parquet `evidence_locator`/`rationale`.
+_STRUCTURED_ENCLAVE_PATTERNS: tuple[tuple[str, str, re.Pattern[str]], ...] = tuple(
+    (label, pat, re.compile(pat))
+    for label, pat in (
+        ("littlesis", r"(?:^|[^a-z0-9])littlesis(?:[^a-z0-9]|$)"),
+        ("icij", r"(?:^|[^a-z0-9])icij(?:[^a-z0-9]|$)"),
+        (
+            "marquette",
+            r'"(?:source|src|dataset|origin|provider|table|system|enclave|file)"\s*:\s*"marquette(?:[^a-z0-9]|$)',
+        ),
+        (
+            "marquette",
+            r"(?:^|[#?&])(?:source|src|dataset|origin|system)=marquette(?:[^a-z0-9]|$)",
+        ),
+        (
+            "marquette",
+            r"(?:^|[^a-z0-9])(?:source|dataset|origin)\s*[:=]\s*marquette(?:[^a-z0-9]|$)",
+        ),
+        (
+            "marquette",
+            r"(?:^|[^a-z0-9])marquette(?:\.(?:csv|parquet|xlsx|xls|json|jsonl|tsv|zip|gz)|-(?:pe|donor|enclave|data|table|file|bench)|\s+(?:pe|donor|enclave|dataset|table|fec|law\s+fec))(?:[^a-z0-9]|$)",
+        ),
+    )
+)
+
+# For `site-shards` pure entity display-name arrays (`names`, `otherNames`, `ultimateControllerName`,
+# `conduitNames` values), legitimate IRS 501(c)(3) legal names include "ICIJ INC" and
+# "Inland Coalition for Immigrant Justice(ICIJ)"; match `littlesis` word-bounded and `icij`/`marquette`
+# via provenance/file/domain/JSON context patterns while strict metadata/sources/IDs scan all bare tokens.
+_DISPLAY_NAME_ENCLAVE_PATTERNS: tuple[tuple[str, str, re.Pattern[str]], ...] = tuple(
+    (label, pat, re.compile(pat))
+    for label, pat in (
+        ("littlesis", r"(?:^|[^a-z0-9])littlesis(?:[^a-z0-9]|$)"),
+        (
+            "icij",
+            r'(?:"(?:source|src|dataset|origin|provider|table|system|enclave|file)"\s*:\s*"icij|(?:^|[#?&])(?:source|src|dataset|origin|system)=icij|(?:^|[^a-z0-9])icij\.(?:org|zip|csv|json|parquet)|(?:^|[^a-z0-9])(?:source|dataset|origin|via|from)\s*[:=]?\s*icij)(?:[^a-z0-9]|$)',
+        ),
+        (
+            "marquette",
+            r'"(?:source|src|dataset|origin|provider|table|system|enclave|file)"\s*:\s*"marquette(?:[^a-z0-9]|$)',
+        ),
+        (
+            "marquette",
+            r"(?:^|[#?&])(?:source|src|dataset|origin|system)=marquette(?:[^a-z0-9]|$)",
+        ),
+        (
+            "marquette",
+            r"(?:^|[^a-z0-9])(?:source|dataset|origin)\s*[:=]\s*marquette(?:[^a-z0-9]|$)",
+        ),
+        (
+            "marquette",
+            r"(?:^|[^a-z0-9])marquette(?:\.(?:csv|parquet|xlsx|xls|json|jsonl|tsv|zip|gz)|-(?:pe|donor|enclave|data|table|file|bench)|\s+(?:pe|donor|enclave|dataset|table|fec|law\s+fec))(?:[^a-z0-9]|$)",
+        ),
+    )
+)
+
+_SITE_SHARD_NAMES_KEYS: frozenset[str] = frozenset({"ids", "names", "connections"})
+_SITE_SHARD_CONNECTIONS_KEYS: frozenset[str] = frozenset(
     {
         "releaseId",
         "ids",
         "names",
-        "connections",
         "groupsPerName",
         "groupKinds",
         "groupRows",
@@ -461,80 +522,240 @@ _SITE_SHARD_ALLOWED_KEYS: frozenset[str] = frozenset(
         "controllers",
     }
 )
+_SITE_SHARD_PACKED_KEYS: frozenset[str] = frozenset(
+    {"states", "froms", "throughs", "episodes", "precisions", "details", "sources"}
+)
+_SITE_SHARD_CONTROLLER_KEYS: frozenset[str] = frozenset(
+    {
+        "ultimateControllerEntityId",
+        "assertionBasis",
+        "methodVersion",
+        "alphaThreshold",
+        "integratedOwnershipShare",
+        "controlStatus",
+        "hopCount",
+        "crossedCycleScc",
+        "weightsNormalized",
+        "conduitEntityIds",
+        "supportingRelationshipKeys",
+        "asOf",
+        "audience",
+        "ultimateControllerName",
+        "conduitNames",
+    }
+)
+
+
+def _is_strict_int(val: Any) -> bool:
+    return isinstance(val, int) and not isinstance(val, bool)
+
+
+def _is_strict_num(val: Any) -> bool:
+    return isinstance(val, (int, float)) and not isinstance(val, bool)
+
+
+def _loads_json_no_duplicate_keys(raw_text: str) -> Any:
+    """Parse JSON while failing closed on duplicate object keys at any nesting depth."""
+
+    def _pairs_hook(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+        out: dict[str, Any] = {}
+        for k, v in pairs:
+            if k in out:
+                raise ValueError(f"duplicate JSON key: {k!r}")
+            out[k] = v
+        return out
+
+    return json.loads(raw_text, object_pairs_hook=_pairs_hook)
 
 
 def _audit_site_shard_json(
     doc: Mapping[str, Any],
     *,
     file_rel: str,
+    shard_kind: str,
     findings: list[ContaminationFinding],
-) -> None:
-    """Audit a canonical `site-shards` JSON object fail-closed without false-positiving on display names."""
-    # 1. Strict provenance/identifier/kind surfaces: scan ALL bare statutory + enclave markers!
-    strict_parts: list[Any] = [
-        doc.get("releaseId"),
-        doc.get("ids"),
-        doc.get("kinds"),
-    ]
-    texts = doc.get("texts")
-    packed = doc.get("packed")
-    if isinstance(packed, Mapping) and isinstance(texts, list):
-        src_indices = packed.get("sources")
-        if isinstance(src_indices, list):
-            seen_src_idx: set[int] = set()
-            for idx in src_indices:
-                if isinstance(idx, int) and not isinstance(idx, bool) and 0 <= idx < len(texts):
-                    if idx not in seen_src_idx:
-                        seen_src_idx.add(idx)
-                        strict_parts.append(texts[idx])
+) -> bool:
+    """Validate and audit a canonical `site-shards` JSON object fail-closed.
 
-    # 2. Controllers map: enforce audience == 'publishable', scan structured metadata strictly,
-    #    and scan display names + full relationship keys with structured enclave markers.
-    display_parts: list[Any] = [
-        doc.get("names"),
-        doc.get("otherNames"),
-        texts,
-    ]
-    controllers = doc.get("controllers")
-    if isinstance(controllers, Mapping):
-        for ent_id, ctrl in controllers.items():
-            strict_parts.append(ent_id)
-            if not isinstance(ctrl, Mapping):
-                strict_parts.append(ctrl)
+    Returns ``True`` iff ``doc`` conforms strictly to the canonical `site_shards.py`
+    schema for ``shard_kind`` (``"names"`` or ``"connections"``) and was audited in
+    full. Returns ``False`` on ANY unexpected key or type mismatch so the caller falls
+    back to strict bare-marker full-text scanning of the raw JSON bytes.
+    """
+    allowed_keys = (
+        _SITE_SHARD_NAMES_KEYS if shard_kind == "names" else _SITE_SHARD_CONNECTIONS_KEYS
+    )
+    if not set(doc.keys()).issubset(allowed_keys):
+        return False
+
+    strict_parts: list[Any] = []
+    display_parts: list[Any] = []
+    local_findings: list[ContaminationFinding] = []
+
+    if "releaseId" in doc:
+        if not isinstance(doc["releaseId"], str):
+            return False
+        strict_parts.append(doc["releaseId"])
+
+    if "ids" in doc:
+        ids_v = doc["ids"]
+        if not isinstance(ids_v, list) or not all(isinstance(x, str) for x in ids_v):
+            return False
+        strict_parts.append(ids_v)
+
+    for disp_key in ("names", "otherNames"):
+        if disp_key in doc:
+            dv = doc[disp_key]
+            if not isinstance(dv, list) or not all(isinstance(x, str) for x in dv):
+                return False
+            display_parts.append(dv)
+
+    for int_list_key in ("connections", "groupsPerName", "groupKinds", "groupRows", "places"):
+        if int_list_key in doc:
+            iv = doc[int_list_key]
+            if not isinstance(iv, list) or not all(_is_strict_int(x) for x in iv):
+                return False
+
+    if "groupCounts" in doc:
+        gc = doc["groupCounts"]
+        if not isinstance(gc, list):
+            return False
+        for item in gc:
+            if _is_strict_int(item):
                 continue
-            aud_val = str(ctrl.get("audience") or "").lower()
-            if aud_val != "publishable":
-                findings.append(
+            if isinstance(item, list) and all(_is_strict_int(x) for x in item):
+                continue
+            return False
+
+    if "kinds" in doc:
+        kv = doc["kinds"]
+        if not isinstance(kv, list):
+            return False
+        for entry in kv:
+            if not isinstance(entry, list) or not all(isinstance(x, str) for x in entry):
+                return False
+        strict_parts.append(kv)
+
+    if "others" in doc:
+        ov = doc["others"]
+        if not isinstance(ov, list):
+            return False
+        for item in ov:
+            if _is_strict_int(item):
+                continue
+            if isinstance(item, str):
+                strict_parts.append(item)
+                continue
+            return False
+
+    texts_v = doc.get("texts")
+    if "texts" in doc:
+        if not isinstance(texts_v, list) or not all(isinstance(x, str) for x in texts_v):
+            return False
+
+    packed_v = doc.get("packed")
+    detail_only_indices: set[int] = set()
+    if "packed" in doc:
+        if not isinstance(packed_v, dict) or not set(packed_v.keys()).issubset(_SITE_SHARD_PACKED_KEYS):
+            return False
+        texts_len = len(texts_v) if isinstance(texts_v, list) else 0
+        non_detail_text_indices: set[int] = set()
+        detail_indices: set[int] = set()
+        for pk, pv in packed_v.items():
+            if not isinstance(pv, list) or not all(_is_strict_int(x) for x in pv):
+                return False
+            if pk in {"froms", "throughs", "precisions", "details", "sources"}:
+                for idx in pv:
+                    if idx < -1 or idx >= texts_len:
+                        return False
+                    if idx >= 0:
+                        if pk == "details":
+                            detail_indices.add(idx)
+                        else:
+                            non_detail_text_indices.add(idx)
+        detail_only_indices = detail_indices - non_detail_text_indices
+
+    if isinstance(texts_v, list):
+        for idx, txt in enumerate(texts_v):
+            if idx in detail_only_indices:
+                display_parts.append(txt)
+            else:
+                strict_parts.append(txt)
+
+    if "controllers" in doc:
+        controllers = doc["controllers"]
+        if not isinstance(controllers, dict):
+            return False
+        for ent_id, ctrl in controllers.items():
+            if not isinstance(ent_id, str) or not isinstance(ctrl, dict):
+                return False
+            if not set(ctrl.keys()).issubset(_SITE_SHARD_CONTROLLER_KEYS):
+                return False
+            strict_parts.append(ent_id)
+            aud_raw = ctrl.get("audience")
+            if not isinstance(aud_raw, str) or aud_raw.lower() != "publishable":
+                local_findings.append(
                     ContaminationFinding(
                         file_rel,
                         "internal_audience_leak",
-                        aud_val or "<NULL>",
-                        f"controller entry {ent_id!r} has non-publishable audience={aud_val!r}",
+                        str(aud_raw) if aud_raw is not None else "<NULL>",
+                        f"controller entry {ent_id!r} has non-publishable audience={aud_raw!r}",
                     )
                 )
-            strict_parts.extend(
-                [
-                    ctrl.get("ultimateControllerEntityId"),
-                    ctrl.get("assertionBasis"),
-                    ctrl.get("methodVersion"),
-                    ctrl.get("controlStatus"),
-                    ctrl.get("conduitEntityIds"),
-                ]
-            )
-            rel_keys = ctrl.get("supportingRelationshipKeys")
-            if isinstance(rel_keys, list):
-                for rkey in rel_keys:
-                    if isinstance(rkey, str):
-                        # Scan schemes in "<sys>:<id>|<rel_type>|<sys>:<id>" with bare markers
-                        parts = rkey.split("|")
-                        for part in parts:
-                            strict_parts.append(part.split(":", 1)[0] if ":" in part else part)
-                display_parts.append(rel_keys)
-            display_parts.append(ctrl.get("ultimateControllerName"))
-            display_parts.append(ctrl.get("conduitNames"))
-    elif controllers is not None:
-        strict_parts.append(controllers)
+            for opt_str_key in ("ultimateControllerEntityId", "asOf"):
+                if opt_str_key in ctrl and ctrl[opt_str_key] is not None:
+                    if not isinstance(ctrl[opt_str_key], str):
+                        return False
+                    strict_parts.append(ctrl[opt_str_key])
+            for req_str_key in ("assertionBasis", "methodVersion", "controlStatus"):
+                if req_str_key in ctrl:
+                    if not isinstance(ctrl[req_str_key], str):
+                        return False
+                    strict_parts.append(ctrl[req_str_key])
+            if "alphaThreshold" in ctrl and not _is_strict_num(ctrl["alphaThreshold"]):
+                return False
+            if "integratedOwnershipShare" in ctrl and ctrl["integratedOwnershipShare"] is not None:
+                if not _is_strict_num(ctrl["integratedOwnershipShare"]):
+                    return False
+            if "hopCount" in ctrl and not _is_strict_int(ctrl["hopCount"]):
+                return False
+            for bool_key in ("crossedCycleScc", "weightsNormalized"):
+                if bool_key in ctrl and not isinstance(ctrl[bool_key], bool):
+                    return False
+            if "conduitEntityIds" in ctrl:
+                cids = ctrl["conduitEntityIds"]
+                if not isinstance(cids, list) or not all(isinstance(x, str) for x in cids):
+                    return False
+                strict_parts.append(cids)
+            if "ultimateControllerName" in ctrl and ctrl["ultimateControllerName"] is not None:
+                if not isinstance(ctrl["ultimateControllerName"], str):
+                    return False
+                display_parts.append(ctrl["ultimateControllerName"])
+            if "conduitNames" in ctrl:
+                cnames = ctrl["conduitNames"]
+                if not isinstance(cnames, dict) or not all(
+                    isinstance(k, str) and isinstance(v, str) for k, v in cnames.items()
+                ):
+                    return False
+                strict_parts.extend(cnames.keys())
+                display_parts.extend(cnames.values())
+            if "supportingRelationshipKeys" in ctrl:
+                rkeys = ctrl["supportingRelationshipKeys"]
+                if not isinstance(rkeys, list) or not all(isinstance(x, str) for x in rkeys):
+                    return False
+                for rkey in rkeys:
+                    parts = rkey.split("|")
+                    if len(parts) == 3:
+                        # Scan subject scheme, full relationship_type, and object scheme strictly.
+                        for endpoint in (parts[0], parts[2]):
+                            prefix = endpoint.split(":", 1)[0] if ":" in endpoint else ""
+                            strict_parts.append(prefix if prefix else endpoint)
+                        strict_parts.append(parts[1])
+                    else:
+                        strict_parts.append(rkey)
+                display_parts.append(rkeys)
 
+    findings.extend(local_findings)
     _scan_text_for_contamination(
         json.dumps(strict_parts, separators=(",", ":")),
         file_rel=file_rel,
@@ -548,7 +769,9 @@ def _audit_site_shard_json(
         context_label="site_shard_display_text",
         findings=findings,
         structured_enclave_only=True,
+        display_names_mode=True,
     )
+    return True
 
 
 class CorpFamRefusedError(ValueError):
@@ -692,6 +915,7 @@ def _scan_text_for_contamination(
     context_label: str,
     findings: list[ContaminationFinding],
     structured_enclave_only: bool = False,
+    display_names_mode: bool = False,
 ) -> None:
     low = text.lower()
     for m in STATUTORY_52_USC_MARKERS:
@@ -700,10 +924,18 @@ def _scan_text_for_contamination(
     for m in STATUTORY_5_USC_MARKERS:
         if m in low:
             findings.append(ContaminationFinding(file_rel, "statutory_5_usc_13107", m, context_label))
-    enclave_markers = _STRUCTURED_ENCLAVE_MARKERS if structured_enclave_only else ENCLAVE_CONTAMINATION_MARKERS
-    for m in enclave_markers:
-        if m in low:
-            findings.append(ContaminationFinding(file_rel, "enclave_contamination", m, context_label))
+    if structured_enclave_only:
+        for m in _STRUCTURED_ENCLAVE_MARKERS:
+            if m in low:
+                findings.append(ContaminationFinding(file_rel, "enclave_contamination", m, context_label))
+        patterns = _DISPLAY_NAME_ENCLAVE_PATTERNS if display_names_mode else _STRUCTURED_ENCLAVE_PATTERNS
+        for label, _pat, compiled in patterns:
+            if compiled.search(low):
+                findings.append(ContaminationFinding(file_rel, "enclave_contamination", label, context_label))
+    else:
+        for m in ENCLAVE_CONTAMINATION_MARKERS:
+            if m in low:
+                findings.append(ContaminationFinding(file_rel, "enclave_contamination", m, context_label))
 
 
 _AUDIT_TEXT_SUFFIXES: tuple[str, ...] = (".json", ".jsonl", ".csv", ".tsv", ".txt")
@@ -719,18 +951,20 @@ _PROVENANCE_COLUMN_RE = re.compile(
 _NON_PROVENANCE_VALUE_COL_RE = re.compile(
     r"(?i)(?:^|_)(?:identifier|sha256|hash|digest|raw_value|relationship_key|member_key)$"
 )
+_SCALAR_STRING_DUCKDB_TYPES: frozenset[str] = frozenset({"VARCHAR", "STRING", "TEXT"})
 
 
-def _parquet_audit_column_specs(col: str, col_type: str) -> list[tuple[str, str, bool]]:
-    """Return ``(column_label, duckdb_expr, structured_enclave_only)`` specs for provenance/metadata columns."""
-    if not any(tok in col_type for tok in ("VARCHAR", "JSON", "STRUCT", "MAP")):
+def _parquet_audit_column_specs(col: str, col_type: str) -> list[tuple[str, str, bool, bool]]:
+    """Return ``(column_label, duckdb_expr, structured_enclave_only, enclave_only)`` specs."""
+    col_type_u = col_type.upper()
+    if not any(tok in col_type_u for tok in ("VARCHAR", "JSON", "STRUCT", "MAP", "STRING", "TEXT")):
         return []
     q_col = '"' + col.replace('"', '""') + '"'
     col_l = col.lower()
     # For search_entities.identifiers (VARCHAR[] of "<scheme>:<id>" or "<id>"), scan ONLY
     # scheme prefixes before ":" so leaked schemes ("littlesis:12345", "icij:1") fail closed
     # while valid ISO-17442 LEIs containing "ICIJ" ("lei:549300T0RPKKICIJCJ96") never false-positive.
-    if col_l == "identifiers" and ("[]" in col_type or "LIST" in col_type):
+    if col_l == "identifiers" and ("[]" in col_type_u or "LIST" in col_type_u):
         return [
             (
                 col,
@@ -740,33 +974,41 @@ def _parquet_audit_column_specs(col: str, col_type: str) -> list[tuple[str, str,
                     f" AS VARCHAR), ''))"
                 ),
                 False,
+                False,
             )
         ]
     if _NON_PROVENANCE_VALUE_COL_RE.search(col_l):
         return []
     if not _PROVENANCE_COLUMN_RE.search(col_l):
         return []
-    # For evidence_locator / locator ("<provider>:<dataset>@sha256:<hex>#<row_json>"), scan the
-    # source header before "#" with ALL bare markers AND scan the full value (including `#` payload)
-    # with statutory + structured enclave markers so embedded org names ("marquette university")
-    # and ISO LEIs ("549300T0RPKKICIJCJ96") in `#` payloads never false-positive while leaks fail closed.
-    if col_l in {"evidence_locator", "locator"} and "[]" not in col_type and "LIST" not in col_type:
+    full_expr = f"lower(COALESCE(CAST({q_col} AS VARCHAR), ''))"
+    is_scalar_varchar = col_type_u in _SCALAR_STRING_DUCKDB_TYPES
+    # For scalar VARCHAR evidence_locator / locator ("<provider>:<dataset>@sha256:<hex>#<row_json>"),
+    # scan the source header before "#" (or full value if locator starts with "#") with ALL bare
+    # enclave markers AND scan the full value with statutory + structured/word-bounded enclave rules.
+    # Non-scalar STRUCT/MAP/JSON/LIST/VARCHAR[N] columns always scan full values with bare markers.
+    if col_l in {"evidence_locator", "locator"} and is_scalar_varchar:
+        header_expr = (
+            f"lower(COALESCE(CASE WHEN strpos(CAST({q_col} AS VARCHAR), '#') = 1 "
+            f"THEN CAST({q_col} AS VARCHAR) "
+            f"ELSE split_part(CAST({q_col} AS VARCHAR), '#', 1) END, ''))"
+        )
         return [
-            (col, f"lower(COALESCE(split_part(CAST({q_col} AS VARCHAR), '#', 1), ''))", False),
-            (col, f"lower(COALESCE(CAST({q_col} AS VARCHAR), ''))", True),
+            (col, header_expr, False, True),
+            (col, full_expr, True, False),
         ]
-    # Free-text prose columns (e.g., entity_judgements.rationale embedding legal bank/org names like
-    # "(Marquette Savings Bank)") use statutory + structured enclave markers while structured columns
-    # (`actor`, `method_version`, `source_system`, `asserted_by`, etc.) scan all bare markers.
-    if col_l in {"rationale", "notes", "note"}:
-        return [(col, f"lower(COALESCE(CAST({q_col} AS VARCHAR), ''))", True)]
-    return [(col, f"lower(COALESCE(CAST({q_col} AS VARCHAR), ''))", False)]
+    # Scalar VARCHAR free-text prose columns (e.g., entity_judgements.rationale embedding bank names
+    # like "(Marquette Savings Bank)") use statutory + word-bounded/structured enclave rules while
+    # structured columns and non-scalar types scan all bare markers fail-closed.
+    if col_l in {"rationale", "notes", "note"} and is_scalar_varchar:
+        return [(col, full_expr, True, False)]
+    return [(col, full_expr, False, False)]
 
 
 def _parquet_audit_column_expr(col: str, col_type: str) -> str | None:
-    """Backward-compatible helper returning the primary DuckDB expression for an audited column."""
+    """Backward-compatible helper returning the full-column DuckDB expression for an audited column."""
     specs = _parquet_audit_column_specs(col, col_type)
-    return specs[0][1] if specs else None
+    return specs[-1][1] if specs else None
 
 
 def audit_public_export_dir(
@@ -829,40 +1071,52 @@ def audit_public_export_dir(
 
                 # Scan provenance/metadata VARCHAR, VARCHAR[], STRUCT, MAP, and JSON columns in one
                 # vectorized DuckDB pass per Parquet file (never scanning entity names or opaque ID values).
-                audit_cols: list[tuple[str, str, bool]] = []
+                audit_cols: list[tuple[str, str, bool, bool]] = []
                 for c in cols:
                     audit_cols.extend(_parquet_audit_column_specs(c, col_types.get(c, "")))
 
                 if audit_cols:
                     select_items: list[str] = []
-                    slot_meta: list[tuple[str, str, tuple[str, ...]]] = []
-                    for col, col_expr, structured_only in audit_cols:
+                    slot_meta: list[tuple[str, str, tuple[str, ...], bool]] = []
+                    for col, col_expr, structured_only, enclave_only in audit_cols:
                         enclave_markers = (
                             _STRUCTURED_ENCLAVE_MARKERS if structured_only else ENCLAVE_CONTAMINATION_MARKERS
                         )
-                        marker_groups = (
-                            ("statutory_52_usc_30111_a_4", STATUTORY_52_USC_MARKERS),
-                            ("statutory_5_usc_13107", STATUTORY_5_USC_MARKERS),
-                            ("enclave_contamination", enclave_markers),
-                        )
-                        for cat, markers in marker_groups:
-                            conds = " OR ".join(
+                        marker_groups: list[tuple[str, tuple[str, ...], bool]] = []
+                        if not enclave_only:
+                            marker_groups.append(("statutory_52_usc_30111_a_4", STATUTORY_52_USC_MARKERS, False))
+                            marker_groups.append(("statutory_5_usc_13107", STATUTORY_5_USC_MARKERS, False))
+                        marker_groups.append(("enclave_contamination", enclave_markers, structured_only))
+                        for cat, markers, use_patterns in marker_groups:
+                            cond_parts = [
                                 f"strpos({col_expr}, '{m.replace(chr(39), chr(39) * 2)}') > 0"
                                 for m in markers
-                            )
+                            ]
+                            if use_patterns:
+                                for _label, pat, _compiled in _STRUCTURED_ENCLAVE_PATTERNS:
+                                    cond_parts.append(
+                                        f"regexp_matches({col_expr}, '{pat.replace(chr(39), chr(39) * 2)}')"
+                                    )
+                            conds = " OR ".join(cond_parts)
                             select_items.append(
                                 f"ANY_VALUE({col_expr}) FILTER (WHERE {conds})"
                             )
-                            slot_meta.append((col, cat, markers))
+                            slot_meta.append((col, cat, markers, use_patterns))
                     hit_row = con.execute(
                         "SELECT " + ", ".join(select_items) + " FROM pub_tbl"
                     ).fetchone()
                     if hit_row is not None:
-                        for val, (col, cat, markers) in zip(hit_row, slot_meta, strict=True):
+                        for val, (col, cat, markers, use_patterns) in zip(hit_row, slot_meta, strict=True):
                             if val is None:
                                 continue
                             low_v = str(val).lower()
-                            matched_m = next((m for m in markers if m in low_v), markers[0])
+                            matched_m = next((m for m in markers if m in low_v), None)
+                            if matched_m is None and use_patterns:
+                                matched_m = next(
+                                    (label for label, _pat, compiled in _STRUCTURED_ENCLAVE_PATTERNS if compiled.search(low_v)),
+                                    None,
+                                )
+                            matched_m = matched_m or markers[0]
                             findings.append(
                                 ContaminationFinding(
                                     rel,
@@ -874,27 +1128,46 @@ def audit_public_export_dir(
             finally:
                 con.close()
         elif name_l.endswith(_AUDIT_GZ_TEXT_SUFFIXES):
-            is_site_shard_gz = "/site-shards/" in f"/{rel}" and name_l.endswith(".json.gz")
+            rel_norm = f"/{rel}"
+            site_shard_kind: str | None = None
+            if name_l.endswith(".json.gz"):
+                if "/site-shards/entity-names/" in rel_norm:
+                    site_shard_kind = "names"
+                elif "/site-shards/entity-connections/" in rel_norm:
+                    site_shard_kind = "connections"
             with open_bounded_gzip_text(child, encoding="utf-8", max_bytes=max_text_bytes) as fh:
-                if is_site_shard_gz:
+                if site_shard_kind is not None:
                     raw_text = fh.read()
                     parsed_doc: Any = None
                     try:
-                        parsed_doc = json.loads(raw_text)
-                    except ValueError:
+                        parsed_doc = _loads_json_no_duplicate_keys(raw_text)
+                    except (ValueError, RecursionError):
                         parsed_doc = None
-                    if (
+                    audited = (
                         isinstance(parsed_doc, dict)
-                        and set(parsed_doc.keys()).issubset(_SITE_SHARD_ALLOWED_KEYS)
-                    ):
-                        _audit_site_shard_json(parsed_doc, file_rel=rel, findings=findings)
-                    else:
+                        and _audit_site_shard_json(
+                            parsed_doc,
+                            file_rel=rel,
+                            shard_kind=site_shard_kind,
+                            findings=findings,
+                        )
+                    )
+                    if not audited:
                         _scan_text_for_contamination(
                             raw_text,
                             file_rel=rel,
                             context_label="gz_json_fallback",
                             findings=findings,
                         )
+                        if "internal_evidence_only" in raw_text.lower():
+                            findings.append(
+                                ContaminationFinding(
+                                    rel,
+                                    "internal_audience_leak",
+                                    "internal_evidence_only",
+                                    "malformed site-shard JSON contains internal_evidence_only",
+                                )
+                            )
                 else:
                     for idx, line in enumerate(fh, start=1):
                         _scan_text_for_contamination(

@@ -333,7 +333,11 @@ MATERIALIZED_RECIPE_IDS: frozenset[str] = frozenset({
 # seed-v72 lands the unified Juice Batch 1+2 + Frontier 1 (SEC EDGAR 998K spine, 7-state 16.38M
 # charters + name history + mergers, 6-state 5.66M lobbying, rebuilt OPM Plum/OR/TX fixes) +
 # all 8 visually reviewed Wave C Dark-R2 DDK connectors with two-phase cross-connector orchestration.
-SEED_VERSION = "seed-v72"
+# seed-v73 lands all 19 Wave 3 connectors (Waves 3A/3B/3C + enhanced EPA TRI/GHGRP .xlsb + Zenodo)
+# over frozen seed-v72, Ring-2 regional charter offloading (IL/IA/LA/RI), default v2-only sharded
+# publication (dropping legacy v1 monoliths and graph_nodes.node), R2 site-shards offloading,
+# and zstd-compressed Ring-1 Resolver v2 packs.
+SEED_VERSION = "seed-v73"
 # Pinned inputs that decide rows of a linked dataset without being any identifier's L1 record (R8).
 DECIDING_INPUTS: dict[str, tuple[str, ...]] = {
     "linked/organization-history": ("zz-organization-history",),
@@ -1346,6 +1350,7 @@ def build_seed_release(
     as_of: date | str | None = None,
     two_phase: bool = True,
     run_phase2_reconciliation: bool = False,
+    phase_cache_dir: Path | str | None = None,
 ) -> SeedReleaseResult:
     """Build and validate an illustrative release before selecting its generation.
 
@@ -1374,6 +1379,8 @@ def build_seed_release(
         raise ValueError("--connectors requires --base-snapshot")
     if as_of is not None and base_snapshot is None:
         raise ValueError("as_of override requires --base-snapshot")
+    if phase_cache_dir is not None and base_snapshot is None:
+        raise ValueError("phase_cache_dir requires --base-snapshot")
     if base_snapshot is not None and (
         fixture_only
         or previous_output is not None
@@ -1474,6 +1481,7 @@ def build_seed_release(
                     first_release=first_release,
                     two_phase=two_phase,
                     run_phase2_reconciliation=run_phase2_reconciliation,
+                    phase_cache_dir=phase_cache_dir,
                 )
             else:
                 materialized = _materialize_seed(
@@ -1888,6 +1896,7 @@ def _materialize_from_base_snapshot(
     first_release: bool = False,
     two_phase: bool = True,
     run_phase2_reconciliation: bool = False,
+    phase_cache_dir: Path | str | None = None,
 ) -> tuple[_MaterializedSeed, bool]:
     """Assemble L0/L1/L2/L3 from a frozen base snapshot + declarative connectors, then materialize L4 via DocSpec."""
     import duckdb
@@ -1968,6 +1977,7 @@ def _materialize_from_base_snapshot(
             two_phase=two_phase,
             run_phase2_reconciliation=run_phase2_reconciliation,
             connector_input_pins=effective_connector_pins,
+            phase_cache_dir=phase_cache_dir,
         ),
     )
 

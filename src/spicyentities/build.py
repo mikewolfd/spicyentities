@@ -336,7 +336,8 @@ MATERIALIZED_RECIPE_IDS: frozenset[str] = frozenset({
 # seed-v73 lands all 19 Wave 3 connectors (Waves 3A/3B/3C + enhanced EPA TRI/GHGRP .xlsb + Zenodo)
 # over frozen seed-v72, Ring-2 regional charter offloading (IL/IA/LA/RI), default v2-only sharded
 # publication (dropping legacy v1 monoliths and graph_nodes.node), R2 site-shards offloading,
-# and zstd-compressed Ring-1 Resolver v2 packs.
+# and zstd-compressed Ring-1 Resolver v2 packs. Senate appointments also end when a later nomination
+# or the judge's service record shows the office was vacated (acquisitions/succession.py).
 SEED_VERSION = "seed-v73"
 # Pinned inputs that decide rows of a linked dataset without being any identifier's L1 record (R8).
 DECIDING_INPUTS: dict[str, tuple[str, ...]] = {

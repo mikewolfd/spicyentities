@@ -1125,6 +1125,7 @@ def test_synthetic_end_to_end_pipeline_and_determinism(tmp_path: Path) -> None:
         existing_fjc_nids={"1390001", "1390002", "6986", "1399999"},
         existing_bioguide_ids={"B001268", "D000607", "L000551", "D000185"},
         existing_non_a3_ids={"9717", "9053"},
+        judge_services=[("1390001", "c_dc", date(2022, 9, 14), date(2026, 1, 31))],
         person_audience_by_key={
             ("fjc", "1390001"): (mod.PUBLIC_AUDIENCE, PUBLIC_FEDERAL_RECORDS),
             # ("fjc", "1390002") intentionally omitted -> MUST fail closed to internal_evidence_only!
@@ -1177,6 +1178,14 @@ def test_synthetic_end_to_end_pipeline_and_determinism(tmp_path: Path) -> None:
     )
     assert e_biswal["relationship_key"] == exp_key
     assert e_biswal["relationship_id"] == relationship_id(exp_key, mod.APPOINTED_TO_ASSERTER, "2013-10-16")
+
+    # 117-pn-1900 follows the judge's service record; nothing shows that the others ended.
+    e_judge = edges_by_subj["117-pn-1900"]
+    assert e_judge["valid_through"] == date(2026, 1, 31)
+    assert e_judge["method_version"] == mod.SUCCESSION_METHOD
+    assert e_judge["evidence_locator"].endswith("#117-pn-1900;ended-by=fjc-service:1390001:2022-09-14")
+    assert e_biswal["valid_through"] is None
+    assert e_biswal["method_version"] == mod.NOM_APPOINTED_METHOD
 
     # Verify BulkRows materialization & 100% L1 exec_claims coverage
     id_by_anchor = {

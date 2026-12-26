@@ -23,11 +23,11 @@ Nothing here reads files or the network.
 
 from __future__ import annotations
 
+import re
 from collections import defaultdict
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from datetime import date, timedelta
-import re
 from typing import Any
 
 import spicy_docs_persons as sdp
@@ -57,13 +57,16 @@ _CIRCUMSTANCE_RE = re.compile(
 _JUDGE_RE = re.compile(r"\b(?:judge|chief justice|associate justice)\b(?! advocate)")
 # Offices several people hold at once. Their other holders say nothing about when one of them left.
 _SHARED_OFFICE_RE = re.compile(
-    r"^(?:an?|assistant|associate|deputy assistant|alternate|commissioners?$)\b"
+    r"^(?:assistant|associate|deputy assistant|alternate|commissioners?$)\b"
     r"|\b(?:members?|judges?|justices?|representatives?|trustees?|governors?)\b"
     r"|\bcommissioner of the .*\bcommission\b|\bcommissioner$|\bdirectors? of the .*\bboard\b"
     r"|\bforeign service\b|\bcareer ambassador\b|\bfor the (?:personal )?rank of\b"
 )
 _TERM_RE = re.compile(r"\s+for\s+(?:(?:a|the)\s+)?(?:remainder\s+of\s+the\s+|unexpired\s+)?(?:term|period)\b.*$", re.IGNORECASE)
 _CONCURRENT_RE = re.compile(r",?\s+(?:and\s+)?to\s+serve\s+concurrently\b.*$", re.IGNORECASE)
+# A rank held with an office is not part of its name, and its wording varies ("during his/her tenure").
+_RANK_RE = re.compile(r",?\s+(?:and\s+to\s+have\s+|with\s+)(?:the\s+)?(?:personal\s+)?rank\s+of\b.*$", re.IGNORECASE)
+_ARTICLE_RE = re.compile(r"^(?:an?|the) ")
 _NOTE_RE = re.compile(r"\s*\((?:new\s+position|reappointment|recess\s+appointment)\)\s*$", re.IGNORECASE)
 
 
@@ -85,10 +88,11 @@ class _Appointment:
 
 
 def office_of(role_text: str) -> str:
-    """The office alone, folded for comparison: no term, no concurrent posts and no bracketed note."""
-    text = _CONCURRENT_RE.sub("", _NOTE_RE.sub("", " ".join((role_text or "").split())))
-    text = _NOTE_RE.sub("", _TERM_RE.sub("", text))
-    return re.sub(r"^the ", "", " ".join(re.findall(r"[a-z0-9]+", text.casefold())))
+    """The office alone, folded for comparison: no article, term, rank, concurrent post or bracketed note."""
+    text = _NOTE_RE.sub("", " ".join((role_text or "").split()))
+    for extra in (_CONCURRENT_RE, _TERM_RE, _RANK_RE, _NOTE_RE):
+        text = extra.sub("", text)
+    return _ARTICLE_RE.sub("", " ".join(re.findall(r"[a-z0-9]+", text.casefold())))
 
 
 def parse_predecessor(raw: str | None) -> tuple[sdp.NormalizedPersonName, str] | None:
@@ -142,7 +146,10 @@ def appointment_ends(nominations: Iterable[Mapping[str, Any]]) -> dict[str, Appo
         if not appointments:
             continue
         judge = _JUDGE_RE.search(office) is not None
-        shared = judge or _SHARED_OFFICE_RE.search(office) is not None
+        # "to be a Deputy Administrator" says there are several; one such wording is enough.
+        shared = judge or _SHARED_OFFICE_RE.search(office) is not None or any(
+            re.match(r"\s*an?\s", r["role_text"], re.IGNORECASE) for r in rows
+        )
 
         for row in rows:
             predecessor = parse_predecessor(row["vice_predecessor_raw"])

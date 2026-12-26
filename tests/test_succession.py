@@ -7,7 +7,10 @@ from typing import Any
 
 import pytest
 
-from spicyentities.acquisitions.nominations import is_confirmed_nomination, parse_nomination_description
+from spicyentities.acquisitions.nominations import (
+    is_confirmed_nomination,
+    parse_nomination_description,
+)
 from spicyentities.acquisitions.succession import (
     AppointmentEnd,
     appointment_ends,
@@ -74,6 +77,26 @@ def test_office_drops_the_term_and_concurrent_posts() -> None:
     assert office_of("Ambassador to New Zealand, and to serve concurrently as Ambassador to Samoa") == (
         "ambassador to new zealand"
     )
+
+
+@pytest.mark.parametrize(
+    ("one", "other"),
+    [
+        ("an Assistant Administrator of the Environmental Protection Agency",
+         "Assistant Administrator of the Environmental Protection Agency"),
+        ("Chief of Protocol, and to have the rank of Ambassador during her tenure of service",
+         "Chief of Protocol, and to have the rank of Ambassador during his tenure of service"),
+    ],
+)
+def test_wording_that_does_not_name_a_different_office(one: str, other: str) -> None:
+    assert office_of(one) == office_of(other)
+
+
+def test_an_article_marks_an_office_several_people_hold() -> None:
+    assert appointment_ends([
+        _row("109-pn-1", "Ann Able, of Ohio, to be Deputy Administrator of the Agency.", date(2005, 1, 5), date(2005, 6, 1)),
+        _row("111-pn-1", "Bo Baker, of Ohio, to be a Deputy Administrator of the Agency.", date(2009, 1, 7), date(2009, 6, 1)),
+    ]) == {}
 
 
 def test_a_departed_predecessor_ends_when_the_nomination_arrives_even_if_it_fails() -> None:

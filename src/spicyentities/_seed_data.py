@@ -849,7 +849,7 @@ def _layer_definitions() -> dict[str, dict[str, Any]]:
                 _col("object_system", "string", "Identifier or mention system of the object.", required=True),
                 _col("object_identifier", "string", "Object identifier in that system.", required=True),
                 _col("valid_from", "date", "First day of the episode (inclusive).", required=True),
-                _col("valid_through", "date", "Last day of the episode (inclusive); null while open."),
+                _col("valid_through", "date", "Last day of the episode (inclusive); null while open. For appointed_to from Senate nominations it is the day by which the appointee had left, read from a later nomination or the judge's service record named in evidence_locator."),
                 _col("validity_basis", "string", f"How the interval is known, one of {', '.join(VALIDITY_BASES)}.", required=True),
                 _col("first_observed_on", "date", "Earliest publisher observation of the episode, when the source dates one (SEC Forms 3/4/5: first filing date)."),
                 _col("last_observed_on", "date", "Latest publisher observation of the episode, when the source dates one (SEC Forms 3/4/5: last filing date; no two consecutive filings of a role lie more than ten years apart, so first and last decide answers/projected-relationships.assumed_open)."),

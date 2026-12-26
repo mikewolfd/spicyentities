@@ -780,7 +780,7 @@ def test_zero_hardcoded_developer_paths_and_zero_import_io(monkeypatch: pytest.M
 
     src_path = REPO_ROOT / "src" / "spicyentities" / "acquisitions" / "nominations.py"
     text = src_path.read_text(encoding="utf-8")
-    for pat in (r"/Use" + r"rs/", r"/home/", r"/private/tmp/", r"\.\./artifacts/"):
+    for pat in (r"/Use" + r"rs/", r"/home/", r"/" + "private/tmp/", r"\.\./artifacts/"):
         assert re.search(pat, text) is None, f"Forbidden hardcoded path pattern {pat!r} found in nominations.py"
 
 

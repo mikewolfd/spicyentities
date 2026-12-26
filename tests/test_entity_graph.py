@@ -813,3 +813,77 @@ def test_ci_invariant_every_guard_relationship_type_maps_to_explicit_disjoint_6_
         assert graph.classify_relationship_family(ambiguous) is None
 
 
+def test_graph_nodes_drops_redundant_node_column_by_default_and_reduces_bytes(tmp_path: Path) -> None:
+    """ss-f48a: full graph_nodes.parquet omits redundant 'node' column by default (-25%+ bytes) while preserving opt-in legacy schema."""
+    root, _ = _build_realistic_12_table_export(tmp_path)
+    n_orgs = 3_000
+    # Use realistic high-entropy 16-hex entity IDs matching production ledger hashes (not compressible sequential integers).
+    org_ids = [f"org:{sha256(f'entity-{i}'.encode()).hexdigest()[:16]}" for i in range(n_orgs)]
+    orgs = [
+        {
+            "org_id": eid,
+            "canonical_name": f"Civic Organization {i:04d}",
+            "org_kind": "corporation",
+            "audience": "publishable",
+        }
+        for i, eid in enumerate(org_ids)
+    ]
+    edges = [
+        {
+            **_edge(i + 1, i + 2),
+            "subject_entity_id": org_ids[i],
+            "object_entity_id": org_ids[i + 1],
+        }
+        for i in range(n_orgs - 1)
+    ]
+    _replace(root, "organizations", orgs)
+    _replace(root, "projected_relationships", edges)
+
+    # 1. Default export drops redundant 'node' column (9-column GRAPH_NODES_SCHEMA).
+    lean_dir = tmp_path / "csr_lean"
+    lean_res = graph.export_csr_parquet(root, lean_dir)
+    lean_nodes = pq.read_table(lean_dir / "graph_nodes.parquet")
+    lean_topo = pq.read_table(lean_dir / "graph_topology.parquet")
+    assert lean_nodes.schema.remove_metadata() == graph.GRAPH_NODES_SCHEMA
+    assert "node" not in lean_nodes.column_names
+    v_lean = graph.validate_csr_directory(lean_dir / "graph_nodes.parquet", lean_dir / "graph_topology.parquet")
+    assert v_lean["schema"] == "full"
+    assert v_lean["nodes"] == n_orgs
+
+    # Verify BiBFS and six_degrees SQL macro operate identically without 'node' column!
+    with duckdb.connect(":memory:", config={"enable_external_access": False}) as con:
+        con.register("graph_nodes", lean_nodes)
+        con.register("graph_topology", lean_topo)
+        paths = graph.find_shortest_paths(con, org_ids[0], org_ids[3], max_hops=5)
+        assert len(paths) == 1
+        assert paths[0]["hops"] == 3
+        graph.register_six_degrees_macro(con)
+        sql_rows = con.execute(
+            "SELECT hops FROM six_degrees(?, ?, max_hops := 5)",
+            [org_ids[0], org_ids[3]],
+        ).fetchall()
+        assert sql_rows == [(3,)]
+
+    # 2. Explicit opt-in drop_redundant_node_column=False preserves 10-column GRAPH_NODES_LEGACY_SCHEMA.
+    legacy_dir = tmp_path / "csr_legacy"
+    legacy_res = graph.export_csr_parquet(root, legacy_dir, drop_redundant_node_column=False)
+    legacy_nodes = pq.read_table(legacy_dir / "graph_nodes.parquet")
+    assert legacy_nodes.schema.remove_metadata() == graph.GRAPH_NODES_LEGACY_SCHEMA
+    assert "node" in legacy_nodes.column_names
+    v_legacy = graph.validate_csr_directory(legacy_dir / "graph_nodes.parquet", legacy_dir / "graph_topology.parquet")
+    assert v_legacy["schema"] == "full"
+
+    # 3. Measure exact byte reduction from dropping redundant 'node' column.
+    lean_bytes = lean_res["nodes"]["bytes"]
+    legacy_bytes = legacy_res["nodes"]["bytes"]
+    reduction_pct = (legacy_bytes - lean_bytes) / legacy_bytes * 100.0
+    assert lean_bytes < legacy_bytes
+    assert reduction_pct >= 25.0, (
+        f"Expected >= 25% graph_nodes byte reduction, got {reduction_pct:.1f}% ({legacy_bytes} -> {lean_bytes})"
+    )
+
+    # 4. Strict bool validation on drop_redundant_node_column.
+    with pytest.raises(ValueError, match="drop_redundant_node_column must be a bool"):
+        graph.export_csr_parquet(root, tmp_path / "csr_bad", drop_redundant_node_column="yes")  # type: ignore[arg-type]
+
+

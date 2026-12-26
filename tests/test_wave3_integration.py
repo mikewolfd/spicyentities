@@ -1983,8 +1983,13 @@ def test_wave3_cross_stream_end_to_end_engine_guards_alpha_icon_v2_csr_freeze_an
     assert all(r["audience"] == "publishable" for r in duc_tbl.to_pylist())
 
     # Verify projected_relationships & graph_topology NEVER contain ultimate_controller or derived ownership rows
-    pub_pr_path = export_dir / verified["manifest"]["tables"]["projected_relationships"]["path"]
-    pub_pr_tbl = pq.read_table(pub_pr_path)
+    pr_entry = verified["manifest"]["tables"]["projected_relationships"]
+    pr_paths = (
+        [export_dir / p["path"] for p in pr_entry["parts"]]
+        if "parts" in pr_entry
+        else [export_dir / pr_entry["path"]]
+    )
+    pub_pr_tbl = pa.concat_tables([pq.read_table(p) for p in pr_paths])
     assert "ultimate_controller" not in set(pub_pr_tbl["relationship_type"].to_pylist())
     topo_tbl = pq.read_table(export_dir / v2["graphArtifacts"]["topology"]["path"])
     assert topo_tbl.num_rows > 0

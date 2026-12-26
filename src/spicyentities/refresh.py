@@ -619,8 +619,13 @@ def _verify_public_export(
     r2_bucket: str | None = None,
     r2_prefix: str = publish_public.DEFAULT_R2_PREFIX,
     search_input_uri: str | None = None,
+    emit_legacy_v1: bool = False,
 ) -> dict[str, Any]:
     """Export publishable-only Parquet release into `stage_dir`, audit fail-closed, and verify digests."""
+    if not isinstance(emit_legacy_v1, bool):
+        raise TypeError(
+            f"emit_legacy_v1 must be a bool, got {type(emit_legacy_v1).__name__}"
+        )
     manifest = publish_public.export_public_release(
         catalog_dir,
         stage_dir,
@@ -630,10 +635,11 @@ def _verify_public_export(
         search_input_uri=search_input_uri,
         r2_bucket=r2_bucket,
         r2_prefix=r2_prefix,
+        emit_legacy_v1=emit_legacy_v1,
     )
-    release_dir = stage_dir / manifest["prefix"]
-    audit_report = publish_public.audit_export_dir(release_dir, require_zstd_and_sort=True)
     verify_report = publish_public.verify_export_dir(stage_dir)
+    audit_report = verify_report["audit"]
+    has_v1 = (stage_dir / "publication.v1.json").is_file()
     return {
         "ok": True,
         "status": "passed",
@@ -641,8 +647,14 @@ def _verify_public_export(
         "lockSha256": manifest["lockSha256"],
         "prefix": manifest["prefix"],
         "tablesExported": len(manifest["tables"]),
-        "privacyAudit": verify_report["audit"],
+        "privacyAudit": audit_report,
         "publicationSha256": verify_report["publicationSha256"],
+        **(
+            {"publicationV2Sha256": verify_report["publicationV2Sha256"]}
+            if "publicationV2Sha256" in verify_report
+            else {}
+        ),
+        "hasLegacyV1": has_v1,
         "internalRowsDropped": manifest["privacyAudit"]["internalRowsDropped"],
         "publishablePeople": audit_report["publishablePeople"],
         "publishableOrganizations": audit_report["publishableOrganizations"],
@@ -962,6 +974,7 @@ def run_refresh(
     enable_comment_bridge: bool = False,
     history_manifest: Path | None = None,
     history_sha256: str | None = None,
+    emit_legacy_v1: bool = False,
 ) -> dict[str, Any]:
     """Execute the fail-closed refresh pipeline: preflight -> build -> verify -> publish."""
     if mode not in ("fixture", "full"):
@@ -969,6 +982,10 @@ def run_refresh(
     if not isinstance(enable_comment_bridge, bool):
         raise TypeError(
             f"enable_comment_bridge must be a bool, got {type(enable_comment_bridge).__name__}"
+        )
+    if not isinstance(emit_legacy_v1, bool):
+        raise TypeError(
+            f"emit_legacy_v1 must be a bool, got {type(emit_legacy_v1).__name__}"
         )
 
     started_at = _utc_now_iso()
@@ -1232,6 +1249,7 @@ def run_refresh(
                 r2_bucket=(env.get("R2_BUCKET_NAME") or "").strip() or None,
                 r2_prefix=r2_prefix,
                 search_input_uri=search_input_uri,
+                emit_legacy_v1=emit_legacy_v1,
             )
             if enable_comment_bridge and local:
                 verify_checks["commentBridge"] = comment_follow.follow(local, release, ledger_path)
@@ -1255,6 +1273,10 @@ def run_refresh(
             clean_r2_prefix = publish_public.validate_r2_prefix(r2_prefix)
             clean_sidecar_prefix = validate_sidecar_r2_prefix(sidecar_prefix)
 
+            pub_audit = verify_checks["publicExportAudit"]
+            has_v1_manifest = bool(pub_audit.get("hasLegacyV1", (stage_dir / "publication.v1.json").is_file()))
+            expected_v1_sha = pub_audit["publicationSha256"] if has_v1_manifest else None
+            expected_v2_sha = pub_audit.get("publicationV2Sha256")
             if not publish:
                 dry_bucket = (env.get("R2_BUCKET_NAME") or "").strip() or "dry-run-bucket"
                 public_plan = publish_public.publish_export_to_r2(
@@ -1262,7 +1284,8 @@ def run_refresh(
                     client=None,
                     bucket=dry_bucket,
                     prefix=clean_r2_prefix,
-                    expected_manifest_sha256=verify_checks["publicExportAudit"]["publicationSha256"],
+                    expected_manifest_sha256=expected_v1_sha,
+                    expected_manifest_v2_sha256=expected_v2_sha,
                     dry_run=True,
                 )
                 sidecar_plan = _try_publish_sidecar(
@@ -1305,7 +1328,8 @@ def run_refresh(
                 client=client,
                 bucket=bucket,
                 prefix=clean_r2_prefix,
-                expected_manifest_sha256=verify_checks["publicExportAudit"]["publicationSha256"],
+                expected_manifest_sha256=expected_v1_sha,
+                expected_manifest_v2_sha256=expected_v2_sha,
                 dry_run=False,
             )
             sidecar_res = _try_publish_sidecar(
@@ -1546,6 +1570,12 @@ def _build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Required SHA-256 digest when --history-manifest is supplied",
     )
+    run.add_argument(
+        "--emit-legacy-v1",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="Opt in to legacy publication.v1.json and unsharded monolith Parquets (default False for v2-only)",
+    )
     run.add_argument("--json-report", type=Path, help="Optional path to write the structured JSON receipt")
 
     gc_parser = sub.add_parser("gc", help="Read-only pointer-aware dry-run local artifact GC planner")
@@ -1635,6 +1665,7 @@ def _execute(args: argparse.Namespace) -> int:
             enable_comment_bridge=args.comment_bridge,
             history_manifest=args.history_manifest,
             history_sha256=args.history_sha256,
+            emit_legacy_v1=args.emit_legacy_v1,
         )
 
     if args.json_report is not None:

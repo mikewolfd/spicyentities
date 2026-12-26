@@ -524,6 +524,20 @@ GRAPH_TOPOLOGY_SCHEMA = pa.schema(
 GRAPH_NODES_SCHEMA = pa.schema(
     [
         pa.field("node_idx", pa.int32(), nullable=False),
+        pa.field("entity_id", pa.string(), nullable=False),
+        pa.field("entity_kind", pa.int8(), nullable=False),
+        pa.field("out_offset", pa.int32(), nullable=False),
+        pa.field("out_degree", pa.int32(), nullable=False),
+        pa.field("in_degree", pa.int32(), nullable=False),
+        pa.field("link_degree", pa.int32(), nullable=False),
+        pa.field("strict_degree", pa.int32(), nullable=False),
+        pa.field("canonical_name", pa.string(), nullable=False),
+    ]
+)
+
+GRAPH_NODES_LEGACY_SCHEMA = pa.schema(
+    [
+        pa.field("node_idx", pa.int32(), nullable=False),
         pa.field("node", pa.string(), nullable=False),
         pa.field("entity_id", pa.string(), nullable=False),
         pa.field("entity_kind", pa.int8(), nullable=False),
@@ -1247,7 +1261,9 @@ def validate_csr_directory(
         raise ValueError(f"CSR topology schema mismatch: got {topo_tbl.schema.remove_metadata()}")
     if _matches_schema(nodes_tbl, GRAPH_NODES_ACTIVE_SCHEMA, strict_nullability=require_v2_metadata):
         schema_kind = "active"
-    elif _matches_schema(nodes_tbl, GRAPH_NODES_SCHEMA, strict_nullability=require_v2_metadata):
+    elif _matches_schema(nodes_tbl, GRAPH_NODES_SCHEMA, strict_nullability=require_v2_metadata) or _matches_schema(
+        nodes_tbl, GRAPH_NODES_LEGACY_SCHEMA, strict_nullability=require_v2_metadata
+    ):
         schema_kind = "full"
     else:
         raise ValueError(f"CSR nodes schema mismatch: got {nodes_tbl.schema.remove_metadata()}")
@@ -1502,6 +1518,7 @@ def export_csr_parquet(
     grant_bridge_min_usd: float = DEFAULT_GRANT_BRIDGE_MIN_USD,
     include_latest_filing_active: bool = False,
     max_family_shard_bytes: int = FAMILY_SHARD_MAX_BYTES,
+    drop_redundant_node_column: bool = True,
 ) -> dict[str, Any]:
     """Export compact ``csr-v2`` CSR Parquet files: full, 6 family shards, and opt-in active / recent civic CSR.
 
@@ -1514,6 +1531,11 @@ def export_csr_parquet(
     computes deterministic `hub_class` tags, and verifies Dead-End `#33` directory sentinels fail-closed
     prior to atomic file install.
 
+    By default (`drop_redundant_node_column=True`, ``ss-f48a``), full ``graph_nodes.parquet`` omits
+    the redundant ``node`` column (``GRAPH_NODES_SCHEMA``, ~27% smaller) because all live readers
+    consume ``entity_id`` + ``entity_kind`` natively. Pass ``drop_redundant_node_column=False`` to
+    emit the legacy 10-column ``GRAPH_NODES_LEGACY_SCHEMA`` with ``node``.
+
     When ``emit_active_csr=True``, emits lean ``graph_topology_active.parquet`` and
     ``graph_nodes_active.parquet``. When ``emit_recent_civic_csr=True``, additionally emits
     ``graph_topology_recent_36m_civic.parquet`` and ``graph_nodes_recent_36m_civic.parquet``
@@ -1525,6 +1547,7 @@ def export_csr_parquet(
         ("emit_active_csr", emit_active_csr),
         ("emit_recent_civic_csr", emit_recent_civic_csr),
         ("include_latest_filing_active", include_latest_filing_active),
+        ("drop_redundant_node_column", drop_redundant_node_column),
     ):
         if not isinstance(flag_val, bool):
             raise ValueError(f"{flag_name} must be a bool, got {flag_val!r}")
@@ -1772,8 +1795,11 @@ def export_csr_parquet(
         """
         )
 
+        node_select_assembled = "" if drop_redundant_node_column else "\n                    n.node::VARCHAR AS node,"
+        node_select_final = "" if drop_redundant_node_column else "\n                node,"
+        target_nodes_schema = GRAPH_NODES_SCHEMA if drop_redundant_node_column else GRAPH_NODES_LEGACY_SCHEMA
         nodes_raw = con.execute(
-            """
+            f"""
             WITH out_deg AS (
                 SELECT src_idx AS node_idx, count(*)::INT AS out_degree
                 FROM csr_topology
@@ -1804,8 +1830,7 @@ def export_csr_parquet(
             ),
             assembled AS (
                 SELECT
-                    n.new_node_idx::INT AS node_idx,
-                    n.node::VARCHAR AS node,
+                    n.new_node_idx::INT AS node_idx,{node_select_assembled}
                     en.entity_id::VARCHAR AS entity_id,
                     en.entity_kind::TINYINT AS entity_kind,
                     coalesce(o.out_degree, 0)::INT AS out_degree,
@@ -1821,8 +1846,7 @@ def export_csr_parquet(
                 LEFT JOIN strict_deg sd ON sd.node_idx = n.new_node_idx
             )
             SELECT
-                node_idx,
-                node,
+                node_idx,{node_select_final}
                 entity_id,
                 entity_kind,
                 (coalesce(sum(out_degree) OVER (ORDER BY node_idx), 0) - out_degree)::INT AS out_offset,
@@ -1845,7 +1869,7 @@ def export_csr_parquet(
             b"spicyentities.csr_edge_count": str(edge_count).encode("utf-8"),
             b"spicyentities.csr_scope": b"full",
         }
-        nodes_table = nodes_raw.cast(GRAPH_NODES_SCHEMA).replace_schema_metadata(nodes_meta)
+        nodes_table = nodes_raw.cast(target_nodes_schema).replace_schema_metadata(nodes_meta)
         validate_csr_directory(nodes_table, topo_table)
 
         # Shared hub_class & DAF-conduit classification table across all full-graph nodes whenever
@@ -3648,6 +3672,12 @@ def main(argv: Sequence[str] | None = None) -> None:
         default=DEFAULT_RECENT_CIVIC_MONTHS,
         help="Recency lookback window in months for recent_36m_civic CSR export.",
     )
+    p_export.add_argument(
+        "--drop-redundant-node-column",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Omit redundant 'node' column from full graph_nodes.parquet (default True; pass --no-drop-redundant-node-column for legacy schema).",
+    )
 
     p_path = sub.add_parser("shortest-path", help="Find Six-Degrees shortest paths over CSR Parquet.")
     p_path.add_argument("--csr-dir", type=Path, default=None)
@@ -3675,6 +3705,7 @@ def main(argv: Sequence[str] | None = None) -> None:
             emit_recent_civic_csr=args.emit_recent_civic_csr,
             grant_bridge_mode=args.grant_bridge_mode,
             recent_civic_months=args.recent_civic_months,
+            drop_redundant_node_column=args.drop_redundant_node_column,
         )
         print(json.dumps(result, indent=2))
     elif args.command == "shortest-path":

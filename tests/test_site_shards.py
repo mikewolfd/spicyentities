@@ -268,10 +268,10 @@ def _write_duc(path: Path, rows: list[dict[str, Any]]) -> Path:
 def test_fnv1a_hash_and_bucket_parity_with_spicydash() -> None:
     # Exact golden values verified directly against spicydash/src/utils/siteData.ts
     assert hash_text("") == 0x811C9DC5
-    assert hash_text("org:000336887e042109") == 0x7A2F7617 or (
-        shard_of("org:000336887e042109", 8192)
-        == f"{hash_text('org:000336887e042109') % 8192:04x}"
-    )
+    assert hash_text("org:000336887e042109") == 0x0675ACDF
+    assert shard_of("org:000336887e042109", 8192) == "0cdf"
+    assert hash_text("ref_org:2caddcfae61b2ce7") == 0x4D3F8886
+    assert shard_of("ref_org:2caddcfae61b2ce7", 8192) == "0886"
 
     # Exact UTF-16 code unit FNV-1a parity (including non-ASCII & surrogate pairs)
     def _ref_js_fnv1a(text: str) -> int:
@@ -1034,3 +1034,142 @@ def test_export_site_shards_from_publication_v2_dir(tmp_path: Path) -> None:
         build_site_shards_manifest_entry(v2["releaseId"], summary, base_url="http://evil.example/data")
     with pytest.raises(SiteShardsError, match="invalid path segment"):
         build_site_shards_manifest_entry(v2["releaseId"], summary, rel_prefix="../escape")
+
+
+def test_hardening_url_prefix_bool_flags_heterogeneous_parts_and_whitespace_trim(tmp_path: Path) -> None:
+    nodes_path = _write_nodes(
+        tmp_path / "nodes.parquet",
+        [("\torg:a\r\n", "\tAlpha Corp\n"), ("org:b", "Beta LLC")],
+    )
+    # Part 0 has date32 valid_from + full schema; Part 1 has VARCHAR valid_from and omits optional columns
+    part0 = _write_rels(
+        tmp_path / "part0.parquet",
+        [
+            _make_rel(
+                "rk_0",
+                "granted_to",
+                "\torg:a\n",
+                "org:b",
+                valid_from=date(2024, 1, 2),
+                asserted_by="\tirs990:grants\r\n",
+            )
+        ],
+    )
+    part1 = tmp_path / "part1.parquet"
+    pq.write_table(
+        pa.table(
+            {
+                "relationship_type": pa.array(["\tlobbies_for\r\n"], type=pa.string()),
+                "subject_entity_id": pa.array(["org:b"], type=pa.string()),
+                "object_entity_id": pa.array(["org:a"], type=pa.string()),
+                "valid_from": pa.array(["\t2023-05-06\n"], type=pa.string()),
+                "is_current": pa.array([True], type=pa.bool_()),
+                "audience": pa.array(["publishable"], type=pa.string()),
+            }
+        ),
+        part1,
+    )
+
+    # Strict bool enforcement on allow_empty and canonical_order
+    with pytest.raises(SiteShardsError, match="allow_empty must be a bool"):
+        export_site_shards_from_parquets(
+            release_id="urn:spicyentities:release:test:bool",
+            nodes_path=nodes_path,
+            projected_relationships_paths=[part0],
+            output_dir=tmp_path / "out_bad_bool1",
+            allow_empty="false",  # type: ignore[arg-type]
+        )
+    with pytest.raises(SiteShardsError, match="canonical_order must be a bool"):
+        export_site_shards_from_parquets(
+            release_id="urn:spicyentities:release:test:bool",
+            nodes_path=nodes_path,
+            projected_relationships_paths=[part0],
+            output_dir=tmp_path / "out_bad_bool2",
+            canonical_order="true",  # type: ignore[arg-type]
+        )
+    with pytest.raises(SiteShardsError, match="allow_empty must be a bool"):
+        export_site_shards(tmp_path, allow_empty=1)  # type: ignore[arg-type]
+    with pytest.raises(SiteShardsError, match="canonical_order must be a bool"):
+        export_site_shards(tmp_path, canonical_order=0)  # type: ignore[arg-type]
+
+    # Leading `/` on rel_prefix must be rejected (not silently stripped)
+    with pytest.raises(SiteShardsError, match="unsafe relative path"):
+        export_site_shards_from_parquets(
+            release_id="urn:spicyentities:release:test:leadslash",
+            nodes_path=nodes_path,
+            projected_relationships_paths=[part0],
+            output_dir=tmp_path / "out_leadslash",
+            rel_prefix="/releases/seed-v73",
+        )
+
+    # Malicious / unsafe base_url rejections (backslash, control/whitespace, dot segments, %2e/%2f/%5c)
+    bad_urls = [
+        "https://data.spicygov.ai/spicyentities\\evil",
+        "https://data.spicygov.ai/spicyentities\x00",
+        "https://data.spicygov.ai/spicyentities\n",
+        "https://data.spicygov.ai/spicy entities",
+        "https://data.spicygov.ai/spicyentities/../escape",
+        "https://data.spicygov.ai/spicyentities/./here",
+        "https://data.spicygov.ai/spicyentities/%2e%2e/escape",
+        "https://data.spicygov.ai/spicyentities/%2f/slash",
+        "https://data.spicygov.ai/spicyentities/%5c/backslash",
+        "https://data.spicygov.ai/spicyentities?",
+        "https://data.spicygov.ai/spicyentities#",
+    ]
+    for bad_url in bad_urls:
+        with pytest.raises(SiteShardsError):
+            export_site_shards_from_parquets(
+                release_id="urn:spicyentities:release:test:badurl",
+                nodes_path=nodes_path,
+                projected_relationships_paths=[part0],
+                output_dir=tmp_path / "out_badurl",
+                base_url=bad_url,
+            )
+
+    # Missing required column in second part fails closed
+    bad_part = tmp_path / "part_missing_req.parquet"
+    pq.write_table(
+        pa.table(
+            {
+                "relationship_type": pa.array(["lobbies_for"], type=pa.string()),
+                "subject_entity_id": pa.array(["org:a"], type=pa.string()),
+                "object_entity_id": pa.array(["org:b"], type=pa.string()),
+            }
+        ),
+        bad_part,
+    )
+    with pytest.raises(SiteShardsError, match=r"projected_relationships\[1\] missing required column 'audience'"):
+        export_site_shards_from_parquets(
+            release_id="urn:spicyentities:release:test:badpart",
+            nodes_path=nodes_path,
+            projected_relationships_paths=[part0, bad_part],
+            output_dir=tmp_path / "out_badpart",
+        )
+
+    # Heterogeneous multi-part export + tab/CR/LF whitespace trimming succeeds cleanly
+    out_dir = tmp_path / "out_hetero"
+    summary = export_site_shards_from_parquets(
+        release_id="urn:spicyentities:release:test:hetero",
+        nodes_path=nodes_path,
+        projected_relationships_paths=[part0, part1],
+        output_dir=out_dir,
+        base_url="https://data.spicygov.ai/spicyentities",
+        rel_prefix="releases/seed-v73-hardened",
+    )
+    assert summary["entityCount"] == 2
+    assert summary["connectionCount"] == 2
+    _, ent_a = _decode_filed_entity(out_dir, "org:a")
+    assert ent_a is not None
+    assert ent_a["name"] == "Alpha Corp"
+    by_type = {g["type"]: g["rows"][0] for g in ent_a["groups"]}
+    assert by_type["granted_to"]["validFrom"] == "2024-01-02"
+    assert by_type["granted_to"]["assertedBy"] == "irs990:grants"
+    assert by_type["lobbies_for"]["validFrom"] == "2023-05-06"
+    assert by_type["lobbies_for"]["episodeCount"] is None
+
+    # build_site_shards_manifest_entry also rejects leading `/` on rel_prefix and unsafe base_url
+    with pytest.raises(SiteShardsError, match="unsafe relative path"):
+        build_site_shards_manifest_entry(summary["releaseId"], summary, rel_prefix="/releases/seed-v73")
+    for bad_url in bad_urls:
+        with pytest.raises(SiteShardsError):
+            build_site_shards_manifest_entry(summary["releaseId"], summary, base_url=bad_url)

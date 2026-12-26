@@ -94,6 +94,9 @@ ENTITY_ID_RE = re.compile(r"^(?:org|person|gov_unit|ref_org|ref_person):[A-Za-z0
 SAFE_SEGMENT_RE = re.compile(r"^[A-Za-z0-9._=-]{1,192}$")
 HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
 _DUCKDB_MEM_RE = re.compile(r"^\d+(?:[KMGT]i?B|B)$")
+_UNSAFE_URL_CHARS_RE = re.compile(r"[\\\x00-\x1f\x7f\s]")
+_UNSAFE_URL_ENCODED_RE = re.compile(r"%(?:2e|2f|5c)", re.IGNORECASE)
+_SQL_TRIM_WS = r"E' \t\r\n'"
 _MACOS_SYSTEM_ROOT_SYMLINKS: frozenset[Path] = frozenset({Path("/tmp"), Path("/var"), Path("/etc")})
 
 VALID_CONTROL_STATUSES: frozenset[str] = frozenset(
@@ -1237,10 +1240,16 @@ def _resolve_no_symlink_under(root: Path, rel_path: str, *, label: str) -> Path:
     return resolved
 
 
-def _validate_base_url(base_url: str, *, label: str = "base_url") -> str:
+def _validate_base_url(base_url: Any, *, label: str = "base_url") -> str:
     if not isinstance(base_url, str) or not base_url.strip():
         raise SiteShardsError(f"{label}: missing base URL")
-    clean = base_url.strip().rstrip("/")
+    if _UNSAFE_URL_CHARS_RE.search(base_url):
+        raise SiteShardsError(
+            f"{label}: unsafe control, whitespace, or backslash character in URL {base_url!r}"
+        )
+    clean = base_url.rstrip("/")
+    if "?" in clean or "#" in clean:
+        raise SiteShardsError(f"{label}: query/fragment not allowed in base URL {clean!r}")
     parsed = urllib.parse.urlsplit(clean)
     is_local_http = parsed.scheme == "http" and parsed.hostname in {"127.0.0.1", "localhost"}
     if parsed.scheme != "https" and not is_local_http:
@@ -1249,6 +1258,10 @@ def _validate_base_url(base_url: str, *, label: str = "base_url") -> str:
         raise SiteShardsError(f"{label}: invalid host or forbidden credentials in {clean!r}")
     if parsed.query or parsed.fragment:
         raise SiteShardsError(f"{label}: query/fragment not allowed in base URL {clean!r}")
+    if _UNSAFE_URL_ENCODED_RE.search(parsed.path) or any(
+        seg in {".", ".."} for seg in parsed.path.split("/")
+    ):
+        raise SiteShardsError(f"{label}: unsafe path segment in base URL {clean!r}")
     return clean
 
 
@@ -1538,55 +1551,60 @@ def _build_projected_relationships_sql(
     *,
     canonical_order: bool,
 ) -> tuple[str, list[str]]:
-    """Build DuckDB SQL reading one or more `projected_relationships` Parquets with safe schema projection."""
-    first_schema = pq.ParquetFile(part_paths[0]).schema_arrow
-    col_types = {field.name: field.type for field in first_schema}
-
-    def _str_col(name: str, *, required: bool = False) -> str:
-        if name not in col_types:
-            if required:
-                raise SiteShardsError(f"projected_relationships missing required column {name!r}")
-            return f"NULL::VARCHAR AS {name}"
-        t = col_types[name]
-        if pa.types.is_date(t):
-            return f"strftime({name}, '%Y-%m-%d') AS {name}"
-        if pa.types.is_timestamp(t):
-            return f"strftime({name}, '%Y-%m-%d') AS {name}"
-        return f"CAST({name} AS VARCHAR) AS {name}"
-
-    def _bool_col(name: str) -> str:
-        if name not in col_types:
-            return f"FALSE AS {name}"
-        return f"COALESCE(CAST({name} AS BOOLEAN), FALSE) AS {name}"
-
-    def _int_col(name: str) -> str:
-        if name not in col_types:
-            return f"NULL::BIGINT AS {name}"
-        return f"TRY_CAST({name} AS BIGINT) AS {name}"
-
-    select_cols = ", ".join(
-        [
-            _str_col("relationship_key"),
-            _str_col("relationship_type", required=True),
-            _str_col("subject_entity_id", required=True),
-            _str_col("object_entity_id", required=True),
-            _str_col("role_detail"),
-            _str_col("valid_from"),
-            _str_col("valid_through"),
-            _bool_col("is_current"),
-            _bool_col("assumed_open"),
-            _str_col("asserted_by"),
-            _int_col("episode_count"),
-            _str_col("date_precision"),
-            _bool_col("conflict"),
-            _str_col("audience", required=True),
-            _str_col("as_of"),
-        ]
-    )
-
+    """Build DuckDB SQL reading one or more `projected_relationships` Parquets with per-part schema projection."""
     unions: list[str] = []
     params: list[str] = []
     for idx, p in enumerate(part_paths):
+        part_schema = pq.ParquetFile(p).schema_arrow
+        col_types = {field.name: field.type for field in part_schema}
+
+        def _str_col(
+            name: str,
+            *,
+            required: bool = False,
+            _types: Mapping[str, pa.DataType] = col_types,
+            _part_idx: int = idx,
+        ) -> str:
+            if name not in _types:
+                if required:
+                    raise SiteShardsError(
+                        f"projected_relationships[{_part_idx}] missing required column {name!r}"
+                    )
+                return f"NULL::VARCHAR AS {name}"
+            t = _types[name]
+            if pa.types.is_date(t) or pa.types.is_timestamp(t):
+                return f"strftime({name}, '%Y-%m-%d') AS {name}"
+            return f"CAST({name} AS VARCHAR) AS {name}"
+
+        def _bool_col(name: str, *, _types: Mapping[str, pa.DataType] = col_types) -> str:
+            if name not in _types:
+                return f"FALSE AS {name}"
+            return f"COALESCE(CAST({name} AS BOOLEAN), FALSE) AS {name}"
+
+        def _int_col(name: str, *, _types: Mapping[str, pa.DataType] = col_types) -> str:
+            if name not in _types:
+                return f"NULL::BIGINT AS {name}"
+            return f"TRY_CAST({name} AS BIGINT) AS {name}"
+
+        select_cols = ", ".join(
+            [
+                _str_col("relationship_key"),
+                _str_col("relationship_type", required=True),
+                _str_col("subject_entity_id", required=True),
+                _str_col("object_entity_id", required=True),
+                _str_col("role_detail"),
+                _str_col("valid_from"),
+                _str_col("valid_through"),
+                _bool_col("is_current"),
+                _bool_col("assumed_open"),
+                _str_col("asserted_by"),
+                _int_col("episode_count"),
+                _str_col("date_precision"),
+                _bool_col("conflict"),
+                _str_col("audience", required=True),
+                _str_col("as_of"),
+            ]
+        )
         unions.append(
             f"SELECT {idx}::INTEGER AS _part_idx, (row_number() OVER () - 1)::BIGINT AS _row_idx, "
             f"{select_cols} FROM read_parquet(?)"
@@ -1605,23 +1623,23 @@ def _build_projected_relationships_sql(
     SELECT
         (row_number() OVER ({order_clause}) - 1)::BIGINT AS _raw_seq,
         COALESCE(relationship_key, '') AS relationship_key,
-        NULLIF(trim(relationship_type), '') AS relationship_type,
-        trim(COALESCE(subject_entity_id, '')) AS subject_entity_id,
-        trim(COALESCE(object_entity_id, '')) AS object_entity_id,
+        NULLIF(trim(relationship_type, {_SQL_TRIM_WS}), '') AS relationship_type,
+        trim(COALESCE(subject_entity_id, ''), {_SQL_TRIM_WS}) AS subject_entity_id,
+        trim(COALESCE(object_entity_id, ''), {_SQL_TRIM_WS}) AS object_entity_id,
         role_detail,
-        NULLIF(trim(valid_from), '') AS valid_from,
-        NULLIF(trim(valid_through), '') AS valid_through,
+        NULLIF(trim(valid_from, {_SQL_TRIM_WS}), '') AS valid_from,
+        NULLIF(trim(valid_through, {_SQL_TRIM_WS}), '') AS valid_through,
         is_current,
         assumed_open,
-        NULLIF(trim(asserted_by), '') AS asserted_by,
+        NULLIF(trim(asserted_by, {_SQL_TRIM_WS}), '') AS asserted_by,
         CASE
             WHEN episode_count IS NOT NULL AND episode_count > 0 AND episode_count <= {_MAX_JS_SAFE_INT}
             THEN episode_count
             ELSE NULL
         END AS episode_count,
-        NULLIF(trim(date_precision), '') AS date_precision,
+        NULLIF(trim(date_precision, {_SQL_TRIM_WS}), '') AS date_precision,
         conflict,
-        NULLIF(trim(as_of), '') AS as_of
+        NULLIF(trim(as_of, {_SQL_TRIM_WS}), '') AS as_of
     FROM ({union_sql})
     WHERE audience = 'publishable'
     """
@@ -1826,6 +1844,10 @@ def export_site_shards_from_parquets(
         or not (1 <= compresslevel <= 9)
     ):
         raise SiteShardsError(f"compresslevel must be an integer in [1, 9], got {compresslevel!r}")
+    if not isinstance(canonical_order, bool):
+        raise SiteShardsError(f"canonical_order must be a bool, got {canonical_order!r}")
+    if not isinstance(allow_empty, bool):
+        raise SiteShardsError(f"allow_empty must be a bool, got {allow_empty!r}")
     if not projected_relationships_paths:
         raise SiteShardsError("projected_relationships_paths must be non-empty")
 
@@ -1855,7 +1877,7 @@ def export_site_shards_from_parquets(
 
     clean_base = _validate_base_url(base_url, label="base_url") if base_url is not None else None
     clean_rel_prefix = (
-        validate_relative_path(rel_prefix.strip().strip("/"), label="rel_prefix")
+        validate_relative_path(rel_prefix, label="rel_prefix")
         if rel_prefix is not None
         else None
     )
@@ -1887,20 +1909,20 @@ def export_site_shards_from_parquets(
                     )
 
                 con.execute(
-                    """
+                    f"""
                     CREATE TABLE entities_raw AS
                     SELECT
                         (row_number() OVER () - 1)::BIGINT AS orig_idx,
-                        trim(CAST(entity_id AS VARCHAR)) AS entity_id,
+                        trim(CAST(entity_id AS VARCHAR), {_SQL_TRIM_WS}) AS entity_id,
                         COALESCE(
-                            NULLIF(trim(CAST(canonical_name AS VARCHAR)), ''),
-                            trim(CAST(entity_id AS VARCHAR))
+                            NULLIF(trim(CAST(canonical_name AS VARCHAR), {_SQL_TRIM_WS}), ''),
+                            trim(CAST(entity_id AS VARCHAR), {_SQL_TRIM_WS})
                         ) AS canonical_name
                     FROM read_parquet(?)
                     WHERE entity_id IS NOT NULL
                       AND regexp_full_match(
-                          trim(CAST(entity_id AS VARCHAR)),
-                          '^(?:org|person|gov_unit|ref_org|ref_person):[A-Za-z0-9._-]{1,64}$'
+                          trim(CAST(entity_id AS VARCHAR), {_SQL_TRIM_WS}),
+                          '^(?:org|person|gov_unit|ref_org|ref_person):[A-Za-z0-9._-]{{1,64}}$'
                       )
                     """,
                     [str(clean_nodes)],
@@ -2054,7 +2076,7 @@ def export_site_shards_from_parquets(
                                          AND p.as_of IS NOT NULL
                                          AND p.asserted_by = 'congress:nominations'
                                          AND NOT regexp_matches(
-                                             COALESCE(trim(p.role_detail), ''),
+                                             COALESCE(trim(p.role_detail, {_SQL_TRIM_WS}), ''),
                                              '{lifetime_sql}'
                                          )
                                          AND try_cast(substr(p.as_of, 1, 4) AS INTEGER) IS NOT NULL
@@ -2652,6 +2674,10 @@ def export_site_shards(
     `derivedTables.ultimate_controllers` strictly from verified local non-symlink paths under
     `public_dir`. Defaults `output_dir` to `<public_dir>/<prefix>/site-shards`.
     """
+    if not isinstance(canonical_order, bool):
+        raise SiteShardsError(f"canonical_order must be a bool, got {canonical_order!r}")
+    if not isinstance(allow_empty, bool):
+        raise SiteShardsError(f"allow_empty must be a bool, got {allow_empty!r}")
     clean_public = validate_local_path_no_symlinks(public_dir, label="public_dir", expect_dir=True)
     v2_path = _resolve_no_symlink_under(clean_public, "publication.v2.json", label="publication.v2.json")
     if not v2_path.is_file():
@@ -2817,15 +2843,13 @@ def build_site_shards_manifest_entry(
 
     eff_rel_prefix_raw = rel_prefix if rel_prefix is not None else summary.get("relPrefix")
     if eff_rel_prefix_raw is not None:
-        clean_rel_prefix = validate_relative_path(
-            str(eff_rel_prefix_raw).strip().strip("/"), label="rel_prefix"
-        )
+        clean_rel_prefix = validate_relative_path(eff_rel_prefix_raw, label="rel_prefix")
         site_prefix = f"{clean_rel_prefix}/{SITE_SHARDS_DIRNAME}"
     else:
         site_prefix = SITE_SHARDS_DIRNAME
 
     eff_base_raw = base_url if base_url is not None else summary.get("baseUrl")
-    clean_base = _validate_base_url(str(eff_base_raw), label="base_url") if eff_base_raw is not None else None
+    clean_base = _validate_base_url(eff_base_raw, label="base_url") if eff_base_raw is not None else None
     site_base_url = f"{clean_base}/{site_prefix}" if clean_base is not None else None
 
     # `connectionsPrefix`, `namesPrefix`, `examplesPath`, and `manifestPath` stay strictly

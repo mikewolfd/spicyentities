@@ -6,6 +6,7 @@ import csv
 import gzip
 import io
 import os
+import re
 import struct
 import zipfile
 from datetime import date
@@ -752,6 +753,250 @@ def test_nccs_dark_money_planted_pii_zero_leak_and_2025_29col_drift(tmp_path: Pa
                 },
             )
         )
+
+
+def test_nccs_dark_money_schedule_c_mentions_and_malformed_base_anchor_grammar(tmp_path: Path) -> None:
+    """Adversarial regression test mirroring live seed-v73 canary failures on SC-P01 / SC-P02 & dirty base IDs.
+
+    Verifies:
+    1. Schedule C Part I (``nccs_sc_p01``) with empty, ``same_as_filer``, ``000000000``, ``999999999``, and
+       placeholder (``123456789``) EINs emits valid hyphenated ``nccs-sched-c-p1:<sha16>`` ``org_mention``
+       endpoints (NEVER invalid underscore ``nccs-sched_c_p1:<sha16>``) without dropping any links.
+    2. Schedule C Part II (``nccs_sc_p02``) with ``same_as_filer`` EIN emits valid ``nccs-sched-c-p2:<sha16>``
+       ``org_mention`` endpoints and queues the stripped EIN cleanly.
+    3. Schedule R Parts III/IV (``nccs_sr_p03``/``nccs_sr_p04``) keep valid ``nccs-part3``/``nccs-part4`` mentions.
+    4. Planted ``SC_01_POLI_ORG_NAME_L2`` and ``SC_02_AFFIL_NAME_L2`` PII columns never leak.
+    5. Malformed base spine anchor IDs (e.g. invalid ``sam`` UEI) are ignored fail-closed so ``rel_claim`` never
+       inherits grammar-violating base endpoints.
+    """
+    sc1_path = tmp_path / "SC-P01-T01-2025.parquet"
+    pq.write_table(
+        pa.Table.from_pylist(
+            [
+                # Valid EIN -> irs_eo_bmf
+                {
+                    "ORG_EIN": "020172481",
+                    "ORG_NAME_L1": "CIVIC POLICY COALITION",
+                    "ORG_NAME_L2": "C/O SENTINEL_SC1_FILER_L2",
+                    "TAX_YEAR": "2025",
+                    "SC_01_POLI_ORG_EIN": "851222533",
+                    "SC_01_POLI_ORG_NAME_L1": "STATE SENATE VICTORY PAC",
+                    "SC_01_POLI_ORG_NAME_L2": "ATTN: SENTINEL_SC1_ORG_L2",
+                    "SC_01_POLI_ORG_ADDR_STATE": "NH",
+                },
+                # Empty EIN -> org_mention (nccs-sched-c-p1:<sha16>)
+                {
+                    "ORG_EIN": "020172481",
+                    "ORG_NAME_L1": "CIVIC POLICY COALITION",
+                    "ORG_NAME_L2": None,
+                    "TAX_YEAR": "2025",
+                    "SC_01_POLI_ORG_EIN": None,
+                    "SC_01_POLI_ORG_NAME_L1": "COMMITTEE TO ELECT REGIONAL COALITION",
+                    "SC_01_POLI_ORG_NAME_L2": None,
+                    "SC_01_POLI_ORG_ADDR_STATE": "NH",
+                },
+                # same_as_filer EIN -> stripped + hygiene-queued + org_mention (nccs-sched-c-p1:<sha16>)
+                {
+                    "ORG_EIN": "020172481",
+                    "ORG_NAME_L1": "CIVIC POLICY COALITION",
+                    "ORG_NAME_L2": None,
+                    "TAX_YEAR": "2025",
+                    "SC_01_POLI_ORG_EIN": "020172481",
+                    "SC_01_POLI_ORG_NAME_L1": "CIVIC POLICY ACTION PAC",
+                    "SC_01_POLI_ORG_NAME_L2": None,
+                    "SC_01_POLI_ORG_ADDR_STATE": "NH",
+                },
+                # all_zero EIN -> stripped + hygiene-queued + org_mention
+                {
+                    "ORG_EIN": "020172481",
+                    "ORG_NAME_L1": "CIVIC POLICY COALITION",
+                    "ORG_NAME_L2": None,
+                    "TAX_YEAR": "2025",
+                    "SC_01_POLI_ORG_EIN": "000000000",
+                    "SC_01_POLI_ORG_NAME_L1": "COUNTY DEMOCRATIC ACTION COMMITTEE",
+                    "SC_01_POLI_ORG_NAME_L2": None,
+                    "SC_01_POLI_ORG_ADDR_STATE": "MN",
+                },
+                # all_nines EIN -> stripped + hygiene-queued + org_mention
+                {
+                    "ORG_EIN": "020172481",
+                    "ORG_NAME_L1": "CIVIC POLICY COALITION",
+                    "ORG_NAME_L2": None,
+                    "TAX_YEAR": "2025",
+                    "SC_01_POLI_ORG_EIN": "999999999",
+                    "SC_01_POLI_ORG_NAME_L1": "RIVER TOWNSHIP CIVIC LEAGUE",
+                    "SC_01_POLI_ORG_NAME_L2": None,
+                    "SC_01_POLI_ORG_ADDR_STATE": "IL",
+                },
+                # placeholder EIN (123456789) -> org_mention
+                {
+                    "ORG_EIN": "020172481",
+                    "ORG_NAME_L1": "CIVIC POLICY COALITION",
+                    "ORG_NAME_L2": None,
+                    "TAX_YEAR": "2025",
+                    "SC_01_POLI_ORG_EIN": "123456789",
+                    "SC_01_POLI_ORG_NAME_L1": "METRO CONTRACTORS LEGISLATIVE FUND",
+                    "SC_01_POLI_ORG_NAME_L2": None,
+                    "SC_01_POLI_ORG_ADDR_STATE": "IL",
+                },
+            ]
+        ),
+        sc1_path,
+    )
+
+    sc2_path = tmp_path / "SC-P02-T01-2025.parquet"
+    pq.write_table(
+        pa.Table.from_pylist(
+            [
+                # same_as_filer EIN -> stripped + hygiene-queued + org_mention (nccs-sched-c-p2:<sha16>)
+                {
+                    "ORG_EIN": "230341990",
+                    "ORG_NAME_L1": "ANIMAL WELFARE SOCIETY INC",
+                    "ORG_NAME_L2": "C/O SENTINEL_SC2_FILER_L2",
+                    "TAX_YEAR": "2025",
+                    "SC_02_AFFIL_EIN": "230341990",
+                    "SC_02_AFFIL_NAME_L1": "ANIMAL WELFARE ADVOCACY AFFILIATE",
+                    "SC_02_AFFIL_NAME_L2": "ATTN: SENTINEL_SC2_AFFIL_L2",
+                    "SC_02_AFFIL_ADDR_STATE": "PA",
+                },
+                # Valid EIN -> irs_eo_bmf
+                {
+                    "ORG_EIN": "230341990",
+                    "ORG_NAME_L1": "ANIMAL WELFARE SOCIETY INC",
+                    "ORG_NAME_L2": None,
+                    "TAX_YEAR": "2025",
+                    "SC_02_AFFIL_EIN": "480979842",
+                    "SC_02_AFFIL_NAME_L1": "HUMANE RESEARCH FOUNDATION",
+                    "SC_02_AFFIL_NAME_L2": None,
+                    "SC_02_AFFIL_ADDR_STATE": "PA",
+                },
+            ]
+        ),
+        sc2_path,
+    )
+
+    sr3_path = tmp_path / "SR-P03-T01-2025.parquet"
+    pq.write_table(
+        pa.Table.from_pylist(
+            [
+                {
+                    "ORG_EIN": "230341990",
+                    "ORG_NAME_L1": "ANIMAL WELFARE SOCIETY INC",
+                    "TAX_YEAR": "2025",
+                    "SR_03_RLTD_ORG_PTR_EIN": None,
+                    "SR_03_RLTD_ORG_PTR_NAME_L1": "SOCIETY VENTURES LP",
+                    "SR_03_RLTD_ORG_PTR_ADDR_STATE": "PA",
+                }
+            ]
+        ),
+        sr3_path,
+    )
+
+    # Plant a dirty base spine anchor (corrupt SAM UEI with whitespace/punctuation) for CIVIC POLICY COALITION!
+    dirty_base = _write_base_tables(
+        tmp_path / "dirty_base",
+        orgs=[
+            {
+                "org_id": "org:badbase000000001",
+                "canonical_name": "CIVIC POLICY COALITION",
+                "org_kind": "sam_entity",
+                "parent_org_id": None,
+                "state": "NH",
+                "country": "US",
+                "status": "active",
+                "audience": "publishable",
+            }
+        ],
+        ids=[
+            {
+                "entity_kind": "organization",
+                "source_system": "sam",
+                "source_identifier": "BAD UEI!",  # Violates RefSpec uei grammar!
+                "person_id": None,
+                "org_id": "org:badbase000000001",
+                "is_primary": True,
+                "valid_from": None,
+                "valid_through": None,
+                "audience": "publishable",
+            },
+            {
+                "entity_kind": "organization",
+                "source_system": "ein",
+                "source_identifier": "020172481",
+                "person_id": None,
+                "org_id": "org:badbase000000001",
+                "is_primary": False,
+                "valid_from": None,
+                "valid_through": None,
+                "audience": "publishable",
+            },
+        ],
+    )
+
+    conn = NccsDarkMoneyConnector()
+    out = conn.extract(
+        ConnectorContext(
+            as_of=AS_OF,
+            base_tables=dirty_base,
+            scratch_dir=tmp_path / "scratch_sc",
+            input_pins={
+                "nccs_sc_p01:2025": _pin(sc1_path, "irs_eo_bmf"),
+                "nccs_sc_p02:2025": _pin(sc2_path, "irs_eo_bmf"),
+                "nccs_sr_p03:2025": _pin(sr3_path, "irs_eo_bmf"),
+            },
+        )
+    )
+    # Full DuckDB grammar, vocabulary, statutory wall, and schema contract validation MUST pass!
+    _assert_wave3a_contract_clean(conn, out)
+
+    blob = _serialize_output_text(out)
+    for forbidden in (
+        "SENTINEL_SC1_FILER_L2",
+        "SENTINEL_SC1_ORG_L2",
+        "SENTINEL_SC2_FILER_L2",
+        "SENTINEL_SC2_AFFIL_L2",
+        "BAD UEI!",
+    ):
+        assert forbidden not in blob
+
+    rels = out.rel_claim.to_pylist()
+    # All 9 edges preserved (6 SC-P01 + 2 SC-P02 + 1 SR-P03); zero dropped!
+    assert len(rels) == 9
+    mention_rx = re.compile(guards.MENTION_IDENTIFIER_PATTERN)
+    sc1_mentions = [
+        r for r in rels if r["role_detail"] == "source=nccs_sched_c_p1" and r["object_system"] == "org_mention"
+    ]
+    sc2_mentions = [
+        r for r in rels if r["role_detail"] == "source=nccs_sched_c_p2" and r["object_system"] == "org_mention"
+    ]
+    sr3_mentions = [
+        r for r in rels if r["role_detail"] == "source=nccs_part3" and r["object_system"] == "org_mention"
+    ]
+    assert len(sc1_mentions) == 5
+    assert len(sc2_mentions) == 1
+    assert len(sr3_mentions) == 1
+    for r in sc1_mentions:
+        assert r["object_identifier"].startswith("nccs-sched-c-p1:")
+        assert mention_rx.fullmatch(r["object_identifier"])
+        assert r["audience"] == "internal_evidence_only"
+        assert r["assertion_basis"] == "publisher_stated_name_endpoint"
+    assert sc2_mentions[0]["object_identifier"].startswith("nccs-sched-c-p2:")
+    assert mention_rx.fullmatch(sc2_mentions[0]["object_identifier"])
+    assert sr3_mentions[0]["object_identifier"].startswith("nccs-part3:")
+    assert mention_rx.fullmatch(sr3_mentions[0]["object_identifier"])
+
+    # Every org_mention across rel_claim AND judgement_or_queue satisfies MENTION_IDENTIFIER_PATTERN!
+    for q in out.judgement_or_queue.to_pylist():
+        assert q["left_source_system"] == "org_mention"
+        assert mention_rx.fullmatch(q["left_source_identifier"])
+    # 3 SC-P01 hygiene holds (same_as_filer, all_zero, all_nines) + 1 SC-P02 hygiene hold (same_as_filer) = 4
+    assert out.judgement_or_queue.num_rows == 4
+    # Dirty base anchor ignored fail-closed -> filer fell back cleanly to Tier-2 irs_eo_bmf:020172481!
+    assert all(
+        r["subject_system"] == "irs_eo_bmf" and r["subject_identifier"] == "020172481"
+        for r in rels
+        if r["role_detail"] == "source=nccs_sched_c_p1"
+    )
 
 
 # ---------------------------------------------------------------------------

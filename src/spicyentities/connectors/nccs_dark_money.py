@@ -62,6 +62,7 @@ from spicyentities.connectors._io import (
 from spicyentities.connectors._wavec_common import (
     is_natural_person_or_placeholder_org,
 )
+from spicyentities.guards import MENTION_IDENTIFIER_PATTERN, system_pattern
 from spicyentities.names import normalize_name
 from spicyentities.relationships import mention_identifier
 
@@ -96,6 +97,8 @@ NCCS_FORBIDDEN_PII_COLUMNS: frozenset[str] = frozenset(
 _EIN_RE = re.compile(r"^[0-9]{9}$")
 _STATE_US_RE = re.compile(r"^[A-Z]{2}$")
 _REMOTE_SCHEME_RE = re.compile(r"(?i)^\s*(?:[a-z][a-z0-9+.-]+:/{1,2}|(?:md|motherduck):)")
+_MENTION_FAMILY_NON_SLUG_RE = re.compile(r"[^a-z0-9-]+")
+_MENTION_ID_RE = re.compile(MENTION_IDENTIFIER_PATTERN)
 
 _PLACEHOLDER_EINS: frozenset[str] = frozenset(
     {
@@ -291,6 +294,31 @@ def _grant_org_id(seed: str) -> str:
     return f"irs990-org:{sha256(seed.encode('utf-8')).hexdigest()[:16]}"
 
 
+def _nccs_mention_id(family_suffix: str, seed: str) -> str:
+    """Build a grammar-validated ``org_mention`` identifier (``^[a-z0-9][a-z0-9-]*:[0-9a-f]{16}$``)."""
+    slug = _MENTION_FAMILY_NON_SLUG_RE.sub("-", family_suffix.strip().lower()).strip("-")
+    if not slug:
+        raise ValueError(f"NccsDarkMoneyConnector cannot derive mention family slug from {family_suffix!r}")
+    mid = mention_identifier(f"nccs-{slug}", seed)
+    if not _MENTION_ID_RE.fullmatch(mid):
+        raise ValueError(f"NccsDarkMoneyConnector produced invalid mention identifier: {mid!r}")
+    return mid
+
+
+def _is_valid_anchor_identifier(
+    system: str,
+    identifier: str,
+    patterns: Mapping[str, re.Pattern[str] | None],
+) -> bool:
+    """Return True iff ``identifier`` satisfies ``system``'s RefSpec/local grammar (fail-closed on dirty base IDs)."""
+    if not identifier or identifier != identifier.strip():
+        return False
+    rx = patterns.get(system)
+    if rx is None:
+        return system in patterns
+    return rx.fullmatch(identifier) is not None
+
+
 def _probe_base_nccs_orgs(
     base_tables: Mapping[str, Path],
     *,
@@ -411,9 +439,15 @@ def _probe_base_nccs_orgs(
         base_irs_eo_bmf: dict[str, tuple[str, str, str]] = {}
         seen_en: set[tuple[str, str, str]] = set()
         seen_ns: set[tuple[str, str, str]] = set()
+        anchor_patterns: dict[str, re.Pattern[str] | None] = {
+            s: (re.compile(pat) if (pat := system_pattern(s)) else None) for s in all_allowed
+        }
 
         for bmf_ein, asys_r, aid_r, cname_r in bmf_rows:
-            base_irs_eo_bmf[str(bmf_ein)] = (str(asys_r), str(aid_r), str(cname_r or ""))
+            asys, aid = str(asys_r), str(aid_r)
+            if not _is_valid_anchor_identifier(asys, aid, anchor_patterns):
+                continue
+            base_irs_eo_bmf[str(bmf_ein)] = (asys, aid, str(cname_r or ""))
 
         for oid_r, asys_r, aid_r, cname_r, st_r, ein_r in rows:
             oid, asys, aid = str(oid_r), str(asys_r), str(aid_r)
@@ -422,7 +456,7 @@ def _probe_base_nccs_orgs(
             ein = str(ein_r or "")
             if ein:
                 base_ein_holders.setdefault(ein, set()).add(oid)
-            if not ckey:
+            if not ckey or not _is_valid_anchor_identifier(asys, aid, anchor_patterns):
                 continue
             if ein and (ein, ckey, oid) not in seen_en:
                 seen_en.add((ein, ckey, oid))
@@ -661,7 +695,7 @@ class NccsDarkMoneyConnector:
                     "record_kind": "review_queue",
                     "entity_kind": "organization",
                     "left_source_system": "org_mention",
-                    "left_source_identifier": mention_identifier("nccs-audit", seed_key),
+                    "left_source_identifier": _nccs_mention_id("audit", seed_key),
                     "right_source_system": None,
                     "right_source_identifier": None,
                     "verdict_or_proposed": "negative",
@@ -957,12 +991,13 @@ class NccsDarkMoneyConnector:
                             f"#{compact_json({'part': part_tag, 'filer_ein': f_ein, 'related': normalize_name(r_name)[:40], 'tax_year': tax_year})}"
                         )
                         if r_ein == f_ein or r_ein_status in {"all_zero", "all_nines"}:
+                            r_ein_raw_clean = clean_text(r_ein_raw)
                             _queue_hygiene(
                                 "schedule-r-ein-hygiene",
                                 NCCS_RULING_EIN_HYGIENE,
-                                f"sr-ein:{part_tag}:{f_ein}:{r_ein_raw}:{tax_year}",
+                                f"sr-ein:{part_tag}:{f_ein}:{r_ein_raw_clean}:{tax_year}",
                                 f"NCCS {part_tag} anomalous related EIN stripped ({'same_as_filer' if r_ein == f_ein else r_ein_status})",
-                                f"filer_ein={f_ein};related_ein_raw={r_ein_raw};status={r_ein_status}",
+                                f"filer_ein={f_ein};related_ein_raw={r_ein_raw_clean};status={r_ein_status}",
                                 loc,
                                 sha,
                             )
@@ -1013,7 +1048,7 @@ class NccsDarkMoneyConnector:
                                     loc=loc,
                                 )
                             else:
-                                rltd = ("org_mention", mention_identifier(f"nccs-{part_tag}", f"{normalize_name(r_name)}|{r_state or ''}"))
+                                rltd = ("org_mention", _nccs_mention_id(part_tag, f"{normalize_name(r_name)}|{r_state or ''}"))
                                 rltd_mention = r_name
                                 edge_aud = "internal_evidence_only"
 

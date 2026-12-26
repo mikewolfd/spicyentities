@@ -3357,6 +3357,7 @@ def test_base_internal_relationship_promotes_when_connector_anchors_both_endpoin
     # base relationship? Use an existing internal_evidence_only ultimate_parent OR construct a fresh
     # snapshot from pass 1! Even cleaner: verify directly against a 1-row internal base copy!
     import dataclasses
+    import json
     import shutil
     snap_copy = tmp_path / "base-with-internal-rel"
     shutil.copytree(base.snapshot_dir, snap_copy)
@@ -3851,3 +3852,65 @@ def test_base_internal_relationship_promotes_when_connector_anchors_both_endpoin
         }
     finally:
         con_neg.close()
+
+
+def test_build_seed_release_base_snapshot_multifile_connector_same_system_passes_ddk(
+    frozen_fixture_env: dict[str, Any],
+    tmp_path: Path,
+) -> None:
+    """Multi-file connectors pinning multiple distinct artifacts under one (system, provenance, observedAt, scope)
+    must not trigger DDK-CATALOG-007 (CATALOG-AUTHORITY-CONFLICT) during build_catalog."""
+    pin_a = _make_pin(tmp_path, "faca_fy2024.json", b'{"fy":2024}', system="gsa_faca")
+    pin_b = _make_pin(tmp_path, "faca_fy2025.json", b'{"fy":2025}', system="gsa_faca")
+    # Duplicate pin_a verifies identical-content deduplication alongside distinct-file discrimination.
+    assert pin_a.system == pin_b.system
+    assert pin_a.observed_at == pin_b.observed_at
+    assert pin_a.scope == pin_b.scope
+    assert pin_a.sha256 != pin_b.sha256
+
+    def _extract_multifile(_ctx: ConnectorContext) -> ConnectorOutput:
+        return ConnectorOutput(
+            entity_obs=ENTITY_OBS_SCHEMA.empty_table(),
+            id_claim=ID_CLAIM_SCHEMA.empty_table(),
+            rel_claim=REL_CLAIM_SCHEMA.empty_table(),
+            label_claim=LABEL_CLAIM_SCHEMA.empty_table(),
+            judgement_or_queue=JUDGEMENT_OR_QUEUE_SCHEMA.empty_table(),
+            source_pins=(pin_a, pin_b, pin_a),
+        )
+
+    import json
+    import shutil
+
+    ledger_copy = tmp_path / "ledger"
+    shutil.copytree(frozen_fixture_env["ledger_tail"].parent, ledger_copy)
+    root = frozen_fixture_env["root"]
+
+    res = build_seed_release(
+        tmp_path / "cat-multifile",
+        backend=_OfflineDdkBackend(),
+        docspec=root / "mock-docspec",
+        project_path=root / "datamap/project.ddk.json",
+        base_snapshot=root / "base-snapshot",
+        connectors=(
+            _CustomConnector(
+                output_fn=_extract_multifile,
+                name="multifile-faca-test",
+                mint_tier="tier2_ref",
+            ),
+        ),
+        ledger_path=ledger_copy / "entity-ids.jsonl",
+    )
+    cat = json.loads((res.catalog_dir / "catalog.ddk.json").read_bytes())
+    faca_sources = [
+        s for s in cat["sources"]
+        if (s.get("reference") or {}).get("value", {}).get("system") == "gsa_faca"
+    ]
+    assert len(faca_sources) == 2
+    assert {s["reference"]["value"]["artifactSha256"] for s in faca_sources} == {
+        pin_a.sha256,
+        pin_b.sha256,
+    }
+    for src in faca_sources:
+        assert src["reference"]["value"]["artifactSha256"] == src["content"]["value"]["sha256"]
+        assert "/Users/" not in json.dumps(src["reference"])
+

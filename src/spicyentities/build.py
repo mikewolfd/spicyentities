@@ -2156,6 +2156,11 @@ def _materialize_from_base_snapshot(
                 "value": {
                     "system": spec["system"],
                     "provenance": spec["provenance"],
+                    # Multi-file connectors (e.g., gsa_faca, gao_fvra, enforcement trackers) pin
+                    # multiple distinct retained files under the same (system, provenance,
+                    # observedAt, scope); bind each native source reference to its content digest
+                    # so DDK-CATALOG-007 treats distinct shards as distinct observations.
+                    "artifactSha256": digest,
                     **({"observedAt": spec["observedAt"]} if "observedAt" in spec else {}),
                     **({"registryView": spec["registryView"]} if "registryView" in spec else {}),
                 },

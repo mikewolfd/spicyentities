@@ -2198,5 +2198,94 @@
       "nulls": "reject",
       "meaning": "Follows a publishable organization to standing relationship episodes where it is the object."
     }
+  ],
+  "government": [
+    {
+      "id": "urn:spicyentities:relationship:government-unit-codes-government-units",
+      "source": {
+        "dataset": "government-unit-codes",
+        "paths": [
+          [
+            {
+              "field": "gov_unit_id"
+            }
+          ]
+        ]
+      },
+      "target": {
+        "dataset": "government-units",
+        "paths": [
+          [
+            {
+              "field": "gov_unit_id"
+            }
+          ]
+        ]
+      },
+      "match": "equal",
+      "cardinality": "many_to_one",
+      "scope": "same_release",
+      "resolution": "required",
+      "nulls": "reject",
+      "meaning": "The government area that the code stands for."
+    },
+    {
+      "id": "urn:spicyentities:relationship:government-unit-events-government-units",
+      "source": {
+        "dataset": "government-unit-events",
+        "paths": [
+          [
+            {
+              "field": "gov_unit_id"
+            }
+          ]
+        ]
+      },
+      "target": {
+        "dataset": "government-units",
+        "paths": [
+          [
+            {
+              "field": "gov_unit_id"
+            }
+          ]
+        ]
+      },
+      "match": "equal",
+      "cardinality": "many_to_one",
+      "scope": "same_release",
+      "resolution": "required",
+      "nulls": "reject",
+      "meaning": "The government area that changed."
+    },
+    {
+      "id": "urn:spicyentities:relationship:government-unit-events-successor",
+      "source": {
+        "dataset": "government-unit-events",
+        "paths": [
+          [
+            {
+              "field": "successor_id"
+            }
+          ]
+        ]
+      },
+      "target": {
+        "dataset": "government-units",
+        "paths": [
+          [
+            {
+              "field": "gov_unit_id"
+            }
+          ]
+        ]
+      },
+      "match": "equal",
+      "cardinality": "many_to_one",
+      "scope": "same_release",
+      "resolution": "required",
+      "nulls": "reject",
+      "meaning": "The government area that came next. It is the same area when only the name changed."
+    }
   ]
 }

@@ -96,6 +96,7 @@ class CatalogMeta:
     all_public_catalog_table_names: frozenset[str]
     public_relationships: tuple[dict[str, Any], ...]
     episode_relationships: tuple[dict[str, Any], ...]
+    government_relationships: tuple[dict[str, Any], ...]
     public_recipe_specs: tuple[dict[str, Any], ...]
     public_recipe_ids: frozenset[str]
     public_derivations: tuple[dict[str, str], ...]
@@ -472,7 +473,7 @@ def load_catalog_meta(
 
     relationships_raw = _require_exact_keys(
         _read_json(root / "relationships.json", root_resolved=root_resolved),
-        frozenset({"base", "episodes"}),
+        frozenset({"base", "episodes", "government"}),
         context="relationships.json",
     )
     public_relationships = _parse_dict_tuple(
@@ -481,10 +482,14 @@ def load_catalog_meta(
     episode_relationships = _parse_dict_tuple(
         relationships_raw["episodes"], context="relationships.json.episodes"
     )
+    government_relationships = _parse_dict_tuple(
+        relationships_raw["government"], context="relationships.json.government"
+    )
     seen_relationship_ids: set[str] = set()
     for section, rels in (
         ("relationships.json.base", public_relationships),
         ("relationships.json.episodes", episode_relationships),
+        ("relationships.json.government", government_relationships),
     ):
         for idx, rel in enumerate(rels):
             rel_id = rel.get("id")
@@ -556,6 +561,7 @@ def load_catalog_meta(
         all_public_catalog_table_names=frozenset(all_public_catalog_meta),
         public_relationships=public_relationships,
         episode_relationships=episode_relationships,
+        government_relationships=government_relationships,
         public_recipe_specs=public_recipe_specs,
         public_recipe_ids=frozenset(spec["id"] for spec in public_recipe_specs),
         public_derivations=public_derivations,

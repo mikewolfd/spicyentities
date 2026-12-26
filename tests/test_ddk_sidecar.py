@@ -1879,11 +1879,11 @@ def test_v68_sidecar_arrays_iceberg_leaf_field_ids_and_relationship_episodes(tmp
     assert len(pointer["iceberg_snapshots"]) == 16
     assert len(sidecar.iceberg_avro_artifacts) == 32
 
-    # 3. Verify catalog.ddk.json: 16 hosted + 13 L1 = 29 datasets, 64 relationships, 43 derivations, array items disclosed
+    # 3. Verify catalog.ddk.json: 16 hosted + 13 L1 = 29 datasets, 67 relationships, 43 derivations, array items disclosed
     cat = json.loads((out_dir / "catalog" / "catalog.ddk.json").read_bytes())
     assert len(cat["datasets"]) == 29
     assert len(cat["representations"]) == 16
-    assert len(cat["relationships"]) == 64
+    assert len(cat["relationships"]) == 67
     ds_by_alias = {d["alias"]: d for d in cat["datasets"]}
     assert "relationship-episodes" in ds_by_alias
     ds_defs = cat["extensions"]["urn:ddk:catalog:assembly"]["datasetDefinitions"]

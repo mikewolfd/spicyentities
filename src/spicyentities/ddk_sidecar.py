@@ -111,6 +111,7 @@ LINKING_TABLES = frozenset(
 )
 _PUBLIC_RELATIONSHIPS: tuple[dict[str, Any], ...] = _CATALOG_META.public_relationships
 _EPISODE_RELATIONSHIPS: tuple[dict[str, Any], ...] = _CATALOG_META.episode_relationships
+_GOVERNMENT_RELATIONSHIPS: tuple[dict[str, Any], ...] = _CATALOG_META.government_relationships
 _PUBLIC_RECIPE_SPECS: tuple[dict[str, Any], ...] = _CATALOG_META.public_recipe_specs
 PUBLIC_RECIPE_IDS: frozenset[str] = _CATALOG_META.public_recipe_ids
 _PUBLIC_DERIVATIONS: tuple[dict[str, str], ...] = _CATALOG_META.public_derivations
@@ -1850,7 +1851,11 @@ def build_sidecar_bundle(
 
     ordered_names = [*(s.name for s in pub_specs), *PUBLIC_L1_SOURCE_META.keys()]
     has_ep = "relationship_episodes" in set(ordered_names)
-    active_rels = (*_PUBLIC_RELATIONSHIPS, *_EPISODE_RELATIONSHIPS) if has_ep else _PUBLIC_RELATIONSHIPS
+    active_rels = (
+        *_PUBLIC_RELATIONSHIPS,
+        *(_EPISODE_RELATIONSHIPS if has_ep else ()),
+        *(_GOVERNMENT_RELATIONSHIPS if pp.GOVERNMENT_NAMES <= set(ordered_names) else ()),
+    )
     active_derivs = (*_PUBLIC_DERIVATIONS, *_EPISODE_DERIVATIONS) if has_ep else _PUBLIC_DERIVATIONS
     active_lks = (*_PUBLIC_LOOKUP_KEYS, *_EPISODE_LOOKUP_KEYS) if has_ep else _PUBLIC_LOOKUP_KEYS
 

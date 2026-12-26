@@ -291,10 +291,10 @@ def _probe_base_corporate_orgs(
             SELECT DISTINCT i.source_system, i.source_identifier, {resolved_org} AS org_id
             FROM b_ids AS i
             {redir_join}
-            JOIN b_orgs AS o ON o.org_id = {resolved_org}
             WHERE i.entity_kind = 'organization'
-              AND o.status IN ('active', 'inactive')
               AND i.source_system IN ('ein', 'dol_ebsa_ein_pn')
+              AND i.source_identifier IS NOT NULL
+              AND i.org_id IS NOT NULL
             """
         ).fetchall()
 
@@ -496,6 +496,7 @@ class DolForm5500Connector:
         # Keep valid_from=None, valid_through=None on id_claim so Stage 4D admits 2025 filings at as_of > 2025
         # and Stage 4F keeps plan_service_provider_for edges publishable!
         publishable_plan_owners: dict[str, str] = {}
+        claimed_ein_owners: dict[str, str] = {}
         for s_oid, asys, aid, ssys, sid, loc in pending_sec_claims:
             if len(batch_sec_orgs.get((ssys, sid), ())) > 1:
                 continue
@@ -504,6 +505,8 @@ class DolForm5500Connector:
                 continue
             if ssys == "dol_ebsa_ein_pn":
                 publishable_plan_owners[sid] = s_oid
+            elif ssys == "ein":
+                claimed_ein_owners[sid] = s_oid
             if s_oid in existing_owners:
                 continue  # Already owned by this exact base org; no redundant id_claim needed.
             ckey = (asys, aid, ssys, sid)
@@ -585,8 +588,9 @@ class DolForm5500Connector:
                     and publishable_plan_owners.get(plan["plan_key"]) == matched_sponsor[0]
                 )
 
-                # Drop self-loops (same corroborated entity, same EIN, or provider EIN already
-                # owned by the same canonical sponsor org via base_identifiers or in-batch claims).
+                # Drop self-loops (same corroborated entity, same EIN, or provider EIN owned
+                # by the same canonical org that actually owns plan_key via base_identifiers or
+                # admitted post-filter in-batch claims).
                 if (subj_sys, subj_id) == (obj_sys, obj_id):
                     continue
                 if matched_prov is not None and matched_sponsor is not None and matched_prov[0] == matched_sponsor[0]:
@@ -596,14 +600,12 @@ class DolForm5500Connector:
                 plan_owners = set(base_sec_owners.get(("dol_ebsa_ein_pn", plan["plan_key"]), ()))
                 if plan["plan_key"] in publishable_plan_owners:
                     plan_owners.add(publishable_plan_owners[plan["plan_key"]])
-                if matched_sponsor is not None:
-                    plan_owners.add(matched_sponsor[0])
                 if matched_prov is not None:
                     subj_owners: set[str] = {matched_prov[0]}
                 elif subj_sys == "ein":
-                    subj_owners = set(base_sec_owners.get(("ein", subj_id), ())) | set(
-                        batch_sec_orgs.get(("ein", subj_id), ())
-                    )
+                    subj_owners = set(base_sec_owners.get(("ein", subj_id), ()))
+                    if subj_id in claimed_ein_owners:
+                        subj_owners.add(claimed_ein_owners[subj_id])
                 else:
                     subj_owners = set()
                 if subj_owners & plan_owners:

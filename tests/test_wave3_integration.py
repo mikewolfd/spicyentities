@@ -473,6 +473,16 @@ def test_all_15_wave3_sql_guards_catch_violations_and_pass_on_clean_tables() -> 
         )
         con.register("projected_relationships", pa.table({"asserted_by": ["gleif:repex"]}))
         assert con.execute(q).fetchone()[0] == 2
+        # Scoped evidence_locator branch (asserted_by lacks 'repex', locator has 'repex' + 'gleif' in asserted_by or locator)
+        con.register(
+            "entity_relationships",
+            pa.table({
+                "asserted_by": ["gleif:rr-cdf", "other:src"],
+                "evidence_locator": ["spicy-regs:repex#row=1", "gleif:repex#row=2"],
+            }),
+        )
+        con.register("projected_relationships", pa.table({"asserted_by": ["gleif:rr-cdf", "other:src"]}))
+        assert con.execute(q).fetchone()[0] == 2
 
         # 7. guard:pudl-no-eia-bleed
         q = _df_to_duckdb(rel_rules["guard:pudl-no-eia-bleed"], "projected_relationships")

@@ -1234,6 +1234,89 @@ def test_dol_form5500_connector_non_merge_plan_keys_and_pii_strip(tmp_path: Path
     assert rels[0]["audience"] == "publishable"
 
 
+def test_dol_form5500_selfloop_precision_and_non_selfloop_preservation(tmp_path: Path) -> None:
+    """Verify exact self-loop suppression (base/expired/withdrawn/claimed EINs) without over-dropping
+    valid cross-org edges when an EIN or plan_key claim was rejected due to base/batch conflict."""
+    f5500_csv = "\n".join(
+        [
+            "ACK_ID,FORM_PLAN_YEAR_BEGIN_DATE,FORM_TAX_PRD,PLAN_NAME,SPONS_DFE_EIN,SPONS_DFE_PN,SPONSOR_DFE_NAME,SPONS_DFE_LOC_US_STATE",
+            # Filing 1: Org A sponsors plan 262000202-001 (admitted to org:A)
+            "ACK_A2,2025-01-01,2025-12-31,ORG A MAIN PLAN,262000202,1,ALPHA CORP,NY",
+            # Filing 2: Org A cites EIN 261000101 (already base-owned by org:C -> EIN claim rejected!)
+            "ACK_A1,2025-01-01,2025-12-31,ORG A ALT PLAN,261000101,1,ALPHA CORP,NY",
+            # Filing 3 & 4: Org A and Org B share unowned EIN 263000303 -> shared EIN claim rejected!
+            "ACK_SH1,2025-01-01,2025-12-31,SHARED PLAN A,263000303,1,ALPHA CORP,NY",
+            "ACK_SH2,2025-01-01,2025-12-31,SHARED PLAN B,263000303,2,BETA CORP,CA",
+            # Filing 5: Plan 264000404-001 already base-owned by org:B; Filing 5 matches ALPHA CORP (plan claim rejected!)
+            "ACK_CONFLICT,2025-01-01,2025-12-31,LEGACY BETA PLAN,264000404,1,ALPHA CORP,NY",
+            # Filing 6: Withdrawn org:W holds BOTH historical expired EIN 265000505 and plan 266000606-001
+            "ACK_WITHDRAWN,2025-01-01,2025-12-31,WITHDRAWN PLAN,266000606,1,UNMATCHED SPONSOR,TX",
+        ]
+    )
+    p_5500 = _write_zip_text(tmp_path / "f5500_sl.zip", "f_5500_2025_latest.csv", f5500_csv)
+
+    sch_c_csv = "\n".join(
+        [
+            "ACK_ID,ROW_ORDER,PROVIDER_OTHER_NAME,PROVIDER_OTHER_EIN,PROVIDER_OTHER_US_STATE,PROVIDER_OTHER_SRVC_CODES",
+            # Case 1 (TRUE SELF-LOOP via expired base EIN 267000707 owned by org:A -> plan 262000202-001 owned by org:A): DROP!
+            "ACK_A2,1,UNMATCHED ALPHA SUB,267000707,TX,15",
+            # Case 2 (VALID org:C -> org:A; EIN 261000101 base-owned by org:C, org:A's Filing 2 claim rejected): KEEP!
+            "ACK_A2,2,UNMATCHED CHARLIE,261000101,FL,15",
+            # Case 3 (VALID unattached shared EIN 263000303 -> org:A plan 262000202-001): KEEP!
+            "ACK_A2,3,UNMATCHED SHARED SVC,263000303,FL,15",
+            # Case 4 (VALID org:A -> org:B via base-owned plan 264000404-001; org:A owns EIN 262000202): KEEP!
+            "ACK_CONFLICT,1,UNMATCHED ALPHA SVC,262000202,FL,15",
+            # Case 5 (TRUE SELF-LOOP on withdrawn org:W holding expired EIN 265000505 + plan 266000606-001): DROP!
+            "ACK_WITHDRAWN,1,UNMATCHED W SVC,265000505,TX,15",
+        ]
+    )
+    p_schc = _write_zip_text(tmp_path / "schc_sl.zip", "F_SCH_C_PART1_ITEM2_2025_latest.csv", sch_c_csv)
+
+    base = _write_base_tables(
+        tmp_path / "base_sl",
+        orgs=[
+            {"org_id": "org:alpha00000000001", "canonical_name": "ALPHA CORP", "org_kind": "sec_registrant", "parent_org_id": None, "state": "NY", "country": "US", "status": "active", "audience": "publishable"},
+            {"org_id": "org:beta000000000002", "canonical_name": "BETA CORP", "org_kind": "sec_registrant", "parent_org_id": None, "state": "CA", "country": "US", "status": "active", "audience": "publishable"},
+            {"org_id": "org:charlie000000003", "canonical_name": "CHARLIE LLC", "org_kind": "sec_registrant", "parent_org_id": None, "state": "WA", "country": "US", "status": "active", "audience": "publishable"},
+            {"org_id": "org:withdrawn0000004", "canonical_name": "OLD WITHDRAWN CO", "org_kind": "sec_registrant", "parent_org_id": None, "state": "TX", "country": "US", "status": "withdrawn", "audience": "internal_evidence_only"},
+        ],
+        ids=[
+            {"entity_kind": "organization", "source_system": "sec", "source_identifier": "0000000001", "person_id": None, "org_id": "org:alpha00000000001", "is_primary": True, "valid_from": None, "valid_through": None, "audience": "publishable"},
+            {"entity_kind": "organization", "source_system": "ein", "source_identifier": "267000707", "person_id": None, "org_id": "org:alpha00000000001", "is_primary": False, "valid_from": date(2015, 1, 1), "valid_through": date(2020, 12, 31), "audience": "publishable"},
+            {"entity_kind": "organization", "source_system": "sec", "source_identifier": "0000000002", "person_id": None, "org_id": "org:beta000000000002", "is_primary": True, "valid_from": None, "valid_through": None, "audience": "publishable"},
+            {"entity_kind": "organization", "source_system": "dol_ebsa_ein_pn", "source_identifier": "264000404-001", "person_id": None, "org_id": "org:beta000000000002", "is_primary": False, "valid_from": None, "valid_through": None, "audience": "publishable"},
+            {"entity_kind": "organization", "source_system": "sec", "source_identifier": "0000000003", "person_id": None, "org_id": "org:charlie000000003", "is_primary": True, "valid_from": None, "valid_through": None, "audience": "publishable"},
+            {"entity_kind": "organization", "source_system": "ein", "source_identifier": "261000101", "person_id": None, "org_id": "org:charlie000000003", "is_primary": False, "valid_from": None, "valid_through": None, "audience": "publishable"},
+            {"entity_kind": "organization", "source_system": "ein", "source_identifier": "265000505", "person_id": None, "org_id": "org:withdrawn0000004", "is_primary": False, "valid_from": date(2010, 1, 1), "valid_through": date(2019, 12, 31), "audience": "internal_evidence_only"},
+            {"entity_kind": "organization", "source_system": "dol_ebsa_ein_pn", "source_identifier": "266000606-001", "person_id": None, "org_id": "org:withdrawn0000004", "is_primary": False, "valid_from": date(2010, 1, 1), "valid_through": date(2019, 12, 31), "audience": "internal_evidence_only"},
+        ],
+    )
+
+    conn = DolForm5500Connector()
+    out = conn.extract(
+        ConnectorContext(
+            as_of=AS_OF,
+            base_tables=base,
+            scratch_dir=tmp_path / "scratch_sl",
+            input_pins={
+                "dol_f5500": _pin(p_5500, "dol_ebsa_ein_pn"),
+                "dol_sch_c_item2": _pin(p_schc, "dol_ebsa_ein_pn"),
+            },
+        )
+    )
+    _assert_wave3a_contract_clean(conn, out)
+
+    rel_pairs = {
+        (r["subject_system"], r["subject_identifier"], r["object_identifier"])
+        for r in out.rel_claim.to_pylist()
+    }
+    assert rel_pairs == {
+        ("ein", "261000101", "262000202-001"),
+        ("ein", "263000303", "262000202-001"),
+        ("ein", "262000202", "264000404-001"),
+    }
+
+
 # ---------------------------------------------------------------------------
 # 6. PcaobFormApConnector tests
 # ---------------------------------------------------------------------------

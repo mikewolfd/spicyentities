@@ -15,6 +15,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
+import duckdb
 import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
@@ -33,6 +34,24 @@ from spicyentities.dossier import (
 from spicyentities.power_diff import power_diff, render_power_diff_markdown
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
+
+
+@pytest.fixture(scope="module", autouse=True)
+def _httpfs_installed() -> None:
+    """Install DuckDB's httpfs on a fresh machine; ``dossier`` only loads it.
+
+    Offline, the install fails too, and the tests that read over HTTP then fail with their own error.
+    """
+    con = duckdb.connect()
+    try:
+        con.execute("LOAD httpfs")
+    except duckdb.Error:
+        try:
+            con.execute("INSTALL httpfs")
+        except duckdb.Error:
+            pass
+    finally:
+        con.close()
 
 
 # ---------------------------------------------------------------------------

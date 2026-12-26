@@ -101,6 +101,7 @@ def test_relationships_exact_parity() -> None:
     assert isinstance(loaded.episode_relationships, tuple)
     assert loaded.public_relationships == ds._PUBLIC_RELATIONSHIPS
     assert loaded.episode_relationships == ds._EPISODE_RELATIONSHIPS
+    assert loaded.government_relationships == ds._GOVERNMENT_RELATIONSHIPS
 
 
 def test_recipes_and_sql_files_exact_byte_parity() -> None:

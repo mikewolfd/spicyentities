@@ -45,6 +45,7 @@ import gc
 import hashlib
 import re
 import sqlite3
+import sys
 import zipfile
 from collections.abc import Iterator, Mapping
 from dataclasses import dataclass, field
@@ -172,9 +173,19 @@ _LAST_FIRST_PERSON_RE = re.compile(
     r"^[A-Za-zÀ-ÿ'-]{2,25},\s+[A-Za-zÀ-ÿ'-]{2,25}$"
 )
 _MIN_OCL_DATE = date(1989, 1, 1)
+_MAX_OCL_DATE = date(2100, 12, 31)
 _EPOCH_ORDINAL = date(1970, 1, 1).toordinal()
 _SQLITE_BATCH_SIZE = 20_000
 _ARROW_BATCH_SIZE = 25_000
+_CSV_FIELD_SIZE_LIMIT = min(sys.maxsize, 10 * 1024 * 1024)
+
+
+def _ensure_csv_field_size_limit() -> None:
+    if csv.field_size_limit() < _CSV_FIELD_SIZE_LIMIT:
+        csv.field_size_limit(_CSV_FIELD_SIZE_LIMIT)
+
+
+_ensure_csv_field_size_limit()
 
 
 def _date_to_days(d: date | None) -> int | None:
@@ -209,7 +220,7 @@ def _parse_ocl_date(raw: object) -> date | None:
     val = clean_ocl_text(raw)
     if not val:
         return None
-    return parse_iso_date(val, min_date=_MIN_OCL_DATE)
+    return parse_iso_date(val, min_date=_MIN_OCL_DATE, max_date=_MAX_OCL_DATE)
 
 
 def strip_canada_primary_row(row: Mapping[str, Any]) -> dict[str, str]:
@@ -347,6 +358,7 @@ def _iter_zip_csv_indexed(
     if target_info is None:
         return
     with open_zip_member_bounded_text(zf, target_info, label=label) as txt:
+        _ensure_csv_field_size_limit()
         reader = csv.reader(txt)
         header = next(reader, None)
         if not header:
@@ -1091,7 +1103,7 @@ class CanadaLobbyingConnector:
                             or inst_i >= len(row)
                         ):
                             continue
-                        reg_id = row[reg_i].strip()
+                        reg_id = clean_ocl_text(row[reg_i])
                         if not reg_id or reg_id not in reg_meta:
                             continue
                         c_anchor, f_anchor, eff_dt, end_dt = reg_meta[reg_id]
@@ -1231,7 +1243,7 @@ class CanadaLobbyingConnector:
                             or inst_i >= len(row)
                         ):
                             continue
-                        comlog_id = row[cid_i].strip()
+                        comlog_id = clean_ocl_text(row[cid_i])
                         raw_inst = row[inst_i]
                         if not comlog_id or not raw_inst:
                             continue
@@ -1274,7 +1286,7 @@ class CanadaLobbyingConnector:
                         cid_i = idx_map.get("COMLOG_ID")
                         if cid_i is None or cid_i >= len(row):
                             continue
-                        comlog_id = row[cid_i].strip()
+                        comlog_id = clean_ocl_text(row[cid_i])
                         dpoh_entries = dpoh_by_comlog.get(comlog_id)
                         if not comlog_id or not dpoh_entries:
                             continue

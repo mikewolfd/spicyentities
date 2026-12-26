@@ -20,6 +20,7 @@ import io
 import math
 import re
 import struct
+import sys
 import tempfile
 import xml.etree.ElementTree as ET
 from collections.abc import Mapping
@@ -105,6 +106,15 @@ _DUNS_RE = re.compile(r"^[0-9]{9}$")
 _SEC_CIK_RE = re.compile(r"^[0-9]{10}$")
 _LEI_RE = re.compile(r"^[A-Z0-9]{18}[0-9]{2}$")
 _STATE_US_RE = re.compile(r"^[A-Z]{2}$")
+_CSV_FIELD_SIZE_LIMIT = min(sys.maxsize, 10 * 1024 * 1024)
+
+
+def _ensure_csv_field_size_limit() -> None:
+    if csv.field_size_limit() < _CSV_FIELD_SIZE_LIMIT:
+        csv.field_size_limit(_CSV_FIELD_SIZE_LIMIT)
+
+
+_ensure_csv_field_size_limit()
 _ZIP5_RE = re.compile(r"^[0-9]{5}$")
 _REMOTE_SCHEME_RE = re.compile(r"(?i)^\s*(?:[a-z][a-z0-9+.-]+:/{1,2}|(?:md|motherduck):)")
 _EXACT_ZENODO_EDGAR_TIERS: frozenset[str] = frozenset(
@@ -482,6 +492,7 @@ def load_ghgp_parent_index(path: Path) -> dict[str, list[GhgpParentRecord]]:
         finally:
             con.close()
     elif suffix == ".csv":
+        _ensure_csv_field_size_limit()
         with safe_path.open("r", encoding="utf-8-sig", errors="replace", newline="") as fh:
             reader = csv.DictReader(fh)
             if reader.fieldnames:
@@ -551,6 +562,7 @@ def load_zenodo_parent_bridge(path: Path) -> dict[str, set[tuple[str, str]]]:
                     m for m in zf.namelist() if m.endswith("01_firm_directory.csv") and not m.startswith("__MACOSX/")
                 )
                 if csv_mems:
+                    _ensure_csv_field_size_limit()
                     with open_bounded_zip_member(
                         zf, csv_mems[0], max_bytes=DEFAULT_MAX_ZENODO_MEMBER_BYTES
                     ) as fh:
@@ -569,6 +581,7 @@ def load_zenodo_parent_bridge(path: Path) -> dict[str, set[tuple[str, str]]]:
     elif safe_path.suffix.lower() == ".parquet":
         _from_parquet(safe_path)
     elif safe_path.suffix.lower() == ".csv":
+        _ensure_csv_field_size_limit()
         with safe_path.open("r", encoding="utf-8-sig", errors="replace", newline="") as fh:
             for rec in csv.DictReader(fh):
                 raw_rows.append(
@@ -1424,7 +1437,24 @@ class EpaTriConnector:
             fac_name = str(fac_name_raw or "").strip()
             if not EPA_TRI_FACILITY_RE.fullmatch(tri_id) or not fac_name:
                 continue
-            year = int(year_raw)
+            if year_raw is None or isinstance(year_raw, bool):
+                continue
+            if isinstance(year_raw, float):
+                if not math.isfinite(year_raw) or not year_raw.is_integer():
+                    continue
+                year = int(year_raw)
+            elif isinstance(year_raw, int):
+                year = year_raw
+            else:
+                ys = str(year_raw).strip()
+                if ys.endswith(".0"):
+                    ys = ys[:-2]
+                try:
+                    year = int(ys)
+                except ValueError:
+                    continue
+            if not (1900 <= year <= 2100):
+                continue
             frs_id = str(frs_raw or "").strip() or None
             if frs_id and not EPA_FRS_RE.fullmatch(frs_id):
                 frs_id = None

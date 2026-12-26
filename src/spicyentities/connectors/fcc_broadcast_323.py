@@ -292,6 +292,7 @@ def _probe_base_orgs_for_fcc(
 ) -> tuple[
     dict[str, list[tuple[str, str, str, str]]],
     dict[tuple[str, str], list[tuple[str, str, str]]],
+    dict[str, set[str]],
 ]:
     """Semi-join candidate FCC 323 licensee names against active publishable base organizations."""
     orgs_path = base_tables.get("linked/organizations")
@@ -305,7 +306,7 @@ def _probe_base_orgs_for_fcc(
         or not Path(orgs_path).is_file()
         or not Path(ids_path).is_file()
     ):
-        return {}, {}
+        return {}, {}, {}
 
     con = open_bounded_duckdb()
     try:
@@ -404,7 +405,21 @@ def _probe_base_orgs_for_fcc(
             ).fetchall():
                 _add(str(lbl or ""), str(oid_raw), str(ssys_raw), str(sid_raw), str(st_raw or ""))
 
-        return by_ckey, by_ckey_state
+        base_fac_owners: dict[str, set[str]] = {}
+        for sid_raw, oid_raw in con.execute(
+            f"""
+            SELECT DISTINCT i.source_identifier, {resolved_org} AS org_id
+            FROM b_ids AS i
+            {redir_join}
+            WHERE i.entity_kind = 'organization'
+              AND i.source_system = 'fcc_facility_id'
+              AND i.source_identifier IS NOT NULL
+              AND i.org_id IS NOT NULL
+            """
+        ).fetchall():
+            base_fac_owners.setdefault(str(sid_raw), set()).add(str(oid_raw))
+
+        return by_ckey, by_ckey_state, base_fac_owners
     finally:
         con.close()
 
@@ -415,7 +430,7 @@ def _resolve_fcc_licensee_anchor(
     *,
     by_ckey: Mapping[str, list[tuple[str, str, str, str]]],
     by_ckey_state: Mapping[tuple[str, str], list[tuple[str, str, str]]],
-) -> tuple[tuple[str, str], str] | None:
+) -> tuple[str, tuple[str, str], str] | None:
     ckey = corp_match_key(licensee_name)
     if not ckey:
         return None
@@ -431,8 +446,8 @@ def _resolve_fcc_licensee_anchor(
             tier_matches = [h for h in st_hits if h[1] == tier_sys]
             oids = {h[0] for h in tier_matches}
             if len(oids) == 1:
-                _, tsys, tid = tier_matches[0]
-                return (tsys, tid), mode
+                oid, tsys, tid = tier_matches[0]
+                return oid, (tsys, tid), mode
             if len(oids) > 1:
                 return None
 
@@ -447,8 +462,8 @@ def _resolve_fcc_licensee_anchor(
             tier_matches = [h for h in all_hits if h[1] == tier_sys]
             oids = {h[0] for h in tier_matches}
             if len(oids) == 1:
-                _, tsys, tid, _ = tier_matches[0]
-                return (tsys, tid), mode
+                oid, tsys, tid, _ = tier_matches[0]
+                return oid, (tsys, tid), mode
             if len(oids) > 1:
                 return None
     return None
@@ -540,12 +555,15 @@ class FccBroadcast323Connector:
                         if ckey:
                             cand_ckeys.add(ckey)
 
-        by_ckey, by_ckey_state = _probe_base_orgs_for_fcc(
+        by_ckey, by_ckey_state, base_fac_owners = _probe_base_orgs_for_fcc(
             ctx.base_tables, as_of=ctx.as_of, cand_ckeys=cand_ckeys
         )
 
         id_claim_rows: list[dict[str, Any]] = []
         seen_id_claims: set[tuple[str, str, str]] = set()
+        pending_id_claims: list[tuple[str, str, str, str, date, date | None, str, str]] = []
+        batch_fac_oids: dict[str, set[str]] = {}
+        batch_fac_anchors: dict[str, set[tuple[str, str]]] = {}
         rel_agg: dict[tuple[str, str, str, date], dict[str, Any]] = {}
         jq_rows: list[dict[str, Any]] = []
         queued_mentions: set[str] = set()
@@ -577,32 +595,18 @@ class FccBroadcast323Connector:
                 loc_meta["state"] = state
 
             if resolved is not None:
-                (subj_sys, subj_id), mode = resolved
+                oid, (subj_sys, subj_id), mode = resolved
                 subj_mention: str | None = None
                 assertion_basis = "publisher_stated"
                 loc_meta["corroboration"] = mode
-                id_key = (subj_sys, subj_id, fac_id)
-                if snapshot_tag == "current" and id_key not in seen_id_claims:
-                    seen_id_claims.add(id_key)
-                    id_claim_rows.append(
-                        {
-                            "entity_kind": "organization",
-                            "anchor_system": subj_sys,
-                            "anchor_identifier": subj_id,
-                            "source_system": "fcc_facility_id",
-                            "source_identifier": fac_id,
-                            "is_primary": False,
-                            "valid_from": valid_from,
-                            "valid_through": valid_through,
-                            "audience": "publishable",
-                            "evidence_grade": "E3",
-                            "method_version": FCC_323_METHOD_VERSION,
-                            "source_sha256": pin_sha,
-                            "evidence_locator": (
-                                f"fcc:fcc_form323_ownership@sha256:{pin_sha}"
-                                f"#{compact_json(loc_meta)}"
-                            ),
-                        }
+                ev_locator = (
+                    f"fcc:fcc_form323_ownership@sha256:{pin_sha}#{compact_json(loc_meta)}"
+                )
+                if snapshot_tag == "current":
+                    batch_fac_oids.setdefault(fac_id, set()).add(oid)
+                    batch_fac_anchors.setdefault(fac_id, set()).add((subj_sys, subj_id))
+                    pending_id_claims.append(
+                        (oid, subj_sys, subj_id, fac_id, valid_from, valid_through, pin_sha, ev_locator)
                     )
             else:
                 norm = normalize_name(licensee_name)
@@ -612,6 +616,9 @@ class FccBroadcast323Connector:
                 subj_id = mention_identifier("fcc-323-licensee", f"{norm}|{state or ''}")
                 subj_mention = licensee_name
                 assertion_basis = "publisher_stated_name_endpoint"
+                ev_locator = (
+                    f"fcc:fcc_form323_ownership@sha256:{pin_sha}#{compact_json(loc_meta)}"
+                )
                 if subj_id not in queued_mentions:
                     queued_mentions.add(subj_id)
                     jq_rows.append(
@@ -635,19 +642,13 @@ class FccBroadcast323Connector:
                             "audience": "internal_evidence_only",
                             "category": "fcc-323-licensee-uncorroborated",
                             "reason": "FCC Form 323 licensee kept as org_mention without bare-name merge",
-                            "locator": (
-                                f"fcc:fcc_form323_ownership@sha256:{pin_sha}"
-                                f"#{compact_json(loc_meta)}"
-                            ),
+                            "locator": ev_locator,
                             "disposition": "held",
                             "ruling": FCC_323_RULING_UNCORROBORATED,
                             "source_sha256": pin_sha,
                         }
                     )
 
-            ev_locator = (
-                f"fcc:fcc_form323_ownership@sha256:{pin_sha}#{compact_json(loc_meta)}"
-            )
             role_parts = [
                 p
                 for p in (
@@ -736,6 +737,38 @@ class FccBroadcast323Connector:
                         last_obs=PRIOR_SNAPSHOT_DATE,
                         snapshot_tag="prior_2023_10_01",
                     )
+
+        # Emit secondary fcc_facility_id id_claims ONLY when 1-entity unique in-batch AND non-colliding with base_identifiers!
+        for oid, subj_sys, subj_id, fac_id, v_from, v_through, p_sha, ev_loc in pending_id_claims:
+            if (
+                len(batch_fac_oids.get(fac_id, ())) > 1
+                or len(batch_fac_anchors.get(fac_id, ())) > 1
+            ):
+                continue
+            existing_owners = base_fac_owners.get(fac_id, set())
+            if existing_owners - {oid} or oid in existing_owners:
+                continue
+            id_key = (subj_sys, subj_id, fac_id)
+            if id_key in seen_id_claims:
+                continue
+            seen_id_claims.add(id_key)
+            id_claim_rows.append(
+                {
+                    "entity_kind": "organization",
+                    "anchor_system": subj_sys,
+                    "anchor_identifier": subj_id,
+                    "source_system": "fcc_facility_id",
+                    "source_identifier": fac_id,
+                    "is_primary": False,
+                    "valid_from": v_from,
+                    "valid_through": v_through,
+                    "audience": "publishable",
+                    "evidence_grade": "E3",
+                    "method_version": FCC_323_METHOD_VERSION,
+                    "source_sha256": p_sha,
+                    "evidence_locator": ev_loc,
+                }
+            )
 
         id_claim_rows.sort(
             key=lambda r: (r["anchor_system"], r["anchor_identifier"], r["source_identifier"])

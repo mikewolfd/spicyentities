@@ -27,6 +27,7 @@ from __future__ import annotations
 import csv
 import io
 import re
+import sys
 import tempfile
 from collections.abc import Iterator, Mapping
 from dataclasses import dataclass, field
@@ -76,6 +77,15 @@ GLEIF_CROSSWALK_RULING_CONFLICT = "e3-s13-held"
 _REMOTE_SCHEME_RE = re.compile(r"(?i)^\s*(?:[a-z][a-z0-9+.-]+:/{1,2}|(?:md|motherduck):)")
 _LEI_RE = re.compile(r"^[A-Z0-9]{18}[0-9]{2}$")
 _SEC_CIK_RE = re.compile(r"^[0-9]{10}$")
+_CSV_FIELD_SIZE_LIMIT = min(sys.maxsize, 10 * 1024 * 1024)
+
+
+def _ensure_csv_field_size_limit() -> None:
+    if csv.field_size_limit() < _CSV_FIELD_SIZE_LIMIT:
+        csv.field_size_limit(_CSV_FIELD_SIZE_LIMIT)
+
+
+_ensure_csv_field_size_limit()
 
 # Pin key -> (expected CSV target column aliases, SpicyEntities source_system)
 _GLEIF_CROSSWALK_SPEC: Mapping[str, tuple[tuple[str, ...], str]] = {
@@ -135,6 +145,7 @@ def _iter_csv_from_pin(path: Path) -> Iterator[tuple[int, dict[str, str]]]:
 
 
 def _iter_dict_rows(fh: io.TextIOBase) -> Iterator[tuple[int, dict[str, str]]]:
+    _ensure_csv_field_size_limit()
     reader = csv.reader(fh)
     try:
         header = next(reader)
@@ -314,7 +325,7 @@ def _probe_base_lei_sec(
 
 
 def _normalize_target_value(system: str, raw: str) -> str | None:
-    s = raw.strip()
+    s = clean_text(raw)
     if not s:
         return None
     if system in {"bic", "gem_entity_id", "isin", "mic", "qcc"}:

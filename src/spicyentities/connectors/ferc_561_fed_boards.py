@@ -38,6 +38,7 @@ import csv
 import gzip
 import hashlib
 import re
+import sys
 import zipfile
 from collections.abc import Iterator, Mapping
 from dataclasses import dataclass, field
@@ -127,6 +128,17 @@ _TITLE_OR_ROLE_ONLY_RE = re.compile(
 )
 _PAREN_NOTE_RE = re.compile(r"\s*\([^)]*\)\s*")
 _DISTRICT_NUM_RE = re.compile(r"district\s*0?(\d{1,2})", re.I)
+_MIN_VALID_DATE = date(1900, 1, 1)
+_MAX_VALID_DATE = date(2100, 12, 31)
+_CSV_FIELD_SIZE_LIMIT = min(sys.maxsize, 10 * 1024 * 1024)
+
+
+def _ensure_csv_field_size_limit() -> None:
+    if csv.field_size_limit() < _CSV_FIELD_SIZE_LIMIT:
+        csv.field_size_limit(_CSV_FIELD_SIZE_LIMIT)
+
+
+_ensure_csv_field_size_limit()
 
 FED_DISTRICT_BANK_NAMES: Mapping[int, str] = {
     1: "Federal Reserve Bank of Boston",
@@ -198,7 +210,12 @@ def parse_fvra_date(raw: object) -> date | None:
     # Strip trailing time portion if present.
     token = text.split(" ", 1)[0]
     if len(token) == 10 and token[4] == "-" and token[7] == "-":
-        return parse_date(token, formats=("%Y-%m-%d",), min_date=date(1980, 1, 1))
+        return parse_date(
+            token,
+            formats=("%Y-%m-%d",),
+            min_date=date(1980, 1, 1),
+            max_date=_MAX_VALID_DATE,
+        )
     m_short = re.fullmatch(r"(\d{1,2})/(\d{1,2})/(\d{2})", token)
     if m_short:
         month, day, yy = int(m_short.group(1)), int(m_short.group(2)), int(m_short.group(3))
@@ -211,6 +228,7 @@ def parse_fvra_date(raw: object) -> date | None:
         token,
         formats=("%m/%d/%Y", "%Y-%m-%d", "%Y/%m/%d"),
         min_date=date(1980, 1, 1),
+        max_date=_MAX_VALID_DATE,
     )
 
 
@@ -275,6 +293,7 @@ def extract_ferc_561_company(company_field: object, description: object) -> str:
 
 
 def _iter_csv_dicts(path: Path) -> Iterator[dict[str, str]]:
+    _ensure_csv_field_size_limit()
     is_gz = path.name.lower().endswith(".gz")
     opener = gzip.open if is_gz else Path.open
     with opener(path, "rt", encoding="utf-8-sig", errors="replace", newline="") as handle:  # type: ignore[operator]
@@ -318,7 +337,11 @@ def _iter_ferc_561_rows(path: Path, pin_sha: str) -> Iterator[dict[str, Any]]:
         docket_id = dockets_match.group(0).upper() if dockets_match else ""
         cal_yr_raw = rec.get("calendar_year") or rec.get("calendar_year_parsed") or ""
         cal_yr = _parse_4digit_year(cal_yr_raw)
-        filed_dt = parse_date(rec.get("filed_date"))
+        filed_dt = parse_date(
+            rec.get("filed_date"),
+            min_date=_MIN_VALID_DATE,
+            max_date=_MAX_VALID_DATE,
+        )
 
         yield {
             "row_num": row_num,
@@ -433,6 +456,7 @@ def _iter_gao_fvra_zip(path: Path, pin_sha: str) -> Iterator[dict[str, Any]]:
                 continue
             lname = mp.name.lower()
             with open_zip_member_bounded_text(zf, info, label=label) as txt:
+                _ensure_csv_field_size_limit()
                 reader = csv.DictReader(txt)
                 for row_num, raw_row in enumerate(reader, start=2):
                     rec = {

@@ -40,6 +40,7 @@ import gzip
 import io
 import re
 import sqlite3
+import sys
 import zipfile
 from collections.abc import Iterator, Mapping
 from dataclasses import dataclass, field
@@ -111,9 +112,19 @@ _ALLOWED_BASE_PERSON_SYSTEMS: tuple[str, ...] = (
     "opm_plum_appointee",
 )
 _MIN_FACA_DATE = date(1972, 1, 1)
+_MAX_FACA_DATE = date(2100, 12, 31)
 _EPOCH_ORDINAL = date(1970, 1, 1).toordinal()
 _SQLITE_BATCH_SIZE = 20_000
 _ARROW_BATCH_SIZE = 25_000
+_CSV_FIELD_SIZE_LIMIT = min(sys.maxsize, 10 * 1024 * 1024)
+
+
+def _ensure_csv_field_size_limit() -> None:
+    if csv.field_size_limit() < _CSV_FIELD_SIZE_LIMIT:
+        csv.field_size_limit(_CSV_FIELD_SIZE_LIMIT)
+
+
+_ensure_csv_field_size_limit()
 
 
 def _date_to_days(d: date | None) -> int | None:
@@ -240,6 +251,7 @@ def _iter_csv_text_rows(text_stream: io.TextIOBase) -> Iterator[tuple[dict[str, 
                 continue
             yield col_map, _parse_pipe_row_realigned(line, expected, affil_idx)
     else:
+        _ensure_csv_field_size_limit()
         headers = [clean_text(c) for c in next(csv.reader([stripped_header]))]
         col_map = _strip_pii_columns_from_header(headers)
         reader = csv.reader(text_stream)
@@ -312,8 +324,16 @@ def _extract_committee_meta_from_rows(
         ag_abbr = clean_text(_get("agency abbr")).upper()
         ag_name = clean_agency_text(_get("agency name"))
         fy = _normalize_fiscal_year(_get("fiscal year"))
-        est_date = parse_date(_get("original establishment date"), min_date=_MIN_FACA_DATE)
-        term_date = parse_date(_get("actual termination date"), min_date=_MIN_FACA_DATE)
+        est_date = parse_date(
+            _get("original establishment date"),
+            min_date=_MIN_FACA_DATE,
+            max_date=_MAX_FACA_DATE,
+        )
+        term_date = parse_date(
+            _get("actual termination date"),
+            min_date=_MIN_FACA_DATE,
+            max_date=_MAX_FACA_DATE,
+        )
 
         existing = committees_by_id.get(cid)
         if existing is None or (fy is not None and (existing.get("fy") or 0) <= fy):
@@ -503,8 +523,16 @@ def _extract_member_rows_from_iter(
         rep_group = _scrub_contact_pii(_get("represented group"))
         designation = _scrub_contact_pii(_get("member designation"))
         appt_type = _scrub_contact_pii(_get("appointment type"))
-        start_dt = parse_date(_get("appointment start date"), min_date=_MIN_FACA_DATE)
-        end_dt = parse_date(_get("appointment end date"), min_date=_MIN_FACA_DATE)
+        start_dt = parse_date(
+            _get("appointment start date"),
+            min_date=_MIN_FACA_DATE,
+            max_date=_MAX_FACA_DATE,
+        )
+        end_dt = parse_date(
+            _get("appointment end date"),
+            min_date=_MIN_FACA_DATE,
+            max_date=_MAX_FACA_DATE,
+        )
         if start_dt is not None and end_dt is not None and end_dt < start_dt:
             end_dt = None
 

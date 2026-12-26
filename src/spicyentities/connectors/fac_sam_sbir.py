@@ -38,6 +38,7 @@ import csv
 import gzip
 import io
 import re
+import sys
 from collections.abc import Iterator, Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime
@@ -135,6 +136,17 @@ _CMS_PAC_RE = re.compile(r"^[0-9]{10}$")
 _CMS_CCN_RE = re.compile(r"^[0-9A-Z]{6}$")
 _STATE_US_RE = re.compile(r"^[A-Z]{2}$")
 _REMOTE_SCHEME_RE = re.compile(r"(?i)^\s*(?:[a-z][a-z0-9+.-]+:/{1,2}|(?:md|motherduck):)")
+_CSV_FIELD_SIZE_LIMIT = min(sys.maxsize, 10 * 1024 * 1024)
+_MIN_VALID_DATE = date(1900, 1, 1)
+_MAX_VALID_DATE = date(2100, 12, 31)
+
+
+def _ensure_csv_field_size_limit() -> None:
+    if csv.field_size_limit() < _CSV_FIELD_SIZE_LIMIT:
+        csv.field_size_limit(_CSV_FIELD_SIZE_LIMIT)
+
+
+_ensure_csv_field_size_limit()
 
 _PLACEHOLDER_9DIGIT: frozenset[str] = frozenset(
     {
@@ -319,6 +331,7 @@ def _iter_csv_dict(path: Path) -> Iterator[tuple[int, dict[str, str]]]:
 
 
 def _yield_dict_rows(fh: io.TextIOBase) -> Iterator[tuple[int, dict[str, str]]]:
+    _ensure_csv_field_size_limit()
     reader = csv.DictReader(fh)
     if not reader.fieldnames:
         return
@@ -921,6 +934,7 @@ class FacSamSbirConnector:
         cms_pacs_emitted: dict[str, str] = {
             pac: "publishable" for pac in pac_to_anchor
         }
+        cms_pac_id_claim_indices: dict[str, list[int]] = {}
         cms_ccn_to_pacs_batch: dict[str, set[str]] = {
             ccn: set(pacs) for ccn, pacs in ccn_to_pacs.items()
         }
@@ -936,12 +950,16 @@ class FacSamSbirConnector:
             loc: str,
         ) -> tuple[str, str]:
             if pac_id in pac_to_anchor:
-                if audience == "internal_evidence_only":
+                if (
+                    audience == "internal_evidence_only"
+                    and cms_pacs_emitted.get(pac_id) != "internal_evidence_only"
+                ):
                     cms_pacs_emitted[pac_id] = "internal_evidence_only"
                 _oid, asys, aid = pac_to_anchor[pac_id]
                 return asys, aid
             obs_key = f"cms-pac:{pac_id}"
             existing = entity_obs_by_key.get(obs_key)
+            prev_aud = cms_pacs_emitted.get(pac_id)
             if existing is None:
                 entity_obs_by_key[obs_key] = {
                     "obs_key": obs_key,
@@ -963,13 +981,14 @@ class FacSamSbirConnector:
                     "evidence_locator": loc,
                 }
                 cms_pacs_emitted[pac_id] = audience
-            elif audience == "internal_evidence_only":
+            elif audience == "internal_evidence_only" and prev_aud != "internal_evidence_only":
                 # Least-public downgrade: if flagged as SNF trust on any row, keep strictly internal!
                 existing["audience"] = "internal_evidence_only"
                 cms_pacs_emitted[pac_id] = "internal_evidence_only"
             ckey = ("cms_pac_id", pac_id, "cms_pac_id", pac_id)
             if ckey not in seen_id_claims:
                 seen_id_claims.add(ckey)
+                row_idx = len(id_claim_rows)
                 id_claim_rows.append(
                     {
                         "entity_kind": "organization",
@@ -987,10 +1006,10 @@ class FacSamSbirConnector:
                         "evidence_locator": loc,
                     }
                 )
-            elif cms_pacs_emitted[pac_id] == "internal_evidence_only":
-                for row in id_claim_rows:
-                    if row["anchor_system"] == "cms_pac_id" and row["anchor_identifier"] == pac_id:
-                        row["audience"] = "internal_evidence_only"
+                cms_pac_id_claim_indices.setdefault(pac_id, []).append(row_idx)
+            elif audience == "internal_evidence_only" and prev_aud != "internal_evidence_only":
+                for row_idx in cms_pac_id_claim_indices.get(pac_id, ()):
+                    id_claim_rows[row_idx]["audience"] = "internal_evidence_only"
             return ("cms_pac_id", pac_id)
 
         # 4a. CMS PECOS enrollments (PAC -> CCN non-merge-key)
@@ -1081,8 +1100,17 @@ class FacSamSbirConnector:
                 owner_st_raw = clean_text(row.get("STATE - OWNER")).upper()
                 owner_st = owner_st_raw if _STATE_US_RE.fullmatch(owner_st_raw) else None
                 assoc_dt = (
-                    parse_date(row.get("ASSOCIATION DATE - OWNER"), formats=("%m/%d/%Y", "%Y-%m-%d"))
-                    or parse_iso_date(row.get("ASSOCIATION DATE - OWNER"))
+                    parse_date(
+                        row.get("ASSOCIATION DATE - OWNER"),
+                        formats=("%m/%d/%Y", "%Y-%m-%d"),
+                        min_date=_MIN_VALID_DATE,
+                        max_date=_MAX_VALID_DATE,
+                    )
+                    or parse_iso_date(
+                        row.get("ASSOCIATION DATE - OWNER"),
+                        min_date=_MIN_VALID_DATE,
+                        max_date=_MAX_VALID_DATE,
+                    )
                     or ctx.as_of
                 )
                 pct = clean_text(row.get("PERCENTAGE OWNERSHIP"))
@@ -1227,6 +1255,11 @@ class FacSamSbirConnector:
             if ckey in seen_id_claims:
                 continue
             seen_id_claims.add(ckey)
+            effective_aud = (
+                "internal_evidence_only"
+                if (asys == "cms_pac_id" and cms_pacs_emitted.get(aid) == "internal_evidence_only")
+                else aud
+            )
             id_claim_rows.append(
                 {
                     "entity_kind": "organization",
@@ -1237,7 +1270,7 @@ class FacSamSbirConnector:
                     "is_primary": False,
                     "valid_from": None,
                     "valid_through": None,
-                    "audience": aud,
+                    "audience": effective_aud,
                     "evidence_grade": grade,
                     "method_version": FAC_SAM_SBIR_METHOD_VERSION,
                     "source_sha256": sha,

@@ -628,10 +628,9 @@ class DolOlmsPersuadersConnector:
         )
 
         id_claim_rows: list[dict[str, Any]] = []
-        seen_id_claims: set[tuple[str, str, str]] = set()
+        seen_id_claims: set[str] = set()
         pending_id_claims: list[tuple[str, str, str, str, str, str]] = []
         batch_olms_oids: dict[str, set[str]] = {}
-        batch_olms_anchors: dict[str, set[tuple[str, str]]] = {}
         rel_agg: dict[tuple[str, str, str, str, date], dict[str, Any]] = {}
         jq_rows: list[dict[str, Any]] = []
         queued_mentions: set[str] = set()
@@ -646,7 +645,6 @@ class DolOlmsPersuadersConnector:
             loc_meta: Mapping[str, Any],
         ) -> None:
             batch_olms_oids.setdefault(olms_num, set()).add(oid)
-            batch_olms_anchors.setdefault(olms_num, set()).add((anchor_sys, anchor_id))
             ev_loc = (
                 f"dol-olms:dol_olms_persuaders@sha256:{pin_sha}"
                 f"#{compact_json(loc_meta)}"
@@ -840,20 +838,17 @@ class DolOlmsPersuadersConnector:
                 if last_obs > existing["last_observed_on"]:
                     existing["last_observed_on"] = last_obs
 
-        # Emit secondary olms_file_num id_claims ONLY when 1-entity unique in-batch AND non-colliding with base_identifiers!
-        for oid, anchor_sys, anchor_id, olms_num, p_sha, ev_loc in pending_id_claims:
-            if (
-                len(batch_olms_oids.get(olms_num, ())) > 1
-                or len(batch_olms_anchors.get(olms_num, ())) > 1
-            ):
+        # Emit secondary olms_file_num id_claims ONLY when 1-entity unique in-batch AND absent from base_identifiers!
+        for _oid, anchor_sys, anchor_id, olms_num, p_sha, ev_loc in sorted(
+            pending_id_claims, key=lambda item: (item[3], item[1], item[2], item[5])
+        ):
+            if len(batch_olms_oids.get(olms_num, ())) > 1:
                 continue
-            existing_owners = base_olms_owners.get(olms_num, set())
-            if existing_owners - {oid} or oid in existing_owners:
+            if base_olms_owners.get(olms_num):
                 continue
-            key = (anchor_sys, anchor_id, olms_num)
-            if key in seen_id_claims:
+            if olms_num in seen_id_claims:
                 continue
-            seen_id_claims.add(key)
+            seen_id_claims.add(olms_num)
             id_claim_rows.append(
                 {
                     "entity_kind": "organization",

@@ -560,10 +560,9 @@ class FccBroadcast323Connector:
         )
 
         id_claim_rows: list[dict[str, Any]] = []
-        seen_id_claims: set[tuple[str, str, str]] = set()
+        seen_id_claims: set[str] = set()
         pending_id_claims: list[tuple[str, str, str, str, date, date | None, str, str]] = []
         batch_fac_oids: dict[str, set[str]] = {}
-        batch_fac_anchors: dict[str, set[tuple[str, str]]] = {}
         rel_agg: dict[tuple[str, str, str, date], dict[str, Any]] = {}
         jq_rows: list[dict[str, Any]] = []
         queued_mentions: set[str] = set()
@@ -604,7 +603,6 @@ class FccBroadcast323Connector:
                 )
                 if snapshot_tag == "current":
                     batch_fac_oids.setdefault(fac_id, set()).add(oid)
-                    batch_fac_anchors.setdefault(fac_id, set()).add((subj_sys, subj_id))
                     pending_id_claims.append(
                         (oid, subj_sys, subj_id, fac_id, valid_from, valid_through, pin_sha, ev_locator)
                     )
@@ -738,20 +736,17 @@ class FccBroadcast323Connector:
                         snapshot_tag="prior_2023_10_01",
                     )
 
-        # Emit secondary fcc_facility_id id_claims ONLY when 1-entity unique in-batch AND non-colliding with base_identifiers!
-        for oid, subj_sys, subj_id, fac_id, v_from, v_through, p_sha, ev_loc in pending_id_claims:
-            if (
-                len(batch_fac_oids.get(fac_id, ())) > 1
-                or len(batch_fac_anchors.get(fac_id, ())) > 1
-            ):
+        # Emit secondary fcc_facility_id id_claims ONLY when 1-entity unique in-batch AND absent from base_identifiers!
+        for _oid, subj_sys, subj_id, fac_id, v_from, v_through, p_sha, ev_loc in sorted(
+            pending_id_claims, key=lambda item: (item[3], item[1], item[2], item[7])
+        ):
+            if len(batch_fac_oids.get(fac_id, ())) > 1:
                 continue
-            existing_owners = base_fac_owners.get(fac_id, set())
-            if existing_owners - {oid} or oid in existing_owners:
+            if base_fac_owners.get(fac_id):
                 continue
-            id_key = (subj_sys, subj_id, fac_id)
-            if id_key in seen_id_claims:
+            if fac_id in seen_id_claims:
                 continue
-            seen_id_claims.add(id_key)
+            seen_id_claims.add(fac_id)
             id_claim_rows.append(
                 {
                     "entity_kind": "organization",

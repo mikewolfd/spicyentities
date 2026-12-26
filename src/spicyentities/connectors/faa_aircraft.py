@@ -353,8 +353,7 @@ def _probe_base_orgs_for_faa(
         ).fetchall():
             base_n_num_owners.setdefault(str(sid_raw), set()).add(str(oid_raw))
 
-        base_fa_anchors: set[tuple[str, str]] = set()
-        base_fa_anchor_to_oid: dict[tuple[str, str], str] = {}
+        fa_anchor_oids: dict[tuple[str, str], set[str]] = {}
         for oid_raw, sid_raw in con.execute(
             f"""
             SELECT DISTINCT o.org_id, i.source_identifier
@@ -370,9 +369,16 @@ def _probe_base_orgs_for_faa(
             """
         ).fetchall():
             if sid_raw:
-                key = ("federal_agencies", str(sid_raw))
-                base_fa_anchors.add(key)
-                base_fa_anchor_to_oid[key] = str(oid_raw)
+                fa_anchor_oids.setdefault(("federal_agencies", str(sid_raw)), set()).add(
+                    str(oid_raw)
+                )
+
+        base_fa_anchor_to_oid: dict[tuple[str, str], str] = {
+            key: next(iter(oids))
+            for key, oids in fa_anchor_oids.items()
+            if len(oids) == 1
+        }
+        base_fa_anchors: set[tuple[str, str]] = set(base_fa_anchor_to_oid)
 
         if not cand_ckeys:
             return {}, {}, base_fa_anchors, base_fa_anchor_to_oid, base_n_num_owners
@@ -616,10 +622,9 @@ class FaaAircraftConnector:
         fa_index = load_federal_agency_index(ctx.base_tables)
 
         id_claim_rows: list[dict[str, Any]] = []
-        seen_claims: set[tuple[str, str, str]] = set()
+        seen_claims: set[str] = set()
         pending_id_claims: list[tuple[str, str, str, str, date | None, date | None, str, str]] = []
         batch_n_oids: dict[str, set[str]] = {}
-        batch_n_anchors: dict[str, set[tuple[str, str]]] = {}
         jq_rows: list[dict[str, Any]] = []
         queued_mentions: set[str] = set()
 
@@ -664,7 +669,6 @@ class FaaAircraftConnector:
                 )
                 grade = "E2" if mode == "exact_federal_agency" else "E3"
                 batch_n_oids.setdefault(n_num, set()).add(oid)
-                batch_n_anchors.setdefault(n_num, set()).add((anc_sys, anc_id))
                 pending_id_claims.append(
                     (oid, anc_sys, anc_id, n_num, cert_date, exp_date, grade, ev_loc)
                 )
@@ -707,20 +711,18 @@ class FaaAircraftConnector:
                         }
                     )
 
-        # Emit secondary faa_n_number id_claims ONLY when 1-entity unique in-batch AND non-colliding with base_identifiers!
-        for oid, anc_sys, anc_id, n_num, c_dt, e_dt, grade, ev_loc in pending_id_claims:
-            if (
-                len(batch_n_oids.get(n_num, ())) > 1
-                or len(batch_n_anchors.get(n_num, ())) > 1
-            ):
+        # Emit secondary faa_n_number id_claims ONLY when 1-entity unique in-batch AND absent from base_identifiers!
+        # Sort by (n_num, grade, anchor_sys, anchor_id, ev_loc) so E2 exact_federal_agency is preferred deterministically.
+        for _oid, anc_sys, anc_id, n_num, c_dt, e_dt, grade, ev_loc in sorted(
+            pending_id_claims, key=lambda item: (item[3], item[6], item[1], item[2], item[7])
+        ):
+            if len(batch_n_oids.get(n_num, ())) > 1:
                 continue
-            existing_owners = base_n_num_owners.get(n_num, set())
-            if existing_owners - {oid} or oid in existing_owners:
+            if base_n_num_owners.get(n_num):
                 continue
-            claim_key = (anc_sys, anc_id, n_num)
-            if claim_key in seen_claims:
+            if n_num in seen_claims:
                 continue
-            seen_claims.add(claim_key)
+            seen_claims.add(n_num)
             id_claim_rows.append(
                 {
                     "entity_kind": "organization",

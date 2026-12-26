@@ -1449,10 +1449,9 @@ class EpaTriConnector:
                 ys = str(year_raw).strip()
                 if ys.endswith(".0"):
                     ys = ys[:-2]
-                try:
-                    year = int(ys)
-                except ValueError:
+                if not ys.isascii() or not ys.isdigit():
                     continue
+                year = int(ys)
             if not (1900 <= year <= 2100):
                 continue
             frs_id = str(frs_raw or "").strip() or None

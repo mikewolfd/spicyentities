@@ -550,10 +550,9 @@ class NrcReactorsConnector:
         )
 
         id_claim_rows: list[dict[str, Any]] = []
-        seen_id_claims: set[tuple[str, str, str]] = set()
+        seen_id_claims: set[str] = set()
         pending_id_claims: list[tuple[str, str, str, str, date, date | None, str]] = []
         batch_docket_oids: dict[str, set[str]] = {}
-        batch_docket_anchors: dict[str, set[tuple[str, str]]] = {}
         rel_agg: dict[tuple[str, str, str, date], dict[str, Any]] = {}
         jq_rows: list[dict[str, Any]] = []
         queued_mentions: set[str] = set()
@@ -596,7 +595,6 @@ class NrcReactorsConnector:
                         f"nrc:nrc_operating_reactors@sha256:{pin_sha}#{compact_json(loc_meta)}"
                     )
                     batch_docket_oids.setdefault(docket, set()).add(oid)
-                    batch_docket_anchors.setdefault(docket, set()).add((subj_sys, subj_id))
                     pending_id_claims.append(
                         (oid, subj_sys, subj_id, docket, valid_from, valid_through, ev_locator)
                     )
@@ -681,20 +679,17 @@ class NrcReactorsConnector:
                 else:
                     existing["observation_count"] += 1
 
-        # Emit secondary nrc_docket id_claims ONLY when 1-entity unique in-batch AND non-colliding with base_identifiers!
-        for oid, subj_sys, subj_id, docket, v_from, v_through, ev_loc in pending_id_claims:
-            if (
-                len(batch_docket_oids.get(docket, ())) > 1
-                or len(batch_docket_anchors.get(docket, ())) > 1
-            ):
+        # Emit secondary nrc_docket id_claims ONLY when 1-entity unique in-batch AND absent from base_identifiers!
+        for _oid, subj_sys, subj_id, docket, v_from, v_through, ev_loc in sorted(
+            pending_id_claims, key=lambda item: (item[3], item[1], item[2], item[6])
+        ):
+            if len(batch_docket_oids.get(docket, ())) > 1:
                 continue
-            existing_owners = base_docket_owners.get(docket, set())
-            if existing_owners - {oid} or oid in existing_owners:
+            if base_docket_owners.get(docket):
                 continue
-            id_key = (subj_sys, subj_id, docket)
-            if id_key in seen_id_claims:
+            if docket in seen_id_claims:
                 continue
-            seen_id_claims.add(id_key)
+            seen_id_claims.add(docket)
             id_claim_rows.append(
                 {
                     "entity_kind": "organization",

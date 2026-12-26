@@ -1257,7 +1257,16 @@ class FacSamSbirConnector:
             seen_id_claims.add(ckey)
             effective_aud = (
                 "internal_evidence_only"
-                if (asys == "cms_pac_id" and cms_pacs_emitted.get(aid) == "internal_evidence_only")
+                if (
+                    (asys == "cms_pac_id" and cms_pacs_emitted.get(aid) == "internal_evidence_only")
+                    or (
+                        ssys == "cms_ccn"
+                        and any(
+                            cms_pacs_emitted.get(p) == "internal_evidence_only"
+                            for p in cms_ccn_to_pacs_batch.get(sid, ())
+                        )
+                    )
+                )
                 else aud
             )
             id_claim_rows.append(

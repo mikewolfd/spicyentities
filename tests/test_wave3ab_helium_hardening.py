@@ -240,6 +240,74 @@ def test_fac_sam_sbir_snf_trust_downgrades_cms_ccn_and_primary_id_claim(tmp_path
     assert rels[0]["audience"] == "internal_evidence_only"
 
 
+def test_fac_sam_sbir_base_sam_anchored_snf_trust_downgrades_cms_ccn(tmp_path: Path) -> None:
+    """Base-anchored non-cms_pac_id org (e.g. sam) flagged SNF trust downgrades its cms_ccn claim."""
+    base_tables = _write_base_orgs_with_redirects(
+        tmp_path / "base",
+        orgs=[("org:trust_sam", "OAKRIDGE TRUST HOLDINGS LLC", "FL", "sam", "TRUSTUEI0001")],
+        extra_ids=[("org:trust_sam", "cms_pac_id", "0000007777", False)],
+    )
+    enr_csv = tmp_path / "cms_enrollments_base_sam.csv"
+    enr_csv.write_text(
+        "ASSOCIATE ID,ORGANIZATION NAME,CCN,STATE\n"
+        "0000007777,OAKRIDGE TRUST HOLDINGS LLC,015777,FL\n"
+        "0000008888,SUNSHINE PROVIDER INC,015888,FL\n",
+        encoding="utf-8",
+    )
+    own_csv = tmp_path / "cms_owners_base_sam.csv"
+    own_csv.write_text(
+        "ASSOCIATE ID,ORGANIZATION NAME,ASSOCIATE ID - OWNER,TYPE - OWNER,"
+        "ROLE CODE - OWNER,ROLE TEXT - OWNER,ASSOCIATION DATE - OWNER,"
+        "ORGANIZATION NAME - OWNER,STATE - OWNER,PERCENTAGE OWNERSHIP,"
+        "TRUST OR TRUSTEE - OWNER\n"
+        "0000008888,SUNSHINE PROVIDER INC,0000007777,O,34,"
+        "5% OR GREATER DIRECT OWNERSHIP INTEREST,02/01/2024,"
+        "OAKRIDGE TRUST HOLDINGS LLC,FL,100,Y\n",
+        encoding="utf-8",
+    )
+
+    conn = FacSamSbirConnector()
+    pins = {
+        "cms_pecos_enrollments": _pin_file(enr_csv, "cms_pecos_enrollments"),
+        "cms_pecos_owners": _pin_file(own_csv, "cms_pecos_owners"),
+    }
+    out = conn.extract(
+        ConnectorContext(
+            as_of=AS_OF,
+            base_tables=base_tables,
+            scratch_dir=tmp_path / "scratch",
+            input_pins=pins,
+        )
+    )
+    _validate_connector_output_duckdb(
+        conn,
+        out,
+        allowed_source_shas=frozenset(p.sha256 for p in pins.values()),
+        allow_tier2_mint=True,
+    )
+
+    claims = out.id_claim.to_pylist()
+    sam_ccn = [
+        c
+        for c in claims
+        if c["anchor_system"] == "sam"
+        and c["anchor_identifier"] == "TRUSTUEI0001"
+        and c["source_system"] == "cms_ccn"
+    ]
+    assert len(sam_ccn) == 1
+    assert sam_ccn[0]["source_identifier"] == "015777"
+    assert sam_ccn[0]["audience"] == "internal_evidence_only"
+
+    # Healthy sibling CCN stays publishable.
+    healthy_ccn = [
+        c
+        for c in claims
+        if c["source_system"] == "cms_ccn" and c["source_identifier"] == "015888"
+    ]
+    assert len(healthy_ccn) == 1
+    assert healthy_ccn[0]["audience"] == "publishable"
+
+
 def test_fac_sam_sbir_snf_trust_downgrade_o1_performance(tmp_path: Path) -> None:
     """Verify O(1) index prevents quadratic slowdown when thousands of enrolled PACs are downgraded."""
     n_trusts = 2_500
@@ -620,6 +688,317 @@ def test_dol_olms_cross_anchor_and_base_owner_redirect_dedupe(tmp_path: Path) ->
     ]
 
 
+def test_same_entity_multi_anchor_resolution_emits_single_deterministic_id_claim(
+    tmp_path: Path,
+) -> None:
+    """Same canonical org resolved via 2 primary anchors emits 1 deterministic id_claim (never 0 or 2)."""
+    # 1. FAA: federal_agencies (E2) + redirected sam (E3) on the SAME canonical org:usda!
+    # Also verify ambiguous duplicate federal_agencies primary key across 2 orgs is dropped fail-closed.
+    base_faa = _write_base_orgs_with_redirects(
+        tmp_path / "base_faa_multi",
+        orgs=[
+            ("org:usda", "Department of Agriculture", "DC", "federal_agencies", "agriculture-department"),
+            ("org:dup1", "Department of Energy", "DC", "federal_agencies", "energy-department"),
+            ("org:dup2", "Department of Energy Duplicate", "DC", "federal_agencies", "energy-department"),
+        ],
+        extra_ids=[("org:usda_old", "sam", "USDAUEI00001", True)],
+        redirects=[("org:usda_old", "org:usda")],
+    )
+    faa_master = tmp_path / "MASTER.txt"
+    faa_master.write_text(
+        "N-NUMBER,TYPE REGISTRANT,NAME,CITY,STATE,COUNTRY,CERT ISSUE DATE,EXPIRATION DATE,UNIQUE ID\n"
+        # Put TYPE 3 (sam E3) BEFORE TYPE 5 (federal_agencies E2) to prove deterministic E2 preference!
+        "50005,3,Department of Agriculture,WASHINGTON,DC,US,20200101,20290101,U1\n"
+        "50005,5,U.S. Department of Agriculture,WASHINGTON,DC,US,20200101,20290101,U2\n"
+        # Ambiguous duplicate federal_agencies primary key (org:dup1 & org:dup2) -> dropped!
+        "60006,5,U.S. Department of Energy,WASHINGTON,DC,US,20200101,20290101,U3\n",
+        encoding="utf-8",
+    )
+    faa_conn = FaaAircraftConnector()
+    faa_pin = _pin_file(faa_master, "faa_releasable_aircraft")
+    faa_out = faa_conn.extract(
+        ConnectorContext(
+            as_of=AS_OF,
+            base_tables=base_faa,
+            scratch_dir=tmp_path / "s_faa",
+            input_pins={"faa_releasable_aircraft": faa_pin},
+        )
+    )
+    _validate_connector_output_duckdb(
+        faa_conn, faa_out, allowed_source_shas=frozenset({faa_pin.sha256}), allow_tier2_mint=True
+    )
+    faa_claims = faa_out.id_claim.to_pylist()
+    assert len(faa_claims) == 1
+    assert faa_claims[0]["anchor_system"] == "federal_agencies"
+    assert faa_claims[0]["anchor_identifier"] == "agriculture-department"
+    assert faa_claims[0]["source_identifier"] == "N50005"
+    assert faa_claims[0]["evidence_grade"] == "E2"
+
+    # 2. NRC: redirected multi-primary (sec on org:old -> org:cur, ferc_cid on org:cur)
+    # Place redirected sec row BEFORE ferc_cid row so state match hits sec while cross-state hits ferc_cid.
+    base_nrc_dir = tmp_path / "base_nrc_multi"
+    base_nrc_dir.mkdir(parents=True, exist_ok=True)
+    pq.write_table(
+        pa.table(
+            {
+                "org_id": ["org:cur"],
+                "canonical_name": ["Unified Nuclear LLC"],
+                "state": ["IL"],
+                "status": ["active"],
+                "audience": ["publishable"],
+            }
+        ),
+        base_nrc_dir / "organizations.parquet",
+    )
+    pq.write_table(
+        pa.table(
+            {
+                "entity_kind": ["organization", "organization"],
+                "org_id": ["org:old", "org:cur"],
+                "person_id": pa.array([None, None], type=pa.string()),
+                "source_system": ["sec", "ferc_cid"],
+                "source_identifier": ["0009999999", "C000900"],
+                "is_primary": [True, True],
+                "audience": ["publishable", "publishable"],
+                "valid_from": pa.array([None, None], type=pa.date32()),
+                "valid_through": pa.array([None, None], type=pa.date32()),
+            }
+        ),
+        base_nrc_dir / "entity-identifiers.parquet",
+    )
+    pq.write_table(
+        pa.table({"superseded_id": ["org:old"], "current_id": ["org:cur"]}),
+        base_nrc_dir / "entity-redirects.parquet",
+    )
+    base_nrc = {
+        "linked/organizations": base_nrc_dir / "organizations.parquet",
+        "linked/entity-identifiers": base_nrc_dir / "entity-identifiers.parquet",
+        "linked/entity-redirects": base_nrc_dir / "entity-redirects.parquet",
+    }
+    wb_nrc = openpyxl.Workbook()
+    ws_nrc = wb_nrc.active
+    ws_nrc.append(
+        [
+            "Plant Name, Unit Number",
+            "Docket Number",
+            "License Number",
+            "Licensee",
+            "Location",
+            "Operating License Issued",
+            "Operating License Expires",
+            "Year of Update",
+        ]
+    )
+    ws_nrc.append(["Unified Unit 1", "05000900", "NPF-90", "Unified Nuclear LLC", "Byron, IL", "01/01/2020", "01/01/2050", 2025])
+    ws_nrc.append(["Unified Unit 1", "05000900", "NPF-90", "Unified Nuclear LLC", "", "01/01/2020", "01/01/2050", 2025])
+    nrc_xlsx = tmp_path / "nrc_multi_anchor.xlsx"
+    wb_nrc.save(nrc_xlsx)
+    nrc_conn = NrcReactorsConnector()
+    nrc_pin = _pin_file(nrc_xlsx, "nrc_operating_reactors")
+    nrc_out = nrc_conn.extract(
+        ConnectorContext(
+            as_of=AS_OF,
+            base_tables=base_nrc,
+            scratch_dir=tmp_path / "s_nrc",
+            input_pins={"nrc_operating_reactors": nrc_pin},
+        )
+    )
+    _validate_connector_output_duckdb(
+        nrc_conn, nrc_out, allowed_source_shas=frozenset({nrc_pin.sha256}), allow_tier2_mint=True
+    )
+    nrc_rels = nrc_out.rel_claim.to_pylist()
+    assert {(r["subject_system"], r["subject_identifier"]) for r in nrc_rels} == {
+        ("sec", "0009999999"),
+        ("ferc_cid", "C000900"),
+    }
+    nrc_claims = nrc_out.id_claim.to_pylist()
+    assert len(nrc_claims) == 1
+    assert nrc_claims[0]["anchor_system"] == "ferc_cid"
+    assert nrc_claims[0]["anchor_identifier"] == "C000900"
+    assert nrc_claims[0]["source_identifier"] == "05000900"
+
+    # 3. FCC 323: redirected multi-primary (state_charter on org:old -> org:cur, fcc_frn on org:cur)
+    base_fcc_dir = tmp_path / "base_fcc_multi"
+    base_fcc_dir.mkdir(parents=True, exist_ok=True)
+    pq.write_table(
+        pa.table(
+            {
+                "org_id": ["org:cur"],
+                "canonical_name": ["UNIFIED RADIO CORP."],
+                "state": ["MO"],
+                "status": ["active"],
+                "audience": ["publishable"],
+            }
+        ),
+        base_fcc_dir / "organizations.parquet",
+    )
+    pq.write_table(
+        pa.table(
+            {
+                "entity_kind": ["organization", "organization"],
+                "org_id": ["org:old", "org:cur"],
+                "person_id": pa.array([None, None], type=pa.string()),
+                "source_system": ["state_charter", "fcc_frn"],
+                "source_identifier": ["US-MO|999999", "0009999999"],
+                "is_primary": [True, True],
+                "audience": ["publishable", "publishable"],
+                "valid_from": pa.array([None, None], type=pa.date32()),
+                "valid_through": pa.array([None, None], type=pa.date32()),
+            }
+        ),
+        base_fcc_dir / "entity-identifiers.parquet",
+    )
+    pq.write_table(
+        pa.table({"superseded_id": ["org:old"], "current_id": ["org:cur"]}),
+        base_fcc_dir / "entity-redirects.parquet",
+    )
+    base_fcc = {
+        "linked/organizations": base_fcc_dir / "organizations.parquet",
+        "linked/entity-identifiers": base_fcc_dir / "entity-identifiers.parquet",
+        "linked/entity-redirects": base_fcc_dir / "entity-redirects.parquet",
+    }
+    wb_fcc = openpyxl.Workbook()
+    ws_fcc = wb_fcc.active
+    ws_fcc.title = "Tables 1 and 2"
+    ws_fcc.append([None] * 10)
+    ws_fcc.append(
+        [
+            "Call Sign (as of December 2024)",
+            "10/1/2023 Call Sign (if different)",
+            "FCC ID",
+            "City",
+            "State",
+            "Metro 1-100",
+            "Metro 101+",
+            "Outside Metro",
+            "Licensee (as of December 2024)",
+            "10/1/2023 Licensee",
+        ]
+    )
+    ws_fcc.append(["KUNI", "", 900, "ST LOUIS", "MO", 1, 0, 0, "UNIFIED RADIO CORP.", "UNIFIED RADIO CORP."])
+    ws_fcc.append(["KUNI", "", 900, "ST LOUIS", "", 1, 0, 0, "UNIFIED RADIO CORP.", ""])
+    bio_fcc = io.BytesIO()
+    wb_fcc.save(bio_fcc)
+    fcc_zip = tmp_path / "fcc_multi_anchor.zip"
+    with zipfile.ZipFile(fcc_zip, "w") as zf:
+        zf.writestr("323 Spreadsheets/AM Commercial.xlsx", bio_fcc.getvalue())
+    fcc_conn = FccBroadcast323Connector()
+    fcc_pin = _pin_file(fcc_zip, "fcc_323_commercial")
+    fcc_out = fcc_conn.extract(
+        ConnectorContext(
+            as_of=AS_OF,
+            base_tables=base_fcc,
+            scratch_dir=tmp_path / "s_fcc",
+            input_pins={"fcc_323_commercial": fcc_pin},
+        )
+    )
+    _validate_connector_output_duckdb(
+        fcc_conn, fcc_out, allowed_source_shas=frozenset({fcc_pin.sha256}), allow_tier2_mint=True
+    )
+    fcc_rels = fcc_out.rel_claim.to_pylist()
+    assert {(r["subject_system"], r["subject_identifier"]) for r in fcc_rels} == {
+        ("state_charter", "US-MO|999999"),
+        ("fcc_frn", "0009999999"),
+    }
+    fcc_claims = fcc_out.id_claim.to_pylist()
+    assert len(fcc_claims) == 1
+    assert fcc_claims[0]["anchor_system"] == "fcc_frn"
+    assert fcc_claims[0]["anchor_identifier"] == "0009999999"
+    assert fcc_claims[0]["source_identifier"] == "900"
+
+    # 4. DOL OLMS: redirected multi-primary (state_charter on org:old -> org:cur, sec on org:cur)
+    base_olms_dir = tmp_path / "base_olms_multi"
+    base_olms_dir.mkdir(parents=True, exist_ok=True)
+    pq.write_table(
+        pa.table(
+            {
+                "org_id": ["org:cur"],
+                "canonical_name": ["UNIFIED PERSUADERS INC."],
+                "state": ["PA"],
+                "status": ["active"],
+                "audience": ["publishable"],
+            }
+        ),
+        base_olms_dir / "organizations.parquet",
+    )
+    pq.write_table(
+        pa.table(
+            {
+                "entity_kind": ["organization", "organization"],
+                "org_id": ["org:old", "org:cur"],
+                "person_id": pa.array([None, None], type=pa.string()),
+                "source_system": ["state_charter", "sec"],
+                "source_identifier": ["US-PA|999999", "0007777777"],
+                "is_primary": [True, True],
+                "audience": ["publishable", "publishable"],
+                "valid_from": pa.array([None, None], type=pa.date32()),
+                "valid_through": pa.array([None, None], type=pa.date32()),
+            }
+        ),
+        base_olms_dir / "entity-identifiers.parquet",
+    )
+    pq.write_table(
+        pa.table({"superseded_id": ["org:old"], "current_id": ["org:cur"]}),
+        base_olms_dir / "entity-redirects.parquet",
+    )
+    base_olms = {
+        "linked/organizations": base_olms_dir / "organizations.parquet",
+        "linked/entity-identifiers": base_olms_dir / "entity-identifiers.parquet",
+        "linked/entity-redirects": base_olms_dir / "entity-redirects.parquet",
+    }
+    olms_jsonl = tmp_path / "olms_multi_anchor.jsonl"
+    olms_jsonl.write_text(
+        "\n".join(
+            json.dumps(r)
+            for r in (
+                {
+                    "formFiled": "LM-20",
+                    "rptId": 901,
+                    "srNum": 900,
+                    "yrCovered": 2024,
+                    "empLabOrg": "UNIFIED PERSUADERS INC.",
+                    "subLabOrg": "CLIENT ONE CORP.",
+                    "state": "PA",
+                },
+                {
+                    "formFiled": "LM-20",
+                    "rptId": 902,
+                    "srNum": 900,
+                    "yrCovered": 2024,
+                    "empLabOrg": "UNIFIED PERSUADERS INC.",
+                    "subLabOrg": "CLIENT TWO CORP.",
+                    "state": "",
+                },
+            )
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    olms_conn = DolOlmsPersuadersConnector()
+    olms_pin = _pin_file(olms_jsonl, "olms_lm2021_engagements")
+    olms_out = olms_conn.extract(
+        ConnectorContext(
+            as_of=AS_OF,
+            base_tables=base_olms,
+            scratch_dir=tmp_path / "s_olms",
+            input_pins={"olms_lm2021_engagements": olms_pin},
+        )
+    )
+    _validate_connector_output_duckdb(
+        olms_conn, olms_out, allowed_source_shas=frozenset({olms_pin.sha256}), allow_tier2_mint=True
+    )
+    olms_rels = olms_out.rel_claim.to_pylist()
+    assert {(r["subject_system"], r["subject_identifier"]) for r in olms_rels} == {
+        ("state_charter", "US-PA|999999"),
+        ("sec", "0007777777"),
+    }
+    olms_claims = olms_out.id_claim.to_pylist()
+    assert len(olms_claims) == 1
+    assert olms_claims[0]["anchor_system"] == "sec"
+    assert olms_claims[0]["anchor_identifier"] == "0007777777"
+    assert olms_claims[0]["source_identifier"] == "C-00900"
+
+
 # ---------------------------------------------------------------------------
 # WARNING 9: epa_tri invalid reporting_year bounds
 # ---------------------------------------------------------------------------
@@ -676,6 +1055,107 @@ def test_epa_tri_invalid_reporting_years_skipped_cleanly(tmp_path: Path) -> None
     assert len(rels) == 1
     assert rels[0]["valid_from"] == date(2023, 1, 1)
     assert rels[0]["valid_through"] == date(2023, 12, 31)
+
+    # String reporting_year column: reject "2_023", "+2023", non-ASCII digits, double ".0", OOB; admit clean strings!
+    str_vals = ["2_023", "+2023", "٢٠٢٣", "2023.0.0", "bad", "0", "10000", None, "2022.0", " 2023 "]
+    str_fac = tmp_path / "epa_tri_str_years.parquet"
+    pq.write_table(
+        pa.table(
+            {
+                "reporting_year": pa.array(str_vals, type=pa.string()),
+                "tri_facility_id": [f"77507CMCHM2000{chr(65 + i)}" for i in range(len(str_vals))],
+                "frs_id": ["110000000001"] * len(str_vals),
+                "facility_name": [f"Acme Str Plant {i}" for i in range(len(str_vals))],
+                "city": ["PASADENA"] * len(str_vals),
+                "state": ["TX"] * len(str_vals),
+                "naics_primary": ["325199"] * len(str_vals),
+                "standardized_parent_company_name": ["ACME CHEMICAL CORPORATION"] * len(str_vals),
+                "parent_company_db_num": [None] * len(str_vals),
+            }
+        ),
+        str_fac,
+    )
+    str_pin = _pin_file(str_fac, "epa_tri_facilities")
+    str_out = conn.extract(
+        ConnectorContext(
+            as_of=AS_OF,
+            base_tables=base_tables,
+            scratch_dir=tmp_path / "scratch_str",
+            input_pins={"epa_tri_facilities": str_pin},
+        )
+    )
+    _validate_connector_output_duckdb(
+        conn, str_out, allowed_source_shas=frozenset({str_pin.sha256}), allow_tier2_mint=True
+    )
+    assert {r["anchor_identifier"] for r in str_out.entity_obs.to_pylist()} == {
+        "tri-fac:77507CMCHM2000I",
+        "tri-fac:77507CMCHM2000J",
+    }
+
+    # Float reporting_year column: reject NaN, Inf, fractional 2023.5, OOB; admit exact integer 2024.0!
+    flt_vals = [float("nan"), float("inf"), 2023.5, 0.0, 10000.0, 2024.0]
+    flt_fac = tmp_path / "epa_tri_flt_years.parquet"
+    pq.write_table(
+        pa.table(
+            {
+                "reporting_year": pa.array(flt_vals, type=pa.float64()),
+                "tri_facility_id": [f"77507CMCHM3000{chr(65 + i)}" for i in range(len(flt_vals))],
+                "frs_id": ["110000000001"] * len(flt_vals),
+                "facility_name": [f"Acme Flt Plant {i}" for i in range(len(flt_vals))],
+                "city": ["PASADENA"] * len(flt_vals),
+                "state": ["TX"] * len(flt_vals),
+                "naics_primary": ["325199"] * len(flt_vals),
+                "standardized_parent_company_name": ["ACME CHEMICAL CORPORATION"] * len(flt_vals),
+                "parent_company_db_num": [None] * len(flt_vals),
+            }
+        ),
+        flt_fac,
+    )
+    flt_pin = _pin_file(flt_fac, "epa_tri_facilities")
+    flt_out = conn.extract(
+        ConnectorContext(
+            as_of=AS_OF,
+            base_tables=base_tables,
+            scratch_dir=tmp_path / "scratch_flt",
+            input_pins={"epa_tri_facilities": flt_pin},
+        )
+    )
+    _validate_connector_output_duckdb(
+        conn, flt_out, allowed_source_shas=frozenset({flt_pin.sha256}), allow_tier2_mint=True
+    )
+    assert [r["anchor_identifier"] for r in flt_out.entity_obs.to_pylist()] == [
+        "tri-fac:77507CMCHM3000F"
+    ]
+
+    # Bool reporting_year column: reject True and False cleanly!
+    bool_fac = tmp_path / "epa_tri_bool_years.parquet"
+    pq.write_table(
+        pa.table(
+            {
+                "reporting_year": pa.array([True, False], type=pa.bool_()),
+                "tri_facility_id": ["77507CMCHM4000A", "77507CMCHM4000B"],
+                "frs_id": ["110000000001", "110000000001"],
+                "facility_name": ["Acme Bool A", "Acme Bool B"],
+                "city": ["PASADENA", "PASADENA"],
+                "state": ["TX", "TX"],
+                "naics_primary": ["325199", "325199"],
+                "standardized_parent_company_name": ["ACME CHEMICAL CORPORATION"] * 2,
+                "parent_company_db_num": [None, None],
+            }
+        ),
+        bool_fac,
+    )
+    bool_pin = _pin_file(bool_fac, "epa_tri_facilities")
+    bool_out = conn.extract(
+        ConnectorContext(
+            as_of=AS_OF,
+            base_tables=base_tables,
+            scratch_dir=tmp_path / "scratch_bool",
+            input_pins={"epa_tri_facilities": bool_pin},
+        )
+    )
+    assert bool_out.entity_obs.num_rows == 0
+    assert bool_out.rel_claim.num_rows == 0
 
 
 # ---------------------------------------------------------------------------

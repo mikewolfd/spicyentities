@@ -622,6 +622,10 @@ def _verify_public_export(
     emit_legacy_v1: bool = False,
 ) -> dict[str, Any]:
     """Export publishable-only Parquet release into `stage_dir`, audit fail-closed, and verify digests."""
+    if not isinstance(emit_legacy_v1, bool):
+        raise TypeError(
+            f"emit_legacy_v1 must be a bool, got {type(emit_legacy_v1).__name__}"
+        )
     manifest = publish_public.export_public_release(
         catalog_dir,
         stage_dir,
@@ -978,6 +982,10 @@ def run_refresh(
     if not isinstance(enable_comment_bridge, bool):
         raise TypeError(
             f"enable_comment_bridge must be a bool, got {type(enable_comment_bridge).__name__}"
+        )
+    if not isinstance(emit_legacy_v1, bool):
+        raise TypeError(
+            f"emit_legacy_v1 must be a bool, got {type(emit_legacy_v1).__name__}"
         )
 
     started_at = _utc_now_iso()

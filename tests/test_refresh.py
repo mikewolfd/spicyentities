@@ -1679,3 +1679,7 @@ def test_run_refresh_explicit_emit_legacy_v1_opt_in(
     assert pub["plannedManifestKey"] == "spicyentities/publication.v1.json"
     assert pub["plannedManifestV2Key"] == "spicyentities/publication.v2.json"
     assert receipt["stages"]["verify"]["checks"]["publicExportAudit"]["hasLegacyV1"] is True
+
+    # Non-bool emit_legacy_v1 fails closed up front in run_refresh().
+    with pytest.raises(TypeError, match="emit_legacy_v1 must be a bool"):
+        refresh.run_refresh(mode="fixture", emit_legacy_v1="false")  # type: ignore[arg-type]

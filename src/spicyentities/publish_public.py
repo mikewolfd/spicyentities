@@ -5456,8 +5456,8 @@ def _write_sharded_public_table(
     amplification. Keeps `domain_col` physically inside every Parquet part and guarantees unique
     `(domain_col, shard_bucket)` tuples compatible with DDK and DocSpec.
     """
-    if max_shard_bytes < 1:
-        raise ValueError(f"shard_max_bytes must be >= 1, got {max_shard_bytes!r}")
+    if isinstance(max_shard_bytes, bool) or not isinstance(max_shard_bytes, int) or max_shard_bytes < 1:
+        raise ValueError(f"shard_max_bytes must be a positive integer >= 1, got {max_shard_bytes!r}")
     if domain_col not in tbl.column_names:
         raise ValueError(f"Cannot shard {table_name!r}: missing partition column {domain_col!r}")
     col = tbl[domain_col]
@@ -5629,6 +5629,7 @@ def _emit_publication_v2(
     r2_prefix: str = DEFAULT_R2_PREFIX,
     release_slug: str = "",
     v2_pre_sharded: Mapping[str, dict[str, Any]] | None = None,
+    defer_manifest_write: bool = False,
 ) -> dict[str, Any]:
     """Emit `publication.v2.json` with composite `(key, shard_bucket)` shards, optional CSR graph artifacts + active CSR + familyShards, optional derived tables, and optional static powerDiff."""
     pre_sharded = v2_pre_sharded or {}
@@ -5872,83 +5873,12 @@ def _emit_publication_v2(
     }
     v2_path = out_root / "publication.v2.json"
     staged_v2 = v2_path.with_name("publication.v2.json.tmp")
-    staged_v2.write_text(json.dumps(v2_manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8")
-    os.replace(staged_v2, v2_path)
 
-    if emit_graph_artifacts:
-        from spicyentities.entity_graph import export_csr_parquet
-
-        try:
-            csr_kwargs: dict[str, Any] = {
-                "emit_family_shards": True,
-                "max_family_shard_bytes": GRAPH_FAMILY_SHARD_MAX_BYTES,
-            }
-            if "emit_active_csr" in inspect.signature(export_csr_parquet).parameters:
-                csr_kwargs["emit_active_csr"] = True
-            csr_res = export_csr_parquet(out_root, release_dir, **csr_kwargs)
-        except BaseException:
-            v2_path.unlink(missing_ok=True)
-            raise
-        topo_rel = f"{rel_prefix}/graph_topology.parquet"
-        nodes_rel = f"{rel_prefix}/graph_nodes.parquet"
-        written_hashes[(release_dir / "graph_topology.parquet").resolve()] = csr_res["topology"]["sha256"]
-        written_hashes[(release_dir / "graph_nodes.parquet").resolve()] = csr_res["nodes"]["sha256"]
-        family_shards_manifest: dict[str, dict[str, Any]] = {}
-        for fam, fam_info in sorted((csr_res.get("family_shards") or {}).items()):
-            fam_rel = f"{rel_prefix}/{fam_info['rel_path']}"
-            written_hashes[Path(fam_info["path"]).resolve()] = fam_info["sha256"]
-            family_shards_manifest[fam] = {
-                "path": fam_rel,
-                "url": f"{clean_base}/{fam_rel}",
-                "sha256": fam_info["sha256"],
-                "bytes": int(fam_info["bytes"]),
-                "rows": int(fam_info["rows"]),
-            }
-        active_manifest: dict[str, dict[str, Any]] | None = None
-        if csr_res.get("active"):
-            act_res = csr_res["active"]
-            act_topo_rel = f"{rel_prefix}/{act_res['topology']['rel_path']}"
-            act_nodes_rel = f"{rel_prefix}/{act_res['nodes']['rel_path']}"
-            written_hashes[Path(act_res["topology"]["path"]).resolve()] = act_res["topology"]["sha256"]
-            written_hashes[Path(act_res["nodes"]["path"]).resolve()] = act_res["nodes"]["sha256"]
-            active_manifest = {
-                "topology": {
-                    "path": act_topo_rel,
-                    "url": f"{clean_base}/{act_topo_rel}",
-                    "sha256": act_res["topology"]["sha256"],
-                    "bytes": int(act_res["topology"]["bytes"]),
-                    "rows": int(act_res["topology"]["rows"]),
-                },
-                "nodes": {
-                    "path": act_nodes_rel,
-                    "url": f"{clean_base}/{act_nodes_rel}",
-                    "sha256": act_res["nodes"]["sha256"],
-                    "bytes": int(act_res["nodes"]["bytes"]),
-                    "rows": int(act_res["nodes"]["rows"]),
-                },
-            }
-        v2_manifest["graphArtifacts"] = {
-            "audience": "publishable",
-            "topology": {
-                "path": topo_rel,
-                "url": f"{clean_base}/{topo_rel}",
-                "sha256": csr_res["topology"]["sha256"],
-                "bytes": int(csr_res["topology"]["bytes"]),
-                "rows": int(csr_res["topology"]["rows"]),
-            },
-            "nodes": {
-                "path": nodes_rel,
-                "url": f"{clean_base}/{nodes_rel}",
-                "sha256": csr_res["nodes"]["sha256"],
-                "bytes": int(csr_res["nodes"]["bytes"]),
-                "rows": int(csr_res["nodes"]["rows"]),
-            },
-            **({"active": active_manifest} if active_manifest is not None else {}),
-            **({"familyShards": family_shards_manifest} if family_shards_manifest else {}),
-        }
+    def _commit_v2_manifest() -> None:
         staged_v2.write_text(json.dumps(v2_manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8")
         os.replace(staged_v2, v2_path)
 
+    # Emit derived tables BEFORE writing any publication.v2.json on disk (alpha_icon reads Parquet directly).
     if emit_derived_tables:
         from spicyentities.derived.alpha_icon import (
             ALPHA_ICON_METHOD_VERSION,
@@ -5989,6 +5919,7 @@ def _emit_publication_v2(
             os.replace(tmp_duc, duc_path)
         except BaseException:
             tmp_duc.unlink(missing_ok=True)
+            staged_v2.unlink(missing_ok=True)
             v2_path.unlink(missing_ok=True)
             raise
         duc_sha = _sha256_file(duc_path)
@@ -6009,29 +5940,141 @@ def _emit_publication_v2(
                 "stats": alpha_stats,
             },
         }
-        staged_v2.write_text(json.dumps(v2_manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8")
-        os.replace(staged_v2, v2_path)
 
-    if power_diff_prev_dir is not None:
-        from spicyentities.dossier import DossierSource
-        from spicyentities.power_diff import write_power_diff_artifacts
-
+    needs_on_disk_v2_for_consumers = emit_graph_artifacts or power_diff_prev_dir is not None
+    if needs_on_disk_v2_for_consumers:
+        # Never write an unaudited publication.v2.json claiming privacyAudit.passed == True.
+        # If no prior audit ran (default v2-only mode), run the fail-closed privacy audit BEFORE
+        # exposing publication.v2.json to export_csr_parquet() / DossierSource(), and remove it in
+        # finally when defer_manifest_write=True so only post-final-audit commit publishes it.
+        if v2_manifest["privacyAudit"].get("passed") is not True:
+            if audit_export_dir is _AUDIT_EXPORT_DIR_IMPL:
+                pre_consumer_audit = _audit_export_dir_impl(
+                    release_dir,
+                    require_zstd_and_sort=True,
+                    require_search_entities=True,
+                    known_hashes=written_hashes,
+                )
+            else:
+                pre_consumer_audit = audit_export_dir(
+                    release_dir,
+                    require_zstd_and_sort=True,
+                    require_search_entities=True,
+                )
+            v2_manifest["privacyAudit"] = {
+                **v2_manifest["privacyAudit"],
+                "passed": True,
+                "publishablePeople": pre_consumer_audit["publishablePeople"],
+                "publishableOrganizations": pre_consumer_audit["publishableOrganizations"],
+                "publishableRelationships": pre_consumer_audit["publishableRelationships"],
+                "publishableSearchEntities": pre_consumer_audit["publishableSearchEntities"],
+                "searchEntitiesAudited": pre_consumer_audit["searchEntitiesAudited"],
+                "verifiedAt": pre_consumer_audit["verifiedAt"],
+            }
         try:
-            pd_res = write_power_diff_artifacts(
-                DossierSource(public_dir=Path(power_diff_prev_dir)),
-                DossierSource(public_dir=out_root),
-                release_dir,
-                rel_prefix=rel_prefix,
-                base_url=clean_base,
-            )
+            _commit_v2_manifest()
+
+            if emit_graph_artifacts:
+                from spicyentities.entity_graph import export_csr_parquet
+
+                csr_kwargs: dict[str, Any] = {
+                    "emit_family_shards": True,
+                    "max_family_shard_bytes": GRAPH_FAMILY_SHARD_MAX_BYTES,
+                }
+                if "emit_active_csr" in inspect.signature(export_csr_parquet).parameters:
+                    csr_kwargs["emit_active_csr"] = True
+                csr_res = export_csr_parquet(out_root, release_dir, **csr_kwargs)
+                topo_rel = f"{rel_prefix}/graph_topology.parquet"
+                nodes_rel = f"{rel_prefix}/graph_nodes.parquet"
+                written_hashes[(release_dir / "graph_topology.parquet").resolve()] = csr_res["topology"]["sha256"]
+                written_hashes[(release_dir / "graph_nodes.parquet").resolve()] = csr_res["nodes"]["sha256"]
+                family_shards_manifest: dict[str, dict[str, Any]] = {}
+                for fam, fam_info in sorted((csr_res.get("family_shards") or {}).items()):
+                    fam_rel = f"{rel_prefix}/{fam_info['rel_path']}"
+                    written_hashes[Path(fam_info["path"]).resolve()] = fam_info["sha256"]
+                    family_shards_manifest[fam] = {
+                        "path": fam_rel,
+                        "url": f"{clean_base}/{fam_rel}",
+                        "sha256": fam_info["sha256"],
+                        "bytes": int(fam_info["bytes"]),
+                        "rows": int(fam_info["rows"]),
+                    }
+                active_manifest: dict[str, dict[str, Any]] | None = None
+                if csr_res.get("active"):
+                    act_res = csr_res["active"]
+                    act_topo_rel = f"{rel_prefix}/{act_res['topology']['rel_path']}"
+                    act_nodes_rel = f"{rel_prefix}/{act_res['nodes']['rel_path']}"
+                    written_hashes[Path(act_res["topology"]["path"]).resolve()] = act_res["topology"]["sha256"]
+                    written_hashes[Path(act_res["nodes"]["path"]).resolve()] = act_res["nodes"]["sha256"]
+                    active_manifest = {
+                        "topology": {
+                            "path": act_topo_rel,
+                            "url": f"{clean_base}/{act_topo_rel}",
+                            "sha256": act_res["topology"]["sha256"],
+                            "bytes": int(act_res["topology"]["bytes"]),
+                            "rows": int(act_res["topology"]["rows"]),
+                        },
+                        "nodes": {
+                            "path": act_nodes_rel,
+                            "url": f"{clean_base}/{act_nodes_rel}",
+                            "sha256": act_res["nodes"]["sha256"],
+                            "bytes": int(act_res["nodes"]["bytes"]),
+                            "rows": int(act_res["nodes"]["rows"]),
+                        },
+                    }
+                v2_manifest["graphArtifacts"] = {
+                    "audience": "publishable",
+                    "topology": {
+                        "path": topo_rel,
+                        "url": f"{clean_base}/{topo_rel}",
+                        "sha256": csr_res["topology"]["sha256"],
+                        "bytes": int(csr_res["topology"]["bytes"]),
+                        "rows": int(csr_res["topology"]["rows"]),
+                    },
+                    "nodes": {
+                        "path": nodes_rel,
+                        "url": f"{clean_base}/{nodes_rel}",
+                        "sha256": csr_res["nodes"]["sha256"],
+                        "bytes": int(csr_res["nodes"]["bytes"]),
+                        "rows": int(csr_res["nodes"]["rows"]),
+                    },
+                    **({"active": active_manifest} if active_manifest is not None else {}),
+                    **({"familyShards": family_shards_manifest} if family_shards_manifest else {}),
+                }
+                if power_diff_prev_dir is not None or not defer_manifest_write:
+                    _commit_v2_manifest()
+
+            if power_diff_prev_dir is not None:
+                from spicyentities.dossier import DossierSource
+                from spicyentities.power_diff import write_power_diff_artifacts
+
+                pd_res = write_power_diff_artifacts(
+                    DossierSource(public_dir=Path(power_diff_prev_dir)),
+                    DossierSource(public_dir=out_root),
+                    release_dir,
+                    rel_prefix=rel_prefix,
+                    base_url=clean_base,
+                )
+                for wpath, wsha in pd_res["written_files"].items():
+                    written_hashes[wpath] = wsha
+                v2_manifest["powerDiff"] = pd_res["powerDiff"]
+                if not defer_manifest_write:
+                    _commit_v2_manifest()
         except BaseException:
+            staged_v2.unlink(missing_ok=True)
             v2_path.unlink(missing_ok=True)
             raise
-        for wpath, wsha in pd_res["written_files"].items():
-            written_hashes[wpath] = wsha
-        v2_manifest["powerDiff"] = pd_res["powerDiff"]
-        staged_v2.write_text(json.dumps(v2_manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8")
-        os.replace(staged_v2, v2_path)
+        finally:
+            if defer_manifest_write:
+                staged_v2.unlink(missing_ok=True)
+                v2_path.unlink(missing_ok=True)
+    elif not defer_manifest_write:
+        try:
+            _commit_v2_manifest()
+        except BaseException:
+            staged_v2.unlink(missing_ok=True)
+            v2_path.unlink(missing_ok=True)
+            raise
     return v2_manifest
 
 
@@ -6059,6 +6102,14 @@ def export_public_release(
     if not isinstance(emit_legacy_v1, bool):
         raise ValueError(f"emit_legacy_v1 must be a bool, got {emit_legacy_v1!r}")
     explicit_shard_max_bytes = None if shard_max_bytes is _SHARD_MAX_BYTES_DEFAULT else shard_max_bytes
+    if explicit_shard_max_bytes is not None and (
+        isinstance(explicit_shard_max_bytes, bool)
+        or not isinstance(explicit_shard_max_bytes, int)
+        or explicit_shard_max_bytes < 1
+    ):
+        raise ValueError(
+            f"shard_max_bytes must be a positive integer >= 1 or None, got {explicit_shard_max_bytes!r}"
+        )
     will_emit_v2 = bool(
         emit_v2
         or explicit_shard_max_bytes is not None
@@ -6551,7 +6602,7 @@ def export_public_release(
         }
         if audit_report is not None
         else {
-            "passed": True,
+            "passed": False,
             "publishablePeople": people_pub_count,
             "publishableOrganizations": orgs_pub_count,
             "publishableRelationships": relationships_pub_count,
@@ -6595,6 +6646,7 @@ def export_public_release(
 
     if will_emit_v2:
         v2_path = out_root / "publication.v2.json"
+        staged_v2 = v2_path.with_name("publication.v2.json.tmp")
         try:
             v2_manifest = _emit_publication_v2(
                 v1_manifest=manifest,
@@ -6612,6 +6664,7 @@ def export_public_release(
                 r2_prefix=r2_prefix,
                 release_slug=release_slug,
                 v2_pre_sharded=v2_pre_sharded,
+                defer_manifest_write=True,
             )
             if not emit_legacy_v1:
                 # Defensive cleanup in case any superseded monolith was written.
@@ -6620,7 +6673,8 @@ def export_public_release(
                         mono_path = (release_dir / PUBLIC_TABLE_MAP[tname].output_filename).resolve()
                         mono_path.unlink(missing_ok=True)
                         written_hashes.pop(mono_path, None)
-            # Fail-closed privacy & sort-order audit covering all v2 shards, search_entities, and graph artifacts.
+            # Fail-closed privacy & sort-order audit covering all v2 shards, search_entities,
+            # derived tables, and CSR graph artifacts BEFORE committing final publication.v2.json.
             if audit_export_dir is _AUDIT_EXPORT_DIR_IMPL:
                 final_audit = _audit_export_dir_impl(
                     release_dir,
@@ -6634,27 +6688,28 @@ def export_public_release(
                     require_zstd_and_sort=True,
                     require_search_entities=True,
                 )
-        except BaseException:
             if not emit_legacy_v1:
-                v2_path.unlink(missing_ok=True)
+                v2_manifest["privacyAudit"] = {
+                    "passed": True,
+                    "publishablePeople": final_audit["publishablePeople"],
+                    "publishableOrganizations": final_audit["publishableOrganizations"],
+                    "publishableRelationships": final_audit["publishableRelationships"],
+                    "publishableSearchEntities": final_audit["publishableSearchEntities"],
+                    "searchEntitiesAudited": final_audit["searchEntitiesAudited"],
+                    "internalRowsDropped": internal_rows_dropped,
+                    "verifiedAt": final_audit["verifiedAt"],
+                }
+            staged_v2.write_text(json.dumps(v2_manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+            os.replace(staged_v2, v2_path)
+        except BaseException:
+            staged_v2.unlink(missing_ok=True)
+            v2_path.unlink(missing_ok=True)
+            if not emit_legacy_v1:
                 root_ledger_path.unlink(missing_ok=True)
                 if rel_ledger_path is not None:
                     rel_ledger_path.unlink(missing_ok=True)
             raise
         if not emit_legacy_v1:
-            v2_manifest["privacyAudit"] = {
-                "passed": True,
-                "publishablePeople": final_audit["publishablePeople"],
-                "publishableOrganizations": final_audit["publishableOrganizations"],
-                "publishableRelationships": final_audit["publishableRelationships"],
-                "publishableSearchEntities": final_audit["publishableSearchEntities"],
-                "searchEntitiesAudited": final_audit["searchEntitiesAudited"],
-                "internalRowsDropped": internal_rows_dropped,
-                "verifiedAt": final_audit["verifiedAt"],
-            }
-            staged_v2 = v2_path.with_name("publication.v2.json.tmp")
-            staged_v2.write_text(json.dumps(v2_manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8")
-            os.replace(staged_v2, v2_path)
             return v2_manifest
     return manifest
 
@@ -8349,8 +8404,12 @@ def _acquire_or_build_resolver_pack(
                 pack["zstSha256"] = zst_fdig.sha256
                 pack["zstBytes"] = zst_fdig.size
 
-        # Always pin publicationV2Sha256 in the resolver seal whenever publication.v2.json is present
-        # so v2-native HostedResolver/MCP clients never deadlock against a v1-only publicationSha256.
+        # In default v2-only mode (emit_legacy_v1=False), primary_sha is publication.v2.json's SHA-256
+        # so publicationSha256 == publicationV2Sha256 == sha256(publication.v2.json), unblocking
+        # spicy-regs@cabd1961c v2-native HostedResolver/MCP clients immediately. In opt-in dual mode
+        # (emit_legacy_v1=True), publicationSha256 remains v1's SHA-256 while publicationV2Sha256 is
+        # recorded alongside it (v2-native spicy-regs clients reading dual-mode releases require
+        # accepting publicationV2Sha256 or setting SPICYENTITIES_PUBLICATION_URL=.../publication.v1.json).
         if publication_v2_sha256 is not None:
             seal_doc = json.loads(seal_path.read_bytes())
             if not isinstance(seal_doc, dict):
@@ -9233,8 +9292,18 @@ def publish_catalog(
     """
     if not isinstance(emit_resolver_zst, bool):
         raise ValueError(f"emit_resolver_zst must be a bool, got {emit_resolver_zst!r}")
+    if not isinstance(emit_v2, bool):
+        raise ValueError(f"emit_v2 must be a bool, got {emit_v2!r}")
     if not isinstance(emit_legacy_v1, bool):
         raise ValueError(f"emit_legacy_v1 must be a bool, got {emit_legacy_v1!r}")
+    if shard_max_bytes is not _SHARD_MAX_BYTES_DEFAULT and shard_max_bytes is not None and (
+        isinstance(shard_max_bytes, bool)
+        or not isinstance(shard_max_bytes, int)
+        or shard_max_bytes < 1
+    ):
+        raise ValueError(
+            f"shard_max_bytes must be a positive integer >= 1 or None, got {shard_max_bytes!r}"
+        )
     if emit_legacy_v1 and not include_resolver_pack and not dry_run:
         raise ValueError("include_resolver_pack=False is only supported when dry_run=True")
     if not emit_legacy_v1 and include_resolver_pack:

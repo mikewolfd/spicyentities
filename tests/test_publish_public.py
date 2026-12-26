@@ -5381,7 +5381,10 @@ def test_forbidden_internal_tables_synced_with_schema_contract(tmp_path: Path) -
 
 @mock_aws
 def test_resolver_seal_pins_publication_v2_sha256_in_v2_only_and_dual_modes(tmp_path: Path) -> None:
-    """Resolver seal carries publication.v2.json SHA-256 in both default v2-only and dual v1+v2 modes (no MCP deadlock)."""
+    """Default v2-only mode seals publicationSha256 == publicationV2Sha256 == v2_sha (unblocking
+    spicy-regs@cabd1961c immediately); opt-in dual mode records publicationV2Sha256 alongside
+    publicationSha256 == v1_sha (v2-native spicy-regs clients reading dual-mode releases require
+    accepting publicationV2Sha256 or setting SPICYENTITIES_PUBLICATION_URL=.../publication.v1.json)."""
     cat_dir, _ = _build_synthetic_catalog(tmp_path / "compiled")
 
     # 1. Default v2-only export: publicationSha256 == publicationV2Sha256 == sha256(publication.v2.json)
@@ -5421,6 +5424,122 @@ def test_resolver_seal_pins_publication_v2_sha256_in_v2_only_and_dual_modes(tmp_
     )
     assert seal_dual["publicationSha256"] == dual_v1_sha
     assert seal_dual["publicationV2Sha256"] == dual_v2_sha
+
+
+def test_v2_manifest_never_persists_when_final_audit_or_atomic_commit_fails(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Fail-closed invariant: no publication.v2.json or .tmp survives if final_audit or os.replace fails."""
+    cat_dir, _ = _build_synthetic_catalog(tmp_path / "compiled", use_canonical_rel_keys=True)
+
+    # 1. Default v2-only mode: final_audit raises -> NO publication.v2.json, NO .tmp, NO coverage_ledger.json!
+    out_audit_fail = tmp_path / "out_v2_audit_fail"
+    observed_v2_during_audit: list[bool] = []
+
+    def _fail_audit_and_check_disk(rel_dir: Path, **kwargs: Any) -> dict[str, Any]:
+        observed_v2_during_audit.append((out_audit_fail / "publication.v2.json").exists())
+        raise pp.PrivacyAuditError("planted final_audit failure")
+
+    monkeypatch.setattr(pp, "audit_export_dir", _fail_audit_and_check_disk)
+    with pytest.raises(pp.PrivacyAuditError, match="planted final_audit failure"):
+        pp.export_public_release(cat_dir, out_audit_fail, published_at="2026-12-26T00:00:00Z")
+    assert observed_v2_during_audit == [False], "publication.v2.json must NEVER exist on disk before final_audit passes"
+    assert not (out_audit_fail / "publication.v2.json").exists()
+    assert not (out_audit_fail / "publication.v2.json.tmp").exists()
+    assert not (out_audit_fail / pp.COVERAGE_LEDGER_FILENAME).exists()
+
+    # 2. Default v2-only mode WITH emit_graph_artifacts=True: pre-CSR audit passes, final_audit fails ->
+    #    publication.v2.json was removed before final_audit AND neither v2 nor .tmp survives on disk!
+    monkeypatch.undo()
+    out_csr_audit_fail = tmp_path / "out_v2_csr_audit_fail"
+    orig_audit = pp.audit_export_dir
+    csr_audit_calls = 0
+    seen_v2_at_final: list[bool] = []
+
+    def _pass_first_fail_final(rel_dir: Path, **kwargs: Any) -> dict[str, Any]:
+        nonlocal csr_audit_calls
+        csr_audit_calls += 1
+        if csr_audit_calls == 1:
+            assert not (out_csr_audit_fail / "publication.v2.json").exists()
+            return orig_audit(rel_dir, **kwargs)
+        seen_v2_at_final.append((out_csr_audit_fail / "publication.v2.json").exists())
+        raise pp.PrivacyAuditError("planted post-CSR final_audit failure")
+
+    monkeypatch.setattr(pp, "audit_export_dir", _pass_first_fail_final)
+    with pytest.raises(pp.PrivacyAuditError, match="planted post-CSR final_audit failure"):
+        pp.export_public_release(
+            cat_dir,
+            out_csr_audit_fail,
+            published_at="2026-12-26T00:00:00Z",
+            emit_graph_artifacts=True,
+        )
+    assert csr_audit_calls == 2
+    assert seen_v2_at_final == [False]
+    assert not (out_csr_audit_fail / "publication.v2.json").exists()
+    assert not (out_csr_audit_fail / "publication.v2.json.tmp").exists()
+    assert not (out_csr_audit_fail / pp.COVERAGE_LEDGER_FILENAME).exists()
+
+    # 3. Default v2-only mode: os.replace onto publication.v2.json raises -> neither v2 nor .tmp remains!
+    monkeypatch.undo()
+    out_replace_fail = tmp_path / "out_v2_replace_fail"
+    orig_replace = pp.os.replace
+
+    def _fail_v2_replace(src: Any, dst: Any) -> None:
+        if Path(dst).name == "publication.v2.json":
+            raise OSError("simulated atomic commit failure")
+        orig_replace(src, dst)
+
+    monkeypatch.setattr(pp.os, "replace", _fail_v2_replace)
+    with pytest.raises(OSError, match="simulated atomic commit failure"):
+        pp.export_public_release(cat_dir, out_replace_fail, published_at="2026-12-26T00:00:00Z")
+    assert not (out_replace_fail / "publication.v2.json").exists()
+    assert not (out_replace_fail / "publication.v2.json.tmp").exists()
+    assert not (out_replace_fail / pp.COVERAGE_LEDGER_FILENAME).exists()
+
+    # 4. Dual mode (emit_legacy_v1=True, emit_v2=True): final_audit fails -> publication.v2.json & .tmp unlinked!
+    monkeypatch.undo()
+    out_dual_fail = tmp_path / "out_dual_fail"
+    dual_calls = 0
+
+    def _pass_v1_fail_v2(rel_dir: Path, **kwargs: Any) -> dict[str, Any]:
+        nonlocal dual_calls
+        dual_calls += 1
+        if dual_calls == 1:
+            return orig_audit(rel_dir, **kwargs)
+        raise pp.PrivacyAuditError("planted dual v2 final_audit failure")
+
+    monkeypatch.setattr(pp, "audit_export_dir", _pass_v1_fail_v2)
+    with pytest.raises(pp.PrivacyAuditError, match="planted dual v2 final_audit failure"):
+        pp.export_public_release(
+            cat_dir,
+            out_dual_fail,
+            published_at="2026-12-26T00:00:00Z",
+            emit_v2=True,
+            emit_legacy_v1=True,
+        )
+    assert not (out_dual_fail / "publication.v2.json").exists()
+    assert not (out_dual_fail / "publication.v2.json.tmp").exists()
+
+    # 5. Bool rejection on shard_max_bytes (Python bool is an int subclass).
+    monkeypatch.undo()
+    for bad_cap in (True, False, 0, -1):
+        with pytest.raises(ValueError, match="shard_max_bytes"):
+            pp.export_public_release(cat_dir, tmp_path / f"bad_cap_{bad_cap}", shard_max_bytes=bad_cap)
+        with pytest.raises(ValueError, match="shard_max_bytes"):
+            pp.publish_catalog(cat_dir, client=None, bucket="b", dry_run=True, shard_max_bytes=bad_cap)
+    with pytest.raises(ValueError, match="shard_max_bytes"):
+        pp._write_sharded_public_table(
+            pa.table({"org_kind": ["corporation"], "org_id": ["org:0000000000000001"]}),
+            table_name="organizations",
+            domain_col="org_kind",
+            sort_keys=("org_id",),
+            release_dir=tmp_path / "bad_direct_cap",
+            rel_prefix="releases/x",
+            clean_base="https://data.spicygov.ai/spicyentities",
+            max_shard_bytes=True,
+            written_hashes={},
+        )
 
 
 

@@ -437,6 +437,7 @@ class GleifCrosswalkConnector:
                 continue
 
             is_once = target_sys in once_systems
+            target_family_slug = target_sys.replace("_", "-")
             # Collect candidate pairs filtered to active base LEIs first (bounded memory).
             pairs_by_lei: dict[str, set[str]] = {}
             pairs_by_val_orgs: dict[str, set[str]] = {}
@@ -462,7 +463,7 @@ class GleifCrosswalkConnector:
                 oid, anchor_sys, anchor_id = lei_to_anchor[lei]
                 vals = sorted(pairs_by_lei[lei])
                 if is_once and len(vals) > 1:
-                    handle = mention_identifier(f"gleif-{target_sys}-multi", lei)
+                    handle = mention_identifier(f"gleif-{target_family_slug}-multi", lei)
                     loc = f"gleif:{pin_key}@sha256:{sha}#{compact_json({'lei': lei, 'count': len(vals)})}"
                     jq_rows.append(
                         {
@@ -500,7 +501,7 @@ class GleifCrosswalkConnector:
                     if is_once:
                         existing_org_vals = org_once_ids.get(oid, {}).get(target_sys, set())
                         if has_multi_holder or (existing_org_vals and val not in existing_org_vals):
-                            handle = mention_identifier(f"gleif-{target_sys}-clash", f"{lei}|{val}")
+                            handle = mention_identifier(f"gleif-{target_family_slug}-clash", f"{lei}|{val}")
                             jq_rows.append(
                                 {
                                     "record_kind": "review_queue",

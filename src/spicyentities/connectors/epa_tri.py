@@ -1112,14 +1112,18 @@ class EpaTriConnector:
     )
     raw_visual_review_ref: RawVisualReviewRef = field(
         default_factory=lambda: RawVisualReviewRef(
-            ticket_id="ss-wave3d-epa-tri",
-            review_doc_path="evaluation/visual-reviews/epa-tri-basic.md",
-            original_path="raw/epa-tri/tri_2024_us.zip",
-            original_sha256="f" * 64,
-            locator_or_page="2024_us.csv#record=2",
-            viewed_image_path="evaluation/visual-reviews/epa-tri-sample.png",
-            sample_limits="Phase A fixture-verified contract; full live EPA TRI Basic CSV visual review pinned prior to 3-INT Step 5.",
-            disposition="unresolved_gap",
+            ticket_id="ss-8ap4",
+            review_doc_path="artifacts/spicyentities-v73-visual-reviews/wave3a/epa_ghgp_parent_review.md",
+            original_path="raw/epa-ghgp/epa_ghgp_data_parent_company.xlsb",
+            original_sha256="5613dd8454b08deb160e3f1dec18c1a9b45464bc0ef8453c97989ea0d4fdbce2",
+            locator_or_page="xl/workbook.bin;xl/worksheets/sheet1.bin#row=0-6;epa_tri_facilities.parquet",
+            viewed_image_path="artifacts/spicyentities-v73-visual-reviews/wave3a/plates/wave3a_epa_ghgp_parent.svg",
+            sample_limits=(
+                "Full 14-sheet BIFF12 parse (136,585 rows, 13,043 distinct FRS IDs) of "
+                "epa_ghgp_data_parent_company.xlsb + verbatim inspection of 2023 sheet rows 0-6 "
+                "(FRS ID, parent HQ state/ZIP, ownership %) and EPA TRI facility metadata contract."
+            ),
+            disposition="valid",
         )
     )
     lineage_entry_ref: str = "evaluation/lineage.md#epa-tri"

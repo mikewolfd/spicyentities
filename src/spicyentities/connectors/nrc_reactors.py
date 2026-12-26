@@ -283,6 +283,52 @@ def iter_nrc_operating_reactors(source_path: Path | str) -> Iterator[dict[str, A
         wb.close()
 
 
+def _build_nrc_label_probe_sql(
+    *,
+    has_redirects: bool,
+    aud_sql: str,
+    vf_sql: str,
+    vt_sql: str,
+) -> str:
+    l_ckey_sql = corp_match_key_sql("l.label")
+    lbl_redir_join = (
+        "LEFT JOIN b_redir AS rl ON rl.superseded_id = l.entity_id" if has_redirects else ""
+    )
+    lbl_resolved_org = "COALESCE(rl.current_id, l.entity_id)" if has_redirects else "l.entity_id"
+    id_redir_join = (
+        "LEFT JOIN b_redir AS r ON r.superseded_id = i.org_id" if has_redirects else ""
+    )
+    id_resolved_org = "COALESCE(r.current_id, i.org_id)" if has_redirects else "i.org_id"
+    return f"""
+        WITH matched_labels AS (
+            SELECT {lbl_resolved_org} AS resolved_org_id, l.label
+            FROM b_labels AS l
+            {lbl_redir_join}
+            WHERE l.entity_kind = 'organization'
+              AND l.label_kind IN ('canonical', 'dba', 'alias')
+              AND {l_ckey_sql} IN (SELECT k FROM nrc_ckeys)
+        ),
+        ids_resolved AS (
+            SELECT {id_resolved_org} AS resolved_org_id,
+                   i.source_system, i.source_identifier
+            FROM b_ids AS i
+            {id_redir_join}
+            WHERE i.entity_kind = 'organization'
+              AND i.is_primary = TRUE
+              AND i.source_system IN ('ferc_cid', 'sec', 'sam', 'lei')
+              {aud_sql} {vf_sql} {vt_sql}
+              AND {id_resolved_org} IN (SELECT resolved_org_id FROM matched_labels)
+        )
+        SELECT o.org_id, ml.label, UPPER(COALESCE(o.state, '')) AS st,
+               i.source_system, i.source_identifier
+        FROM matched_labels AS ml
+        JOIN b_orgs AS o ON o.org_id = ml.resolved_org_id
+        JOIN ids_resolved AS i ON i.resolved_org_id = o.org_id
+        WHERE o.status IN ('active', 'inactive')
+          AND o.audience = 'publishable'
+    """
+
+
 def _probe_base_orgs_for_nrc(
     base_tables: Mapping[str, Path],
     *,
@@ -375,32 +421,13 @@ def _probe_base_orgs_for_nrc(
 
         if labels_path and Path(labels_path).is_file():
             register_parquet_view(con, "b_labels", Path(labels_path), reject_symlinks=True)
-            l_ckey_sql = corp_match_key_sql("l.label")
-            lbl_redir_join = (
-                "LEFT JOIN b_redir AS rl ON rl.superseded_id = l.entity_id"
-                if redir_join
-                else ""
+            label_sql = _build_nrc_label_probe_sql(
+                has_redirects=bool(redir_join),
+                aud_sql=aud_sql,
+                vf_sql=vf_sql,
+                vt_sql=vt_sql,
             )
-            lbl_resolved_org = "COALESCE(rl.current_id, l.entity_id)" if redir_join else "l.entity_id"
-            for oid_raw, lbl, st_raw, ssys_raw, sid_raw in con.execute(
-                f"""
-                SELECT o.org_id, l.label, UPPER(COALESCE(o.state, '')) AS st,
-                       i.source_system, i.source_identifier
-                FROM b_labels AS l
-                {lbl_redir_join}
-                JOIN b_orgs AS o ON o.org_id = {lbl_resolved_org}
-                JOIN b_ids AS i ON i.entity_kind = 'organization' AND i.is_primary = TRUE
-                {redir_join}
-                WHERE {resolved_org} = o.org_id
-                  AND l.entity_kind = 'organization'
-                  AND l.label_kind IN ('canonical', 'dba', 'alias')
-                  AND o.status IN ('active', 'inactive')
-                  AND o.audience = 'publishable'
-                  AND i.source_system IN ('ferc_cid', 'sec', 'sam', 'lei')
-                  {aud_sql} {vf_sql} {vt_sql}
-                  AND {l_ckey_sql} IN (SELECT k FROM nrc_ckeys)
-                """
-            ).fetchall():
+            for oid_raw, lbl, st_raw, ssys_raw, sid_raw in con.execute(label_sql).fetchall():
                 _add(str(lbl or ""), str(oid_raw), str(ssys_raw), str(sid_raw), str(st_raw or ""))
 
         base_docket_owners: dict[str, set[str]] = {}

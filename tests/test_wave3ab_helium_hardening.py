@@ -28,6 +28,7 @@ import gzip
 import hashlib
 import io
 import json
+import re
 import time
 import zipfile
 from datetime import date
@@ -37,16 +38,32 @@ from typing import Any
 import openpyxl
 import pyarrow as pa
 import pyarrow.parquet as pq
+import pytest
 
+from spicyentities import guards
 from spicyentities.connector_engine import _validate_connector_output_duckdb
-from spicyentities.connector_spec import ConnectorContext, ConnectorInputPin
+from spicyentities.connector_spec import (
+    ConnectorContext,
+    ConnectorInputPin,
+    validate_connector_registration,
+)
+from spicyentities.connectors._io import open_bounded_duckdb, register_parquet_view
 from spicyentities.connectors.canada_lobbying import CanadaLobbyingConnector
 from spicyentities.connectors.dol_form5500 import DolForm5500Connector
-from spicyentities.connectors.dol_olms_persuaders import DolOlmsPersuadersConnector
+from spicyentities.connectors.dol_olms_persuaders import (
+    DolOlmsPersuadersConnector,
+    _build_olms_label_probe_sql,
+)
 from spicyentities.connectors.epa_tri import EpaTriConnector
-from spicyentities.connectors.faa_aircraft import FaaAircraftConnector
+from spicyentities.connectors.faa_aircraft import (
+    FaaAircraftConnector,
+    _build_faa_label_probe_sql,
+)
 from spicyentities.connectors.fac_sam_sbir import FacSamSbirConnector
-from spicyentities.connectors.fcc_broadcast_323 import FccBroadcast323Connector
+from spicyentities.connectors.fcc_broadcast_323 import (
+    FccBroadcast323Connector,
+    _build_fcc_label_probe_sql,
+)
 from spicyentities.connectors.ferc_561_fed_boards import (
     Ferc561FedBoardsConnector,
     parse_fvra_date,
@@ -56,7 +73,10 @@ from spicyentities.connectors.gleif_crosswalk import (
     _normalize_target_value,
 )
 from spicyentities.connectors.gsa_faca import GsaFacaConnector
-from spicyentities.connectors.nrc_reactors import NrcReactorsConnector
+from spicyentities.connectors.nrc_reactors import (
+    NrcReactorsConnector,
+    _build_nrc_label_probe_sql,
+)
 from spicyentities.connectors.pcaob_form_ap import PcaobFormApConnector
 
 AS_OF = date(2026, 12, 26)
@@ -1716,3 +1736,364 @@ def test_bounded_dates_reject_9999_and_0001_sentinels_across_wave3ab(tmp_path: P
     rel_ferc = out_ferc.rel_claim.to_pylist()[0]
     assert rel_ferc["valid_from"] == AS_OF
     assert rel_ferc["last_observed_on"] == AS_OF
+
+
+# ---------------------------------------------------------------------------
+# P0 BLOCKER B2: Zero CROSS_PRODUCT in b_labels CTE probe + redirected label match
+# ---------------------------------------------------------------------------
+
+
+def test_b_labels_probe_explain_has_zero_cross_product_and_resolves_redirected_labels(
+    tmp_path: Path,
+) -> None:
+    """Verify all 4 connectors' b_labels SQL have zero CROSS_PRODUCT and resolve redirected labels."""
+    base_dir = tmp_path / "base_labels"
+    base_dir.mkdir(parents=True, exist_ok=True)
+
+    orgs_path = base_dir / "organizations.parquet"
+    ids_path = base_dir / "entity-identifiers.parquet"
+    labels_path = base_dir / "entity-labels.parquet"
+    redir_path = base_dir / "entity-redirects.parquet"
+
+    # Canonical names intentionally differ from input names so ONLY b_labels + b_redir resolves them!
+    pq.write_table(
+        pa.table(
+            {
+                "org_id": ["org:cur_faa", "org:cur_fcc", "org:cur_nrc", "org:cur_olms"],
+                "canonical_name": [
+                    "PARENT AVIATION HOLDINGS CORP",
+                    "PARENT BROADCAST HOLDINGS INC",
+                    "PARENT NUCLEAR HOLDINGS LLC",
+                    "PARENT CONSULTING HOLDINGS INC",
+                ],
+                "state": ["IL", "MO", "OH", "PA"],
+                "status": ["active", "active", "active", "active"],
+                "audience": ["publishable", "publishable", "publishable", "publishable"],
+            }
+        ),
+        orgs_path,
+    )
+    # Primary identifiers sit on superseded org_ids redirected to org:cur_*!
+    pq.write_table(
+        pa.table(
+            {
+                "entity_kind": ["organization"] * 4,
+                "org_id": ["org:old_id_faa", "org:old_id_fcc", "org:old_id_nrc", "org:old_id_olms"],
+                "person_id": pa.array([None] * 4, type=pa.string()),
+                "source_system": ["sam", "fcc_frn", "ferc_cid", "sec"],
+                "source_identifier": ["FAAUEI000001", "0001234567", "C000555", "0005555555"],
+                "is_primary": [True] * 4,
+                "audience": ["publishable"] * 4,
+                "valid_from": pa.array([None] * 4, type=pa.date32()),
+                "valid_through": pa.array([None] * 4, type=pa.date32()),
+            }
+        ),
+        ids_path,
+    )
+    # DBA/alias labels sit on DIFFERENT superseded org_ids redirected to org:cur_*!
+    pq.write_table(
+        pa.table(
+            {
+                "entity_id": [
+                    "org:old_lbl_faa",
+                    "org:old_lbl_fcc",
+                    "org:old_lbl_nrc",
+                    "org:old_lbl_olms",
+                ],
+                "entity_kind": ["organization"] * 4,
+                "label_kind": ["dba", "alias", "dba", "alias"],
+                "label": [
+                    "MIDWEST CHARTER JETS CORP",
+                    "HEARTLAND RADIO GROUP INC",
+                    "BUCKEYE NUCLEAR GENERATION LLC",
+                    "KEYSTONE LABOR ADVISORS INC",
+                ],
+                "tenure": [0, 0, 0, 0],
+                "valid_from": pa.array([None] * 4, type=pa.date32()),
+                "valid_through": pa.array([None] * 4, type=pa.date32()),
+            }
+        ),
+        labels_path,
+    )
+    pq.write_table(
+        pa.table(
+            {
+                "superseded_id": [
+                    "org:old_id_faa",
+                    "org:old_lbl_faa",
+                    "org:old_id_fcc",
+                    "org:old_lbl_fcc",
+                    "org:old_id_nrc",
+                    "org:old_lbl_nrc",
+                    "org:old_id_olms",
+                    "org:old_lbl_olms",
+                ],
+                "current_id": [
+                    "org:cur_faa",
+                    "org:cur_faa",
+                    "org:cur_fcc",
+                    "org:cur_fcc",
+                    "org:cur_nrc",
+                    "org:cur_nrc",
+                    "org:cur_olms",
+                    "org:cur_olms",
+                ],
+            }
+        ),
+        redir_path,
+    )
+    base_tables = {
+        "linked/organizations": orgs_path,
+        "linked/entity-identifiers": ids_path,
+        "linked/entity-labels": labels_path,
+        "linked/entity-redirects": redir_path,
+    }
+
+    # 1. Assert EXPLAIN has ZERO CROSS_PRODUCT for all 4 connectors (with AND without redirects).
+    con = open_bounded_duckdb()
+    try:
+        register_parquet_view(con, "b_orgs", orgs_path, reject_symlinks=True)
+        register_parquet_view(con, "b_ids", ids_path, reject_symlinks=True)
+        register_parquet_view(con, "b_labels", labels_path, reject_symlinks=True)
+        register_parquet_view(con, "b_redir", redir_path, reject_symlinks=True)
+        for tbl_name, key_val in (
+            ("faa_ckeys", "midwest charter jets"),
+            ("fcc_ckeys", "heartland radio group"),
+            ("nrc_ckeys", "buckeye nuclear generation"),
+            ("olms_ckeys", "keystone labor advisors"),
+        ):
+            con.register(tbl_name, pa.table({"k": pa.array([key_val], type=pa.string())}))
+
+        aud_sql = "AND i.audience = 'publishable'"
+        vf_sql = "AND (i.valid_from IS NULL OR i.valid_from <= CAST('2026-12-26' AS DATE))"
+        vt_sql = "AND (i.valid_through IS NULL OR i.valid_through >= CAST('2026-12-26' AS DATE))"
+        for name, sql_fn in (
+            ("faa_aircraft", _build_faa_label_probe_sql),
+            ("fcc_broadcast_323", _build_fcc_label_probe_sql),
+            ("nrc_reactors", _build_nrc_label_probe_sql),
+            ("dol_olms_persuaders", _build_olms_label_probe_sql),
+        ):
+            for has_redir in (True, False):
+                sql = sql_fn(
+                    has_redirects=has_redir,
+                    aud_sql=aud_sql,
+                    vf_sql=vf_sql,
+                    vt_sql=vt_sql,
+                )
+                plan = "\n".join(str(r[1]) for r in con.execute(f"EXPLAIN {sql}").fetchall())
+                assert "CROSS_PRODUCT" not in plan, (
+                    f"{name} (has_redirects={has_redir}) planned CROSS_PRODUCT:\n{plan}"
+                )
+    finally:
+        con.close()
+
+    # 2. Functional end-to-end verification across all 4 connectors via redirected b_labels + b_ids!
+    # FAA
+    faa_txt = tmp_path / "MASTER.txt"
+    faa_txt.write_text(
+        "N-NUMBER,TYPE REGISTRANT,NAME,CITY,STATE,COUNTRY,CERT ISSUE DATE,EXPIRATION DATE,UNIQUE ID\n"
+        "77701,3,MIDWEST CHARTER JETS CORP,CHICAGO,IL,US,20210101,20290101,U1\n",
+        encoding="utf-8",
+    )
+    faa_pin = _pin_file(faa_txt, "faa_releasable_aircraft")
+    faa_conn = FaaAircraftConnector()
+    faa_out = faa_conn.extract(
+        ConnectorContext(
+            as_of=AS_OF,
+            base_tables=base_tables,
+            scratch_dir=tmp_path / "s_lbl_faa",
+            input_pins={"faa_releasable_aircraft": faa_pin},
+        )
+    )
+    _validate_connector_output_duckdb(
+        faa_conn, faa_out, allowed_source_shas=frozenset({faa_pin.sha256}), allow_tier2_mint=True
+    )
+    assert [(c["anchor_system"], c["anchor_identifier"], c["source_identifier"]) for c in faa_out.id_claim.to_pylist()] == [
+        ("sam", "FAAUEI000001", "N77701")
+    ]
+
+    # FCC 323
+    wb_fcc = openpyxl.Workbook()
+    ws_fcc = wb_fcc.active
+    ws_fcc.title = "Tables 1 and 2"
+    ws_fcc.append([None] * 10)
+    ws_fcc.append(
+        [
+            "Call Sign (as of December 2024)",
+            "10/1/2023 Call Sign (if different)",
+            "FCC ID",
+            "City",
+            "State",
+            "Metro 1-100",
+            "Metro 101+",
+            "Outside Metro",
+            "Licensee (as of December 2024)",
+            "10/1/2023 Licensee",
+        ]
+    )
+    ws_fcc.append(["KHRG", "", 777, "ST LOUIS", "MO", 1, 0, 0, "HEARTLAND RADIO GROUP INC", "HEARTLAND RADIO GROUP INC"])
+    bio_fcc = io.BytesIO()
+    wb_fcc.save(bio_fcc)
+    fcc_zip = tmp_path / "fcc_lbl.zip"
+    with zipfile.ZipFile(fcc_zip, "w") as zf:
+        zf.writestr("323 Spreadsheets/AM Commercial.xlsx", bio_fcc.getvalue())
+    fcc_pin = _pin_file(fcc_zip, "fcc_323_commercial")
+    fcc_conn = FccBroadcast323Connector()
+    fcc_out = fcc_conn.extract(
+        ConnectorContext(
+            as_of=AS_OF,
+            base_tables=base_tables,
+            scratch_dir=tmp_path / "s_lbl_fcc",
+            input_pins={"fcc_323_commercial": fcc_pin},
+        )
+    )
+    _validate_connector_output_duckdb(
+        fcc_conn, fcc_out, allowed_source_shas=frozenset({fcc_pin.sha256}), allow_tier2_mint=True
+    )
+    assert [(c["anchor_system"], c["anchor_identifier"], c["source_identifier"]) for c in fcc_out.id_claim.to_pylist()] == [
+        ("fcc_frn", "0001234567", "777")
+    ]
+
+    # NRC
+    wb_nrc = openpyxl.Workbook()
+    ws_nrc = wb_nrc.active
+    ws_nrc.append(
+        [
+            "Plant Name, Unit Number",
+            "Docket Number",
+            "License Number",
+            "Licensee",
+            "Location",
+            "Operating License Issued",
+            "Operating License Expires",
+            "Year of Update",
+        ]
+    )
+    ws_nrc.append(["Buckeye Unit 1", "05000777", "NPF-77", "BUCKEYE NUCLEAR GENERATION LLC", "Oak Harbor, OH", "01/01/2020", "01/01/2050", 2025])
+    nrc_xlsx = tmp_path / "nrc_lbl.xlsx"
+    wb_nrc.save(nrc_xlsx)
+    nrc_pin = _pin_file(nrc_xlsx, "nrc_operating_reactors")
+    nrc_conn = NrcReactorsConnector()
+    nrc_out = nrc_conn.extract(
+        ConnectorContext(
+            as_of=AS_OF,
+            base_tables=base_tables,
+            scratch_dir=tmp_path / "s_lbl_nrc",
+            input_pins={"nrc_operating_reactors": nrc_pin},
+        )
+    )
+    _validate_connector_output_duckdb(
+        nrc_conn, nrc_out, allowed_source_shas=frozenset({nrc_pin.sha256}), allow_tier2_mint=True
+    )
+    assert [(c["anchor_system"], c["anchor_identifier"], c["source_identifier"]) for c in nrc_out.id_claim.to_pylist()] == [
+        ("ferc_cid", "C000555", "05000777")
+    ]
+
+    # DOL OLMS
+    olms_jsonl = tmp_path / "olms_lbl.jsonl"
+    olms_jsonl.write_text(
+        json.dumps(
+            {
+                "formFiled": "LM-20",
+                "rptId": 777,
+                "srNum": 777,
+                "yrCovered": 2024,
+                "empLabOrg": "KEYSTONE LABOR ADVISORS INC",
+                "subLabOrg": "CLIENT EMPLOYER CORP",
+                "state": "PA",
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    olms_pin = _pin_file(olms_jsonl, "olms_lm2021_engagements")
+    olms_conn = DolOlmsPersuadersConnector()
+    olms_out = olms_conn.extract(
+        ConnectorContext(
+            as_of=AS_OF,
+            base_tables=base_tables,
+            scratch_dir=tmp_path / "s_lbl_olms",
+            input_pins={"olms_lm2021_engagements": olms_pin},
+        )
+    )
+    _validate_connector_output_duckdb(
+        olms_conn, olms_out, allowed_source_shas=frozenset({olms_pin.sha256}), allow_tier2_mint=True
+    )
+    assert [(c["anchor_system"], c["anchor_identifier"], c["source_identifier"]) for c in olms_out.id_claim.to_pylist()] == [
+        ("sec", "0005555555", "C-00777")
+    ]
+
+
+# ---------------------------------------------------------------------------
+# gleif_crosswalk underscore -> hyphen org_mention grammar + epa_tri review ref
+# ---------------------------------------------------------------------------
+
+
+def test_gleif_crosswalk_hyphenates_underscore_target_sys_in_org_mention_handles(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Ensure underscore-bearing target systems (e.g. opencorporates_id) emit valid hyphenated org_mention IDs."""
+    orig_once = guards.once_per_entity_systems()
+    monkeypatch.setattr(
+        guards,
+        "once_per_entity_systems",
+        lambda: frozenset((*orig_once, "opencorporates_id")),
+    )
+    base_tables = _write_base_orgs_with_redirects(
+        tmp_path / "base_gleif_oc",
+        orgs=[
+            ("org:lei1", "Alpha Global Ltd", "DE", "lei", "5493001KJTIIGC8Y1R12"),
+            ("org:lei2", "Beta Global Ltd", "DE", "lei", "5493001KJTIIGC8Y1R99"),
+        ],
+    )
+    oc_csv = tmp_path / "gleif_oc_clash.csv"
+    oc_csv.write_text(
+        "LEI,OPENCORPORATESID\n"
+        # LEI 1 has TWO distinct opencorporates_id values -> triggers gleif-opencorporates-id-multi
+        "5493001KJTIIGC8Y1R12,us_de/11111\n"
+        "5493001KJTIIGC8Y1R12,us_de/22222\n"
+        # LEI 2 shares us_de/22222 with LEI 1 -> triggers gleif-opencorporates-id-clash
+        "5493001KJTIIGC8Y1R99,us_de/22222\n",
+        encoding="utf-8",
+    )
+
+    conn = GleifCrosswalkConnector()
+    pin = _pin_file(oc_csv, "gleif_oc")
+    out = conn.extract(
+        ConnectorContext(
+            as_of=AS_OF,
+            base_tables=base_tables,
+            scratch_dir=tmp_path / "scratch",
+            input_pins={"gleif_oc": pin},
+        )
+    )
+    _validate_connector_output_duckdb(
+        conn, out, allowed_source_shas=frozenset({pin.sha256}), allow_tier2_mint=True
+    )
+
+    jq = out.judgement_or_queue.to_pylist()
+    assert len(jq) == 2
+    handles = [r["left_source_identifier"] for r in jq]
+    assert any(h.startswith("gleif-opencorporates-id-multi:") for h in handles)
+    assert any(h.startswith("gleif-opencorporates-id-clash:") for h in handles)
+    for h in handles:
+        assert "_" not in h
+        assert re.fullmatch(guards.MENTION_IDENTIFIER_PATTERN, h), f"Invalid mention ID: {h!r}"
+
+
+def test_epa_tri_default_visual_review_ref_is_verified_and_clean() -> None:
+    conn = EpaTriConnector()
+    assert validate_connector_registration(conn) == []
+    vref = conn.raw_visual_review_ref
+    assert vref.ticket_id == "ss-8ap4"
+    assert vref.disposition == "valid"
+    assert vref.original_sha256 == "5613dd8454b08deb160e3f1dec18c1a9b45464bc0ef8453c97989ea0d4fdbce2"
+    assert vref.original_sha256 != "f" * 64
+    for field_val in (
+        vref.review_doc_path,
+        vref.original_path,
+        vref.viewed_image_path,
+    ):
+        assert not Path(field_val).is_absolute()
+        assert not field_val.startswith("/")

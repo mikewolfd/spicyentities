@@ -321,53 +321,65 @@ def _is_official_gov_url(url: str) -> bool:
     return False
 
 
+MAX_SPOT_RECONCILIATION_RECEIPT_BYTES = 1 * 1024 * 1024  # 1 MiB fail-closed receipt ceiling
+
+
 def validate_spot_reconciliation_receipt(
     receipt: GovSpotReconciliationReceipt | Path,
     *,
-    expected_mirror_sha256: str,
-    feed_key: str,
+    expected_mirror_sha256: str | None = None,
+    feed_key: str | None = None,
 ) -> GovSpotReconciliationReceipt:
     """Validate a 25-row ``.gov`` spot-reconciliation receipt fail-closed."""
     obj: GovSpotReconciliationReceipt
+    label_key = feed_key if feed_key is not None else "<config>"
     if isinstance(receipt, Path):
         try:
             safe_receipt = assert_safe_local_path(
                 receipt,
-                label=f"spot_reconciliation_receipt[{feed_key}]",
+                label=f"spot_reconciliation_receipt[{label_key}]",
                 require_file=True,
             )
+            file_size = safe_receipt.stat().st_size
+            if file_size > MAX_SPOT_RECONCILIATION_RECEIPT_BYTES:
+                raise ThirdPartyMirrorRefusedError(
+                    f"Spot-reconciliation receipt for mirror {label_key!r} exceeds "
+                    f"{MAX_SPOT_RECONCILIATION_RECEIPT_BYTES} bytes ({file_size} bytes)"
+                )
             raw = json.loads(safe_receipt.read_text(encoding="utf-8"))
-        except (ValueError, OSError, json.JSONDecodeError, UnicodeDecodeError) as exc:
+        except ThirdPartyMirrorRefusedError:
+            raise
+        except (ValueError, OSError, json.JSONDecodeError, UnicodeDecodeError, RecursionError) as exc:
             raise ThirdPartyMirrorRefusedError(
-                f"Invalid or unreadable spot-reconciliation receipt for mirror {feed_key!r}: {exc}"
+                f"Invalid or unreadable spot-reconciliation receipt for mirror {label_key!r}: {exc}"
             ) from exc
         if not isinstance(raw, Mapping):
             raise ThirdPartyMirrorRefusedError(
-                f"Malformed spot-reconciliation receipt JSON for {feed_key!r}"
+                f"Malformed spot-reconciliation receipt JSON for {label_key!r}"
             )
         sample_locs = raw.get("sample_locators")
         if not isinstance(sample_locs, list) or not all(isinstance(x, str) for x in sample_locs):
             raise ThirdPartyMirrorRefusedError(
-                f"Spot-reconciliation receipt for {feed_key!r} must include a list of string sample_locators"
+                f"Spot-reconciliation receipt for {label_key!r} must include a list of string sample_locators"
             )
         checked_rows = _require_strict_int(
-            raw.get("checked_rows"), field_name="checked_rows", feed_key=feed_key
+            raw.get("checked_rows"), field_name="checked_rows", feed_key=label_key
         )
         matched_rows = _require_strict_int(
-            raw.get("matched_rows"), field_name="matched_rows", feed_key=feed_key
+            raw.get("matched_rows"), field_name="matched_rows", feed_key=label_key
         )
         mismatch_count = _require_strict_int(
-            raw.get("mismatch_count"), field_name="mismatch_count", feed_key=feed_key
+            raw.get("mismatch_count"), field_name="mismatch_count", feed_key=label_key
         )
         for str_field in ("feed_key", "mirror_sha256", "gov_source_url", "verified_at", "verifier", "status"):
             if not isinstance(raw.get(str_field), str):
                 raise ThirdPartyMirrorRefusedError(
-                    f"Spot-reconciliation receipt for {feed_key!r} requires string {str_field!r}"
+                    f"Spot-reconciliation receipt for {label_key!r} requires string {str_field!r}"
                 )
         notes_val = raw.get("notes", "")
         if not isinstance(notes_val, str):
             raise ThirdPartyMirrorRefusedError(
-                f"Spot-reconciliation receipt for {feed_key!r} requires string 'notes'"
+                f"Spot-reconciliation receipt for {label_key!r} requires string 'notes'"
             )
         obj = GovSpotReconciliationReceipt(
             feed_key=raw["feed_key"],
@@ -386,54 +398,80 @@ def validate_spot_reconciliation_receipt(
         obj = receipt
     else:
         raise ThirdPartyMirrorRefusedError(
-            f"Unsupported receipt type for mirror {feed_key!r}: {type(receipt).__name__}"
+            f"Unsupported receipt type for mirror {label_key!r}: {type(receipt).__name__}"
         )
 
-    if obj.feed_key != feed_key:
+    effective_key = feed_key if feed_key is not None else obj.feed_key
+    if not isinstance(obj.feed_key, str) or not obj.feed_key.strip() or obj.feed_key != obj.feed_key.strip():
+        raise ThirdPartyMirrorRefusedError(
+            f"Mirror {effective_key!r} refused: receipt feed_key={obj.feed_key!r} must be a non-empty trimmed string"
+        )
+    if feed_key is not None and obj.feed_key != feed_key:
         raise ThirdPartyMirrorRefusedError(
             f"Mirror {feed_key!r} refused: receipt feed_key={obj.feed_key!r} does not match {feed_key!r}"
         )
     if obj.status != "verified":
         raise ThirdPartyMirrorRefusedError(
-            f"Mirror {feed_key!r} refused: spot-reconciliation receipt status={obj.status!r} != 'verified'"
+            f"Mirror {effective_key!r} refused: spot-reconciliation receipt status={obj.status!r} != 'verified'"
         )
-    if not is_hex64(obj.mirror_sha256) or obj.mirror_sha256 != expected_mirror_sha256:
+    if not is_hex64(obj.mirror_sha256):
         raise ThirdPartyMirrorRefusedError(
-            f"Mirror {feed_key!r} refused: receipt mirror_sha256={obj.mirror_sha256!r} "
+            f"Mirror {effective_key!r} refused: receipt mirror_sha256={obj.mirror_sha256!r} is not a 64-hex SHA-256"
+        )
+    if expected_mirror_sha256 is not None and obj.mirror_sha256 != expected_mirror_sha256:
+        raise ThirdPartyMirrorRefusedError(
+            f"Mirror {effective_key!r} refused: receipt mirror_sha256={obj.mirror_sha256!r} "
             f"does not match pinned SHA-256 {expected_mirror_sha256!r}"
         )
     if not _is_official_gov_url(obj.gov_source_url):
         raise ThirdPartyMirrorRefusedError(
-            f"Mirror {feed_key!r} refused: gov_source_url={obj.gov_source_url!r} is not an official https .gov/.state.*.us URL"
+            f"Mirror {effective_key!r} refused: gov_source_url={obj.gov_source_url!r} is not an official https .gov/.state.*.us URL"
         )
     if obj.checked_rows < MIN_SPOT_RECONCILIATION_ROWS:
         raise ThirdPartyMirrorRefusedError(
-            f"Mirror {feed_key!r} refused: checked_rows={obj.checked_rows} < required {MIN_SPOT_RECONCILIATION_ROWS}"
+            f"Mirror {effective_key!r} refused: checked_rows={obj.checked_rows} < required {MIN_SPOT_RECONCILIATION_ROWS}"
         )
     if obj.matched_rows < MIN_SPOT_RECONCILIATION_ROWS or obj.matched_rows != obj.checked_rows:
         raise ThirdPartyMirrorRefusedError(
-            f"Mirror {feed_key!r} refused: matched_rows={obj.matched_rows} must equal checked_rows={obj.checked_rows} (>= {MIN_SPOT_RECONCILIATION_ROWS})"
+            f"Mirror {effective_key!r} refused: matched_rows={obj.matched_rows} must equal checked_rows={obj.checked_rows} (>= {MIN_SPOT_RECONCILIATION_ROWS})"
         )
     if obj.mismatch_count != 0:
         raise ThirdPartyMirrorRefusedError(
-            f"Mirror {feed_key!r} refused: mismatch_count={obj.mismatch_count} != 0"
+            f"Mirror {effective_key!r} refused: mismatch_count={obj.mismatch_count} != 0"
         )
-    distinct_locators = {loc for loc in obj.sample_locators if loc}
+    normalized_locators = tuple(
+        clean_text(loc) for loc in obj.sample_locators if isinstance(loc, str) and clean_text(loc)
+    )
+    distinct_locators = set(normalized_locators)
     if len(distinct_locators) < MIN_SPOT_RECONCILIATION_ROWS:
         raise ThirdPartyMirrorRefusedError(
-            f"Mirror {feed_key!r} refused: only {len(distinct_locators)} distinct sample_locators "
+            f"Mirror {effective_key!r} refused: only {len(distinct_locators)} distinct sample_locators "
             f"(required >= {MIN_SPOT_RECONCILIATION_ROWS})"
         )
-    if not obj.verifier.strip():
-        raise ThirdPartyMirrorRefusedError(f"Mirror {feed_key!r} refused: missing verifier")
+    if not isinstance(obj.verifier, str) or not obj.verifier.strip():
+        raise ThirdPartyMirrorRefusedError(f"Mirror {effective_key!r} refused: missing verifier")
     try:
         ts = datetime.fromisoformat(obj.verified_at.replace("Z", "+00:00"))
         if ts.tzinfo is None:
             raise ValueError("missing timezone")
-    except ValueError as exc:
+    except (ValueError, AttributeError) as exc:
         raise ThirdPartyMirrorRefusedError(
-            f"Mirror {feed_key!r} refused: invalid verified_at ISO-8601 UTC timestamp {obj.verified_at!r}"
+            f"Mirror {effective_key!r} refused: invalid verified_at ISO-8601 UTC timestamp {obj.verified_at!r}"
         ) from exc
+    if normalized_locators != obj.sample_locators:
+        obj = GovSpotReconciliationReceipt(
+            feed_key=obj.feed_key,
+            mirror_sha256=obj.mirror_sha256,
+            gov_source_url=obj.gov_source_url,
+            checked_rows=obj.checked_rows,
+            matched_rows=obj.matched_rows,
+            mismatch_count=obj.mismatch_count,
+            sample_locators=normalized_locators,
+            verified_at=obj.verified_at,
+            verifier=obj.verifier,
+            status=obj.status,
+            notes=obj.notes,
+        )
     return obj
 
 
@@ -821,6 +859,39 @@ class StateLobbying40Connector:
     )
     max_rows_per_pin: int | None = None
 
+    def __post_init__(self) -> None:
+        if (
+            not isinstance(self.mirror_pin_keys, frozenset)
+            or not all(isinstance(k, str) and k.strip() and k == k.strip() for k in self.mirror_pin_keys)
+        ):
+            raise ValueError(
+                "StateLobbying40Connector.mirror_pin_keys must be a frozenset of non-empty trimmed strings"
+            )
+        if not isinstance(self.mirror_flags_by_sha256, Mapping) or not all(
+            isinstance(k, str) and is_hex64(k) and isinstance(v, bool)
+            for k, v in self.mirror_flags_by_sha256.items()
+        ):
+            raise ValueError(
+                "StateLobbying40Connector.mirror_flags_by_sha256 must map lowercase 64-hex SHA-256 strings to bool"
+            )
+        if not isinstance(self.mirror_reconciliation_receipts, Mapping) or not all(
+            isinstance(k, str)
+            and k.strip()
+            and k == k.strip()
+            and isinstance(v, (GovSpotReconciliationReceipt, Path))
+            for k, v in self.mirror_reconciliation_receipts.items()
+        ):
+            raise ValueError(
+                "StateLobbying40Connector.mirror_reconciliation_receipts must map non-empty trimmed strings "
+                "to GovSpotReconciliationReceipt or Path"
+            )
+        if self.max_rows_per_pin is not None and (
+            isinstance(self.max_rows_per_pin, bool)
+            or not isinstance(self.max_rows_per_pin, int)
+            or self.max_rows_per_pin < 0
+        ):
+            raise ValueError("StateLobbying40Connector.max_rows_per_pin must be a non-negative int or None")
+
     def extract(self, ctx: ConnectorContext) -> ConnectorOutput:
         """Extract canonical state lobbying entities and edges while enforcing mirror & PII walls."""
         if not ctx.input_pins:
@@ -1130,6 +1201,7 @@ class StateLobbying40Connector:
 
 
 __all__ = [
+    "MAX_SPOT_RECONCILIATION_RECEIPT_BYTES",
     "MIN_SPOT_RECONCILIATION_ROWS",
     "PII_CONTACT_COLUMNS",
     "STATE_LOBBYING_40_ASSERTER",

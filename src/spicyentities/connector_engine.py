@@ -1170,6 +1170,18 @@ _PHASE1B_CONNECTOR_NAMES: frozenset[str] = frozenset(
         "courtlistener_institutional",
         "civic_oversight_and_vendors",
         "state_lobbying_and_travel",
+        # seed-v73 Wave 3B + Wave 3C downstream cross-linkers (consume Phase-0 spine & Tier-0 bridges)
+        "faa_aircraft",
+        "fcc_broadcast_323",
+        "nrc_reactors",
+        "gsa_faca",
+        "dol_olms_persuaders",
+        "ferc_561_fed_boards",
+        "canada_lobbying",
+        "enforcement_tracker",
+        "state_lobbying_40",
+        "regional_state_charters",
+        "cc_by_nc_sources",
     }
 )
 _PHASE1C_CONNECTOR_NAMES: frozenset[str] = frozenset({"legiscan_state_bills"})

@@ -1070,4 +1070,3 @@ def test_epa_tri_phase_key_invalidates_when_same_basename_ghgp_changes(tmp_path:
         as_of=AS_OF,
     )
     assert k1 != k2
-

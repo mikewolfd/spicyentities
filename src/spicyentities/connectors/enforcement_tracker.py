@@ -418,7 +418,7 @@ def _iter_records_from_file(
     emitted = 0
 
     if name_l.endswith(".parquet"):
-        con = open_bounded_duckdb()
+        con = open_bounded_duckdb(preserve_insertion_order=True)
         try:
             register_parquet_view(con, "enf_pq", path, reject_symlinks=True, require_file=True)
             cols = [str(r[0]) for r in con.execute("DESCRIBE enf_pq").fetchall()]
@@ -426,10 +426,13 @@ def _iter_records_from_file(
             sql = "SELECT * FROM enf_pq" + (f" LIMIT {int(max_rows)}" if max_rows is not None else "")
             reader = con.execute(sql).to_arrow_reader(batch_size=_PARQUET_STREAM_BATCH_ROWS)
             idx = 0
-            for batch in reader:
-                for row in batch.to_pylist():
-                    idx += 1
-                    yield f"parquet:row={idx}", row
+            try:
+                for batch in reader:
+                    for row in batch.to_pylist():
+                        idx += 1
+                        yield f"parquet:row={idx}", row
+            finally:
+                reader.close()
         finally:
             con.close()
         return
@@ -821,9 +824,14 @@ def _extract_row_target(
     obj_mention: str | None = resp
 
     raw_cik = _get("cik", "sec_cik")
+    raw_cik_stripped = raw_cik.lstrip("0")
     cik = (
-        str(int(raw_cik)).zfill(10)
-        if (raw_cik.isascii() and raw_cik.isdigit() and int(raw_cik) > 0)
+        raw_cik_stripped.zfill(10)
+        if (
+            raw_cik.isascii()
+            and raw_cik.isdigit()
+            and 1 <= len(raw_cik_stripped) <= 10
+        )
         else ""
     )
     uei = _get("uei", "sam_uei").upper()
@@ -1099,12 +1107,13 @@ class EnforcementTrackerConnector:
 
         # Stream & aggregate relationships in a bounded on-disk SQLite scratch DB inside
         # ctx.scratch_dir (~16 MiB cache) so 3.47M EPA ECHO + 3.8M MSHA rows never OOM RAM.
-        if ctx.scratch_dir.is_symlink():
-            raise ValueError(
-                f"enforcement_tracker: refusing symlink scratch directory: {ctx.scratch_dir}"
-            )
-        ctx.scratch_dir.mkdir(parents=True, exist_ok=True)
-        stage_db = ctx.scratch_dir / _ENF_REL_STAGE_DB_NAME
+        scratch_dir = assert_safe_local_path(
+            ctx.scratch_dir,
+            label="enforcement_tracker.scratch_dir",
+            require_dir=True,
+        )
+        scratch_dir.mkdir(parents=True, exist_ok=True)
+        stage_db = scratch_dir / _ENF_REL_STAGE_DB_NAME
         if stage_db.is_symlink() or stage_db.is_dir():
             raise ValueError(
                 f"enforcement_tracker: refusing symlink/directory scratch database: {stage_db}"

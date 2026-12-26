@@ -642,7 +642,7 @@ def _iter_lobbying_records(
     emitted = 0
 
     if nl.endswith(".parquet"):
-        con = open_bounded_duckdb()
+        con = open_bounded_duckdb(preserve_insertion_order=True)
         try:
             register_parquet_view(con, "lob_pq", p, reject_symlinks=True, require_file=True)
             cols = [str(r[0]) for r in con.execute("DESCRIBE lob_pq").fetchall()]
@@ -650,10 +650,13 @@ def _iter_lobbying_records(
             sql = "SELECT * FROM lob_pq" + (f" LIMIT {int(max_rows)}" if max_rows is not None else "")
             reader = con.execute(sql).to_arrow_reader(batch_size=_PARQUET_STREAM_BATCH_ROWS)
             idx = 0
-            for batch in reader:
-                for row in batch.to_pylist():
-                    idx += 1
-                    yield f"parquet:row={idx}", _strip_pii_columns(row)
+            try:
+                for batch in reader:
+                    for row in batch.to_pylist():
+                        idx += 1
+                        yield f"parquet:row={idx}", _strip_pii_columns(row)
+            finally:
+                reader.close()
         finally:
             con.close()
         return

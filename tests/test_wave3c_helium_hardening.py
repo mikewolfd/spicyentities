@@ -256,6 +256,7 @@ def test_enforcement_tracker_rejects_zero_cik_and_9999_sentinel_dates(tmp_path: 
         [
             ["9999-12-31", "ZERO CIK ALPHA CORP", "0"],
             ["99991231", "ZERO CIK BETA LLC", "0000000000"],
+            ["2024-06-10", "PATHOLOGICAL DIGITS EPSILON CORP", "9" * 5000],
             ["12/31/9999", "VALID CIK GAMMA INC", "320193"],
             ["2024-06-15", "VALID CIK DELTA INC", "0000789019"],
         ],
@@ -276,9 +277,9 @@ def test_enforcement_tracker_rejects_zero_cik_and_9999_sentinel_dates(tmp_path: 
     )
 
     rels = out.rel_claim.to_pylist()
-    assert len(rels) == 4
+    assert len(rels) == 5
 
-    # All-zero CIK must NEVER emit ("sec", "0000000000")
+    # All-zero CIK & pathological 5,000-digit CIK must NEVER emit invalid ("sec", ...) anchors
     obj_pairs = {(r["object_system"], r["object_identifier"]) for r in rels}
     assert ("sec", "0000000000") not in obj_pairs
     assert ("sec", "0000320193") in obj_pairs
@@ -288,17 +289,21 @@ def test_enforcement_tracker_rejects_zero_cik_and_9999_sentinel_dates(tmp_path: 
     assert {r["object_mention_text"] for r in mention_rows} == {
         "ZERO CIK ALPHA CORP",
         "ZERO CIK BETA LLC",
+        "PATHOLOGICAL DIGITS EPSILON CORP",
     }
 
     # No 9999-12-31 sentinel dates leaked anywhere; all 3 sentinel rows fell back to AS_OF
     for r in rels:
         assert r["valid_from"] <= date(2100, 12, 31)
-        if r["object_identifier"] != "0000789019":
-            assert r["valid_from"] == AS_OF
-            assert r["validity_basis"] == "observed_span"
-        else:
+        if r["object_identifier"] == "0000789019":
             assert r["valid_from"] == date(2024, 6, 15)
             assert r["validity_basis"] == "stated"
+        elif r["object_mention_text"] == "PATHOLOGICAL DIGITS EPSILON CORP":
+            assert r["valid_from"] == date(2024, 6, 10)
+            assert r["validity_basis"] == "stated"
+        else:
+            assert r["valid_from"] == AS_OF
+            assert r["validity_basis"] == "observed_span"
 
 
 # ---------------------------------------------------------------------------
@@ -361,20 +366,21 @@ def test_enforcement_tracker_sqlite_symlink_refusal_cleanup_and_streaming_parity
         )
     assert decoy_target.read_bytes() == b"SENTINEL_BYTES"
 
-    # 3b. Symlinked scratch directory itself -> HARD-REFUSED fail-closed!
+    # 3b. Symlinked scratch directory & symlinked ancestor directory -> HARD-REFUSED fail-closed!
     real_scratch = tmp_path / "real_scratch"
     real_scratch.mkdir()
     sym_dir = tmp_path / "sym_scratch_dir"
     sym_dir.symlink_to(real_scratch)
-    with pytest.raises(ValueError, match="symlink"):
-        conn.extract(
-            ConnectorContext(
-                as_of=AS_OF,
-                base_tables={},
-                scratch_dir=sym_dir,
-                input_pins={"epa_echo": epa_pin},
+    for bad_scratch in (sym_dir, sym_dir / "nested_child"):
+        with pytest.raises(ValueError, match="symlink"):
+            conn.extract(
+                ConnectorContext(
+                    as_of=AS_OF,
+                    base_tables={},
+                    scratch_dir=bad_scratch,
+                    input_pins={"epa_echo": epa_pin},
+                )
             )
-        )
 
     # 3c. Force tiny SQLite & Arrow batch sizes to exercise multi-batch streaming & verify parity + cleanup!
     monkeypatch.setattr(enf_mod, "_SQLITE_BATCH_SIZE", 2)
@@ -542,6 +548,46 @@ def test_enforcement_tracker_sqlite_symlink_refusal_cleanup_and_streaming_parity
         pii_db.unlink(missing_ok=True)
 
 
+def test_multi_row_group_parquet_streaming_is_byte_deterministic(tmp_path: Path) -> None:
+    """BLOCKER 1 regression: multi-row-group Parquet streaming preserves row order deterministically."""
+    n_rows = 20_000
+    multi_rg_pq = tmp_path / "epa_multi_rg.parquet"
+    pq.write_table(
+        pa.table(
+            {
+                "case_number": [f"CASE-{i:06d}" for i in range(n_rows)],
+                "registry_id": ["110000318193"] * n_rows,
+                "facility_name": ["SWEPCO TUBE CORPORATION"] * n_rows,
+                "settlement_entered_date": ["2024-05-01"] * n_rows,
+            }
+        ),
+        multi_rg_pq,
+        row_group_size=1_000,
+    )
+    pin = _pin(multi_rg_pq, system="epa_frs")
+    conn = EnforcementTrackerConnector()
+
+    observed_locators: list[str] = []
+    for run_idx in range(6):
+        out = conn.extract(
+            ConnectorContext(
+                as_of=AS_OF,
+                base_tables={},
+                scratch_dir=tmp_path / f"scratch_det_{run_idx}",
+                input_pins={"epa_echo": pin},
+            )
+        )
+        rows = out.rel_claim.to_pylist()
+        assert len(rows) == 1
+        assert rows[0]["observation_count"] == n_rows
+        loc = rows[0]["evidence_locator"]
+        assert '"case_number":"CASE-000000"' in loc
+        assert '"row":"parquet:row=1"' in loc
+        observed_locators.append(loc)
+
+    assert len(set(observed_locators)) == 1
+
+
 # ---------------------------------------------------------------------------
 # 4. BLOCKER 6: cc_by_nc_sources filtered existing_leis & allow_tier2_mint=False
 # ---------------------------------------------------------------------------
@@ -563,6 +609,10 @@ def test_cc_by_nc_existing_leis_filters_retired_internal_and_redirects(tmp_path:
     lei_redir_to_retired = "549300REDIRRETR00007"
     lei_id_internal_only = "549300IDINTERNL00008"
     lei_unanchored = "549300UNANCHORD00009"
+    rssd_active_pub = "555111"
+    rssd_redir_to_active = "555222"
+    rssd_retired_pub = "555333"
+    rssd_active_int = "555444"
 
     pq.write_table(
         pa.table(
@@ -599,7 +649,7 @@ def test_cc_by_nc_existing_leis_filters_retired_internal_and_redirects(tmp_path:
     pq.write_table(
         pa.table(
             {
-                "entity_kind": ["organization"] * 8,
+                "entity_kind": ["organization"] * 12,
                 "org_id": [
                     "org:1000000000000001",
                     "org:1000000000000002",
@@ -609,8 +659,12 @@ def test_cc_by_nc_existing_leis_filters_retired_internal_and_redirects(tmp_path:
                     "org:old_to_active0000",
                     "org:old_to_retired000",
                     "org:1000000000000008",
+                    "org:1000000000000001",
+                    "org:old_to_active0000",
+                    "org:1000000000000003",
+                    "org:1000000000000005",
                 ],
-                "source_system": ["lei"] * 8,
+                "source_system": ["lei"] * 8 + ["fed_rssd"] * 4,
                 "source_identifier": [
                     lei_active_pub,
                     lei_inactive_pub,
@@ -620,10 +674,14 @@ def test_cc_by_nc_existing_leis_filters_retired_internal_and_redirects(tmp_path:
                     lei_redir_to_active,
                     lei_redir_to_retired,
                     lei_id_internal_only,
+                    rssd_active_pub,
+                    rssd_redir_to_active,
+                    rssd_retired_pub,
+                    rssd_active_int,
                 ],
-                "is_primary": [True] * 8,
-                "valid_from": pa.array([date(2020, 1, 1)] * 8, type=pa.date32()),
-                "valid_through": pa.array([None] * 8, type=pa.date32()),
+                "is_primary": [True] * 8 + [False] * 4,
+                "valid_from": pa.array([date(2020, 1, 1)] * 12, type=pa.date32()),
+                "valid_through": pa.array([None] * 12, type=pa.date32()),
                 "audience": [
                     "publishable",
                     "publishable",
@@ -633,6 +691,10 @@ def test_cc_by_nc_existing_leis_filters_retired_internal_and_redirects(tmp_path:
                     "publishable",
                     "publishable",
                     "internal_evidence_only",
+                    "publishable",
+                    "publishable",
+                    "publishable",
+                    "publishable",
                 ],
             }
         ),
@@ -660,7 +722,9 @@ def test_cc_by_nc_existing_leis_filters_retired_internal_and_redirects(tmp_path:
     assert lei_active_int not in existing_leis
     assert lei_redir_to_retired not in existing_leis
     assert lei_id_internal_only not in existing_leis
-    assert existing_rssds == set()
+    assert existing_rssds == {rssd_active_pub, rssd_redir_to_active}
+    assert rssd_retired_pub not in existing_rssds
+    assert rssd_active_int not in existing_rssds
 
     # Now run CcByNcPublicConnector with allow_tier2_mint=False across OpenSanctions + Philly Fed HMDA!
     os_gz = tmp_path / "os_nomint.csv.gz"
@@ -688,6 +752,11 @@ def test_cc_by_nc_existing_leis_filters_retired_internal_and_redirects(tmp_path:
     ws.append([2025, lei_retired_pub, "36-4040566", "OLD HARBOR BANK CORP", 123457, "OLD HARBOR BK"])
     ws.append([2025, lei_unanchored, "36-4040567", "UNANCHORED LENDER CORP", 123458, "UNANCHORED BK"])
     ws.append([2025, "", "36-4040568", "UNANCHORED RSSD BANK CORP", 999888, "UNANCHORED RSSD"])
+    # Positive active & redirected base fed_rssd rows (no LEI) -> admitted cleanly under allow_tier2_mint=False!
+    ws.append([2025, "", "36-4040569", "ACTIVE RSSD COMMUNITY BANK CORP", int(rssd_active_pub), "ACTIVE RSSD BK"])
+    ws.append([2025, "", "36-4040570", "REDIRECTED RSSD SAVINGS CORP", int(rssd_redir_to_active), "REDIR RSSD BK"])
+    # Retired base fed_rssd (no LEI) -> excluded under allow_tier2_mint=False!
+    ws.append([2025, "", "36-4040571", "RETIRED RSSD TRUST CORP", int(rssd_retired_pub), "RETIRED RSSD BK"])
     wb.save(hmda_xlsx)
     wb.close()
 
@@ -714,18 +783,27 @@ def test_cc_by_nc_existing_leis_filters_retired_internal_and_redirects(tmp_path:
 
     assert out.entity_obs.num_rows == 0
 
-    # ONLY lei_active_pub may appear as anchor_identifier in id_claim and label_claim!
+    # ONLY active/redirected publishable base LEI & fed_rssd anchors may appear in id_claim and label_claim!
     id_rows = out.id_claim.to_pylist()
-    assert {r["anchor_identifier"] for r in id_rows} == {lei_active_pub}
+    assert {(r["anchor_system"], r["anchor_identifier"]) for r in id_rows} == {
+        ("lei", lei_active_pub),
+        ("fed_rssd", rssd_active_pub),
+        ("fed_rssd", rssd_redir_to_active),
+    }
     assert {(r["source_system"], r["source_identifier"]) for r in id_rows} == {
         ("opencorporates_id", "gb/11111111"),
         ("fed_rssd", "123456"),
         ("ein", "364040565"),
+        ("ein", "364040569"),
+        ("ein", "364040570"),
     }
 
     lbl_rows = out.label_claim.to_pylist()
-    assert {r["anchor_identifier"] for r in lbl_rows} == {lei_active_pub}
-    assert len(lbl_rows) == 1 and lbl_rows[0]["label"] == "ACTIVE PUB BK"
+    assert {(r["anchor_system"], r["anchor_identifier"], r["label"]) for r in lbl_rows} == {
+        ("lei", lei_active_pub, "ACTIVE PUB BK"),
+        ("fed_rssd", rssd_active_pub, "ACTIVE RSSD BK"),
+        ("fed_rssd", rssd_redir_to_active, "REDIR RSSD BK"),
+    }
 
     # rel_claim uses lei ONLY for lei_active_pub; unanchored/retired/internal fall back to org_mention!
     rel_rows = out.rel_claim.to_pylist()

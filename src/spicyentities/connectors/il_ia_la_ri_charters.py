@@ -580,7 +580,7 @@ def _parse_ri_charters(pin: ConnectorInputPin, *, max_rows: int | None) -> list[
 def _load_staged_parquet_charters(
     pin: ConnectorInputPin, *, max_rows: int | None
 ) -> list[dict[str, Any]]:
-    con = open_bounded_duckdb()
+    con = open_bounded_duckdb(preserve_insertion_order=True)
     try:
         register_parquet_view(con, "reg_ch", Path(pin.path), reject_symlinks=True, require_file=True)
         desc = con.execute("DESCRIBE reg_ch").fetchall()
@@ -596,34 +596,37 @@ def _load_staged_parquet_charters(
         sql = "SELECT * FROM reg_ch" + (f" LIMIT {int(max_rows)}" if max_rows is not None else "")
         out: list[dict[str, Any]] = []
         reader = con.execute(sql).to_arrow_reader(batch_size=_PARQUET_STREAM_BATCH_ROWS)
-        for batch in reader:
-            for raw_rec in batch.to_pylist():
-                rec = {k.lower(): v for k, v in raw_rec.items()}
-                cid = clean_text(rec.get("state_charter_id"))
-                jur = clean_text(rec.get("jurisdiction")).upper()
-                cnum = clean_text(rec.get("charter_number_raw"))
-                lname = _clean_legal_name(rec.get("legal_name"))
-                if not cid or not jur or not cnum or not lname:
-                    continue
-                if not STATE_CHARTER_ID_RE.fullmatch(cid) or FLOAT_COERCED_CHARTER_RE.fullmatch(cid):
-                    raise ValueError(f"Invalid state_charter_id in regional_charters: {cid!r}")
-                st_norm = clean_text(rec.get("status_norm") or "active").lower() or "active"
-                out.append(
-                    {
-                        "state_charter_id": cid,
-                        "jurisdiction": jur,
-                        "charter_number_raw": cnum,
-                        "charter_number_match": normalize_regional_charter_match(jur, cnum),
-                        "legal_name": lname,
-                        "norm_name": normalize_name(lname) or lname.lower(),
-                        "status_norm": st_norm,
-                        "status_raw": clean_text(rec.get("status_raw")) or None,
-                        "formation_date": parse_iso_date(rec.get("formation_date"), min_year=1700, max_year=2100),
-                        "dissolution_date": parse_iso_date(rec.get("dissolution_date"), min_year=1700, max_year=2100),
-                        "release_date": parse_iso_date(rec.get("release_date"), min_year=1700, max_year=2100),
-                        "source_sha256": pin.sha256,
-                    }
-                )
+        try:
+            for batch in reader:
+                for raw_rec in batch.to_pylist():
+                    rec = {k.lower(): v for k, v in raw_rec.items()}
+                    cid = clean_text(rec.get("state_charter_id"))
+                    jur = clean_text(rec.get("jurisdiction")).upper()
+                    cnum = clean_text(rec.get("charter_number_raw"))
+                    lname = _clean_legal_name(rec.get("legal_name"))
+                    if not cid or not jur or not cnum or not lname:
+                        continue
+                    if not STATE_CHARTER_ID_RE.fullmatch(cid) or FLOAT_COERCED_CHARTER_RE.fullmatch(cid):
+                        raise ValueError(f"Invalid state_charter_id in regional_charters: {cid!r}")
+                    st_norm = clean_text(rec.get("status_norm") or "active").lower() or "active"
+                    out.append(
+                        {
+                            "state_charter_id": cid,
+                            "jurisdiction": jur,
+                            "charter_number_raw": cnum,
+                            "charter_number_match": normalize_regional_charter_match(jur, cnum),
+                            "legal_name": lname,
+                            "norm_name": normalize_name(lname) or lname.lower(),
+                            "status_norm": st_norm,
+                            "status_raw": clean_text(rec.get("status_raw")) or None,
+                            "formation_date": parse_iso_date(rec.get("formation_date"), min_year=1700, max_year=2100),
+                            "dissolution_date": parse_iso_date(rec.get("dissolution_date"), min_year=1700, max_year=2100),
+                            "release_date": parse_iso_date(rec.get("release_date"), min_year=1700, max_year=2100),
+                            "source_sha256": pin.sha256,
+                        }
+                    )
+        finally:
+            reader.close()
         return out
     finally:
         con.close()
@@ -633,36 +636,39 @@ def _load_prestripped_ct_managers(
     pin: ConnectorInputPin, *, max_rows: int | None
 ) -> list[dict[str, Any]]:
     """Load pre-stripped CT corporate managers Parquet (re-validating corporate-only invariant fail-closed)."""
-    con = open_bounded_duckdb()
+    con = open_bounded_duckdb(preserve_insertion_order=True)
     try:
         register_parquet_view(con, "ct_mgr", Path(pin.path), reject_symlinks=True, require_file=True)
         sql = "SELECT * FROM ct_mgr" + (f" LIMIT {int(max_rows)}" if max_rows is not None else "")
         out: list[dict[str, Any]] = []
         reader = con.execute(sql).to_arrow_reader(batch_size=_PARQUET_STREAM_BATCH_ROWS)
-        for batch in reader:
-            for raw_rec in batch.to_pylist():
-                rec = {k.lower(): v for k, v in raw_rec.items()}
-                cid = clean_text(rec.get("charter_id") or rec.get("state_charter_id"))
-                mname = _clean_legal_name(rec.get("manager_name_raw") or rec.get("manager_name"))
-                mrole = clean_text(rec.get("manager_role_raw") or "PRINCIPAL") or "PRINCIPAL"
-                mcid = clean_text(rec.get("manager_charter_id_optional")) or None
-                if not cid or not mname or not STATE_CHARTER_ID_RE.fullmatch(cid):
-                    continue
-                # Always re-verify corporate-only privacy wall even on pre-stripped Parquets!
-                if not is_strictly_corporate_manager(mname):
-                    continue
-                jur = cid.split("|", 1)[0]
-                out.append(
-                    {
-                        "charter_id": cid,
-                        "jurisdiction": jur,
-                        "manager_name_raw": mname,
-                        "manager_role_raw": mrole,
-                        "manager_charter_id_optional": mcid if (mcid and STATE_CHARTER_ID_RE.fullmatch(mcid)) else None,
-                        "observed_date": None,
-                        "source_sha256": pin.sha256,
-                    }
-                )
+        try:
+            for batch in reader:
+                for raw_rec in batch.to_pylist():
+                    rec = {k.lower(): v for k, v in raw_rec.items()}
+                    cid = clean_text(rec.get("charter_id") or rec.get("state_charter_id"))
+                    mname = _clean_legal_name(rec.get("manager_name_raw") or rec.get("manager_name"))
+                    mrole = clean_text(rec.get("manager_role_raw") or "PRINCIPAL") or "PRINCIPAL"
+                    mcid = clean_text(rec.get("manager_charter_id_optional")) or None
+                    if not cid or not mname or not STATE_CHARTER_ID_RE.fullmatch(cid):
+                        continue
+                    # Always re-verify corporate-only privacy wall even on pre-stripped Parquets!
+                    if not is_strictly_corporate_manager(mname):
+                        continue
+                    jur = cid.split("|", 1)[0]
+                    out.append(
+                        {
+                            "charter_id": cid,
+                            "jurisdiction": jur,
+                            "manager_name_raw": mname,
+                            "manager_role_raw": mrole,
+                            "manager_charter_id_optional": mcid if (mcid and STATE_CHARTER_ID_RE.fullmatch(mcid)) else None,
+                            "observed_date": None,
+                            "source_sha256": pin.sha256,
+                        }
+                    )
+        finally:
+            reader.close()
         return out
     finally:
         con.close()
@@ -702,25 +708,29 @@ def _probe_base_ring1_state(
 
         if ids_path and Path(ids_path).is_file():
             register_parquet_view(con, "b_ids", Path(ids_path), reject_symlinks=True, require_file=True)
-            for (cid,) in con.execute(
+            cur = con.execute(
                 "SELECT DISTINCT source_identifier FROM b_ids "
                 "WHERE entity_kind = 'organization' AND source_system = 'state_charter' "
                 "AND source_identifier IS NOT NULL"
-            ).fetchall():
-                if cid:
-                    existing_cids.add(str(cid))
-            for (oid,) in con.execute(
+            )
+            while batch := cur.fetchmany(_PARQUET_STREAM_BATCH_ROWS):
+                for (cid,) in batch:
+                    if cid:
+                        existing_cids.add(str(cid))
+            cur = con.execute(
                 f"SELECT DISTINCT {res_org} FROM b_ids AS i {redir_join} "
                 "WHERE i.entity_kind = 'organization' AND i.source_system = 'state_charter' "
                 "AND i.org_id IS NOT NULL"
-            ).fetchall():
-                if oid:
-                    orgs_with_charter.add(str(oid))
+            )
+            while batch := cur.fetchmany(_PARQUET_STREAM_BATCH_ROWS):
+                for (oid,) in batch:
+                    if oid:
+                        orgs_with_charter.add(str(oid))
 
             if orgs_path and Path(orgs_path).is_file():
                 register_parquet_view(con, "b_orgs", Path(orgs_path), reject_symlinks=True, require_file=True)
                 prim_by_org: dict[str, tuple[str, str]] = {}
-                for oid, ssys, sid in con.execute(
+                cur = con.execute(
                     f"""
                     SELECT {res_org} AS resolved_org_id, i.source_system, i.source_identifier
                     FROM b_ids AS i
@@ -734,10 +744,12 @@ def _probe_base_ring1_state(
                       AND o.audience = 'publishable'
                     ORDER BY resolved_org_id, i.source_system, i.source_identifier
                     """
-                ).fetchall():
-                    prim_by_org.setdefault(str(oid), (str(ssys), str(sid)))
+                )
+                while batch := cur.fetchmany(_PARQUET_STREAM_BATCH_ROWS):
+                    for oid, ssys, sid in batch:
+                        prim_by_org.setdefault(str(oid), (str(ssys), str(sid)))
 
-                for oid, cname, ra_ent in con.execute(
+                cur = con.execute(
                     f"""
                     SELECT {res_org} AS resolved_org_id, o.canonical_name, i.source_identifier
                     FROM b_ids AS i
@@ -753,47 +765,51 @@ def _probe_base_ring1_state(
                     ORDER BY resolved_org_id, i.source_identifier
                     """,
                     [as_of, as_of],
-                ).fetchall():
-                    parts = str(ra_ent or "").split("|")
-                    if len(parts) != 3:
-                        continue
-                    ra_code, jur, native_id = parts[0].strip().upper(), parts[1].strip().upper(), parts[2]
-                    allowed = REGIONAL_GLEIF_RA_CODES.get(jur)
-                    if not allowed or ra_code not in allowed:
-                        continue
-                    norm_num = normalize_regional_charter_match(jur, native_id)
-                    prim = prim_by_org.get(str(oid))
-                    if not norm_num or prim is None:
-                        continue
-                    nc = normalize_name(str(cname or ""))
-                    gleif_matches.setdefault((jur, norm_num), []).append(
-                        {
-                            "org_id": str(oid),
-                            "primary_system": prim[0],
-                            "primary_identifier": prim[1],
-                            "canonical_name": str(cname or ""),
-                            "norm_name": nc,
-                            "reg_key": registered_key(nc) if nc else "",
-                            "gleif_ra_entity": str(ra_ent),
-                            "ra_code": ra_code,
-                        }
-                    )
+                )
+                while batch := cur.fetchmany(_PARQUET_STREAM_BATCH_ROWS):
+                    for oid, cname, ra_ent in batch:
+                        parts = str(ra_ent or "").split("|")
+                        if len(parts) != 3:
+                            continue
+                        ra_code, jur, native_id = parts[0].strip().upper(), parts[1].strip().upper(), parts[2]
+                        allowed = REGIONAL_GLEIF_RA_CODES.get(jur)
+                        if not allowed or ra_code not in allowed:
+                            continue
+                        norm_num = normalize_regional_charter_match(jur, native_id)
+                        prim = prim_by_org.get(str(oid))
+                        if not norm_num or prim is None:
+                            continue
+                        nc = normalize_name(str(cname or ""))
+                        gleif_matches.setdefault((jur, norm_num), []).append(
+                            {
+                                "org_id": str(oid),
+                                "primary_system": prim[0],
+                                "primary_identifier": prim[1],
+                                "canonical_name": str(cname or ""),
+                                "norm_name": nc,
+                                "reg_key": registered_key(nc) if nc else "",
+                                "gleif_ra_entity": str(ra_ent),
+                                "ra_code": ra_code,
+                            }
+                        )
 
         if rels_path and Path(rels_path).is_file():
             register_parquet_view(con, "b_rels", Path(rels_path), reject_symlinks=True, require_file=True)
-            for (cid,) in con.execute(
+            cur = con.execute(
                 """
                 SELECT subject_identifier FROM b_rels WHERE subject_system = 'state_charter'
                 UNION
                 SELECT object_identifier FROM b_rels WHERE object_system = 'state_charter'
                 """
-            ).fetchall():
-                if cid:
-                    base_edge_cids.add(str(cid))
+            )
+            while batch := cur.fetchmany(_PARQUET_STREAM_BATCH_ROWS):
+                for (cid,) in batch:
+                    if cid:
+                        base_edge_cids.add(str(cid))
 
         if jdgs_path and Path(jdgs_path).is_file():
             register_parquet_view(con, "b_jdgs", Path(jdgs_path), reject_symlinks=True, require_file=True)
-            for (cid,) in con.execute(
+            cur = con.execute(
                 """
                 SELECT left_source_identifier FROM b_jdgs
                 WHERE retracted_at IS NULL AND judgement = 'positive' AND left_source_system = 'state_charter'
@@ -801,9 +817,11 @@ def _probe_base_ring1_state(
                 SELECT right_source_identifier FROM b_jdgs
                 WHERE retracted_at IS NULL AND judgement = 'positive' AND right_source_system = 'state_charter'
                 """
-            ).fetchall():
-                if cid:
-                    base_judged_cids.add(str(cid))
+            )
+            while batch := cur.fetchmany(_PARQUET_STREAM_BATCH_ROWS):
+                for (cid,) in batch:
+                    if cid:
+                        base_judged_cids.add(str(cid))
     finally:
         con.close()
 

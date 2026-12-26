@@ -3357,7 +3357,6 @@ def test_base_internal_relationship_promotes_when_connector_anchors_both_endpoin
     # base relationship? Use an existing internal_evidence_only ultimate_parent OR construct a fresh
     # snapshot from pass 1! Even cleaner: verify directly against a 1-row internal base copy!
     import dataclasses
-    import json
     import shutil
     snap_copy = tmp_path / "base-with-internal-rel"
     shutil.copytree(base.snapshot_dir, snap_copy)
@@ -3912,5 +3911,64 @@ def test_build_seed_release_base_snapshot_multifile_connector_same_system_passes
     }
     for src in faca_sources:
         assert src["reference"]["value"]["artifactSha256"] == src["content"]["value"]["sha256"]
-        assert "/Users/" not in json.dumps(src["reference"])
+        ref_json = json.dumps(src["reference"])
+        for forbidden in ("/Use" + "rs/", "/ho" + "me/", "file://", str(tmp_path)):
+            assert forbidden not in ref_json
+
+    # Chained second incremental hop (v72 -> v73 -> v74): freeze hop-1 and rebuild with
+    # re-pinned pin_a, new pin_c under gsa_faca, and a new shard under an existing base system (sam).
+    snap_hop1 = tmp_path / "snap-hop1"
+    freeze_base_snapshot(
+        catalog_dir=res.catalog_dir,
+        data_dir=res.data_dir,
+        output_dir=snap_hop1,
+        ledger_path=ledger_copy / "entity-ids.jsonl",
+    )
+    pin_c = _make_pin(tmp_path, "faca_fy2026.json", b'{"fy":2026}', system="gsa_faca")
+    pin_sam_new = _make_pin(tmp_path, "sam_extra.json", b'{"sam":"extra"}', system="sam")
+
+    def _extract_hop2(_ctx: ConnectorContext) -> ConnectorOutput:
+        return ConnectorOutput(
+            entity_obs=ENTITY_OBS_SCHEMA.empty_table(),
+            id_claim=ID_CLAIM_SCHEMA.empty_table(),
+            rel_claim=REL_CLAIM_SCHEMA.empty_table(),
+            label_claim=LABEL_CLAIM_SCHEMA.empty_table(),
+            judgement_or_queue=JUDGEMENT_OR_QUEUE_SCHEMA.empty_table(),
+            source_pins=(pin_a, pin_c, pin_sam_new),
+        )
+
+    res2 = build_seed_release(
+        tmp_path / "cat-multifile-hop2",
+        backend=_OfflineDdkBackend(),
+        docspec=root / "mock-docspec",
+        project_path=root / "datamap/project.ddk.json",
+        base_snapshot=snap_hop1,
+        connectors=(
+            _CustomConnector(
+                output_fn=_extract_hop2,
+                name="multifile-faca-hop2-test",
+                mint_tier="tier2_ref",
+            ),
+        ),
+        ledger_path=ledger_copy / "entity-ids.jsonl",
+    )
+    cat2 = json.loads((res2.catalog_dir / "catalog.ddk.json").read_bytes())
+    faca_sources2 = [
+        s for s in cat2["sources"]
+        if (s.get("reference") or {}).get("value", {}).get("system") == "gsa_faca"
+    ]
+    assert len(faca_sources2) == 3
+    assert {s["reference"]["value"]["artifactSha256"] for s in faca_sources2} == {
+        pin_a.sha256,
+        pin_b.sha256,
+        pin_c.sha256,
+    }
+    sam_sources2 = [
+        s for s in cat2["sources"]
+        if (s.get("reference") or {}).get("value", {}).get("system") == "sam"
+    ]
+    assert any(
+        s["reference"]["value"].get("artifactSha256") == pin_sam_new.sha256
+        for s in sam_sources2
+    )
 

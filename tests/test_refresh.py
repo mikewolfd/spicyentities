@@ -533,9 +533,11 @@ def test_run_fixture_dry_run_with_real_public_audit_and_optional_sidecar(
     pub = receipt["stages"]["publish"]
     assert pub["status"] == "dry-run"
     assert pub["published"] is False
-    assert pub["publicRelease"]["plannedManifestKey"] == "spicyentities/publication.v1.json"
+    assert pub["publicRelease"]["plannedManifestKey"] is None
+    assert pub["publicRelease"]["plannedManifestV2Key"] == "spicyentities/publication.v2.json"
     assert pub["publicRelease"]["resolver"]["releaseId"] == audit["releaseId"]
     assert pub["publicRelease"]["resolver"]["publicationSha256"] == audit["publicationSha256"]
+    assert pub["publicRelease"]["resolver"]["publicationV2Sha256"] == audit["publicationV2Sha256"]
     assert pub["ddkSidecar"]["available"] is True
     assert pub["ddkSidecar"]["status"] == "dry-run"
     assert pub["ddkSidecar"]["prefix"] == "ddk-catalogs/spicyentities"
@@ -680,7 +682,7 @@ def test_failure_after_public_selection_retains_the_seal(tmp_path, monkeypatch, 
 
     def readback(**kwargs):
         head = head_object(**kwargs)
-        if kwargs["Key"] == "spicyentities/publication.v1.json":
+        if kwargs["Key"] == "spicyentities/publication.v2.json":
             if failure == "manifest":
                 head["ETag"] = '"' + "0" * 32 + '"'
             if failure == "seal":
@@ -699,7 +701,7 @@ def test_failure_after_public_selection_retains_the_seal(tmp_path, monkeypatch, 
         environ={"R2_ENDPOINT": "https://fake.invalid", "R2_BUCKET_NAME": bucket,
                  "R2_ACCESS_KEY_ID": "test", "R2_SECRET_ACCESS_KEY": "test"},
     )
-    head = head_object(Bucket=bucket, Key="spicyentities/publication.v1.json")
+    head = head_object(Bucket=bucket, Key="spicyentities/publication.v2.json")
     stage = receipt["stages"]["publish"]
     assert not receipt["ok"] and receipt["published"]
     assert stage["published"] and stage["status"] == "failed"
@@ -749,7 +751,8 @@ def test_run_publish_succeeds_with_moto_r2_and_optional_sidecar(
 
     def record_export(catalog, stage, **options):
         result = original_export(catalog, stage, **options)
-        exports.append(_sha256_file(stage / "publication.v1.json"))
+        assert not (stage / "publication.v1.json").exists()
+        exports.append(_sha256_file(stage / "publication.v2.json"))
         return result
 
     monkeypatch.setattr(publish_public, "export_public_release", record_export)
@@ -770,7 +773,9 @@ def test_run_publish_succeeds_with_moto_r2_and_optional_sidecar(
         assert len(exports) == 1
         pack = receipt["stages"]["publish"]["publicRelease"]["resolver"]
         assert pack["publicationSha256"] == exports[0]
+        assert pack["publicationV2Sha256"] == exports[0]
         assert receipt["stages"]["verify"]["checks"]["publicExportAudit"]["publicationSha256"] == exports[0]
+        assert receipt["stages"]["verify"]["checks"]["publicExportAudit"]["publicationV2Sha256"] == exports[0]
         assert receipt["published"] is True
         assert receipt["dryRun"] is False
         assert receipt["stages"]["publish"]["status"] == "published"
@@ -779,7 +784,8 @@ def test_run_publish_succeeds_with_moto_r2_and_optional_sidecar(
 
         objs = s3.list_objects_v2(Bucket="spicygov-public-test", Prefix="spicyentities/")
         keys = {item["Key"] for item in objs.get("Contents", ())}
-        assert "spicyentities/publication.v1.json" in keys
+        assert "spicyentities/publication.v2.json" in keys
+        assert "spicyentities/publication.v1.json" not in keys
         assert any(k.endswith("/people.parquet") for k in keys)
         assert {f"{pack['prefix']}/{name}" for name in ("resolver.json", "resolver.sqlite3")} <= keys
         dm_keys = [k for k in keys if k.endswith("/search_entities/dataset.json")]
@@ -790,14 +796,14 @@ def test_run_publish_succeeds_with_moto_r2_and_optional_sidecar(
 
         # Verify explicit search_input_uri threads through refresh.run_refresh
         override_uri = "r2://spicygov-public-test/search-shards/spicy_entities/part-*.parquet"
-        prior = s3.get_object(Bucket=env["R2_BUCKET_NAME"], Key="spicyentities/publication.v1.json")["Body"].read()
+        prior = s3.get_object(Bucket=env["R2_BUCKET_NAME"], Key="spicyentities/publication.v2.json")["Body"].read()
         conflict = refresh.run_refresh(
             mode="fixture", output=tmp_path / "out-conflict", publish=True, skip_failcases=True,
             environ=env, search_input_uri=override_uri,
         )
         assert not conflict["ok"] and not conflict["published"]
         assert "immutable" in conflict["stages"]["publish"]["error"]
-        assert s3.get_object(Bucket=env["R2_BUCKET_NAME"], Key="spicyentities/publication.v1.json")["Body"].read() == prior
+        assert s3.get_object(Bucket=env["R2_BUCKET_NAME"], Key="spicyentities/publication.v2.json")["Body"].read() == prior
         assert json.loads(s3.get_object(Bucket=env["R2_BUCKET_NAME"], Key=dm_keys[0])["Body"].read()) == uploaded_dm
 
         # A different search source can be tested in a separate bucket.
@@ -812,7 +818,7 @@ def test_run_publish_succeeds_with_moto_r2_and_optional_sidecar(
             search_input_uri=override_uri,
         )
         assert receipt_override["ok"] is True
-        selection = s3.get_object(Bucket=other_bucket, Key="spicyentities/publication.v1.json")
+        selection = s3.get_object(Bucket=other_bucket, Key="spicyentities/publication.v2.json")
         dataset = json.loads(selection["Body"].read())["searchEntities"]["datasetManifest"]
         key = f"spicyentities/{dataset['path']}"
         assert dataset["url"].endswith("/" + key)
@@ -1649,3 +1655,27 @@ def test_refresh_gc_subcommand_requires_dry_run_and_refuses_delete_flags(
     assert doc["deleted"] == 0
     assert (artifacts / "spicyentities-old-run" / "temp.bin").is_file()
     assert (artifacts / "comment-keep").is_dir()
+
+
+def test_run_refresh_explicit_emit_legacy_v1_opt_in(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Explicit emit_legacy_v1=True preserves dual v1+v2 dry-run planning for legacy callers."""
+    release = _make_synthetic_release(tmp_path / "built", fixture_only=True)
+    monkeypatch.setattr(refresh, "check_ddk_project", _stub_ddk_pass)
+    monkeypatch.setattr(build, "resolve_docspec_binary", lambda explicit=None: "/mock/docspec")
+    monkeypatch.setattr(build, "build_seed_release", lambda *args, **kwargs: release)
+
+    receipt = refresh.run_refresh(
+        mode="fixture",
+        output=tmp_path / "out-legacy",
+        publish=False,
+        skip_failcases=True,
+        emit_legacy_v1=True,
+    )
+    assert receipt["ok"] is True
+    pub = receipt["stages"]["publish"]["publicRelease"]
+    assert pub["plannedManifestKey"] == "spicyentities/publication.v1.json"
+    assert pub["plannedManifestV2Key"] == "spicyentities/publication.v2.json"
+    assert receipt["stages"]["verify"]["checks"]["publicExportAudit"]["hasLegacyV1"] is True

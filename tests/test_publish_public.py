@@ -538,7 +538,7 @@ def test_export_audit_verify_and_duckdb_query(tmp_path: Path) -> None:
     cat_dir, _ = _build_synthetic_catalog(tmp_path / "compiled")
     out_dir = tmp_path / "public_export"
 
-    manifest = pp.export_public_release(cat_dir, out_dir)
+    manifest = pp.export_public_release(cat_dir, out_dir, emit_v2=False, emit_legacy_v1=True)
     assert manifest["schemaVersion"] == "spicyentities.publication.v1"
     assert manifest["releaseId"] == "urn:spicyentities:release:seed-v30:abcdef123456"
     assert manifest["baseUrl"] == "https://data.spicygov.ai/spicyentities"
@@ -770,8 +770,10 @@ def test_export_fails_closed_if_catalog_marks_forbidden_predicate_publishable(tm
     out_dir = tmp_path / "public_export"
     with pytest.raises(pp.PrivacyAuditError, match="contributed_to"):
         pp.export_public_release(cat_dir, out_dir)
-    # Fail-closed: publication.v1.json MUST NOT be written when audit fails!
+    # Fail-closed: neither publication.v2.json nor publication.v1.json may be written when audit fails!
     assert not (out_dir / "publication.v1.json").exists()
+    assert not (out_dir / "publication.v2.json").exists()
+    assert not (out_dir / pp.COVERAGE_LEDGER_FILENAME).exists()
 
 
 # ---------------------------------------------------------------------------
@@ -782,7 +784,7 @@ def test_export_fails_closed_if_catalog_marks_forbidden_predicate_publishable(tm
 def _fresh_release_dir(tmp_path: Path) -> tuple[Path, Path]:
     cat_dir, _ = _build_synthetic_catalog(tmp_path / "compiled")
     out_dir = tmp_path / "public_export"
-    manifest = pp.export_public_release(cat_dir, out_dir)
+    manifest = pp.export_public_release(cat_dir, out_dir, emit_v2=False, emit_legacy_v1=True)
     return out_dir, out_dir / manifest["prefix"]
 
 
@@ -832,8 +834,16 @@ def test_audit_rejects_entity_identifier_referencing_internal_entity(tmp_path: P
         pp.audit_export_dir(rel_dir)
 
 
-@pytest.mark.parametrize("table_name", ["projected_relationships", "entity_relationships"])
-def test_audit_rejects_relationship_referencing_internal_entity(tmp_path: Path, table_name: str) -> None:
+@pytest.mark.parametrize(
+    ("table_name", "expected_match"),
+    [
+        ("projected_relationships", "outside publishable set"),
+        ("entity_relationships", "Forbidden internal/quarantine table"),
+    ],
+)
+def test_audit_rejects_relationship_referencing_internal_entity(
+    tmp_path: Path, table_name: str, expected_match: str
+) -> None:
     _, rel_dir = _fresh_release_dir(tmp_path)
     rel_path = rel_dir / f"{table_name}.parquet"
     base = pq.read_table(rel_dir / "projected_relationships.parquet")
@@ -846,7 +856,7 @@ def test_audit_rejects_relationship_referencing_internal_entity(tmp_path: Path, 
         rel_path,
         pp.PUBLIC_TABLE_MAP["projected_relationships"].sort_keys,
     )
-    with pytest.raises(pp.PrivacyAuditError, match="outside publishable set"):
+    with pytest.raises(pp.PrivacyAuditError, match=expected_match):
         pp.audit_export_dir(rel_dir)
 
 
@@ -1078,7 +1088,7 @@ def test_validate_r2_prefix_accepts_spicyentities_prefixes() -> None:
 def test_publication_urls_must_point_to_the_uploaded_objects(tmp_path: Path) -> None:
     cat, _ = _build_synthetic_catalog(tmp_path / "compiled")
     out = tmp_path / "export"
-    manifest = pp.export_public_release(cat, out)
+    manifest = pp.export_public_release(cat, out, emit_v2=False, emit_legacy_v1=True)
     with pytest.raises(ValueError, match="public URL"):
         pp.publish_export_to_r2(out, client=None, bucket="b", prefix="spicyentities/alternate", dry_run=True)
     for entry in (manifest["tables"]["people"], manifest["searchEntities"], manifest["searchEntities"]["datasetManifest"]):
@@ -1106,7 +1116,7 @@ def test_make_r2_client_configures_s3v4_and_when_required_checksums() -> None:
 def test_moto_r2_publish_ordering_idempotency_and_sibling_isolation(tmp_path: Path) -> None:
     cat_dir, _ = _build_synthetic_catalog(tmp_path / "compiled")
     out_dir = tmp_path / "public_export"
-    manifest = pp.export_public_release(cat_dir, out_dir)
+    manifest = pp.export_public_release(cat_dir, out_dir, emit_v2=False, emit_legacy_v1=True)
 
     bucket = "spicygov-public-data"
     s3 = boto3.client(
@@ -1351,10 +1361,11 @@ def test_existing_corrupt_pack_cannot_be_selected_by_metadata_only(tmp_path):
     key = pack["prefix"] + "/resolver.sqlite3"
     s3.put_object(Bucket=bucket, Key=key, Body=bytes(pack["bytes"]), Metadata={"sha256": pack["sha256"]})
     prior = b"prior manifest"
-    s3.put_object(Bucket=bucket, Key=plan["plannedManifestKey"], Body=prior)
+    pointer_key = plan["plannedManifestV2Key"]
+    s3.put_object(Bucket=bucket, Key=pointer_key, Body=prior)
     with pytest.raises(RuntimeError, match="immutable"):
         pp.publish_export_to_r2(export, client=s3, bucket=bucket)
-    assert s3.get_object(Bucket=bucket, Key=plan["plannedManifestKey"])["Body"].read() == prior
+    assert s3.get_object(Bucket=bucket, Key=pointer_key)["Body"].read() == prior
 
 
 @mock_aws
@@ -1366,7 +1377,7 @@ def test_failed_resolver_never_selects_release(tmp_path, monkeypatch, failure):
     s3 = boto3.client("s3", region_name="us-east-1")
     bucket = "spicygov-test"
     s3.create_bucket(Bucket=bucket)
-    pointer = "spicyentities/publication.v1.json"
+    pointer = "spicyentities/publication.v2.json"
     old = b'{"releaseId":"last-known-good"}'
     s3.put_object(Bucket=bucket, Key=pointer, Body=old)
     original = s3.put_object
@@ -1394,9 +1405,12 @@ def test_cli_export_audit_verify_and_publish_dry_run(tmp_path: Path, capsys: pyt
     cat_dir, _ = _build_synthetic_catalog(tmp_path / "compiled")
     out_dir = tmp_path / "cli_out"
 
+    # Default CLI emits sharded publication.v2.json only (no publication.v1.json).
     assert pp.main(["export", "--catalog-dir", str(cat_dir), "--output-dir", str(out_dir)]) == 0
     exported = json.loads(capsys.readouterr().out)
-    assert exported["schemaVersion"] == "spicyentities.publication.v1"
+    assert exported["schemaVersion"] == "spicyentities.publication.v2"
+    assert not (out_dir / "publication.v1.json").exists()
+    assert (out_dir / "publication.v2.json").is_file()
 
     assert pp.main(["audit", "--export-dir", str(out_dir / exported["prefix"])]) == 0
     audited = json.loads(capsys.readouterr().out)
@@ -1405,11 +1419,35 @@ def test_cli_export_audit_verify_and_publish_dry_run(tmp_path: Path, capsys: pyt
     assert pp.main(["verify", "--export-dir", str(out_dir)]) == 0
     verified = json.loads(capsys.readouterr().out)
     assert verified["verified"] is True
+    assert verified["publicationV2Sha256"] == verified["publicationSha256"]
 
     assert pp.main(["publish", "--catalog-dir", str(cat_dir), "--dry-run"]) == 0
     dry = json.loads(capsys.readouterr().out)
     assert dry["dryRun"] is True
     assert dry["prefix"] == "spicyentities"
+    assert dry["plannedManifestKey"] is None
+    assert dry["plannedManifestV2Key"] == "spicyentities/publication.v2.json"
+
+    # Explicit opt-in legacy CLI (--emit-legacy-v1 --no-emit-v2) still produces publication.v1.json!
+    out_v1 = tmp_path / "cli_out_v1"
+    assert (
+        pp.main(
+            [
+                "export",
+                "--catalog-dir",
+                str(cat_dir),
+                "--output-dir",
+                str(out_v1),
+                "--emit-legacy-v1",
+                "--no-emit-v2",
+            ]
+        )
+        == 0
+    )
+    exported_v1 = json.loads(capsys.readouterr().out)
+    assert exported_v1["schemaVersion"] == "spicyentities.publication.v1"
+    assert (out_v1 / "publication.v1.json").is_file()
+    assert not (out_v1 / "publication.v2.json").exists()
 
     # CLI audit fails closed when a forbidden internal table is planted
     pq.write_table(pa.table({"x": [1]}), out_dir / exported["prefix"] / "identity_review_events.parquet")
@@ -2035,7 +2073,7 @@ def test_search_entities_duckdb_standalone_row_validation(tmp_path: Path) -> Non
     """Standalone DuckDB validation mirrors spicyengine DESCRIBE + validate_rows (runs in CI without sibling repos)."""
     cat_dir, _ = _build_synthetic_catalog(tmp_path / "compiled")
     out_dir = tmp_path / "public_export"
-    manifest = pp.export_public_release(cat_dir, out_dir)
+    manifest = pp.export_public_release(cat_dir, out_dir, emit_v2=False, emit_legacy_v1=True)
     pq_path = (out_dir / manifest["searchEntities"]["path"]).resolve()
 
     con = duckdb.connect()
@@ -2130,7 +2168,7 @@ def test_search_entities_spicyengine_contract_validation(tmp_path: Path) -> None
 
         cat_dir, _ = _build_synthetic_catalog(tmp_path / "compiled")
         out_dir = tmp_path / "public_export"
-        manifest = pp.export_public_release(cat_dir, out_dir)
+        manifest = pp.export_public_release(cat_dir, out_dir, emit_v2=False, emit_legacy_v1=True)
         se = manifest["searchEntities"]
         pq_path = (out_dir / se["path"]).resolve()
         dm_path = (out_dir / se["datasetManifest"]["path"]).resolve()
@@ -2146,6 +2184,8 @@ def test_search_entities_spicyengine_contract_validation(tmp_path: Path) -> None
             cat_dir,
             r2_out,
             search_input_uri="r2://spicy-regs/spicyentities/releases/seed-v30/search_entities/part-*.parquet",
+            emit_v2=False,
+            emit_legacy_v1=True,
         )
         r2_dm_doc = json.loads(
             (r2_out / r2_manifest["searchEntities"]["datasetManifest"]["path"]).read_text(encoding="utf-8")
@@ -2258,7 +2298,9 @@ def test_search_entities_r2_refuses_local_dataset_json_and_publish_catalog_defau
 
     # 1. Local HTTP export produces a local-path input.parquet in dataset.json -> refused by publish_export_to_r2!
     local_out = tmp_path / "local_http_export"
-    manifest_local = pp.export_public_release(cat_dir, local_out, base_url="http://127.0.0.1:9999/spicyentities")
+    manifest_local = pp.export_public_release(
+        cat_dir, local_out, base_url="http://127.0.0.1:9999/spicyentities", emit_v2=False, emit_legacy_v1=True
+    )
     dm_local = json.loads((local_out / manifest_local["searchEntities"]["datasetManifest"]["path"]).read_text(encoding="utf-8"))
     assert Path(dm_local["input"]["parquet"]).is_absolute()
     with pytest.raises(ValueError, match="non-remote input\\.parquet"):
@@ -2275,11 +2317,14 @@ def test_search_entities_r2_refuses_local_dataset_json_and_publish_catalog_defau
         dry_run=True,
     )
     assert dry["dryRun"] is True
-    staged_manifest = json.loads((stage_dir / "publication.v1.json").read_text(encoding="utf-8"))
+    staged_manifest = json.loads((stage_dir / "publication.v2.json").read_text(encoding="utf-8"))
     staged_dm = json.loads(
         (stage_dir / staged_manifest["searchEntities"]["datasetManifest"]["path"]).read_text(encoding="utf-8")
     )
-    expected_r2_uri = f"r2://spicy-regs/spicyentities/{staged_manifest['searchEntities']['path']}"
+    expected_r2_uri = (
+        f"r2://spicy-regs/spicyentities/{staged_manifest['prefix']}/search_entities/"
+        "source_id=*/shard_bucket=*/part-*.parquet"
+    )
     assert staged_dm["input"]["parquet"] == expected_r2_uri
 
     # 3. _validate_search_dataset_manifest_doc rejects unknown top-level keys, non-string input, wrong identifiers/text
@@ -2298,7 +2343,7 @@ def test_search_entities_r2_refuses_local_dataset_json_and_publish_catalog_defau
 
     # 4. Misplaced datasetManifest.path inside release_dir (outside search_entities/dataset.json) fails verify_export_dir
     misplaced_dir = tmp_path / "misplaced_dm"
-    misplaced_manifest = pp.export_public_release(cat_dir, misplaced_dir)
+    misplaced_manifest = pp.export_public_release(cat_dir, misplaced_dir, emit_v2=False, emit_legacy_v1=True)
     rel_dir = misplaced_dir / misplaced_manifest["prefix"]
     alt_dm = rel_dir / "alt-dataset.json"
     orig_dm_bytes = (rel_dir / pp.SEARCH_ENTITIES_DIR / pp.SEARCH_ENTITIES_DATASET_FILENAME).read_bytes()
@@ -3084,7 +3129,9 @@ def test_v68_readonly_export_filters_entity_identifiers_audience_without_post_do
     # 1. Read-only seed-v68 export filters entity_identifiers.audience == 'publishable' without mutating crosswalk counts.
     cat_dir, data_dir = _build_synthetic_v68_catalog(tmp_path / "ok")
     out_dir = tmp_path / "out_ok"
-    manifest = pp.export_public_release(cat_dir, out_dir, data_dir=data_dir, published_at="2026-12-22T00:00:00Z")
+    manifest = pp.export_public_release(
+        cat_dir, out_dir, data_dir=data_dir, published_at="2026-12-22T00:00:00Z", emit_v2=False, emit_legacy_v1=True
+    )
     assert len(manifest["tables"]) == 16
     assert "relationship_episodes" in manifest["tables"]
     rel_dir = out_dir / manifest["prefix"]
@@ -3116,7 +3163,9 @@ def test_v68_readonly_export_filters_entity_identifiers_audience_without_post_do
     #     from relationship_episodes.parquet and counted as internal in coverage_ledger.json!
     cat_mixed, data_mixed = _build_synthetic_v68_catalog(tmp_path / "mixed", include_mixed_audience_key=True)
     out_mixed = tmp_path / "out_mixed"
-    man_mixed = pp.export_public_release(cat_mixed, out_mixed, data_dir=data_mixed, published_at="2026-12-22T00:00:00Z")
+    man_mixed = pp.export_public_release(
+        cat_mixed, out_mixed, data_dir=data_mixed, published_at="2026-12-22T00:00:00Z", emit_v2=False, emit_legacy_v1=True
+    )
     rel_mixed = out_mixed / man_mixed["prefix"]
     pr_mixed = pq.read_table(rel_mixed / "projected_relationships.parquet")
     ep_mixed = pq.read_table(rel_mixed / "relationship_episodes.parquet")
@@ -3167,6 +3216,8 @@ def test_v68_coverage_ledger_sidecar_and_r2_upload_order(tmp_path: Path) -> None
         data_dir=data_v68,
         published_at="2026-12-22T00:00:00Z",
         r2_bucket="spicygov-v68-test",
+        emit_v2=False,
+        emit_legacy_v1=True,
     )
     cl_entry = man_v68["coverageLedger"]
     assert cl_entry["path"] == f"{man_v68['prefix']}/{pp.COVERAGE_LEDGER_FILENAME}"
@@ -3225,7 +3276,9 @@ def test_v68_coverage_ledger_sidecar_and_r2_upload_order(tmp_path: Path) -> None
 
     # 4. verify_export_dir fails closed on missing coverageLedger, root/release mismatch, or injected private path.
     bad_dir = tmp_path / "bad_cl"
-    pp.export_public_release(cat_v68, bad_dir, data_dir=data_v68, published_at="2026-12-22T00:00:00Z")
+    pp.export_public_release(
+        cat_v68, bad_dir, data_dir=data_v68, published_at="2026-12-22T00:00:00Z", emit_v2=False, emit_legacy_v1=True
+    )
     (bad_dir / pp.COVERAGE_LEDGER_FILENAME).write_text("{}\n", encoding="utf-8")
     with pytest.raises(ValueError, match="disagrees with release"):
         pp.verify_export_dir(bad_dir)
@@ -3349,7 +3402,9 @@ def test_v68_relationship_episodes_audit_and_selective_dictionary_encoding(tmp_p
     """Wave 2B: verify selective dict encoding on v68 arrays/episodes and fail-closed episode/witness audits."""
     cat_dir, data_dir = _build_synthetic_v68_catalog(tmp_path / "cat", episode_row_count=20)
     out_dir = tmp_path / "out"
-    manifest = pp.export_public_release(cat_dir, out_dir, data_dir=data_dir, published_at="2026-12-22T00:00:00Z")
+    manifest = pp.export_public_release(
+        cat_dir, out_dir, data_dir=data_dir, published_at="2026-12-22T00:00:00Z", emit_v2=False, emit_legacy_v1=True
+    )
     rel_dir = out_dir / manifest["prefix"]
 
     # 1. Verify selective dictionary encoding on array columns & relationship_episodes
@@ -3832,10 +3887,12 @@ def test_audit_and_sha256_dedup_plus_include_resolver_pack_opt_out(
     assert fast_dry["resolver"] is None
     assert audit_calls == 1
 
-    # include_resolver_pack=False is refused fail-closed on live publishes (and fails fast in publish_catalog)
+    # include_resolver_pack=False is refused fail-closed on live legacy v1 publishes (and fails fast in publish_catalog)
+    out_v1 = tmp_path / "public_export_v1"
+    pp.export_public_release(cat_dir, out_v1, emit_v2=False, emit_legacy_v1=True)
     with pytest.raises(ValueError, match="include_resolver_pack=False is only supported when dry_run=True"):
         pp.publish_export_to_r2(
-            out_dir,
+            out_v1,
             client=object(),
             bucket="spicygov-public-data",
             prefix="spicyentities",
@@ -3854,9 +3911,12 @@ def test_audit_and_sha256_dedup_plus_include_resolver_pack_opt_out(
             bucket="spicygov-public-data",
             dry_run=False,
             include_resolver_pack=False,
+            emit_legacy_v1=True,
         )
     monkeypatch.undo()
     monkeypatch.setattr(pp, "_run_audit_export_dir", spy_run_audit)
+    assert audit_calls >= 1
+    before_tamper_audits = audit_calls
 
     # Tampering with an exported Parquet file immediately invalidates audit cache and fails closed!
     people_path = rel_dir / "people.parquet"
@@ -3871,7 +3931,7 @@ def test_audit_and_sha256_dedup_plus_include_resolver_pack_opt_out(
     )
     with pytest.raises(pp.PrivacyAuditError, match="audience != 'publishable'"):
         pp.audit_export_dir(rel_dir)
-    assert audit_calls == 2
+    assert audit_calls == before_tamper_audits + 1
 
 
 def test_midfile_single_byte_tamper_with_restored_mtime_fails_closed(
@@ -3962,11 +4022,11 @@ def test_origin_cas_if_match_concurrent_race_and_conditional_put_reconciliation(
 
     cat1, _ = _build_synthetic_catalog(tmp_path / "compiled1", release_id="urn:spicyentities:release:seed-v30:aaaaaaaaaaaa")
     out1 = tmp_path / "export1"
-    pp.export_public_release(cat1, out1, published_at="2026-12-20T00:00:00Z")
+    pp.export_public_release(cat1, out1, published_at="2026-12-20T00:00:00Z", emit_v2=False, emit_legacy_v1=True)
 
     cat2, _ = _build_synthetic_catalog(tmp_path / "compiled2", release_id="urn:spicyentities:release:seed-v30:bbbbbbbbbbbb")
     out2 = tmp_path / "export2"
-    pp.export_public_release(cat2, out2, published_at="2026-12-21T00:00:00Z")
+    pp.export_public_release(cat2, out2, published_at="2026-12-21T00:00:00Z", emit_v2=False, emit_legacy_v1=True)
 
     bucket = "spicygov-cas-test"
     s3 = boto3.client("s3", region_name="us-east-1")
@@ -4095,7 +4155,7 @@ def test_export_public_release_streams_search_entities_via_duckdb(
     monkeypatch.setattr(pp, "build_search_entities_table", _forbid_legacy_builder)
     monkeypatch.setattr(pp, "_write_search_entities_parquet", _forbid_legacy_writer)
 
-    manifest = pp.export_public_release(cat_dir, out_dir)
+    manifest = pp.export_public_release(cat_dir, out_dir, emit_v2=False, emit_legacy_v1=True)
     release_dir = (out_dir / manifest["prefix"]).resolve()
 
     assert len(duckdb_calls) == 1
@@ -4193,6 +4253,7 @@ def _export_v1_plus_v2_release(
         published_at=published_at,
         r2_bucket=r2_bucket,
         emit_v2=True,
+        emit_legacy_v1=True,
         shard_max_bytes=shard_max_bytes,
         emit_graph_artifacts=emit_graph_artifacts,
         emit_derived_tables=emit_derived_tables,
@@ -4207,7 +4268,7 @@ def test_r2_publish_v1_only_backward_compat_omits_v2_fields_and_keys(tmp_path: P
     """When publication.v2.json is absent, publish_export_to_r2 behaves 100% identically to v1-only."""
     cat_dir, _ = _build_synthetic_catalog(tmp_path / "compiled")
     out_dir = tmp_path / "export_v1"
-    pp.export_public_release(cat_dir, out_dir)
+    pp.export_public_release(cat_dir, out_dir, emit_v2=False, emit_legacy_v1=True)
     assert not (out_dir / "publication.v2.json").exists()
 
     verified = pp.verify_export_dir(out_dir)
@@ -4246,7 +4307,7 @@ def test_r2_publish_v2_full_artifacts_dedup_ordering_cas_and_upgrade(tmp_path: P
         release_id="urn:spicyentities:release:seed-v30:111111111111",
     )
     prev_dir = tmp_path / "prev" / "export"
-    pp.export_public_release(prev_cat, prev_dir, published_at="2026-12-20T00:00:00Z")
+    pp.export_public_release(prev_cat, prev_dir, published_at="2026-12-20T00:00:00Z", emit_v2=False, emit_legacy_v1=True)
 
     # Release 2: full v1 + v2 with multi-part shards, CSR + familyShards, derivedTables, and powerDiff!
     _, curr_dir, v1_curr, v2_curr = _export_v1_plus_v2_release(
@@ -4667,7 +4728,7 @@ def test_publish_catalog_v2_and_cli_publish_export_dry_run(
         release_id="urn:spicyentities:release:seed-v30:111111111111",
     )
     prev_dir = tmp_path / "prev" / "export"
-    pp.export_public_release(prev_cat, prev_dir, published_at="2026-12-20T00:00:00Z")
+    pp.export_public_release(prev_cat, prev_dir, published_at="2026-12-20T00:00:00Z", emit_v2=False, emit_legacy_v1=True)
 
     curr_cat, _ = _build_synthetic_catalog(
         tmp_path / "curr" / "compiled",
@@ -4687,6 +4748,7 @@ def test_publish_catalog_v2_and_cli_publish_export_dry_run(
         bucket=bucket,
         prefix="spicyentities",
         emit_v2=True,
+        emit_legacy_v1=True,
         shard_max_bytes=1,
         emit_graph_artifacts=True,
         emit_derived_tables=True,
@@ -5289,6 +5351,76 @@ def test_r2_pub_v2_round1_finding5_dm_ledger_mutable_reconcile_collisions_and_cl
         pp.main(["publish-export", "--export-dir", str(dir2), "--skip-resolver-pack"])
     assert exc_cli.value.code == 2
     assert "--skip-resolver-pack requires --dry-run" in capsys.readouterr().err
+
+
+def test_forbidden_internal_tables_synced_with_schema_contract(tmp_path: Path) -> None:
+    """Cross-repo contract sync: FORBIDDEN_INTERNAL_TABLES matches canonical schema_contract (0 drift)."""
+    from spicyentities import schema_contract
+
+    contract = schema_contract.load_schema_contract()
+    assert pp.FORBIDDEN_INTERNAL_TABLES == schema_contract.forbidden_internal_tables(contract)
+    assert pp.FORBIDDEN_TABLE_PREFIXES == schema_contract.forbidden_table_prefixes(contract)
+    for required_internal in (
+        "acquisitions",
+        "entity_relationships",
+        "entity-relationships",
+        "identifier_attributes",
+        "identifier-attributes",
+        "normalized_entity_names",
+        "normalized-entity-names",
+        "originals",
+    ):
+        assert required_internal in pp.FORBIDDEN_INTERNAL_TABLES
+
+    # Plant a newly-synced internal table in a clean export -> audit_export_dir fails closed!
+    _, rel_dir = _fresh_release_dir(tmp_path)
+    pq.write_table(pa.table({"x": [1]}), rel_dir / "acquisitions.parquet")
+    with pytest.raises(pp.PrivacyAuditError, match="Forbidden internal/quarantine table"):
+        pp.audit_export_dir(rel_dir)
+
+
+@mock_aws
+def test_resolver_seal_pins_publication_v2_sha256_in_v2_only_and_dual_modes(tmp_path: Path) -> None:
+    """Resolver seal carries publication.v2.json SHA-256 in both default v2-only and dual v1+v2 modes (no MCP deadlock)."""
+    cat_dir, _ = _build_synthetic_catalog(tmp_path / "compiled")
+
+    # 1. Default v2-only export: publicationSha256 == publicationV2Sha256 == sha256(publication.v2.json)
+    v2_dir = tmp_path / "export_v2_only"
+    pp.export_public_release(cat_dir, v2_dir, published_at="2026-12-26T00:00:00Z")
+    assert not (v2_dir / "publication.v1.json").exists()
+    v2_sha = _sha256_file(v2_dir / "publication.v2.json")
+
+    s3 = boto3.client("s3", region_name="us-east-1")
+    bucket = "spicygov-seal-v2-test"
+    s3.create_bucket(Bucket=bucket)
+    res_v2 = pp.publish_export_to_r2(v2_dir, client=s3, bucket=bucket, dry_run=False)
+    assert res_v2["resolver"]["publicationSha256"] == v2_sha
+    assert res_v2["resolver"]["publicationV2Sha256"] == v2_sha
+    seal_v2 = json.loads(
+        s3.get_object(Bucket=bucket, Key=f"{res_v2['resolver']['prefix']}/{SEAL}")["Body"].read()
+    )
+    assert seal_v2["publicationSha256"] == v2_sha
+    assert seal_v2["publicationV2Sha256"] == v2_sha
+
+    # 2. Dual v1+v2 opt-in export: publicationSha256 == v1 sha AND publicationV2Sha256 == v2 sha!
+    dual_dir = tmp_path / "export_dual"
+    pp.export_public_release(
+        cat_dir, dual_dir, published_at="2026-12-26T00:00:01Z", emit_v2=True, emit_legacy_v1=True
+    )
+    dual_v1_sha = _sha256_file(dual_dir / "publication.v1.json")
+    dual_v2_sha = _sha256_file(dual_dir / "publication.v2.json")
+    assert dual_v1_sha != dual_v2_sha
+
+    bucket_dual = "spicygov-seal-dual-test"
+    s3.create_bucket(Bucket=bucket_dual)
+    res_dual = pp.publish_export_to_r2(dual_dir, client=s3, bucket=bucket_dual, dry_run=False)
+    assert res_dual["resolver"]["publicationSha256"] == dual_v1_sha
+    assert res_dual["resolver"]["publicationV2Sha256"] == dual_v2_sha
+    seal_dual = json.loads(
+        s3.get_object(Bucket=bucket_dual, Key=f"{res_dual['resolver']['prefix']}/{SEAL}")["Body"].read()
+    )
+    assert seal_dual["publicationSha256"] == dual_v1_sha
+    assert seal_dual["publicationV2Sha256"] == dual_v2_sha
 
 
 

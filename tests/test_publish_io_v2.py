@@ -46,7 +46,8 @@ def test_resolver_pack_dir_persists_across_dry_run_and_live_retry_with_zero_rebu
     monkeypatch.setattr(resolver_pack, "build", _spy_build)
 
     # 1. First dry-run populates persistent cache outside TemporaryDirectory.
-    pub_sha_1 = _sha256_file(export_dir / "publication.v1.json")
+    assert not (export_dir / "publication.v1.json").exists()
+    pub_sha_1 = _sha256_file(export_dir / "publication.v2.json")
     dry = pp.publish_export_to_r2(
         export_dir,
         client=None,
@@ -92,7 +93,7 @@ def test_resolver_pack_dir_persists_across_dry_run_and_live_retry_with_zero_rebu
     assert len(build_calls) == 1
 
     # 4. VALID CONTROL A: changed publicationSha256 MUST fail closed on cache key and rebuild!
-    manifest_path = export_dir / "publication.v1.json"
+    manifest_path = export_dir / "publication.v2.json"
     m_doc = json.loads(manifest_path.read_text(encoding="utf-8"))
     m_doc["publishedAt"] = "2026-12-25T01:02:03Z"
     manifest_path.write_text(json.dumps(m_doc, indent=2, sort_keys=True) + "\n", encoding="utf-8")
@@ -519,7 +520,9 @@ def test_refresh_try_publish_sidecar_prefers_v2_with_v1_fallback(
     """refresh._try_publish_sidecar prefers publication.v2.json by default and falls back to publication.v1.json."""
     cat_dir, _ = _build_synthetic_catalog(tmp_path / "compiled")
     export_both = tmp_path / "export-both"
-    pp.export_public_release(cat_dir, export_both, published_at="2026-12-25T00:00:00Z", emit_v2=True)
+    pp.export_public_release(
+        cat_dir, export_both, published_at="2026-12-25T00:00:00Z", emit_v2=True, emit_legacy_v1=True
+    )
 
     loaded_paths: list[Path] = []
     orig_load = ddk_sidecar.load_publication_manifest
@@ -809,14 +812,16 @@ def test_export_duckdb_streaming_filters_and_unsupported_resolver_format(
     cat_dir, _ = _build_synthetic_catalog(tmp_path / "compiled")
     export_dir = tmp_path / "export"
     pp.export_public_release(cat_dir, export_dir, published_at="2026-12-25T00:00:00Z")
-    assert len(duckdb_opens) == 1
-    # Temp scratch dir must have been cleaned up and kept outside export_dir!
-    assert not duckdb_opens[0].exists()
-    assert not duckdb_opens[0].resolve().is_relative_to(export_dir.resolve())
+    assert len(duckdb_opens) >= 1
+    # Temp scratch dir(s) must have been cleaned up and kept outside export_dir!
+    for opened_tmp in duckdb_opens:
+        assert not opened_tmp.exists()
+        assert not opened_tmp.resolve().is_relative_to(export_dir.resolve())
 
     # Direct unit test of _filter_space_separated_ids_duckdb with non-null valid & orphan/internal successor tokens!
-    rel_dir = export_dir / json.loads((export_dir / "publication.v1.json").read_text(encoding="utf-8"))["prefix"]
-    orgs_tbl = pq.read_table(rel_dir / "organizations.parquet")
+    v2_doc = json.loads((export_dir / "publication.v2.json").read_text(encoding="utf-8"))
+    org_parts = [export_dir / p["path"] for p in v2_doc["tables"]["organizations"]["parts"]]
+    orgs_tbl = pa.concat_tables([pq.read_table(p) for p in org_parts])
     valid_org = orgs_tbl["org_id"].to_pylist()[0]
     test_er = pa.table(
         {
@@ -834,7 +839,7 @@ def test_export_duckdb_streaming_filters_and_unsupported_resolver_format(
                 con,
                 test_er,
                 "successor_entity_ids",
-                [(rel_dir / "organizations.parquet", "org_id")],
+                [(p, "org_id") for p in org_parts],
             )
         finally:
             con.close()
@@ -1165,7 +1170,7 @@ def test_resolver_pack_dir_rejects_remote_uris_and_symlinked_ancestors_before_mk
 
     monkeypatch.setattr(resolver_pack, "build", _counting_build)
 
-    pub_sha = _sha256_file(export_dir / "publication.v1.json")
+    pub_sha = _sha256_file(export_dir / "publication.v2.json")
     entry_dir = cache_dir / f"{pp._resolver_format_slug(resolver.FORMAT)}-{pub_sha[:16]}"
     cache_dir.mkdir()
     # Plant a regular file at entry_dir -> must be replaced cleanly with zero leftover .stale-* files!
@@ -1346,7 +1351,7 @@ def test_nits_duckdb_memory_limit_active_rel_type_bounds_and_refresh_symlink(
     from spicyentities import entity_graph as eg
 
     nodes_active_schema = getattr(eg, "GRAPH_NODES_ACTIVE_SCHEMA", pp._FALLBACK_GRAPH_NODES_ACTIVE_SCHEMA)
-    orgs_tbl = pq.read_table(rel_dir / "organizations.parquet")
+    orgs_tbl = pa.concat_tables([pq.read_table(export_dir / p["path"]) for p in v1["tables"]["organizations"]["parts"]])
     e0, e1 = orgs_tbl["org_id"].to_pylist()[:2]
     act_nodes = pa.table(
         {
@@ -1386,7 +1391,9 @@ def test_nits_duckdb_memory_limit_active_rel_type_bounds_and_refresh_symlink(
 
     # NIT 3: symlinked publication.v2.json is skipped in refresh._try_publish_sidecar (falls back to real v1)!
     export_v1_v2 = tmp_path / "export-nit3"
-    pp.export_public_release(cat_dir, export_v1_v2, published_at="2026-12-25T00:00:00Z", emit_v2=True)
+    pp.export_public_release(
+        cat_dir, export_v1_v2, published_at="2026-12-25T00:00:00Z", emit_v2=True, emit_legacy_v1=True
+    )
     moved_v2 = tmp_path / "moved-v2.json"
     (export_v1_v2 / "publication.v2.json").rename(moved_v2)
     (export_v1_v2 / "publication.v2.json").symlink_to(moved_v2)
@@ -1412,6 +1419,106 @@ def test_nits_duckdb_memory_limit_active_rel_type_bounds_and_refresh_symlink(
     )
     assert res_sidecar["status"] == "dry-run"
     assert loaded_manifests[-1].name == "publication.v1.json"
+
+
+@mock_aws
+def test_v2_only_default_export_skips_v1_monoliths_verifies_and_measures_savings(tmp_path: Path) -> None:
+    """ss-f48a: Default export is sharded v2-only (0 v1 monoliths, 0 v1 search_entities, node-less graph_nodes,
+    v2-sealed resolver pack, and significant byte reduction vs dual v1+v2 baseline)."""
+    cat_dir, _ = _build_synthetic_catalog(tmp_path / "compiled", use_canonical_rel_keys=True)
+
+    # 1. Default export_public_release() with NO legacy/v2 flags -> sharded v2-only!
+    out_v2 = tmp_path / "export-v2-default"
+    manifest_v2 = pp.export_public_release(
+        cat_dir,
+        out_v2,
+        published_at="2026-12-26T00:00:00Z",
+        emit_graph_artifacts=True,
+        emit_derived_tables=True,
+    )
+    assert manifest_v2["schemaVersion"] == pp.SCHEMA_VERSION_V2
+    assert not (out_v2 / "publication.v1.json").exists()
+    assert (out_v2 / "publication.v2.json").is_file()
+
+    rel_v2 = out_v2 / manifest_v2["prefix"]
+    # Zero unsharded monolithic Parquets for all sharded tables present in the release!
+    for tname in pp.SHARDED_TABLE_PARTITION_COLUMNS:
+        if tname in manifest_v2["tables"] and manifest_v2["tables"][tname]["rows"] > 0:
+            assert not (rel_v2 / pp.PUBLIC_TABLE_MAP[tname].output_filename).exists(), (
+                f"Monolithic {tname}.parquet must not exist in default v2-only export"
+            )
+            assert manifest_v2["tables"][tname]["partitionKeys"] == [
+                pp.SHARDED_TABLE_PARTITION_COLUMNS[tname],
+                "shard_bucket",
+            ]
+    # Zero monolithic search_entities/part-*.parquet; only sharded source_id=*/shard_bucket=*/part-*.parquet!
+    assert not list((rel_v2 / pp.SEARCH_ENTITIES_DIR).glob("part-*.parquet"))
+    assert list((rel_v2 / pp.SEARCH_ENTITIES_DIR).rglob("part-*.parquet"))
+    # Full graph_nodes.parquet omits redundant 'node' column!
+    gn_tbl = pq.read_table(rel_v2 / "graph_nodes.parquet")
+    assert "node" not in gn_tbl.column_names
+
+    # verify_export_dir passes 100% with zero false failures expecting publication.v1.json!
+    verified = pp.verify_export_dir(out_v2)
+    assert verified["audit"]["passed"] is True
+    v2_sha = verified["publicationV2Sha256"]
+    assert verified["publicationSha256"] == v2_sha
+
+    # Moto R2 publish with include_resolver_pack=True seals resolver.json to publication.v2.json SHA-256!
+    s3 = boto3.client("s3", region_name="us-east-1")
+    bucket = "spicygov-v2-default-f48a"
+    s3.create_bucket(Bucket=bucket)
+    receipt = pp.publish_export_to_r2(out_v2, client=s3, bucket=bucket, dry_run=False, include_resolver_pack=True)
+    assert receipt["selectionVerified"] is True
+    assert receipt["selectionV2Verified"] is True
+    assert receipt["manifestKey"] is None
+    assert receipt["manifestV2Key"] == "spicyentities/publication.v2.json"
+    assert "spicyentities/publication.v1.json" not in receipt["uploaded"]
+    assert receipt["resolver"]["publicationSha256"] == v2_sha
+    assert receipt["resolver"]["publicationV2Sha256"] == v2_sha
+    seal_key = f"{receipt['resolver']['prefix']}/{resolver.SEAL}"
+    seal_doc = json.loads(s3.get_object(Bucket=bucket, Key=seal_key)["Body"].read())
+    assert seal_doc["publicationSha256"] == v2_sha
+    assert seal_doc["publicationV2Sha256"] == v2_sha
+
+    # 2. Also verify seed-v68 16-table default v2-only export (with relationship_episodes & coverage_ledger)!
+    v68_cat, v68_data = _build_synthetic_v68_catalog(tmp_path / "compiled-v68")
+    out_v68_v2 = tmp_path / "export-v68-v2-default"
+    man_v68_v2 = pp.export_public_release(
+        v68_cat,
+        out_v68_v2,
+        data_dir=v68_data,
+        published_at="2026-12-26T00:00:00Z",
+    )
+    assert not (out_v68_v2 / "publication.v1.json").exists()
+    assert (out_v68_v2 / "publication.v2.json").is_file()
+    rel_v68 = out_v68_v2 / man_v68_v2["prefix"]
+    for tname in pp.SHARDED_TABLE_PARTITION_COLUMNS:
+        assert not (rel_v68 / pp.PUBLIC_TABLE_MAP[tname].output_filename).exists()
+    assert pp.verify_export_dir(out_v68_v2)["audit"]["passed"] is True
+
+    # 3. Compare total release bytes vs explicit dual v1+v2 baseline (emit_legacy_v1=True, emit_v2=True).
+    out_dual = tmp_path / "export-dual-baseline"
+    pp.export_public_release(
+        v68_cat,
+        out_dual,
+        data_dir=v68_data,
+        published_at="2026-12-26T00:00:00Z",
+        emit_v2=True,
+        emit_legacy_v1=True,
+        shard_max_bytes=1,
+    )
+    assert (out_dual / "publication.v1.json").is_file()
+    assert (out_dual / "publication.v2.json").is_file()
+
+    def _dir_parquet_bytes(root: Path) -> int:
+        return sum(p.stat().st_size for p in root.rglob("*.parquet"))
+
+    v2_bytes = _dir_parquet_bytes(out_v68_v2)
+    dual_bytes = _dir_parquet_bytes(out_dual)
+    assert v2_bytes < dual_bytes
+    saved_pct = (dual_bytes - v2_bytes) / dual_bytes * 100.0
+    assert saved_pct >= 25.0, f"Expected substantial v2-only byte savings vs dual v1+v2, got {saved_pct:.1f}%"
 
 
 

@@ -44,6 +44,9 @@ def _build_realistic_12_table_export(
     public_base_url: str = "https://data.spicygov.ai",
     release_id: str = "urn:spicyentities:release:seed-v30:abcdef123456",
     r2_bucket: str | None = None,
+    emit_v2: bool = False,
+    emit_legacy_v1: bool = True,
+    shard_max_bytes: int | None = None,
 ) -> tuple[Path, dict[str, Any]]:
     """Create a realistic compiled catalog with exact ODCS types and export its 12 publishable tables."""
     cat_dir = root / "compiled-catalog"
@@ -280,6 +283,9 @@ def _build_realistic_12_table_export(
         base_url=f"{public_base_url.rstrip('/')}/spicyentities",
         published_at="2026-12-07T07:22:14Z",
         r2_bucket=r2_bucket,
+        emit_v2=emit_v2,
+        emit_legacy_v1=emit_legacy_v1,
+        shard_max_bytes=shard_max_bytes,
     )
     return export_dir, manifest
 
@@ -1468,6 +1474,7 @@ def _build_realistic_v68_16_table_export(
     release_id: str = "urn:spicyentities:release:seed-v68:abcdef123456",
     r2_bucket: str | None = None,
     emit_v2: bool = False,
+    emit_legacy_v1: bool = True,
     shard_max_bytes: int | None = None,
     emit_graph_artifacts: bool = False,
     multi_part_relationships: bool = False,
@@ -1842,6 +1849,7 @@ def _build_realistic_v68_16_table_export(
         published_at="2026-12-22T07:22:14Z",
         r2_bucket=r2_bucket,
         emit_v2=emit_v2,
+        emit_legacy_v1=emit_legacy_v1,
         shard_max_bytes=shard_max_bytes,
         emit_graph_artifacts=emit_graph_artifacts,
     )
@@ -3349,3 +3357,52 @@ def test_question_and_preset_titles_use_plain_words() -> None:
     titles = [spec["title"] for spec in (*ds._PUBLIC_RECIPE_SPECS, *ds._PUBLIC_READ_PRESETS)]
     internal = ("hop", "ratified", "crosswalk", "superseded", "canonical", "spine", "publishable", "standing", "registry")
     assert not [title for title in titles if any(word in title.lower() for word in internal)]
+
+
+def test_ddk_sidecar_defaults_to_v2_and_builds_from_v2_only_export(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """ss-f48a: ddk_sidecar defaults to publication.v2.json and builds/verifies cleanly from v2-only exports."""
+    assert ds.DEFAULT_PUBLICATION_URL == f"{ds.DEFAULT_PUBLIC_BASE_URL}/spicyentities/publication.v2.json"
+
+    export_dir, v2_manifest = _build_realistic_v68_16_table_export(
+        tmp_path / "v2-only-src",
+        emit_v2=True,
+        emit_legacy_v1=False,
+        shard_max_bytes=pp.DEFAULT_V2_SHARD_MAX_BYTES,
+        emit_graph_artifacts=True,
+    )
+    assert not (export_dir / "publication.v1.json").exists()
+    assert (export_dir / "publication.v2.json").is_file()
+    assert v2_manifest["schemaVersion"] == pp.SCHEMA_VERSION_V2
+
+    # 1. load_publication_manifest(public_dir=...) loads publication.v2.json with zero v1 files on disk
+    pub = ds.load_publication_manifest(public_dir=export_dir)
+    assert pub.schema_version == ds.PUBLICATION_V2_SCHEMA_VERSION
+    assert len(pub.tables) == 16
+
+    # 2. CLI build + verify from v2-only --public-dir succeeds cleanly
+    out_dir = tmp_path / "v2-only-bundle"
+    assert ds.main(["build", "--public-dir", str(export_dir), "--output-dir", str(out_dir)]) == 0
+    built = json.loads(capsys.readouterr().out)
+    assert built["status"] == "built"
+    assert built["tables"] == 16
+    assert built["schema_parity_passed"] >= 16
+
+    assert ds.main(["verify", "--bundle-dir", str(out_dir)]) == 0
+    verified = json.loads(capsys.readouterr().out)
+    assert verified["verified"] is True
+    assert verified["tables"] == 16
+
+    # 3. CLI build from --catalog-dir invokes export_public_release() with NEW v2-only default!
+    cat_dir = tmp_path / "v2-only-src" / "compiled-catalog"
+    data_dir = tmp_path / "v2-only-src" / "compiled-data"
+    cat_out = tmp_path / "v2-catalog-bundle"
+    assert ds.main(
+        ["build", "--catalog-dir", str(cat_dir), "--data-dir", str(data_dir), "--output-dir", str(cat_out)]
+    ) == 0
+    cat_built = json.loads(capsys.readouterr().out)
+    assert cat_built["status"] == "built"
+    assert cat_built["tables"] == 16
+    assert cat_built["schema_parity_passed"] >= 16

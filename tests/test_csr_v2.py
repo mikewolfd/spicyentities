@@ -114,7 +114,7 @@ def test_csr_v2_current_first_ordering_active_csr_encoding_and_6_family_shards(t
     full_nodes = pq.read_table(full_nodes_path)
     full_topo = pq.read_table(full_topo_path)
     assert full_nodes.schema.remove_metadata() == graph.GRAPH_NODES_SCHEMA
-    assert "node" in full_nodes.column_names  # 100% backward compatible!
+    assert "node" not in full_nodes.column_names  # ss-f48a: redundant 'node' column retired by default
 
     # For org:1, its outgoing slice in full_topo MUST list active links BEFORE historical/disputed edges.
     org1_row = next(r for r in full_nodes.to_pylist() if r["entity_id"] == f"org:{1:016x}")

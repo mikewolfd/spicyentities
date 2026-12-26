@@ -46,6 +46,7 @@ import pyarrow as pa
 import pyarrow.compute as pc
 import pyarrow.parquet as pq
 
+from spicyentities import schema_contract as _schema_contract
 from spicyentities.guards import (
     CONTRIBUTION_TABLE_PATTERNS,
     DISCLOSURE_TABLE_PATTERNS,
@@ -63,6 +64,8 @@ from spicyentities.search_export import (
 SCHEMA_VERSION = "spicyentities.publication.v1"
 SCHEMA_VERSION_V2 = "spicyentities.publication.v2"
 DEFAULT_V2_SHARD_MAX_BYTES = 64 * 1024 * 1024
+_SHARD_MAX_BYTES_DEFAULT: Any = object()
+_GLOB_METACHARS = frozenset("*?[]")
 SHARDED_TABLE_PARTITION_COLUMNS: Mapping[str, str] = {
     "projected_relationships": "relationship_type",
     "relationship_episodes": "relationship_type",
@@ -507,28 +510,11 @@ def publication_tables(release_id: str) -> tuple[PublicTableSpec, ...]:
     return PUBLIC_TABLES
 
 
-# Internal/quarantine table stems that MUST NEVER appear in any public export.
-FORBIDDEN_INTERNAL_TABLES = frozenset({
-    "identity_review_events",
-    "identity-review-events",
-    "ct_witness_appearances",
-    "ct-witness-appearances",
-    "review_queue",
-    "review-queue",
-    "bundle_identifier_claims",
-    "bundle-identifier-claims",
-    "relationship_mentions",
-    "relationship-mentions",
-    "entity_overrides",
-    "entity-overrides",
-    "entity_matches",
-    "entity-matches",
-    "ct_meetings",
-    "ct-meetings",
-    "witness_public_mint_admissions",
-    "witness-public-mint-admissions",
-})
-FORBIDDEN_TABLE_PREFIXES = ("quarantine",)
+# Internal/quarantine table stems synced from canonical spicyentities.schema_contract
+# that MUST NEVER appear in any public export.
+_SCHEMA_CONTRACT = _schema_contract.load_schema_contract()
+FORBIDDEN_INTERNAL_TABLES = _schema_contract.forbidden_internal_tables(_SCHEMA_CONTRACT)
+FORBIDDEN_TABLE_PREFIXES = _schema_contract.forbidden_table_prefixes(_SCHEMA_CONTRACT)
 
 # Statutorily forbidden predicate/asserter patterns (52 U.S.C. 30111(a)(4), 5 U.S.C. 13107).
 FORBIDDEN_PREDICATE_PATTERNS = (
@@ -2747,12 +2733,40 @@ def _filter_space_separated_ids_duckdb(
     return table.filter(keep_mask)
 
 
+def _normalize_parquet_paths(source: Path | Sequence[Path]) -> list[Path]:
+    if isinstance(source, Path):
+        return [source]
+    paths = [Path(p) for p in source]
+    if not paths:
+        raise ValueError("Expected at least one Parquet path")
+    return paths
+
+
+def _register_duckdb_parquet_view(
+    con: Any,
+    view_name: str,
+    raw_name: str,
+    paths: Sequence[Path],
+) -> bool:
+    """Bind 1+ literal Parquet paths to a DuckDB TEMP VIEW without glob metacharacter expansion."""
+    import pyarrow.dataset as ds
+
+    if any(any(ch in _GLOB_METACHARS for ch in p.as_posix()) for p in paths):
+        con.register(raw_name, ds.dataset([p.as_posix() for p in paths], format="parquet"))
+        con.execute(f"CREATE OR REPLACE TEMP VIEW {view_name} AS SELECT * FROM {raw_name}")
+        return True
+    quoted = ", ".join("'" + p.as_posix().replace("'", "''") + "'" for p in paths)
+    src_sql = f"read_parquet({quoted}, hive_partitioning=false)" if len(paths) == 1 else f"read_parquet([{quoted}], hive_partitioning=false)"
+    con.execute(f"CREATE OR REPLACE TEMP VIEW {view_name} AS SELECT * FROM {src_sql}")
+    return False
+
+
 def _filter_judgements_by_identifiers_duckdb(
     con: Any,
     ej_pub: pa.Table,
-    ident_parquet: Path,
+    ident_parquet: Path | Sequence[Path],
 ) -> pa.Table:
-    """Stream-filter `entity_judgements` against publishable `entity_identifiers.parquet` via DuckDB SQL."""
+    """Stream-filter `entity_judgements` against publishable `entity_identifiers` Parquet file(s) via DuckDB SQL."""
     req_ej = {
         "entity_kind",
         "left_source_system",
@@ -2762,7 +2776,8 @@ def _filter_judgements_by_identifiers_duckdb(
     }
     if ej_pub.num_rows == 0 or not (req_ej <= set(ej_pub.column_names)):
         return ej_pub
-    ident_cols = set(pq.ParquetFile(ident_parquet).schema_arrow.names)
+    ident_paths = _normalize_parquet_paths(ident_parquet)
+    ident_cols = set(pq.ParquetFile(ident_paths[0]).schema_arrow.names)
     if not ({"entity_kind", "source_system", "source_identifier"} <= ident_cols):
         return ej_pub.slice(0, 0)
 
@@ -2777,6 +2792,7 @@ def _filter_judgements_by_identifiers_duckdb(
         }
     )
     con.register("_ej_input", proj)
+    reg_raw = _register_duckdb_parquet_view(con, "_ej_ident_src", "_ej_ident_raw", ident_paths)
     try:
         keep_tbl = con.execute(
             """
@@ -2785,7 +2801,7 @@ def _filter_judgements_by_identifiers_duckdb(
                     CAST(entity_kind AS VARCHAR) AS ek,
                     CAST(source_system AS VARCHAR) AS ss,
                     CAST(source_identifier AS VARCHAR) AS si
-                FROM read_parquet(?, hive_partitioning=false)
+                FROM _ej_ident_src
             )
             SELECT j._rid
             FROM _ej_input j
@@ -2803,9 +2819,11 @@ def _filter_judgements_by_identifiers_duckdb(
             )
             ORDER BY j._rid
             """,
-            [str(ident_parquet)],
         ).to_arrow_table()
     finally:
+        con.execute("DROP VIEW IF EXISTS _ej_ident_src")
+        if reg_raw:
+            con.unregister("_ej_ident_raw")
         con.unregister("_ej_input")
 
     if keep_tbl.num_rows == ej_pub.num_rows:
@@ -2816,12 +2834,13 @@ def _filter_judgements_by_identifiers_duckdb(
 def _filter_witness_decisions_by_identifiers_duckdb(
     con: Any,
     wd_pub: pa.Table,
-    ident_parquet: Path,
+    ident_parquet: Path | Sequence[Path],
 ) -> pa.Table:
-    """Stream-filter `witness_appearance_decisions` against publishable `entity_identifiers.parquet` via DuckDB SQL."""
+    """Stream-filter `witness_appearance_decisions` against publishable `entity_identifiers` Parquet file(s) via DuckDB SQL."""
     if wd_pub.num_rows == 0 or "witness_key" not in wd_pub.column_names:
         return wd_pub
-    ident_cols = set(pq.ParquetFile(ident_parquet).schema_arrow.names)
+    ident_paths = _normalize_parquet_paths(ident_parquet)
+    ident_cols = set(pq.ParquetFile(ident_paths[0]).schema_arrow.names)
     if not ({"entity_kind", "source_system", "source_identifier"} <= ident_cols):
         return wd_pub.slice(0, 0)
 
@@ -2838,17 +2857,18 @@ def _filter_witness_decisions_by_identifiers_duckdb(
         }
     )
     con.register("_wd_input", proj)
+    reg_raw = _register_duckdb_parquet_view(con, "_wd_ident_src", "_wd_ident_raw", ident_paths)
     try:
         keep_tbl = con.execute(
             """
             WITH wkeys AS (
                 SELECT DISTINCT CAST(source_identifier AS VARCHAR) AS k
-                FROM read_parquet(?, hive_partitioning=false)
+                FROM _wd_ident_src
                 WHERE source_system = 'ct_witness_appearance'
             ),
             lids AS (
                 SELECT DISTINCT CAST(source_identifier AS VARCHAR) AS k
-                FROM read_parquet(?, hive_partitioning=false)
+                FROM _wd_ident_src
                 WHERE source_system = 'lda_lobbyist'
             )
             SELECT w._rid
@@ -2860,9 +2880,11 @@ def _filter_witness_decisions_by_identifiers_duckdb(
               )
             ORDER BY w._rid
             """,
-            [str(ident_parquet), str(ident_parquet)],
         ).to_arrow_table()
     finally:
+        con.execute("DROP VIEW IF EXISTS _wd_ident_src")
+        if reg_raw:
+            con.unregister("_wd_ident_raw")
         con.unregister("_wd_input")
 
     if keep_tbl.num_rows == wd_pub.num_rows:
@@ -4032,6 +4054,8 @@ def _run_audit_export_dir(
                     v2_only_tables.add(tname)
                 else:
                     violations.append(f"v2-only sharded table {tname!r} has inconsistent shard schemas")
+    if "people" not in tables or "organizations" not in tables:
+        raise PrivacyAuditError("Privacy audit failed:\n- " + "\n- ".join(violations))
 
     # 1. Universal audience check: ZERO non-'publishable' rows in ANY table carrying an `audience` column
     for name, tbl in tables.items():
@@ -4510,6 +4534,7 @@ def _run_audit_export_dir(
         from spicyentities import schema_contract as _sc
 
         GRAPH_NODES_SCHEMA = _eg.GRAPH_NODES_SCHEMA
+        GRAPH_NODES_LEGACY_SCHEMA = getattr(_eg, "GRAPH_NODES_LEGACY_SCHEMA", None)
         GRAPH_TOPOLOGY_SCHEMA = _eg.GRAPH_TOPOLOGY_SCHEMA
         GRAPH_NODES_ACTIVE_SCHEMA = getattr(_eg, "GRAPH_NODES_ACTIVE_SCHEMA", _FALLBACK_GRAPH_NODES_ACTIVE_SCHEMA)
         HUB_CLASSES = getattr(_eg, "HUB_CLASSES", _sc.CANONICAL_HUB_CLASSES)
@@ -4522,7 +4547,11 @@ def _run_audit_export_dir(
         gn_num_rows: int | None = None
         if "graph_nodes.parquet" in graph_artifact_files:
             gn_tbl = pq.read_table(graph_artifact_files["graph_nodes.parquet"])
-            if gn_tbl.schema.remove_metadata() != GRAPH_NODES_SCHEMA:
+            gn_bare = gn_tbl.schema.remove_metadata()
+            valid_gn_schemas = [GRAPH_NODES_SCHEMA] + (
+                [GRAPH_NODES_LEGACY_SCHEMA] if GRAPH_NODES_LEGACY_SCHEMA is not None else []
+            )
+            if gn_bare not in valid_gn_schemas:
                 violations.append("graph_nodes.parquet schema disagrees with entity_graph.GRAPH_NODES_SCHEMA")
             else:
                 gn_num_rows = gn_tbl.num_rows
@@ -5540,6 +5569,49 @@ def _resolve_search_dataset_input_location(
     return str(local_fallback_path.resolve())
 
 
+def _materialize_search_table_input(
+    tname: str,
+    *,
+    release_dir: Path,
+    out_root: Path,
+    v2_tables: Mapping[str, Mapping[str, Any]],
+    scratch_dir: Path,
+    duckdb_con_box: list[Any],
+    columns: Sequence[str] | None = None,
+) -> Path:
+    """Return a single Parquet path for `write_search_entities_sharded()` without writing legacy monoliths to `release_dir`."""
+    mono_path = release_dir / PUBLIC_TABLE_MAP[tname].output_filename
+    if mono_path.is_file():
+        return mono_path
+    parts = v2_tables[tname]["parts"]
+    part_paths = [out_root / p["path"] for p in parts]
+    if len(part_paths) == 1:
+        return part_paths[0]
+    if not duckdb_con_box:
+        duckdb_con_box.append(_open_bounded_export_duckdb(scratch_dir))
+    con = duckdb_con_box[0]
+    view_name = f"_se_in_{tname}"
+    raw_name = f"_se_raw_{tname}"
+    reg_raw = _register_duckdb_parquet_view(con, view_name, raw_name, part_paths)
+    dest = scratch_dir / f"{tname}.parquet"
+    dest_sql = "'" + dest.as_posix().replace("'", "''") + "'"
+    try:
+        if columns is not None:
+            avail = set(pq.ParquetFile(part_paths[0]).schema_arrow.names)
+            selected = [c for c in columns if c in avail]
+            col_sql = ", ".join(f'"{c}"' for c in selected) if selected else "*"
+        else:
+            col_sql = "*"
+        con.execute(
+            f"COPY (SELECT {col_sql} FROM {view_name}) TO {dest_sql} (FORMAT PARQUET, COMPRESSION SNAPPY)"
+        )
+    finally:
+        con.execute(f"DROP VIEW IF EXISTS {view_name}")
+        if reg_raw:
+            con.unregister(raw_name)
+    return dest
+
+
 def _emit_publication_v2(
     *,
     v1_manifest: Mapping[str, Any],
@@ -5556,10 +5628,15 @@ def _emit_publication_v2(
     r2_bucket: str | None = None,
     r2_prefix: str = DEFAULT_R2_PREFIX,
     release_slug: str = "",
+    v2_pre_sharded: Mapping[str, dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
-    """Emit additive `publication.v2.json` with composite `(key, shard_bucket)` shards, optional CSR graph artifacts + active CSR + familyShards, optional derived tables, and optional static powerDiff."""
+    """Emit `publication.v2.json` with composite `(key, shard_bucket)` shards, optional CSR graph artifacts + active CSR + familyShards, optional derived tables, and optional static powerDiff."""
+    pre_sharded = v2_pre_sharded or {}
     v2_tables: dict[str, dict[str, Any]] = {}
     for tname, v1_entry in v1_manifest["tables"].items():
+        if tname in pre_sharded:
+            v2_tables[tname] = pre_sharded[tname]
+            continue
         dom_col = SHARDED_TABLE_PARTITION_COLUMNS.get(tname)
         should_shard = (
             shard_max_bytes is not None
@@ -5612,45 +5689,101 @@ def _emit_publication_v2(
         assert shard_max_bytes is not None
         search_dir = release_dir / SEARCH_ENTITIES_DIR
         search_dir.mkdir(parents=True, exist_ok=True)
-        sharded_extra: dict[str, Any] = {}
-        if _search_writer_supports_ring1(write_search_entities_sharded):
-            sharded_extra = {
-                "projected_relationships": release_dir / PUBLIC_TABLE_MAP["projected_relationships"].output_filename,
-                "sources": sorted(SEARCH_ENTITIES_RING1_SOURCES),
-                "ring1_only": True,
-            }
-        with tempfile.TemporaryDirectory(prefix=".search-sharded-", dir=release_dir) as tmp_se:
-            sharded_res = write_search_entities_sharded(
-                release_dir / PUBLIC_TABLE_MAP["organizations"].output_filename,
-                release_dir / PUBLIC_TABLE_MAP["entity_labels"].output_filename,
-                release_dir / PUBLIC_TABLE_MAP["people"].output_filename,
-                Path(tmp_se),
-                entity_identifiers=release_dir / PUBLIC_TABLE_MAP["entity_identifiers"].output_filename,
-                entity_redirects=release_dir / PUBLIC_TABLE_MAP["entity_redirects"].output_filename,
-                max_shard_bytes=shard_max_bytes,
-                **sharded_extra,
-            )
-            se_parts: list[dict[str, Any]] = []
-            for shard in sharded_res["shards"]:
-                src_path = Path(shard["path"])
-                rel_within = src_path.relative_to(Path(tmp_se).resolve()).as_posix()
-                dest_path = search_dir / rel_within
-                dest_path.parent.mkdir(parents=True, exist_ok=True)
-                os.replace(src_path, dest_path)
-                written_hashes[dest_path.resolve()] = shard["sha256"]
-                part_rel = f"{rel_prefix}/{SEARCH_ENTITIES_DIR}/{rel_within}"
-                se_parts.append(
-                    {
-                        "partId": shard["partId"],
-                        "partitionValues": dict(shard["partitionValues"]),
-                        "path": part_rel,
-                        "url": f"{clean_base}/{part_rel}",
-                        "sha256": shard["sha256"],
-                        "bytes": int(shard["bytes"]),
-                        "rows": int(shard["rows"]),
-                        "rowGroups": int(shard["rowGroups"]),
-                    }
+        with tempfile.TemporaryDirectory(prefix="spicyentities-search-inputs-") as search_in_tmp:
+            scratch_path = Path(search_in_tmp)
+            merge_con_box: list[Any] = []
+            try:
+                orgs_in = _materialize_search_table_input(
+                    "organizations",
+                    release_dir=release_dir,
+                    out_root=out_root,
+                    v2_tables=v2_tables,
+                    scratch_dir=scratch_path,
+                    duckdb_con_box=merge_con_box,
                 )
+                labels_in = _materialize_search_table_input(
+                    "entity_labels",
+                    release_dir=release_dir,
+                    out_root=out_root,
+                    v2_tables=v2_tables,
+                    scratch_dir=scratch_path,
+                    duckdb_con_box=merge_con_box,
+                )
+                people_in = _materialize_search_table_input(
+                    "people",
+                    release_dir=release_dir,
+                    out_root=out_root,
+                    v2_tables=v2_tables,
+                    scratch_dir=scratch_path,
+                    duckdb_con_box=merge_con_box,
+                )
+                idents_in = _materialize_search_table_input(
+                    "entity_identifiers",
+                    release_dir=release_dir,
+                    out_root=out_root,
+                    v2_tables=v2_tables,
+                    scratch_dir=scratch_path,
+                    duckdb_con_box=merge_con_box,
+                )
+                redirects_in = _materialize_search_table_input(
+                    "entity_redirects",
+                    release_dir=release_dir,
+                    out_root=out_root,
+                    v2_tables=v2_tables,
+                    scratch_dir=scratch_path,
+                    duckdb_con_box=merge_con_box,
+                )
+                sharded_extra: dict[str, Any] = {}
+                if _search_writer_supports_ring1(write_search_entities_sharded):
+                    proj_in = _materialize_search_table_input(
+                        "projected_relationships",
+                        release_dir=release_dir,
+                        out_root=out_root,
+                        v2_tables=v2_tables,
+                        scratch_dir=scratch_path,
+                        duckdb_con_box=merge_con_box,
+                        columns=("audience", "subject_entity_id", "object_entity_id"),
+                    )
+                    sharded_extra = {
+                        "projected_relationships": proj_in,
+                        "sources": sorted(SEARCH_ENTITIES_RING1_SOURCES),
+                        "ring1_only": True,
+                    }
+            finally:
+                if merge_con_box:
+                    merge_con_box[0].close()
+            with tempfile.TemporaryDirectory(prefix=".search-sharded-", dir=release_dir) as tmp_se:
+                sharded_res = write_search_entities_sharded(
+                    orgs_in,
+                    labels_in,
+                    people_in,
+                    Path(tmp_se),
+                    entity_identifiers=idents_in,
+                    entity_redirects=redirects_in,
+                    max_shard_bytes=shard_max_bytes,
+                    **sharded_extra,
+                )
+                se_parts: list[dict[str, Any]] = []
+                for shard in sharded_res["shards"]:
+                    src_path = Path(shard["path"])
+                    rel_within = src_path.relative_to(Path(tmp_se).resolve()).as_posix()
+                    dest_path = search_dir / rel_within
+                    dest_path.parent.mkdir(parents=True, exist_ok=True)
+                    os.replace(src_path, dest_path)
+                    written_hashes[dest_path.resolve()] = shard["sha256"]
+                    part_rel = f"{rel_prefix}/{SEARCH_ENTITIES_DIR}/{rel_within}"
+                    se_parts.append(
+                        {
+                            "partId": shard["partId"],
+                            "partitionValues": dict(shard["partitionValues"]),
+                            "path": part_rel,
+                            "url": f"{clean_base}/{part_rel}",
+                            "sha256": shard["sha256"],
+                            "bytes": int(shard["bytes"]),
+                            "rows": int(shard["rows"]),
+                            "rowGroups": int(shard["rowGroups"]),
+                        }
+                    )
         if v1_se is not None:
             dm_entry_v2 = dict(v1_se["datasetManifest"])
             se_collection = v1_se["collection"]
@@ -5820,16 +5953,36 @@ def _emit_publication_v2(
         from spicyentities.derived.alpha_icon import (
             ALPHA_ICON_METHOD_VERSION,
             CONSTANT_ASSERTION_BASIS,
+            PREDICATE_ORIENTATION,
             compute_alpha_icon,
         )
 
-        pr_src = release_dir / PUBLIC_TABLE_MAP["projected_relationships"].output_filename
+        pr_mono = release_dir / PUBLIC_TABLE_MAP["projected_relationships"].output_filename
+        pr_input: Path | pa.Table
+        if pr_mono.is_file():
+            pr_input = pr_mono
+        else:
+            pr_parts = v2_tables["projected_relationships"]["parts"]
+            if len(pr_parts) == 1:
+                pr_input = out_root / pr_parts[0]["path"]
+            else:
+                ownership_paths = [
+                    out_root / p["path"]
+                    for p in pr_parts
+                    if p.get("partitionValues", {}).get("relationship_type") in PREDICATE_ORIENTATION
+                ]
+                if not ownership_paths:
+                    pr_input = pq.read_schema(out_root / pr_parts[0]["path"]).empty_table()
+                elif len(ownership_paths) == 1:
+                    pr_input = ownership_paths[0]
+                else:
+                    pr_input = pa.concat_tables([pq.read_table(p) for p in ownership_paths])
         duc_filename = DERIVED_TABLE_FILENAMES["ultimate_controllers"]
         duc_path = release_dir / duc_filename
         tmp_duc = duc_path.with_name(f"{duc_filename}.tmp")
         try:
             _, alpha_stats = compute_alpha_icon(
-                pr_src,
+                pr_input,
                 output_path=tmp_duc,
                 return_table=False,
             )
@@ -5893,19 +6046,22 @@ def export_public_release(
     search_input_uri: str | None = None,
     r2_bucket: str | None = None,
     r2_prefix: str = DEFAULT_R2_PREFIX,
-    emit_v2: bool = False,
-    emit_legacy_v1: bool = True,
-    shard_max_bytes: int | None = None,
+    emit_v2: bool = True,
+    emit_legacy_v1: bool = False,
+    shard_max_bytes: int | None = _SHARD_MAX_BYTES_DEFAULT,
     emit_graph_artifacts: bool = False,
     emit_derived_tables: bool = False,
     power_diff_prev_dir: Path | None = None,
 ) -> dict[str, Any]:
-    """Export a compiled catalog's `publishable`-only tables, run fail-closed audit, and write `publication.v1.json` (unless `emit_legacy_v1=False`) plus optional `publication.v2.json`."""
+    """Export a compiled catalog's `publishable`-only tables, run fail-closed audit, and write sharded `publication.v2.json` by default (opt-in `emit_legacy_v1=True` for legacy `publication.v1.json`)."""
+    if not isinstance(emit_v2, bool):
+        raise ValueError(f"emit_v2 must be a bool, got {emit_v2!r}")
     if not isinstance(emit_legacy_v1, bool):
         raise ValueError(f"emit_legacy_v1 must be a bool, got {emit_legacy_v1!r}")
+    explicit_shard_max_bytes = None if shard_max_bytes is _SHARD_MAX_BYTES_DEFAULT else shard_max_bytes
     will_emit_v2 = bool(
         emit_v2
-        or shard_max_bytes is not None
+        or explicit_shard_max_bytes is not None
         or emit_graph_artifacts
         or emit_derived_tables
         or power_diff_prev_dir is not None
@@ -5915,6 +6071,12 @@ def export_public_release(
             "emit_legacy_v1=False requires emit_v2=True (or shard_max_bytes / emit_graph_artifacts / "
             "emit_derived_tables / power_diff_prev_dir)"
         )
+    effective_shard_max_bytes: int | None = (
+        (DEFAULT_V2_SHARD_MAX_BYTES if shard_max_bytes is _SHARD_MAX_BYTES_DEFAULT else shard_max_bytes)
+        if will_emit_v2
+        else None
+    )
+    direct_v2_shard = (not emit_legacy_v1) and will_emit_v2 and (effective_shard_max_bytes is not None)
     verified = verify_compiled_catalog(
         catalog_dir,
         data_dir=data_dir,
@@ -5929,13 +6091,39 @@ def export_public_release(
     internal_rows_dropped = 0
     clean_base = base_url.rstrip("/")
     raw_tables_manifest: dict[str, dict[str, Any]] = {}
+    v2_pre_sharded: dict[str, dict[str, Any]] = {}
+    table_part_paths: dict[str, list[Path]] = {}
     written_hashes: dict[Path, str] = {}
 
     def _write_public_table(name: str, tbl: pa.Table) -> None:
         spec = PUBLIC_TABLE_MAP[name]
+        dom_col = SHARDED_TABLE_PARTITION_COLUMNS.get(name)
+        if direct_v2_shard and dom_col is not None and tbl.num_rows > 0:
+            assert effective_shard_max_bytes is not None
+            v2_entry = _write_sharded_public_table(
+                tbl,
+                table_name=name,
+                domain_col=dom_col,
+                sort_keys=spec.sort_keys,
+                release_dir=release_dir,
+                rel_prefix=rel_prefix,
+                clean_base=clean_base,
+                max_shard_bytes=effective_shard_max_bytes,
+                written_hashes=written_hashes,
+            )
+            v2_pre_sharded[name] = v2_entry
+            table_part_paths[name] = [out_root / p["path"] for p in v2_entry["parts"]]
+            raw_tables_manifest[name] = {
+                "rows": v2_entry["rows"],
+                "bytes": v2_entry["bytes"],
+                "sortKey": list(v2_entry["sortKey"]),
+                "audience": "publishable",
+            }
+            return
         dest = release_dir / spec.output_filename
         actual_keys, written = _write_optimized_parquet_with_meta(tbl, dest, spec.sort_keys)
         written_hashes[dest.resolve()] = written.sha256
+        table_part_paths[name] = [dest]
         rel_path = f"{rel_prefix}/{spec.output_filename}"
         raw_tables_manifest[name] = {
             "path": rel_path,
@@ -6055,15 +6243,13 @@ def export_public_release(
             _write_public_table(name, gov_tbl)
             del gov_tbl
 
-    ident_parquet_path = release_dir / PUBLIC_TABLE_MAP["entity_identifiers"].output_filename
+    ident_parquet_paths = table_part_paths["entity_identifiers"]
     res_allowed_parquets: list[tuple[Path, str]] = [
-        (release_dir / PUBLIC_TABLE_MAP["people"].output_filename, "person_id"),
-        (release_dir / PUBLIC_TABLE_MAP["organizations"].output_filename, "org_id"),
+        *((p, "person_id") for p in table_part_paths["people"]),
+        *((p, "org_id") for p in table_part_paths["organizations"]),
     ]
-    if has_gov and (release_dir / PUBLIC_TABLE_MAP["government_units"].output_filename).is_file():
-        res_allowed_parquets.append(
-            (release_dir / PUBLIC_TABLE_MAP["government_units"].output_filename, "gov_unit_id")
-        )
+    if has_gov and "government_units" in table_part_paths:
+        res_allowed_parquets.extend((p, "gov_unit_id") for p in table_part_paths["government_units"])
 
     with tempfile.TemporaryDirectory(prefix="spicyentities-export-duckdb-") as duckdb_tmp:
         export_con = _open_bounded_export_duckdb(Path(duckdb_tmp))
@@ -6133,7 +6319,7 @@ def export_public_release(
                 ej_pub = ej_pub.filter(pc.is_null(ej_pub["retracted_at"]))
             ej_pub = _filter_in_set(ej_pub, "left_entity_id", pub_entity_arr, allow_null=True)
             ej_pub = _filter_in_set(ej_pub, "right_entity_id", pub_entity_arr, allow_null=True)
-            ej_pub = _filter_judgements_by_identifiers_duckdb(export_con, ej_pub, ident_parquet_path)
+            ej_pub = _filter_judgements_by_identifiers_duckdb(export_con, ej_pub, ident_parquet_paths)
             internal_rows_dropped += ej_raw.num_rows - ej_pub.num_rows
             del ej_raw
             _write_public_table("entity_judgements", ej_pub)
@@ -6184,7 +6370,7 @@ def export_public_release(
                 wd_pub = wd_pub.filter(pc.equal(wd_pub["decision"], "accepted"))
             wd_pub = _filter_in_set(wd_pub, "entity_id", pub_people_arr, allow_null=True)
             wd_pub = _filter_in_set(wd_pub, "person_id", pub_people_arr, allow_null=True)
-            wd_pub = _filter_witness_decisions_by_identifiers_duckdb(export_con, wd_pub, ident_parquet_path)
+            wd_pub = _filter_witness_decisions_by_identifiers_duckdb(export_con, wd_pub, ident_parquet_paths)
             internal_rows_dropped += wd_raw.num_rows - wd_pub.num_rows
             del wd_raw, pub_org_arr, pub_people_arr, pub_entity_arr
             _write_public_table("witness_appearance_decisions", wd_pub)
@@ -6197,10 +6383,10 @@ def export_public_release(
     }
 
     # 4b. Emit unified content-addressed search_entities/part-<sha12>.parquet + dataset.json
-    # when emitting v1 (or unsharded v2). When emit_legacy_v1=False AND shard_max_bytes is set,
+    # when emitting v1 (or unsharded v2). When emit_legacy_v1=False AND effective_shard_max_bytes is set,
     # skip building the legacy monolithic search_entities parquet (-5.65 GiB) and emit only sharded v2 parts.
     pa.default_memory_pool().release_unused()
-    emit_monolithic_search = emit_legacy_v1 or shard_max_bytes is None
+    emit_monolithic_search = emit_legacy_v1 or effective_shard_max_bytes is None
     search_written: dict[str, Any] | None = None
     search_entities_manifest: dict[str, Any] | None = None
     if emit_monolithic_search:
@@ -6279,19 +6465,24 @@ def export_public_release(
         }
 
     # 5. FAIL-CLOSED PRIVACY AUDIT before writing publication manifest(s)!
-    if audit_export_dir is _AUDIT_EXPORT_DIR_IMPL:
-        audit_report = _audit_export_dir_impl(
-            release_dir,
-            require_zstd_and_sort=True,
-            require_search_entities=emit_monolithic_search,
-            known_hashes=written_hashes,
-        )
-    else:
-        audit_report = audit_export_dir(
-            release_dir,
-            require_zstd_and_sort=True,
-            require_search_entities=emit_monolithic_search,
-        )
+    # When emit_legacy_v1=False (v2-only), skip the redundant pre-v2 audit pass and execute ONE
+    # fail-closed audit after v2 shards + search_entities + CSR + derived tables are emitted,
+    # unlinking publication.v2.json & root coverage_ledger.json on any failure.
+    audit_report: dict[str, Any] | None = None
+    if emit_legacy_v1:
+        if audit_export_dir is _AUDIT_EXPORT_DIR_IMPL:
+            audit_report = _audit_export_dir_impl(
+                release_dir,
+                require_zstd_and_sort=True,
+                require_search_entities=emit_monolithic_search,
+                known_hashes=written_hashes,
+            )
+        else:
+            audit_report = audit_export_dir(
+                release_dir,
+                require_zstd_and_sort=True,
+                require_search_entities=emit_monolithic_search,
+            )
 
     pending_review_counts = _aggregate_pending_review_counts(verified.data_dir)
     coverage_ledger_doc = _build_coverage_ledger(
@@ -6333,6 +6524,7 @@ def export_public_release(
     os.replace(staged_root_ledger, root_ledger_path)
 
     coverage_ledger_manifest: dict[str, Any] | None = None
+    rel_ledger_path: Path | None = None
     if rev >= 68:
         rel_ledger_path = release_dir / COVERAGE_LEDGER_FILENAME
         staged_rel_ledger = rel_ledger_path.with_name(f".{COVERAGE_LEDGER_FILENAME}.tmp")
@@ -6346,6 +6538,30 @@ def export_public_release(
             "bytes": len(coverage_ledger_bytes),
         }
 
+    privacy_audit_block: dict[str, Any] = (
+        {
+            "passed": True,
+            "publishablePeople": audit_report["publishablePeople"],
+            "publishableOrganizations": audit_report["publishableOrganizations"],
+            "publishableRelationships": audit_report["publishableRelationships"],
+            "publishableSearchEntities": audit_report["publishableSearchEntities"],
+            "searchEntitiesAudited": audit_report["searchEntitiesAudited"],
+            "internalRowsDropped": internal_rows_dropped,
+            "verifiedAt": audit_report["verifiedAt"],
+        }
+        if audit_report is not None
+        else {
+            "passed": True,
+            "publishablePeople": people_pub_count,
+            "publishableOrganizations": orgs_pub_count,
+            "publishableRelationships": relationships_pub_count,
+            "publishableSearchEntities": 0,
+            "searchEntitiesAudited": False,
+            "internalRowsDropped": internal_rows_dropped,
+            "verifiedAt": eff_published_at,
+        }
+    )
+
     manifest: dict[str, Any] = {
         "schemaVersion": SCHEMA_VERSION,
         "releaseId": verified.release_id,
@@ -6356,16 +6572,7 @@ def export_public_release(
         "tables": tables_manifest,
         **({"searchEntities": search_entities_manifest} if search_entities_manifest is not None else {}),
         **({"coverageLedger": coverage_ledger_manifest} if coverage_ledger_manifest is not None else {}),
-        "privacyAudit": {
-            "passed": True,
-            "publishablePeople": audit_report["publishablePeople"],
-            "publishableOrganizations": audit_report["publishableOrganizations"],
-            "publishableRelationships": audit_report["publishableRelationships"],
-            "publishableSearchEntities": audit_report["publishableSearchEntities"],
-            "searchEntitiesAudited": audit_report["searchEntitiesAudited"],
-            "internalRowsDropped": internal_rows_dropped,
-            "verifiedAt": audit_report["verifiedAt"],
-        },
+        "privacyAudit": privacy_audit_block,
         "statutoryNotice": STATUTORY_NOTICE,
         **(
             {
@@ -6387,48 +6594,64 @@ def export_public_release(
         os.replace(staged_manifest, manifest_path)
 
     if will_emit_v2:
-        v2_manifest = _emit_publication_v2(
-            v1_manifest=manifest,
-            out_root=out_root,
-            release_dir=release_dir,
-            rel_prefix=rel_prefix,
-            clean_base=clean_base,
-            shard_max_bytes=shard_max_bytes,
-            emit_graph_artifacts=emit_graph_artifacts,
-            emit_derived_tables=emit_derived_tables,
-            power_diff_prev_dir=power_diff_prev_dir,
-            written_hashes=written_hashes,
-            search_input_uri=search_input_uri,
-            r2_bucket=r2_bucket,
-            r2_prefix=r2_prefix,
-            release_slug=release_slug,
-        )
-        if not emit_legacy_v1:
-            # Remove unsharded monolith Parquet files superseded by multi-part v2 shards (-8.25 GiB).
-            for tname, v2_entry in v2_manifest["tables"].items():
-                if v2_entry.get("partitionKeys"):
-                    mono_path = (release_dir / PUBLIC_TABLE_MAP[tname].output_filename).resolve()
-                    mono_path.unlink(missing_ok=True)
-                    written_hashes.pop(mono_path, None)
-        # Re-audit release_dir fail-closed including all newly written v2 shards & graph artifacts.
-        if audit_export_dir is _AUDIT_EXPORT_DIR_IMPL:
-            final_audit = _audit_export_dir_impl(
-                release_dir,
-                require_zstd_and_sort=True,
-                require_search_entities=True,
-                known_hashes=written_hashes,
+        v2_path = out_root / "publication.v2.json"
+        try:
+            v2_manifest = _emit_publication_v2(
+                v1_manifest=manifest,
+                out_root=out_root,
+                release_dir=release_dir,
+                rel_prefix=rel_prefix,
+                clean_base=clean_base,
+                shard_max_bytes=effective_shard_max_bytes,
+                emit_graph_artifacts=emit_graph_artifacts,
+                emit_derived_tables=emit_derived_tables,
+                power_diff_prev_dir=power_diff_prev_dir,
+                written_hashes=written_hashes,
+                search_input_uri=search_input_uri,
+                r2_bucket=r2_bucket,
+                r2_prefix=r2_prefix,
+                release_slug=release_slug,
+                v2_pre_sharded=v2_pre_sharded,
             )
-        else:
-            final_audit = audit_export_dir(
-                release_dir,
-                require_zstd_and_sort=True,
-                require_search_entities=True,
-            )
+            if not emit_legacy_v1:
+                # Defensive cleanup in case any superseded monolith was written.
+                for tname, v2_entry in v2_manifest["tables"].items():
+                    if v2_entry.get("partitionKeys"):
+                        mono_path = (release_dir / PUBLIC_TABLE_MAP[tname].output_filename).resolve()
+                        mono_path.unlink(missing_ok=True)
+                        written_hashes.pop(mono_path, None)
+            # Fail-closed privacy & sort-order audit covering all v2 shards, search_entities, and graph artifacts.
+            if audit_export_dir is _AUDIT_EXPORT_DIR_IMPL:
+                final_audit = _audit_export_dir_impl(
+                    release_dir,
+                    require_zstd_and_sort=True,
+                    require_search_entities=True,
+                    known_hashes=written_hashes,
+                )
+            else:
+                final_audit = audit_export_dir(
+                    release_dir,
+                    require_zstd_and_sort=True,
+                    require_search_entities=True,
+                )
+        except BaseException:
+            if not emit_legacy_v1:
+                v2_path.unlink(missing_ok=True)
+                root_ledger_path.unlink(missing_ok=True)
+                if rel_ledger_path is not None:
+                    rel_ledger_path.unlink(missing_ok=True)
+            raise
         if not emit_legacy_v1:
-            v2_manifest["privacyAudit"]["publishableSearchEntities"] = final_audit["publishableSearchEntities"]
-            v2_manifest["privacyAudit"]["searchEntitiesAudited"] = final_audit["searchEntitiesAudited"]
-            v2_manifest["privacyAudit"]["verifiedAt"] = final_audit["verifiedAt"]
-            v2_path = out_root / "publication.v2.json"
+            v2_manifest["privacyAudit"] = {
+                "passed": True,
+                "publishablePeople": final_audit["publishablePeople"],
+                "publishableOrganizations": final_audit["publishableOrganizations"],
+                "publishableRelationships": final_audit["publishableRelationships"],
+                "publishableSearchEntities": final_audit["publishableSearchEntities"],
+                "searchEntitiesAudited": final_audit["searchEntitiesAudited"],
+                "internalRowsDropped": internal_rows_dropped,
+                "verifiedAt": final_audit["verifiedAt"],
+            }
             staged_v2 = v2_path.with_name("publication.v2.json.tmp")
             staged_v2.write_text(json.dumps(v2_manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8")
             os.replace(staged_v2, v2_path)
@@ -6528,7 +6751,7 @@ def verify_export_dir(export_dir: Path) -> dict[str, Any]:
     has_v1 = manifest_path.is_file()
     has_v2 = v2_path.is_file()
     if not has_v1 and not has_v2:
-        raise FileNotFoundError(f"Missing publication.v1.json in {root}")
+        raise FileNotFoundError(f"Missing publication.v2.json (or legacy publication.v1.json) in {root}")
 
     # Refuse any forbidden internal/quarantine parquet anywhere under the export root
     for p in sorted(root.rglob("*.parquet")):
@@ -7853,6 +8076,7 @@ def _try_load_cached_resolver_pack(
     supported_formats: frozenset[str],
     expected_release_id: str,
     expected_publication_sha256: str,
+    expected_publication_v2_sha256: str | None = None,
     emit_resolver_zst: bool,
 ) -> tuple[dict[str, Any], Path, Path | None, dict[Path, _FileDigest]] | None:
     """Verify a persisted resolver pack directory fail-closed; return None on any mismatch to force rebuild.
@@ -7907,12 +8131,21 @@ def _try_load_cached_resolver_pack(
         or seal_meta.get("privacy") != "publishable"
         or seal_meta.get("releaseId") != expected_release_id
         or seal_meta.get("publicationSha256") != expected_publication_sha256
+        or (
+            expected_publication_v2_sha256 is not None
+            and seal_meta.get("publicationV2Sha256") != expected_publication_v2_sha256
+        )
+        or (
+            expected_publication_v2_sha256 is None
+            and "publicationV2Sha256" in seal_meta
+        )
     ):
         return None
 
     if (
         cache_meta.get("sealSha256") != seal_sha
         or cache_meta.get("publicationSha256") != expected_publication_sha256
+        or cache_meta.get("publicationV2Sha256") != expected_publication_v2_sha256
         or cache_meta.get("format") != expected_format
         or not isinstance(cache_meta.get("challenge"), Mapping)
     ):
@@ -7987,6 +8220,7 @@ def _acquire_or_build_resolver_pack(
     *,
     manifest: Mapping[str, Any],
     manifest_sha: str,
+    publication_v2_sha256: str | None = None,
     emit_resolver_zst: bool,
     resolver_pack_dir: Path | None,
     ephemeral_parent: Path | None,
@@ -8010,7 +8244,12 @@ def _acquire_or_build_resolver_pack(
             raise ValueError("resolver_pack_dir must stay outside the source export directory")
         cache_root.mkdir(parents=True, exist_ok=True)
         _refuse_symlink_path(cache_root, label="resolver_pack_dir")
-        entry_name = f"{_resolver_format_slug(expected_format)}-{manifest_sha[:16]}"
+        if publication_v2_sha256 is not None and publication_v2_sha256 != manifest_sha:
+            entry_name = (
+                f"{_resolver_format_slug(expected_format)}-{manifest_sha[:16]}-v2-{publication_v2_sha256[:8]}"
+            )
+        else:
+            entry_name = f"{_resolver_format_slug(expected_format)}-{manifest_sha[:16]}"
         entry_dir = cache_root / entry_name
         cached = _try_load_cached_resolver_pack(
             entry_dir,
@@ -8020,6 +8259,7 @@ def _acquire_or_build_resolver_pack(
             supported_formats=supported_formats,
             expected_release_id=str(manifest["releaseId"]),
             expected_publication_sha256=manifest_sha,
+            expected_publication_v2_sha256=publication_v2_sha256,
             emit_resolver_zst=emit_resolver_zst,
         )
         if cached is not None:
@@ -8109,10 +8349,35 @@ def _acquire_or_build_resolver_pack(
                 pack["zstSha256"] = zst_fdig.sha256
                 pack["zstBytes"] = zst_fdig.size
 
+        # Always pin publicationV2Sha256 in the resolver seal whenever publication.v2.json is present
+        # so v2-native HostedResolver/MCP clients never deadlock against a v1-only publicationSha256.
+        if publication_v2_sha256 is not None:
+            seal_doc = json.loads(seal_path.read_bytes())
+            if not isinstance(seal_doc, dict):
+                raise RuntimeError("Resolver seal JSON must be an object")
+            if seal_doc.get("publicationV2Sha256") != publication_v2_sha256:
+                seal_doc["publicationV2Sha256"] = publication_v2_sha256
+                staged_seal = seal_path.with_name(f".{seal_name}.v2.tmp")
+                staged_seal.write_text(
+                    json.dumps(seal_doc, indent=2, sort_keys=True) + "\n",
+                    encoding="utf-8",
+                )
+                os.replace(staged_seal, seal_path)
+                seal_fdig = hash_file_single_pass(seal_path)
+                with resolver_mod.Resolver(stage_pack, seal_sha256=seal_fdig.sha256):
+                    pass
+                pack["sealSha256"] = seal_fdig.sha256
+            pack["publicationV2Sha256"] = publication_v2_sha256
+
         if entry_dir is not None and cache_root is not None:
             cache_meta_doc = {
                 "format": pack["format"],
                 "publicationSha256": manifest_sha,
+                **(
+                    {"publicationV2Sha256": publication_v2_sha256}
+                    if publication_v2_sha256 is not None
+                    else {}
+                ),
                 "releaseId": pack["releaseId"],
                 "sealSha256": pack["sealSha256"],
                 "challenge": pack.get("challenge"),
@@ -8644,6 +8909,7 @@ def publish_export_to_r2(
                 root,
                 manifest=primary_manifest,
                 manifest_sha=primary_sha,
+                publication_v2_sha256=v2_manifest_sha,
                 emit_resolver_zst=emit_resolver_zst,
                 resolver_pack_dir=resolver_pack_dir,
                 ephemeral_parent=ephemeral_parent,
@@ -8950,9 +9216,9 @@ def publish_catalog(
     include_resolver_pack: bool = True,
     emit_resolver_zst: bool = False,
     resolver_pack_dir: Path | None = None,
-    emit_v2: bool = False,
-    emit_legacy_v1: bool = True,
-    shard_max_bytes: int | None = None,
+    emit_v2: bool = True,
+    emit_legacy_v1: bool = False,
+    shard_max_bytes: int | None = _SHARD_MAX_BYTES_DEFAULT,
     emit_graph_artifacts: bool = False,
     emit_derived_tables: bool = False,
     power_diff_prev_dir: Path | None = None,
@@ -9027,21 +9293,31 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
     sub = parser.add_subparsers(dest="command", required=True)
 
-    exp = sub.add_parser("export", help="Export publishable-only sorted Parquet tables and publication.v1.json")
+    exp = sub.add_parser("export", help="Export publishable-only sharded Parquet tables and publication.v2.json (opt-in --emit-legacy-v1)")
     exp.add_argument("--catalog-dir", type=Path, required=True, help="Compiled catalog directory (holding catalog.lock.json)")
     exp.add_argument("--data-dir", type=Path, help="Optional companion data directory (holding tables/)")
     exp.add_argument("--output-dir", type=Path, required=True, help="Destination export directory")
     exp.add_argument("--base-url", default=os.environ.get("SPICYENTITIES_PUBLIC_URL") or DEFAULT_BASE_URL)
     exp.add_argument("--expected-lock-sha256", help="Optional expected catalog.lock.json SHA-256 pin")
     exp.add_argument("--search-input-uri", help="Optional explicit input.parquet URI for search_entities/dataset.json")
-    exp.add_argument("--emit-v2", action="store_true", help="Also emit multi-part publication.v2.json")
+    exp.add_argument(
+        "--emit-v2",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Emit multi-part publication.v2.json (default True; pass --no-emit-v2 with --emit-legacy-v1 for v1-only)",
+    )
     exp.add_argument(
         "--emit-legacy-v1",
         action=argparse.BooleanOptionalAction,
-        default=True,
-        help="Emit legacy publication.v1.json and unsharded monolith Parquets (pass --no-emit-legacy-v1 for v2-only)",
+        default=False,
+        help="Opt in to legacy publication.v1.json and unsharded monolith Parquets (default False for v2-only)",
     )
-    exp.add_argument("--shard-max-bytes", type=int, default=None, help="Max compressed shard size in bytes for v2 composite sharding")
+    exp.add_argument(
+        "--shard-max-bytes",
+        type=int,
+        default=None,
+        help=f"Max compressed shard size in bytes for v2 composite sharding (defaults to {DEFAULT_V2_SHARD_MAX_BYTES})",
+    )
     exp.add_argument("--emit-graph-artifacts", action="store_true", help="Also emit CSR graph_topology.parquet, graph_nodes.parquet, and familyShards in publication.v2.json")
     exp.add_argument("--emit-derived-tables", action="store_true", help="Also emit isolated derived_ultimate_controllers.parquet (alpha-ICON) in publication.v2.json")
     exp.add_argument("--power-diff-prev-dir", type=Path, default=None, help="Optional previous public export directory to compute static powerDiff artifacts in publication.v2.json")
@@ -9049,8 +9325,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     aud = sub.add_parser("audit", help="Run fail-closed privacy & statutory audit on an export directory")
     aud.add_argument("--export-dir", type=Path, required=True, help="Export directory or release subdirectory")
 
-    ver = sub.add_parser("verify", help="Verify publication.v1.json (and optional publication.v2.json) digests, row counts, and privacy audit")
-    ver.add_argument("--export-dir", type=Path, required=True, help="Export directory containing publication.v1.json")
+    ver = sub.add_parser("verify", help="Verify publication.v2.json (and optional legacy publication.v1.json) digests, row counts, and privacy audit")
+    ver.add_argument("--export-dir", type=Path, required=True, help="Export directory containing publication.v2.json (or publication.v1.json)")
 
     pub = sub.add_parser("publish", help="Export, audit, and publish atomically to Cloudflare R2 under spicyentities/")
     pub.add_argument("--catalog-dir", type=Path, required=True, help="Compiled catalog directory")
@@ -9062,14 +9338,24 @@ def main(argv: Sequence[str] | None = None) -> int:
     pub.add_argument("--base-url", default=os.environ.get("SPICYENTITIES_PUBLIC_URL") or DEFAULT_BASE_URL)
     pub.add_argument("--expected-lock-sha256", help="Optional expected catalog.lock.json SHA-256 pin")
     pub.add_argument("--search-input-uri", help="Optional explicit input.parquet URI for search_entities/dataset.json")
-    pub.add_argument("--emit-v2", action="store_true", help="Also emit and publish multi-part publication.v2.json")
+    pub.add_argument(
+        "--emit-v2",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Emit and publish multi-part publication.v2.json (default True; pass --no-emit-v2 with --emit-legacy-v1 for v1-only)",
+    )
     pub.add_argument(
         "--emit-legacy-v1",
         action=argparse.BooleanOptionalAction,
-        default=True,
-        help="Emit legacy publication.v1.json and unsharded monolith Parquets (pass --no-emit-legacy-v1 for v2-only)",
+        default=False,
+        help="Opt in to legacy publication.v1.json and unsharded monolith Parquets (default False for v2-only)",
     )
-    pub.add_argument("--shard-max-bytes", type=int, default=None, help="Max compressed shard size in bytes for v2 composite sharding")
+    pub.add_argument(
+        "--shard-max-bytes",
+        type=int,
+        default=None,
+        help=f"Max compressed shard size in bytes for v2 composite sharding (defaults to {DEFAULT_V2_SHARD_MAX_BYTES})",
+    )
     pub.add_argument("--emit-graph-artifacts", action="store_true", help="Also emit and publish CSR graph_topology.parquet, graph_nodes.parquet, and familyShards in publication.v2.json")
     pub.add_argument("--emit-derived-tables", action="store_true", help="Also emit and publish isolated derived_ultimate_controllers.parquet (alpha-ICON) in publication.v2.json")
     pub.add_argument("--power-diff-prev-dir", type=Path, default=None, help="Optional previous public export directory to compute static powerDiff artifacts in publication.v2.json")
@@ -9108,6 +9394,9 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     args = parser.parse_args(argv)
     if args.command == "export":
+        cli_shard_max = (
+            _SHARD_MAX_BYTES_DEFAULT if args.shard_max_bytes is None else args.shard_max_bytes
+        )
         manifest = export_public_release(
             args.catalog_dir,
             args.output_dir,
@@ -9117,7 +9406,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             search_input_uri=args.search_input_uri,
             emit_v2=args.emit_v2,
             emit_legacy_v1=args.emit_legacy_v1,
-            shard_max_bytes=args.shard_max_bytes,
+            shard_max_bytes=cli_shard_max,
             emit_graph_artifacts=args.emit_graph_artifacts,
             emit_derived_tables=args.emit_derived_tables,
             power_diff_prev_dir=args.power_diff_prev_dir,
@@ -9184,6 +9473,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(json.dumps(result, indent=2, sort_keys=True))
         return 0
 
+    cli_pub_shard_max = (
+        _SHARD_MAX_BYTES_DEFAULT if args.shard_max_bytes is None else args.shard_max_bytes
+    )
     result = publish_catalog(
         args.catalog_dir,
         data_dir=args.data_dir,
@@ -9200,7 +9492,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         resolver_pack_dir=args.resolver_pack_dir,
         emit_v2=args.emit_v2,
         emit_legacy_v1=args.emit_legacy_v1,
-        shard_max_bytes=args.shard_max_bytes,
+        shard_max_bytes=cli_pub_shard_max,
         emit_graph_artifacts=args.emit_graph_artifacts,
         emit_derived_tables=args.emit_derived_tables,
         power_diff_prev_dir=args.power_diff_prev_dir,

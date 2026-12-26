@@ -1,6 +1,9 @@
 -- Person crosswalk: each person with the identifiers current at $as_of (both validity bounds) projected from the identifier index.
 -- Publishable people project only publishable identifiers so internal-only witness revision holds or
 -- internal SEC reporting IDs never leak into public person_crosswalk exports.
+-- Fuse all person identifier pivots and filtered array_agg columns into one GROUP BY pass over current_ids:
+-- chaining separate sparse LEFT JOINs (especially icpsr_multi) fragments batches ahead of SortExec and
+-- balloons DataFusion pool accounting from ~1.3 GiB to 10-13+ GiB (>2400s spill timeout at 467K people).
 WITH current_ids AS (
   SELECT i.person_id, i.source_system, i.source_identifier
   FROM entity_identifiers AS i
@@ -20,46 +23,17 @@ projected AS (
     MIN(CASE WHEN source_system = 'fec_candidate' THEN source_identifier END) AS fec_candidate_id,
     MIN(CASE WHEN source_system = 'nppes' THEN source_identifier END) AS npi,
     MIN(CASE WHEN source_system = 'icpsr' THEN source_identifier END) AS icpsr_id,
-    COUNT(source_identifier) AS identifier_count
-  FROM current_ids
-  GROUP BY person_id
-),
-extended_projected AS (
-  SELECT
-    person_id,
+    COUNT(source_identifier) AS identifier_count,
     MIN(CASE WHEN source_system = 'ct_witness_appearance' THEN source_identifier END) AS ct_witness_appearance_key,
     MIN(CASE WHEN source_system = 'lda_lobbyist' THEN source_identifier END) AS lda_lobbyist_id,
     MIN(CASE WHEN source_system = 'sec_person' THEN source_identifier END) AS sec_person_cik,
     MIN(CASE WHEN source_system = 'ocd_person' THEN source_identifier END) AS ocd_person_id,
     MIN(CASE WHEN source_system = 'wikidata' THEN source_identifier END) AS wikidata_id,
     MIN(CASE WHEN source_system = 'senate_nomination' THEN source_identifier END) AS senate_nomination_id,
-    MIN(CASE WHEN source_system = 'opm_plum_appointee' THEN source_identifier END) AS opm_plum_appointee_id
+    MIN(CASE WHEN source_system = 'opm_plum_appointee' THEN source_identifier END) AS opm_plum_appointee_id,
+    array_sort(array_distinct(array_agg(source_identifier) FILTER (WHERE source_system = 'fec_candidate'))) AS fec_candidate_ids,
+    array_sort(array_distinct(array_agg(source_identifier) FILTER (WHERE source_system = 'icpsr'))) AS icpsr_ids
   FROM current_ids
-  WHERE source_system IN (
-    'ct_witness_appearance',
-    'lda_lobbyist',
-    'sec_person',
-    'ocd_person',
-    'wikidata',
-    'senate_nomination',
-    'opm_plum_appointee'
-  )
-  GROUP BY person_id
-),
-fec_multi AS (
-  SELECT
-    person_id,
-    array_sort(array_distinct(array_agg(source_identifier))) AS fec_candidate_ids
-  FROM current_ids
-  WHERE source_system = 'fec_candidate'
-  GROUP BY person_id
-),
-icpsr_multi AS (
-  SELECT
-    person_id,
-    array_sort(array_distinct(array_agg(source_identifier))) AS icpsr_ids
-  FROM current_ids
-  WHERE source_system = 'icpsr'
   GROUP BY person_id
 ),
 -- Use only release-matched public relationships, including resolved mentions.
@@ -100,20 +74,17 @@ SELECT
             (snapshot.first_day = CAST($as_of AS DATE) AND snapshot.last_day = CAST($as_of AS DATE))
        THEN COALESCE(ac.affiliation_count, CAST(0 AS BIGINT)) END AS affiliation_count,
   x.icpsr_id,
-  fm.fec_candidate_ids,
-  COALESCE(array_length(fm.fec_candidate_ids) > 1, FALSE) AS has_multiple_fec_candidates,
-  im.icpsr_ids,
-  ex.ct_witness_appearance_key,
-  ex.lda_lobbyist_id,
-  ex.sec_person_cik,
-  ex.ocd_person_id,
-  ex.wikidata_id,
-  ex.senate_nomination_id,
-  ex.opm_plum_appointee_id
+  x.fec_candidate_ids,
+  COALESCE(array_length(x.fec_candidate_ids) > 1, FALSE) AS has_multiple_fec_candidates,
+  x.icpsr_ids,
+  x.ct_witness_appearance_key,
+  x.lda_lobbyist_id,
+  x.sec_person_cik,
+  x.ocd_person_id,
+  x.wikidata_id,
+  x.senate_nomination_id,
+  x.opm_plum_appointee_id
 FROM people AS p
 CROSS JOIN snapshot
 LEFT JOIN projected AS x ON x.person_id = p.person_id
-LEFT JOIN extended_projected AS ex ON ex.person_id = p.person_id
-LEFT JOIN fec_multi AS fm ON fm.person_id = p.person_id
-LEFT JOIN icpsr_multi AS im ON im.person_id = p.person_id
 LEFT JOIN affil_counts AS ac ON ac.person_id = p.person_id

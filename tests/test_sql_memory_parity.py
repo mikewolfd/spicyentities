@@ -309,12 +309,12 @@ def test_person_crosswalk_sql_trailing_arrays_and_audience_scoped_identifier_cou
         "people",
         pa.table(
             {
-                "person_id": ["person:0001", "person:0002", "person:0003"],
-                "canonical_name": ["Multi Cand", "Internal Person", "Single Cand"],
-                "primary_role": ["legislator", "hearing_witness", "federal_candidate"],
-                "birth_year": pa.array([1960, None, 1975], type=pa.int64()),
-                "status": ["active", "active", "active"],
-                "audience": ["publishable", "internal_evidence_only", "publishable"],
+                "person_id": ["person:0001", "person:0002", "person:0003", "person:0004", "person:0005"],
+                "canonical_name": ["Multi Cand", "Internal Person", "Single Cand", "Multi ICPSR Only", "Bioguide Only"],
+                "primary_role": ["legislator", "hearing_witness", "federal_candidate", "legislator", "legislator"],
+                "birth_year": pa.array([1960, None, 1975, 1955, 1970], type=pa.int64()),
+                "status": ["active", "active", "active", "active", "active"],
+                "audience": ["publishable", "internal_evidence_only", "publishable", "publishable", "publishable"],
             },
         ),
     )
@@ -322,32 +322,40 @@ def test_person_crosswalk_sql_trailing_arrays_and_audience_scoped_identifier_cou
         "entity_identifiers",
         pa.table(
             {
-                "entity_kind": ["person"] * 7,
+                "entity_kind": ["person"] * 11,
                 "source_system": [
                     "bioguide", "fec_candidate", "fec_candidate", "icpsr",
                     "ct_witness_appearance",  # held secondary on publishable person: excluded from pub count
                     "ct_witness_appearance",  # on internal person: counted for internal person
                     "fec_candidate",          # single FEC candidate on person:0003
+                    "icpsr", "icpsr", "icpsr",  # unsorted + duplicate ICPSR on person:0004 (no FEC)
+                    "bioguide",               # person:0005 has neither FEC nor ICPSR (tests FILTER NULL)
                 ],
                 "source_identifier": [
                     "B000001", "S0CA00001", "H0CA00001", "12345",
                     "006a8b9f542c34e0",
                     "01bf15bf4423cf7b",
                     "H0NY00003",
+                    "22222", "11111", "22222",
+                    "B000005",
                 ],
                 "person_id": [
                     "person:0001", "person:0001", "person:0001", "person:0001",
                     "person:0001",
                     "person:0002",
                     "person:0003",
+                    "person:0004", "person:0004", "person:0004",
+                    "person:0005",
                 ],
-                "org_id": pa.array([None] * 7, type=pa.string()),
-                "valid_from": pa.array([None] * 7, type=pa.date32()),
-                "valid_through": pa.array([None] * 7, type=pa.date32()),
+                "org_id": pa.array([None] * 11, type=pa.string()),
+                "valid_from": pa.array([None] * 11, type=pa.date32()),
+                "valid_through": pa.array([None] * 11, type=pa.date32()),
                 "audience": [
                     "publishable", "publishable", "publishable", "publishable",
                     "internal_evidence_only",
                     "internal_evidence_only",
+                    "publishable",
+                    "publishable", "publishable", "publishable",
                     "publishable",
                 ],
             },
@@ -388,6 +396,16 @@ def test_person_crosswalk_sql_trailing_arrays_and_audience_scoped_identifier_cou
     assert rows["person:0003"]["fec_candidate_ids"] == ["H0NY00003"]
     assert rows["person:0003"]["has_multiple_fec_candidates"] is False
     assert rows["person:0003"]["ct_witness_appearance_key"] is None
+    # person:0004 has unsorted duplicate ICPSR IDs and no FEC candidate -> sorted distinct list + NULL fec array.
+    assert rows["person:0004"]["icpsr_id"] == "11111"
+    assert rows["person:0004"]["icpsr_ids"] == ["11111", "22222"]
+    assert rows["person:0004"]["fec_candidate_ids"] is None
+    assert rows["person:0004"]["has_multiple_fec_candidates"] is False
+    # person:0005 has only bioguide -> both filtered array_agg columns must stay NULL (never []).
+    assert rows["person:0005"]["bioguide_id"] == "B000005"
+    assert rows["person:0005"]["fec_candidate_ids"] is None
+    assert rows["person:0005"]["icpsr_ids"] is None
+    assert rows["person:0005"]["has_multiple_fec_candidates"] is False
 
 
 def test_entity_resolution_sql_compact_fixture_parity() -> None:

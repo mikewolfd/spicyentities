@@ -3060,36 +3060,24 @@ WHERE {_like_any('asserted_by', ('%contribut%', '%receipt%', '%itcont%', '%indiv
         f"SELECT COUNT(*) AS violations FROM entity_relationships WHERE {_like_any(_LOCATOR_TABLE, DISCLOSURE_TABLE_PATTERNS)}",
     ))
     # Publication: an edge is never more public than either endpoint, in the linked table and the projection.
-    # Narrow the index to the publishable edges' endpoint keys (and resolve mention endpoints through current
-    # positive judgements, matching answers/projected-relationships), so the check stays well within the pool.
+    # Narrow the index to the publishable edges' distinct endpoint keys and combine direct + mention
+    # resolution into a single entity_identifiers/pub_entities pass + sequential UNION ALL branches so
+    # DataFusion stays well within the 12 GiB fair pool at 22M+ organizations / 16M+ relationships.
     rules.append(_rule(
         "guard:relationship-audience",
         "A publishable edge, and a publishable projected edge, names only publishable entities and publishable identifiers at as_of (direct identifiers or mention resolutions).",
         f"""
-WITH aud AS (
-  SELECT person_id AS entity_id, audience FROM people UNION ALL SELECT org_id, audience FROM organizations
-),
-pub AS (
-  SELECT relationship_id, subject_system, subject_identifier, object_system, object_identifier
-  FROM entity_relationships WHERE audience = 'publishable'
+WITH pub_entities AS (
+  SELECT person_id AS entity_id FROM people WHERE audience = 'publishable'
+  UNION ALL
+  SELECT org_id AS entity_id FROM organizations WHERE audience = 'publishable'
 ),
 pub_keys AS (
-  SELECT subject_system AS source_system, subject_identifier AS source_identifier FROM pub
+  SELECT subject_system AS source_system, subject_identifier AS source_identifier
+  FROM entity_relationships WHERE audience = 'publishable'
   UNION
-  SELECT object_system, object_identifier FROM pub
-),
-direct_pub AS (
-  SELECT i.source_system, i.source_identifier
-  FROM pub_keys AS k
-  JOIN entity_identifiers AS i ON i.source_system = k.source_system AND i.source_identifier = k.source_identifier
-  LEFT JOIN entity_redirects AS r ON r.superseded_id = COALESCE(i.person_id, i.org_id)
-  LEFT JOIN aud ON aud.entity_id = COALESCE(r.current_id, COALESCE(i.person_id, i.org_id))
-  WHERE {_valid_at("i", _AS_OF)}
-  GROUP BY i.source_system, i.source_identifier
-  HAVING MIN(COALESCE(aud.audience, '')) = 'publishable'
-     AND MAX(COALESCE(aud.audience, '')) = 'publishable'
-     AND MIN(COALESCE(i.audience, '')) = 'publishable'
-     AND MAX(COALESCE(i.audience, '')) = 'publishable'
+  SELECT object_system, object_identifier
+  FROM entity_relationships WHERE audience = 'publishable'
 ),
 mention_j AS (
   SELECT j.right_source_system AS source_system, j.right_source_identifier AS source_identifier,
@@ -3103,37 +3091,48 @@ mention_j AS (
   WHERE j.retracted_at IS NULL AND j.judgement = 'positive'
     AND j.left_source_system IN ({_in(tuple(MENTION_SYSTEMS))})
 ),
-mention_pub AS (
-  SELECT m.source_system, m.source_identifier
+key_targets AS (
+  SELECT k.source_system AS key_system, k.source_identifier AS key_identifier,
+         0 AS path_kind,
+         k.source_system AS id_system, k.source_identifier AS id_identifier
+  FROM pub_keys AS k
+  UNION ALL
+  SELECT m.source_system AS key_system, m.source_identifier AS key_identifier,
+         1 AS path_kind,
+         m.other_system AS id_system, m.other_identifier AS id_identifier
   FROM mention_j AS m
-  JOIN entity_identifiers AS i ON i.source_system = m.other_system AND i.source_identifier = m.other_identifier
-  LEFT JOIN entity_redirects AS r ON r.superseded_id = COALESCE(i.person_id, i.org_id)
-  LEFT JOIN aud ON aud.entity_id = COALESCE(r.current_id, COALESCE(i.person_id, i.org_id))
-  WHERE {_valid_at("i", _AS_OF)}
-  GROUP BY m.source_system, m.source_identifier
-  HAVING MIN(COALESCE(aud.audience, '')) = 'publishable'
-     AND MAX(COALESCE(aud.audience, '')) = 'publishable'
-     AND MIN(COALESCE(i.audience, '')) = 'publishable'
-     AND MAX(COALESCE(i.audience, '')) = 'publishable'
+  JOIN pub_keys AS k ON k.source_system = m.source_system AND k.source_identifier = m.source_identifier
 ),
 pub_endpoint AS (
-  SELECT source_system, source_identifier FROM direct_pub
-  UNION
-  SELECT source_system, source_identifier FROM mention_pub
+  SELECT DISTINCT source_system, source_identifier FROM (
+    SELECT t.key_system AS source_system, t.key_identifier AS source_identifier, t.path_kind
+    FROM key_targets AS t
+    JOIN entity_identifiers AS i ON i.source_system = t.id_system AND i.source_identifier = t.id_identifier
+    LEFT JOIN entity_redirects AS r ON r.superseded_id = COALESCE(i.person_id, i.org_id)
+    LEFT JOIN pub_entities AS pe ON pe.entity_id = COALESCE(r.current_id, COALESCE(i.person_id, i.org_id))
+    WHERE {_valid_at("i", _AS_OF)}
+    GROUP BY t.key_system, t.key_identifier, t.path_kind
+    HAVING MIN(CASE WHEN pe.entity_id IS NOT NULL THEN 1 ELSE 0 END) = 1
+       AND MIN(CASE WHEN i.audience = 'publishable' THEN 1 ELSE 0 END) = 1
+  ) AS ok_paths
 ),
-ok AS (
-  SELECT DISTINCT e.relationship_id FROM pub AS e
-  JOIN pub_endpoint AS s ON s.source_system = e.subject_system AND s.source_identifier = e.subject_identifier
-  JOIN pub_endpoint AS o ON o.source_system = e.object_system AND o.source_identifier = e.object_identifier
+proj_entities AS (
+  SELECT subject_entity_id AS entity_id FROM ${{object}} WHERE audience = 'publishable'
+  UNION
+  SELECT object_entity_id AS entity_id FROM ${{object}} WHERE audience = 'publishable'
 )
-SELECT
-  (SELECT COUNT(*) FROM pub) - (SELECT COUNT(*) FROM ok)
-  + (SELECT COUNT(*) FROM ${{object}} AS x
-     LEFT JOIN aud AS sa ON sa.entity_id = x.subject_entity_id
-     LEFT JOIN aud AS oa ON oa.entity_id = x.object_entity_id
-     WHERE x.audience = 'publishable'
-       AND (COALESCE(sa.audience, '') <> 'publishable' OR COALESCE(oa.audience, '') <> 'publishable'))
-  AS violations
+SELECT SUM(v) AS violations FROM (
+  SELECT COUNT(*) AS v
+  FROM pub_keys AS k
+  LEFT JOIN pub_endpoint AS p
+    ON p.source_system = k.source_system AND p.source_identifier = k.source_identifier
+  WHERE p.source_system IS NULL
+  UNION ALL
+  SELECT COUNT(*) AS v
+  FROM proj_entities AS x
+  LEFT JOIN pub_entities AS pe ON pe.entity_id = x.entity_id
+  WHERE pe.entity_id IS NULL
+) AS checks
 """,
     ))
     # Publication policy (ss-abet): an edge, or a projected edge, is publishable only for a type the owner's

@@ -14,6 +14,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0  # The wave integration tests compare with older commits.
 
       - name: Set up uv and Python 3.12
         uses: astral-sh/setup-uv@v5
@@ -29,9 +31,6 @@ jobs:
 
       - name: Refuse retired upstream hosts
         run: uv run --frozen python -m spicyentities.sources refuse-retired src tests
-
-      - name: Install the DuckDB extension the dossier tests load
-        run: uv run --frozen python -c "import duckdb; duckdb.connect().execute('INSTALL httpfs')"
 
       - name: Run offline test suite
         run: uv run --frozen pytest -q

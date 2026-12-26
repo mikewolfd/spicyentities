@@ -34,8 +34,10 @@ import shutil
 import sys
 import tempfile
 import threading
+import time
 import urllib.parse
 from collections.abc import Mapping, Sequence
+from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from hashlib import sha256
@@ -47,6 +49,7 @@ import pyarrow.compute as pc
 import pyarrow.parquet as pq
 
 from spicyentities import schema_contract as _schema_contract
+from spicyentities import site_shards as _site_shards
 from spicyentities.guards import (
     CONTRIBUTION_TABLE_PATTERNS,
     DISCLOSURE_TABLE_PATTERNS,
@@ -631,7 +634,38 @@ def _dir_sha256_key(
             digest = _sha256_file(rp)
         resolved_hashes[rp] = digest
         entries.append((p.relative_to(resolved_root).as_posix(), size, digest))
-    key = (str(resolved_root), (resolved_root / SEARCH_ENTITIES_DIR).exists(), tuple(entries))
+
+    ss_dir = resolved_root / _site_shards.SITE_SHARDS_DIRNAME
+    if ss_dir.is_symlink():
+        ss_cache_sig: Any = ("symlink",)
+    elif ss_dir.exists():
+        ss_items: list[tuple[str, Any]] = []
+        for rel_check in (
+            _site_shards.MANIFEST_FILENAME,
+            f"{_site_shards.EXAMPLE_NAMES_FILE}.json.gz",
+            f"{_site_shards.CONNECTIONS_PREFIX}/00/0000.json.gz",
+        ):
+            cur = ss_dir
+            is_sym = False
+            for seg in rel_check.split("/"):
+                cur = cur / seg
+                if cur.is_symlink():
+                    is_sym = True
+                    break
+            if is_sym:
+                ss_items.append((rel_check, "symlink"))
+            elif cur.is_file():
+                rcur = cur.resolve()
+                d_val = (known_hashes.get(rcur) if known_hashes is not None else None) or _sha256_file(rcur)
+                resolved_hashes[rcur] = d_val
+                ss_items.append((rel_check, (rcur.stat().st_size, d_val)))
+            else:
+                ss_items.append((rel_check, "missing"))
+        ss_cache_sig = tuple(ss_items)
+    else:
+        ss_cache_sig = None
+
+    key = (str(resolved_root), (resolved_root / SEARCH_ENTITIES_DIR).exists(), ss_cache_sig, tuple(entries))
     return key, resolved_hashes
 
 
@@ -4947,6 +4981,40 @@ def _run_audit_export_dir(
                     f"v2 search_entities entity_identifiers rows {v2_se_rows_by_src.get('entity_identifiers', 0)} exceeds publishable entity_identifiers.parquet {identifiers_rows}"
                 )
 
+    site_shards_audited = False
+    ss_dir_raw = root / _site_shards.SITE_SHARDS_DIRNAME
+    if ss_dir_raw.is_symlink():
+        violations.append(f"{_site_shards.SITE_SHARDS_DIRNAME} must not be a symlink")
+    elif ss_dir_raw.exists():
+        if not ss_dir_raw.is_dir():
+            violations.append(f"{_site_shards.SITE_SHARDS_DIRNAME} must be a directory")
+        else:
+            try:
+                ss_dir_resolved = ss_dir_raw.resolve(strict=True)
+                ss_manifest_path = _resolve_no_symlink_under(
+                    ss_dir_resolved,
+                    _site_shards.MANIFEST_FILENAME,
+                    boundary=ss_dir_resolved,
+                    label=f"{_site_shards.SITE_SHARDS_DIRNAME}/{_site_shards.MANIFEST_FILENAME}",
+                )
+                if not ss_manifest_path.is_file():
+                    raise FileNotFoundError(
+                        f"Missing {_site_shards.SITE_SHARDS_DIRNAME}/{_site_shards.MANIFEST_FILENAME}"
+                    )
+                ss_raw_text = ss_manifest_path.read_bytes().decode("utf-8")
+                _ss_doc, ss_shards_map, ss_conn_pref, _ss_names_pref, ss_examples_rel = (
+                    _validate_site_shards_manifest_doc(json.loads(ss_raw_text), ss_raw_text)
+                )
+                _verify_site_shards_sentinels(
+                    ss_dir_resolved,
+                    ss_shards_map,
+                    conn_prefix=ss_conn_pref,
+                    examples_rel=ss_examples_rel,
+                )
+                site_shards_audited = True
+            except Exception as exc:
+                violations.append(f"{_site_shards.SITE_SHARDS_DIRNAME} audit failed: {exc}")
+
     if violations:
         raise PrivacyAuditError("Privacy audit failed:\n- " + "\n- ".join(violations))
 
@@ -4957,6 +5025,7 @@ def _run_audit_export_dir(
         "publishableRelationships": rel_count,
         "publishableSearchEntities": search_entities_rows,
         "searchEntitiesAudited": search_parquet_path is not None,
+        "siteShardsAudited": site_shards_audited,
         "tablesAudited": tables_audited,
         "verifiedAt": _utc_now_iso(),
     }
@@ -5622,6 +5691,7 @@ def _emit_publication_v2(
     shard_max_bytes: int | None,
     emit_graph_artifacts: bool,
     emit_derived_tables: bool = False,
+    emit_site_shards: bool = False,
     power_diff_prev_dir: Path | None = None,
     written_hashes: dict[Path, str],
     search_input_uri: str | None = None,
@@ -5631,7 +5701,11 @@ def _emit_publication_v2(
     v2_pre_sharded: Mapping[str, dict[str, Any]] | None = None,
     defer_manifest_write: bool = False,
 ) -> dict[str, Any]:
-    """Emit `publication.v2.json` with composite `(key, shard_bucket)` shards, optional CSR graph artifacts + active CSR + familyShards, optional derived tables, and optional static powerDiff."""
+    """Emit `publication.v2.json` with composite `(key, shard_bucket)` shards, optional CSR graph artifacts + active CSR + familyShards, optional derived tables, optional R2 site-shards, and optional static powerDiff."""
+    if not isinstance(emit_site_shards, bool):
+        raise ValueError(f"emit_site_shards must be a bool, got {emit_site_shards!r}")
+    if emit_site_shards and not emit_graph_artifacts:
+        raise ValueError("emit_site_shards=True requires emit_graph_artifacts=True")
     pre_sharded = v2_pre_sharded or {}
     v2_tables: dict[str, dict[str, Any]] = {}
     for tname, v1_entry in v1_manifest["tables"].items():
@@ -6044,6 +6118,38 @@ def _emit_publication_v2(
                 if power_diff_prev_dir is not None or not defer_manifest_write:
                     _commit_v2_manifest()
 
+            if emit_site_shards:
+                pr_part_paths = [
+                    out_root / p["path"] for p in v2_tables["projected_relationships"]["parts"]
+                ]
+                duc_input_path = (
+                    (release_dir / DERIVED_TABLE_FILENAMES["ultimate_controllers"])
+                    if emit_derived_tables
+                    else None
+                )
+                ss_release_id = str(v1_manifest["releaseId"])
+                ss_out_dir = release_dir / _site_shards.SITE_SHARDS_DIRNAME
+                ss_summary = _site_shards.export_site_shards_from_parquets(
+                    release_id=ss_release_id,
+                    nodes_path=release_dir / "graph_nodes.parquet",
+                    projected_relationships_paths=pr_part_paths,
+                    output_dir=ss_out_dir,
+                    ultimate_controllers_path=duc_input_path,
+                    rel_prefix=rel_prefix,
+                    base_url=clean_base,
+                )
+                written_hashes[(ss_out_dir / _site_shards.MANIFEST_FILENAME).resolve()] = ss_summary[
+                    "manifestSha256"
+                ]
+                v2_manifest["siteShards"] = _site_shards.build_site_shards_manifest_entry(
+                    ss_release_id,
+                    ss_summary,
+                    rel_prefix=rel_prefix,
+                    base_url=clean_base,
+                )
+                if not defer_manifest_write:
+                    _commit_v2_manifest()
+
             if power_diff_prev_dir is not None:
                 from spicyentities.dossier import DossierSource
                 from spicyentities.power_diff import write_power_diff_artifacts
@@ -6094,6 +6200,7 @@ def export_public_release(
     shard_max_bytes: int | None = _SHARD_MAX_BYTES_DEFAULT,
     emit_graph_artifacts: bool = False,
     emit_derived_tables: bool = False,
+    emit_site_shards: bool = False,
     power_diff_prev_dir: Path | None = None,
 ) -> dict[str, Any]:
     """Export a compiled catalog's `publishable`-only tables, run fail-closed audit, and write sharded `publication.v2.json` by default (opt-in `emit_legacy_v1=True` for legacy `publication.v1.json`)."""
@@ -6101,6 +6208,12 @@ def export_public_release(
         raise ValueError(f"emit_v2 must be a bool, got {emit_v2!r}")
     if not isinstance(emit_legacy_v1, bool):
         raise ValueError(f"emit_legacy_v1 must be a bool, got {emit_legacy_v1!r}")
+    if not isinstance(emit_site_shards, bool):
+        raise ValueError(f"emit_site_shards must be a bool, got {emit_site_shards!r}")
+    if emit_site_shards and (not emit_v2 or not emit_graph_artifacts):
+        raise ValueError(
+            "emit_site_shards=True requires both emit_v2=True and emit_graph_artifacts=True"
+        )
     explicit_shard_max_bytes = None if shard_max_bytes is _SHARD_MAX_BYTES_DEFAULT else shard_max_bytes
     if explicit_shard_max_bytes is not None and (
         isinstance(explicit_shard_max_bytes, bool)
@@ -6657,6 +6770,7 @@ def export_public_release(
                 shard_max_bytes=effective_shard_max_bytes,
                 emit_graph_artifacts=emit_graph_artifacts,
                 emit_derived_tables=emit_derived_tables,
+                emit_site_shards=emit_site_shards,
                 power_diff_prev_dir=power_diff_prev_dir,
                 written_hashes=written_hashes,
                 search_input_uri=search_input_uri,
@@ -6792,6 +6906,308 @@ def _validate_v2_top_level_single_part_fields(
             or top_sha != part0.get("sha256")
         ):
             raise ValueError(f"publication.v2.json {label}.sha256 disagrees with parts[0].sha256")
+
+
+def _validate_site_shards_manifest_doc(
+    doc: Any,
+    raw_text: str,
+    *,
+    expected_release_id: str | None = None,
+) -> tuple[Mapping[str, Any], Mapping[str, Any], str, str, str]:
+    """Fail-closed validation of `site-shards/manifest.json` schema, audience, inventory hash, and zero private paths."""
+    if not isinstance(doc, Mapping):
+        raise ValueError("site-shards/manifest.json must be a JSON object")
+    bad_match = _FORBIDDEN_LEDGER_PATH_RE.search(raw_text)
+    if bad_match is not None:
+        raise PrivacyAuditError(
+            f"site-shards/manifest.json contains forbidden private path/string {bad_match.group(0)!r}"
+        )
+    if doc.get("audience") != "publishable":
+        raise PrivacyAuditError(
+            f"site-shards/manifest.json audience={doc.get('audience')!r} != 'publishable'"
+        )
+    if doc.get("schemaVersion") != _site_shards.SITE_SHARDS_SCHEMA_VERSION:
+        raise ValueError(
+            f"Unsupported site-shards/manifest.json schemaVersion {doc.get('schemaVersion')!r}; "
+            f"expected {_site_shards.SITE_SHARDS_SCHEMA_VERSION!r}"
+        )
+    rel_id = doc.get("releaseId")
+    if not isinstance(rel_id, str) or not rel_id.strip():
+        raise ValueError("site-shards/manifest.json missing valid releaseId")
+    if expected_release_id is not None and rel_id != expected_release_id:
+        raise ValueError(
+            f"site-shards/manifest.json releaseId {rel_id!r} != publication {expected_release_id!r}"
+        )
+
+    conn_prefix = _validate_manifest_rel_path(
+        "site-shards/manifest.json.connectionsPrefix", doc.get("connectionsPrefix")
+    )
+    if conn_prefix != _site_shards.CONNECTIONS_PREFIX:
+        raise ValueError(
+            f"site-shards/manifest.json connectionsPrefix {conn_prefix!r} != {_site_shards.CONNECTIONS_PREFIX!r}"
+        )
+    names_prefix = _validate_manifest_rel_path(
+        "site-shards/manifest.json.namesPrefix", doc.get("namesPrefix")
+    )
+    if names_prefix != _site_shards.NAMES_PREFIX:
+        raise ValueError(
+            f"site-shards/manifest.json namesPrefix {names_prefix!r} != {_site_shards.NAMES_PREFIX!r}"
+        )
+    expected_examples = f"{_site_shards.EXAMPLE_NAMES_FILE}.json.gz"
+    examples_rel = _validate_manifest_rel_path(
+        "site-shards/manifest.json.examplesPath", doc.get("examplesPath")
+    )
+    if examples_rel != expected_examples:
+        raise ValueError(
+            f"site-shards/manifest.json examplesPath {examples_rel!r} != {expected_examples!r}"
+        )
+
+    conn_buckets = _require_non_bool_int(
+        doc.get("connectionBuckets"), "site-shards/manifest.json.connectionBuckets", min_val=1
+    )
+    if conn_buckets != _site_shards.ENTITY_CONNECTION_FILES:
+        raise ValueError(
+            f"site-shards/manifest.json connectionBuckets {conn_buckets} != {_site_shards.ENTITY_CONNECTION_FILES}"
+        )
+    conn_count = _require_non_bool_int(
+        doc.get("connectionShardCount"), "site-shards/manifest.json.connectionShardCount", min_val=1
+    )
+    if conn_count != _site_shards.ENTITY_CONNECTION_FILES:
+        raise ValueError(
+            f"site-shards/manifest.json connectionShardCount {conn_count} != {_site_shards.ENTITY_CONNECTION_FILES}"
+        )
+    name_count = _require_non_bool_int(
+        doc.get("nameShardCount"), "site-shards/manifest.json.nameShardCount", min_val=1
+    )
+    total_files = _require_non_bool_int(
+        doc.get("totalFiles"), "site-shards/manifest.json.totalFiles", min_val=2
+    )
+    if total_files != conn_count + name_count:
+        raise ValueError(
+            f"site-shards/manifest.json totalFiles ({total_files}) != connectionShardCount + nameShardCount ({conn_count + name_count})"
+        )
+    total_bytes = _require_non_bool_int(
+        doc.get("totalBytes"), "site-shards/manifest.json.totalBytes", min_val=1
+    )
+    inv_sha = doc.get("sha256")
+    if not isinstance(inv_sha, str) or not _HEX64_RE.fullmatch(inv_sha):
+        raise ValueError("site-shards/manifest.json sha256 missing or invalid")
+
+    shards = doc.get("shards")
+    if not isinstance(shards, Mapping) or len(shards) != total_files:
+        raise ValueError(
+            f"site-shards/manifest.json shards count {len(shards) if isinstance(shards, Mapping) else 'invalid'} != totalFiles {total_files}"
+        )
+
+    allowed_prefixes = (f"{conn_prefix}/", f"{names_prefix}/")
+    inv_hasher = sha256()
+    sum_bytes = 0
+    for shard_rel in sorted(shards):
+        clean_rel = _validate_manifest_rel_path(f"site-shards.shards[{shard_rel!r}]", shard_rel)
+        if not clean_rel.endswith(".json.gz") or not clean_rel.startswith(allowed_prefixes):
+            raise ValueError(
+                f"site-shards/manifest.json shard path {clean_rel!r} must be a .json.gz file under {allowed_prefixes!r}"
+            )
+        meta = shards[shard_rel]
+        if not isinstance(meta, Mapping):
+            raise ValueError(f"site-shards/manifest.json shards[{clean_rel!r}] must be an object")
+        s_bytes = _require_non_bool_int(
+            meta.get("bytes"), f"site-shards/manifest.json shards[{clean_rel!r}].bytes", min_val=1
+        )
+        s_sha = meta.get("sha256")
+        if not isinstance(s_sha, str) or not _HEX64_RE.fullmatch(s_sha):
+            raise ValueError(f"site-shards/manifest.json shards[{clean_rel!r}].sha256 missing or invalid")
+        sum_bytes += s_bytes
+        inv_hasher.update(f"{clean_rel}\t{s_bytes}\t{s_sha}\n".encode("utf-8"))
+
+    if sum_bytes != total_bytes:
+        raise ValueError(
+            f"site-shards/manifest.json shard bytes total ({sum_bytes}) != totalBytes ({total_bytes})"
+        )
+    if inv_hasher.hexdigest() != inv_sha:
+        raise ValueError("site-shards/manifest.json inventory sha256 disagrees with shards map")
+    return doc, shards, conn_prefix, names_prefix, examples_rel
+
+
+def _verify_site_shards_sentinels(
+    ss_dir: Path,
+    shards_map: Mapping[str, Any],
+    *,
+    conn_prefix: str,
+    examples_rel: str,
+) -> None:
+    """Verify mandatory sentinel gzip shards exist (non-symlink, non-empty, gzip magic, digest match)."""
+    sentinels = (examples_rel, f"{conn_prefix}/00/0000.json.gz")
+    for rel_p in sentinels:
+        if rel_p not in shards_map:
+            raise ValueError(f"site-shards/manifest.json missing required sentinel shard {rel_p!r}")
+        expected = shards_map[rel_p]
+        spath = _resolve_no_symlink_under(ss_dir, rel_p, boundary=ss_dir, label=f"site-shards/{rel_p}")
+        if not spath.is_file():
+            raise FileNotFoundError(f"Required site-shards sentinel missing on disk: {rel_p}")
+        raw = spath.read_bytes()
+        if len(raw) == 0:
+            raise ValueError(f"Required site-shards sentinel is empty: {rel_p}")
+        if raw[:2] != b"\x1f\x8b":
+            raise ValueError(f"Required site-shards sentinel is not valid gzip: {rel_p}")
+        if len(raw) != expected["bytes"] or sha256(raw).hexdigest() != expected["sha256"]:
+            raise ValueError(f"Required site-shards sentinel digest/size mismatch: {rel_p}")
+
+
+def _verify_v2_site_shards_section(
+    v2_ss: Any,
+    *,
+    root: Path,
+    release_dir: Path,
+    prefix: str,
+    v2_base: str,
+    expected_release_id: str,
+    hash_verified_path: Any,
+) -> None:
+    """Fail-closed validation of `publication.v2.json["siteShards"]` against on-disk `site-shards/`."""
+    if not isinstance(v2_ss, Mapping):
+        raise ValueError("publication.v2.json siteShards must be an object")
+    if v2_ss.get("audience") != "publishable":
+        raise PrivacyAuditError(
+            f"publication.v2.json siteShards audience={v2_ss.get('audience')!r} != 'publishable'"
+        )
+    if v2_ss.get("schemaVersion") != _site_shards.SITE_SHARDS_SCHEMA_VERSION:
+        raise ValueError(
+            f"publication.v2.json siteShards schemaVersion {v2_ss.get('schemaVersion')!r} != "
+            f"{_site_shards.SITE_SHARDS_SCHEMA_VERSION!r}"
+        )
+    if v2_ss.get("releaseId") != expected_release_id:
+        raise ValueError(
+            f"publication.v2.json siteShards.releaseId {v2_ss.get('releaseId')!r} != {expected_release_id!r}"
+        )
+
+    ss_prefix = _validate_manifest_rel_path("siteShards.prefix", v2_ss.get("prefix"))
+    expected_ss_prefix = (
+        f"{prefix}/{_site_shards.SITE_SHARDS_DIRNAME}" if prefix else _site_shards.SITE_SHARDS_DIRNAME
+    )
+    if ss_prefix != expected_ss_prefix:
+        raise ValueError(
+            f"publication.v2.json siteShards.prefix {ss_prefix!r} != expected {expected_ss_prefix!r}"
+        )
+    ss_dir = _resolve_no_symlink_under(
+        root, ss_prefix, boundary=release_dir, label="publication.v2.json siteShards.prefix"
+    )
+    if not ss_dir.is_dir():
+        raise FileNotFoundError(f"publication.v2.json siteShards directory missing: {ss_prefix}")
+
+    expected_ss_base_url = f"{v2_base}/{ss_prefix}"
+    if "baseUrl" in v2_ss and v2_ss.get("baseUrl") != expected_ss_base_url:
+        raise ValueError(
+            f"publication.v2.json siteShards.baseUrl {v2_ss.get('baseUrl')!r} != {expected_ss_base_url!r}"
+        )
+
+    ss_conn_pref = _validate_manifest_rel_path("siteShards.connectionsPrefix", v2_ss.get("connectionsPrefix"))
+    if ss_conn_pref != _site_shards.CONNECTIONS_PREFIX:
+        raise ValueError(
+            f"publication.v2.json siteShards.connectionsPrefix {ss_conn_pref!r} != {_site_shards.CONNECTIONS_PREFIX!r}"
+        )
+    ss_names_pref = _validate_manifest_rel_path("siteShards.namesPrefix", v2_ss.get("namesPrefix"))
+    if ss_names_pref != _site_shards.NAMES_PREFIX:
+        raise ValueError(
+            f"publication.v2.json siteShards.namesPrefix {ss_names_pref!r} != {_site_shards.NAMES_PREFIX!r}"
+        )
+    expected_examples = f"{_site_shards.EXAMPLE_NAMES_FILE}.json.gz"
+    ss_examples_rel = _validate_manifest_rel_path(
+        "siteShards.examplesPath", v2_ss.get("examplesPath", expected_examples)
+    )
+    if ss_examples_rel != expected_examples:
+        raise ValueError(
+            f"publication.v2.json siteShards.examplesPath {ss_examples_rel!r} != {expected_examples!r}"
+        )
+    if "connectionsUrl" in v2_ss and v2_ss.get("connectionsUrl") != f"{expected_ss_base_url}/{ss_conn_pref}":
+        raise ValueError("publication.v2.json siteShards.connectionsUrl mismatch")
+    if "namesUrl" in v2_ss and v2_ss.get("namesUrl") != f"{expected_ss_base_url}/{ss_names_pref}":
+        raise ValueError("publication.v2.json siteShards.namesUrl mismatch")
+    if "examplesUrl" in v2_ss and v2_ss.get("examplesUrl") != f"{expected_ss_base_url}/{ss_examples_rel}":
+        raise ValueError("publication.v2.json siteShards.examplesUrl mismatch")
+
+    conn_buckets = _require_non_bool_int(
+        v2_ss.get("connectionBuckets"), "publication.v2.json siteShards.connectionBuckets", min_val=1
+    )
+    if conn_buckets != _site_shards.ENTITY_CONNECTION_FILES:
+        raise ValueError(
+            f"publication.v2.json siteShards.connectionBuckets {conn_buckets} != {_site_shards.ENTITY_CONNECTION_FILES}"
+        )
+    conn_count = _require_non_bool_int(
+        v2_ss.get("connectionShardCount"), "publication.v2.json siteShards.connectionShardCount", min_val=1
+    )
+    if conn_count != _site_shards.ENTITY_CONNECTION_FILES:
+        raise ValueError(
+            f"publication.v2.json siteShards.connectionShardCount {conn_count} != {_site_shards.ENTITY_CONNECTION_FILES}"
+        )
+    name_count = _require_non_bool_int(
+        v2_ss.get("nameShardCount"), "publication.v2.json siteShards.nameShardCount", min_val=1
+    )
+    total_files = _require_non_bool_int(
+        v2_ss.get("totalFiles"), "publication.v2.json siteShards.totalFiles", min_val=2
+    )
+    if total_files != conn_count + name_count:
+        raise ValueError("publication.v2.json siteShards.totalFiles disagrees with shard counts")
+    total_bytes = _require_non_bool_int(
+        v2_ss.get("totalBytes"), "publication.v2.json siteShards.totalBytes", min_val=1
+    )
+    ss_sha = v2_ss.get("sha256")
+    if not isinstance(ss_sha, str) or not _HEX64_RE.fullmatch(ss_sha):
+        raise ValueError("publication.v2.json siteShards.sha256 missing or invalid")
+
+    ss_manifest_pin = v2_ss.get("manifest")
+    if not isinstance(ss_manifest_pin, Mapping):
+        raise ValueError("publication.v2.json siteShards.manifest must be an object")
+    if "audience" in ss_manifest_pin and ss_manifest_pin["audience"] != "publishable":
+        raise PrivacyAuditError("publication.v2.json siteShards.manifest.audience != 'publishable'")
+    manifest_rel = _validate_manifest_rel_path("siteShards.manifest.path", ss_manifest_pin.get("path"))
+    if manifest_rel != _site_shards.MANIFEST_FILENAME:
+        raise ValueError(
+            f"publication.v2.json siteShards.manifest.path {manifest_rel!r} != {_site_shards.MANIFEST_FILENAME!r}"
+        )
+    if "manifestPath" in v2_ss and v2_ss.get("manifestPath") != manifest_rel:
+        raise ValueError("publication.v2.json siteShards.manifestPath disagrees with siteShards.manifest.path")
+    if "url" in ss_manifest_pin and ss_manifest_pin.get("url") != f"{expected_ss_base_url}/{manifest_rel}":
+        raise ValueError("publication.v2.json siteShards.manifest.url mismatch")
+    exp_m_bytes = _require_non_bool_int(
+        ss_manifest_pin.get("bytes"), "publication.v2.json siteShards.manifest.bytes", min_val=1
+    )
+    exp_m_sha = ss_manifest_pin.get("sha256")
+    if not isinstance(exp_m_sha, str) or not _HEX64_RE.fullmatch(exp_m_sha):
+        raise ValueError("publication.v2.json siteShards.manifest.sha256 missing or invalid")
+
+    ss_manifest_path = _resolve_no_symlink_under(
+        ss_dir, manifest_rel, boundary=ss_dir, label="publication.v2.json siteShards.manifest"
+    )
+    if not ss_manifest_path.is_file():
+        raise FileNotFoundError(
+            f"publication.v2.json siteShards manifest missing: {ss_prefix}/{manifest_rel}"
+        )
+    m_fdig = hash_verified_path(ss_manifest_path)
+    if m_fdig.size != exp_m_bytes or m_fdig.sha256 != exp_m_sha:
+        raise ValueError("publication.v2.json siteShards.manifest digest/size mismatch")
+
+    ss_raw_text = ss_manifest_path.read_bytes().decode("utf-8")
+    ss_doc, shards_map, doc_conn_pref, _doc_names_pref, doc_examples_rel = _validate_site_shards_manifest_doc(
+        json.loads(ss_raw_text),
+        ss_raw_text,
+        expected_release_id=expected_release_id,
+    )
+    if (
+        ss_doc["sha256"] != ss_sha
+        or ss_doc["totalFiles"] != total_files
+        or ss_doc["totalBytes"] != total_bytes
+        or ss_doc["nameShardCount"] != name_count
+        or ss_doc["connectionShardCount"] != conn_count
+    ):
+        raise ValueError("publication.v2.json siteShards summary disagrees with site-shards/manifest.json")
+
+    _verify_site_shards_sentinels(
+        ss_dir,
+        shards_map,
+        conn_prefix=doc_conn_pref,
+        examples_rel=doc_examples_rel,
+    )
 
 
 def verify_export_dir(export_dir: Path) -> dict[str, Any]:
@@ -7647,6 +8063,18 @@ def verify_export_dir(export_dir: Path) -> dict[str, Any]:
             if not has_pd_pin:
                 raise ValueError("publication.v2.json powerDiff must declare at least one of latest, index, or history")
 
+        v2_ss = v2_manifest.get("siteShards")
+        if v2_ss is not None:
+            _verify_v2_site_shards_section(
+                v2_ss,
+                root=root,
+                release_dir=release_dir,
+                prefix=prefix,
+                v2_base=v2_base,
+                expected_release_id=str(v2_manifest["releaseId"]),
+                hash_verified_path=_hash_verified_path,
+            )
+
     extra_files = sorted(p.resolve() for p in release_dir.rglob("*.parquet") if p.resolve() not in manifest_paths)
     if extra_files:
         raise PrivacyAuditError(
@@ -7712,6 +8140,7 @@ def make_r2_client(
             signature_version="s3v4",
             request_checksum_calculation="when_required",
             response_checksum_validation="when_required",
+            max_pool_connections=64,
         ),
     )
 
@@ -7895,6 +8324,282 @@ def _upload_immutable_objects(
             ):
                 raise RuntimeError(f"Conflicting or unverifiable immutable release object {key}")
             (skipped if exists else uploaded).append(key)
+    return uploaded, skipped
+
+
+_SITE_SHARDS_UPLOAD_WORKERS = 32
+_SITE_SHARDS_MAX_TRANSIENT_RETRIES = 2
+
+
+def _assert_no_content_encoding_headers(headers: Mapping[str, str], label: str) -> tuple[str, str]:
+    """Fail-closed check ensuring site-shards upload headers omit ContentEncoding and declare ContentType/CacheControl."""
+    for key_name in headers:
+        if key_name.lower().replace("-", "").replace("_", "") == "contentencoding":
+            raise ValueError(f"{label} MUST NOT include ContentEncoding header: {dict(headers)!r}")
+    content_type = headers.get("ContentType")
+    cache_control = headers.get("CacheControl")
+    if not isinstance(content_type, str) or not content_type.strip():
+        raise ValueError(f"{label} missing required ContentType")
+    if not isinstance(cache_control, str) or not cache_control.strip():
+        raise ValueError(f"{label} missing required CacheControl")
+    return content_type, cache_control
+
+
+def _site_shard_head_matches(
+    head: Mapping[str, Any] | None,
+    *,
+    size: int,
+    etag: str,
+    digest: str,
+    content_type: str,
+    cache_control: str,
+) -> bool:
+    """True only when an immutable site-shard object matches size, ETag, sha256, headers, and has NO ContentEncoding."""
+    if head is None:
+        return False
+    if head.get("ContentEncoding"):
+        return False
+    if head.get("ContentLength") != size:
+        return False
+    if str(head.get("ETag") or "").strip('"') != etag:
+        return False
+    if (head.get("Metadata") or {}).get("sha256") != digest:
+        return False
+    head_ct = head.get("ContentType")
+    if head_ct is not None and head_ct != content_type:
+        return False
+    head_cc = head.get("CacheControl")
+    if head_cc is not None and head_cc != cache_control:
+        return False
+    return True
+
+
+def _is_transient_site_shard_put_error(exc: Exception) -> bool:
+    """True only for retryable transport/5xx/rate-limit errors (never 400/403/412)."""
+    from botocore.exceptions import BotoCoreError, ClientError
+
+    if isinstance(exc, (BotoCoreError, OSError)):
+        return True
+    if isinstance(exc, ClientError):
+        err = exc.response.get("Error") or {}
+        code = str(err.get("Code") or "")
+        status = (exc.response.get("ResponseMetadata") or {}).get("HTTPStatusCode")
+        if code in {"RequestTimeout", "InternalError", "ServiceUnavailable", "SlowDown"}:
+            return True
+        if isinstance(status, int) and (status == 408 or 500 <= status < 600):
+            return True
+    return False
+
+
+def _list_existing_objects_under_prefix(
+    client: Any,
+    bucket: str,
+    prefix: str,
+) -> dict[str, tuple[int, str]] | None:
+    """Paginate `list_objects_v2` under `prefix`, returning `{key: (size, etag)}` or None if unsupported."""
+    list_fn = getattr(client, "list_objects_v2", None)
+    if not callable(list_fn):
+        return None
+    existing: dict[str, tuple[int, str]] = {}
+    token: str | None = None
+    while True:
+        kwargs: dict[str, Any] = {"Bucket": bucket, "Prefix": prefix}
+        if token is not None:
+            kwargs["ContinuationToken"] = token
+        try:
+            resp = list_fn(**kwargs)
+        except (AttributeError, NotImplementedError):
+            return None
+        for obj in resp.get("Contents") or ():
+            k = obj.get("Key")
+            if isinstance(k, str):
+                raw_size = obj.get("Size")
+                etag = str(obj.get("ETag") or "").strip('"')
+                existing[k] = (int(raw_size) if isinstance(raw_size, int) else -1, etag)
+        if not resp.get("IsTruncated"):
+            break
+        next_token = resp.get("NextContinuationToken")
+        if not next_token or next_token == token:
+            raise RuntimeError(f"list_objects_v2 pagination stalled for prefix {prefix!r}")
+        token = str(next_token)
+    return existing
+
+
+def _upload_one_site_shard(
+    client: Any,
+    bucket: str,
+    release_id: str,
+    item: tuple[str, Path, int, str, Mapping[str, str]],
+    *,
+    existing_index: Mapping[str, tuple[int, str]] | None,
+    require_post_head: bool,
+) -> tuple[str, str]:
+    """Verify and upload one immutable site-shard object with exact headers and NO ContentEncoding."""
+    key, local_path, size, digest, headers = item
+    content_type, cache_control = _assert_no_content_encoding_headers(headers, key)
+    if local_path.is_symlink() or not local_path.is_file():
+        raise RuntimeError(f"Site-shard file missing or symlinked before upload: {local_path}")
+    raw_bytes = local_path.read_bytes()
+    if len(raw_bytes) != size or sha256(raw_bytes).hexdigest() != digest:
+        raise RuntimeError(f"Local site-shard file changed after verification: {local_path}")
+    etag = hashlib.md5(raw_bytes, usedforsecurity=False).hexdigest()
+    content_md5 = base64.b64encode(bytes.fromhex(etag)).decode("ascii")
+
+    if existing_index is not None:
+        if key in existing_index:
+            head = _head_object_or_none(client, bucket, key)
+            if not _site_shard_head_matches(
+                head,
+                size=size,
+                etag=etag,
+                digest=digest,
+                content_type=content_type,
+                cache_control=cache_control,
+            ):
+                raise RuntimeError(f"Conflicting or unverifiable immutable site-shard object {key}")
+            return key, "skipped"
+    else:
+        head = _head_object_or_none(client, bucket, key)
+        if head is not None:
+            if not _site_shard_head_matches(
+                head,
+                size=size,
+                etag=etag,
+                digest=digest,
+                content_type=content_type,
+                cache_control=cache_control,
+            ):
+                raise RuntimeError(f"Conflicting or unverifiable immutable site-shard object {key}")
+            return key, "skipped"
+
+    put_kwargs: dict[str, Any] = {
+        "Bucket": bucket,
+        "Key": key,
+        "Body": raw_bytes,
+        "IfNoneMatch": "*",
+        "ContentMD5": content_md5,
+        "ContentType": content_type,
+        "CacheControl": cache_control,
+        "Metadata": {"sha256": digest, "release-id": release_id, "audience": "publishable"},
+    }
+    if "ContentEncoding" in put_kwargs:
+        raise ValueError(f"Refusing ContentEncoding header on site-shard upload {key}")
+
+    attempt = 0
+    while True:
+        try:
+            resp = client.put_object(**put_kwargs)
+            break
+        except Exception as exc:
+            if _is_reconcilable_put_error(exc):
+                head = _head_object_or_none(client, bucket, key)
+                if _site_shard_head_matches(
+                    head,
+                    size=size,
+                    etag=etag,
+                    digest=digest,
+                    content_type=content_type,
+                    cache_control=cache_control,
+                ):
+                    return key, "skipped"
+                if head is not None:
+                    raise RuntimeError(
+                        f"Conflicting or unverifiable immutable site-shard object {key}"
+                    ) from exc
+                if _is_transient_site_shard_put_error(exc) and attempt < _SITE_SHARDS_MAX_TRANSIENT_RETRIES:
+                    attempt += 1
+                    time.sleep(0.2 * attempt)
+                    continue
+            raise
+
+    resp_etag = str((resp or {}).get("ETag") or "").strip('"') if isinstance(resp, Mapping) else ""
+    if require_post_head or resp_etag != etag:
+        head = _head_object_or_none(client, bucket, key)
+        if not _site_shard_head_matches(
+            head,
+            size=size,
+            etag=etag,
+            digest=digest,
+            content_type=content_type,
+            cache_control=cache_control,
+        ):
+            raise RuntimeError(f"Conflicting or unverifiable immutable site-shard object {key}")
+    return key, "uploaded"
+
+
+def _upload_site_shards_objects(
+    client: Any,
+    bucket: str,
+    release_id: str,
+    objects: Sequence[tuple[str, Path, int, str, Mapping[str, str]]],
+    *,
+    prefix_to_list: str | None = None,
+    existing_index: Mapping[str, tuple[int, str]] | None = None,
+    max_workers: int = _SITE_SHARDS_UPLOAD_WORKERS,
+    require_post_head: bool = False,
+) -> tuple[list[str], list[str]]:
+    """Concurrently upload and verify immutable `site-shards/` objects with bounded worker pool and fail-fast error handling."""
+    if not objects:
+        return [], []
+    eff_existing = (
+        existing_index
+        if existing_index is not None
+        else (
+            _list_existing_objects_under_prefix(client, bucket, prefix_to_list)
+            if prefix_to_list is not None
+            else None
+        )
+    )
+    uploaded: list[str] = []
+    skipped: list[str] = []
+    if max_workers <= 1 or len(objects) == 1:
+        for item in objects:
+            key, status = _upload_one_site_shard(
+                client,
+                bucket,
+                release_id,
+                item,
+                existing_index=eff_existing,
+                require_post_head=require_post_head,
+            )
+            (uploaded if status == "uploaded" else skipped).append(key)
+        uploaded.sort()
+        skipped.sort()
+        return uploaded, skipped
+
+    workers = max(1, min(max_workers, len(objects)))
+    max_inflight = workers * 4
+    pending: set[Future[tuple[str, str]]] = set()
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        try:
+            for item in objects:
+                pending.add(
+                    pool.submit(
+                        _upload_one_site_shard,
+                        client,
+                        bucket,
+                        release_id,
+                        item,
+                        existing_index=eff_existing,
+                        require_post_head=require_post_head,
+                    )
+                )
+                if len(pending) >= max_inflight:
+                    done, pending = wait(pending, return_when=FIRST_COMPLETED)
+                    for fut in done:
+                        key, status = fut.result()
+                        (uploaded if status == "uploaded" else skipped).append(key)
+            while pending:
+                done, pending = wait(pending, return_when=FIRST_COMPLETED)
+                for fut in done:
+                    key, status = fut.result()
+                    (uploaded if status == "uploaded" else skipped).append(key)
+        except BaseException:
+            for fut in pending:
+                fut.cancel()
+            raise
+    uploaded.sort()
+    skipped.sort()
     return uploaded, skipped
 
 
@@ -8723,6 +9428,10 @@ def publish_export_to_r2(
             )
 
     planned_v2_keys: list[str] = []
+    planned_site_shards: list[tuple[str, Path, int, str, Mapping[str, str]]] = []
+    planned_site_shards_manifest: tuple[str, Path, int, str, Mapping[str, str]] | None = None
+    planned_site_shards_prefix: str | None = None
+    planned_site_shards_url_checks: list[tuple[str, str]] = []
     if v2_manifest is not None:
         def _plan_v2_entry(
             label: str,
@@ -8903,6 +9612,119 @@ def publish_export_to_r2(
                     allow_root_scope=True,
                 )
 
+        # 6. siteShards (releases/<slug>/site-shards/**/*.{json.gz} + manifest.json)
+        # Uploaded in the immutable release phase strictly BEFORE publication.v2.json!
+        v2_ss = v2_manifest.get("siteShards")
+        if isinstance(v2_ss, Mapping):
+            ss_prefix = _validate_manifest_rel_path("v2.siteShards.prefix", v2_ss.get("prefix"))
+            if not ss_prefix.startswith(f"{release_prefix}/"):
+                raise ValueError(
+                    f"v2.siteShards.prefix {ss_prefix!r} must stay under release prefix {release_prefix!r}"
+                )
+            ss_dir = _resolve_no_symlink_under(
+                root, ss_prefix, boundary=release_dir, label="v2.siteShards.prefix"
+            )
+            ss_conn_pref = _validate_manifest_rel_path(
+                "v2.siteShards.connectionsPrefix", v2_ss.get("connectionsPrefix")
+            )
+            ss_names_pref = _validate_manifest_rel_path(
+                "v2.siteShards.namesPrefix", v2_ss.get("namesPrefix")
+            )
+            ss_examples_rel = _validate_manifest_rel_path(
+                "v2.siteShards.examplesPath",
+                v2_ss.get("examplesPath", f"{_site_shards.EXAMPLE_NAMES_FILE}.json.gz"),
+            )
+            if "baseUrl" in v2_ss:
+                planned_site_shards_url_checks.append((ss_prefix, str(v2_ss["baseUrl"])))
+            if "connectionsUrl" in v2_ss:
+                planned_site_shards_url_checks.append(
+                    (f"{ss_prefix}/{ss_conn_pref}", str(v2_ss["connectionsUrl"]))
+                )
+            if "namesUrl" in v2_ss:
+                planned_site_shards_url_checks.append(
+                    (f"{ss_prefix}/{ss_names_pref}", str(v2_ss["namesUrl"]))
+                )
+            if "examplesUrl" in v2_ss:
+                planned_site_shards_url_checks.append(
+                    (f"{ss_prefix}/{ss_examples_rel}", str(v2_ss["examplesUrl"]))
+                )
+
+            ss_manifest_pin = v2_ss["manifest"]
+            ss_manifest_rel = _validate_manifest_rel_path(
+                "v2.siteShards.manifest.path", ss_manifest_pin.get("path")
+            )
+            if "url" in ss_manifest_pin:
+                planned_site_shards_url_checks.append(
+                    (f"{ss_prefix}/{ss_manifest_rel}", str(ss_manifest_pin["url"]))
+                )
+            ss_manifest_path = _resolve_no_symlink_under(
+                ss_dir, ss_manifest_rel, boundary=ss_dir, label="v2.siteShards.manifest"
+            )
+            ss_manifest_doc = json.loads(ss_manifest_path.read_bytes().decode("utf-8"))
+            ss_shards_map = ss_manifest_doc["shards"]
+
+            disk_ss_files: dict[str, Path] = {}
+            for dirpath, dirnames, filenames in os.walk(ss_dir, followlinks=False):
+                cur_dir = Path(dirpath)
+                for dname in dirnames:
+                    if (cur_dir / dname).is_symlink():
+                        raise ValueError(f"Refusing symlink directory under site-shards: {cur_dir / dname}")
+                for fname in filenames:
+                    fp = cur_dir / fname
+                    if fp.is_symlink() or not fp.is_file():
+                        raise ValueError(f"Refusing symlink or non-file under site-shards: {fp}")
+                    disk_ss_files[fp.relative_to(ss_dir).as_posix()] = fp
+
+            expected_ss_files = set(ss_shards_map) | {ss_manifest_rel}
+            if set(disk_ss_files) != expected_ss_files:
+                missing_ss = sorted(expected_ss_files - set(disk_ss_files))[:5]
+                extra_ss = sorted(set(disk_ss_files) - expected_ss_files)[:5]
+                raise ValueError(
+                    f"site-shards directory inventory disagrees with manifest.json "
+                    f"(missing={missing_ss}, extra={extra_ss})"
+                )
+
+            planned_site_shards_prefix = f"{clean_prefix}/{ss_prefix}/"
+            seen_ss_keys: set[str] = set()
+            for shard_rel in sorted(ss_shards_map):
+                shard_meta = ss_shards_map[shard_rel]
+                shard_key = f"{clean_prefix}/{ss_prefix}/{shard_rel}"
+                if (
+                    shard_key in reserved_manifest_keys
+                    or shard_key in planned_by_key
+                    or shard_key in planned_mutable_by_key
+                    or shard_key in seen_ss_keys
+                ):
+                    raise ValueError(f"Site-shard R2 key collision: {shard_key!r}")
+                seen_ss_keys.add(shard_key)
+                planned_site_shards.append(
+                    (
+                        shard_key,
+                        disk_ss_files[shard_rel],
+                        int(shard_meta["bytes"]),
+                        str(shard_meta["sha256"]),
+                        _site_shards.SITE_SHARDS_R2_UPLOAD_HEADERS,
+                    )
+                )
+                planned_v2_keys.append(shard_key)
+
+            ss_manifest_key = f"{clean_prefix}/{ss_prefix}/{ss_manifest_rel}"
+            if (
+                ss_manifest_key in reserved_manifest_keys
+                or ss_manifest_key in planned_by_key
+                or ss_manifest_key in planned_mutable_by_key
+                or ss_manifest_key in seen_ss_keys
+            ):
+                raise ValueError(f"Site-shard manifest R2 key collision: {ss_manifest_key!r}")
+            planned_site_shards_manifest = (
+                ss_manifest_key,
+                ss_manifest_path,
+                int(ss_manifest_pin["bytes"]),
+                str(ss_manifest_pin["sha256"]),
+                _site_shards.SITE_SHARDS_MANIFEST_R2_UPLOAD_HEADERS,
+            )
+            planned_v2_keys.append(ss_manifest_key)
+
     # DDK resolves public URLs directly to keys under spicyentities/releases/.
     # A nested upload can pass every HEAD check and still point at an older release.
     base = primary_manifest["baseUrl"]
@@ -8916,11 +9738,28 @@ def publish_export_to_r2(
     for rel_path, entry in url_entries:
         if entry.get("url") != f"{base}/{rel_path}":
             raise ValueError(f"The public URL for {rel_path} does not match its R2 key")
+    for rel_path, actual_url in planned_site_shards_url_checks:
+        if actual_url != f"{base}/{rel_path}":
+            raise ValueError(f"The public URL for {rel_path} does not match its R2 key")
 
+    planned_site_shards_summary: dict[str, Any] | None = (
+        {
+            "prefix": planned_site_shards_prefix.rstrip("/"),
+            "manifestKey": planned_site_shards_manifest[0],
+            "plannedFiles": len(planned_site_shards) + 1,
+        }
+        if planned_site_shards_manifest is not None and planned_site_shards_prefix is not None
+        else None
+    )
     v2_dry_fields: dict[str, Any] = (
         {
             "plannedV2Keys": planned_v2_keys,
             "plannedManifestV2Key": manifest_v2_key,
+            **(
+                {"plannedSiteShards": planned_site_shards_summary}
+                if planned_site_shards_summary is not None
+                else {}
+            ),
         }
         if v2_manifest is not None
         else {}
@@ -8955,6 +9794,7 @@ def publish_export_to_r2(
         dict[str, Any] | None,
         list[str],
         list[str],
+        dict[str, Any] | None,
         Any,
         Any,
         Any,
@@ -9018,6 +9858,7 @@ def publish_export_to_r2(
                 [],
                 [],
                 None,
+                None,
                 {},
                 True,
                 None,
@@ -9077,7 +9918,8 @@ def publish_export_to_r2(
                 actual_etag=pre_etag_v2,
             )
 
-        # 2. Upload and verify ALL immutable v1 + v2 + resolver objects first (then any mutable v2 objects).
+        # 2. Upload and verify ALL immutable v1 + v2 + resolver + site-shards objects first
+        # (then any mutable v2 objects), strictly BEFORE flipping publication.v1.json / publication.v2.json.
         uploaded_l, skipped_l = _upload_immutable_objects(
             client,
             bucket,
@@ -9085,6 +9927,40 @@ def publish_export_to_r2(
             planned_immutable,
             verified_digests=verified_digests,
         )
+        site_shards_res_l: dict[str, Any] | None = None
+        if planned_site_shards_manifest is not None:
+            assert planned_site_shards_prefix is not None
+            ss_existing_index = _list_existing_objects_under_prefix(
+                client, bucket, planned_site_shards_prefix
+            )
+            ss_up, ss_skip = _upload_site_shards_objects(
+                client,
+                bucket,
+                str(primary_manifest["releaseId"]),
+                planned_site_shards,
+                existing_index=ss_existing_index,
+                require_post_head=False,
+            )
+            ss_m_up, ss_m_skip = _upload_site_shards_objects(
+                client,
+                bucket,
+                str(primary_manifest["releaseId"]),
+                [planned_site_shards_manifest],
+                existing_index=ss_existing_index,
+                max_workers=1,
+                require_post_head=True,
+            )
+            uploaded_l.extend(ss_up)
+            uploaded_l.extend(ss_m_up)
+            skipped_l.extend(ss_skip)
+            skipped_l.extend(ss_m_skip)
+            site_shards_res_l = {
+                "prefix": planned_site_shards_prefix.rstrip("/"),
+                "manifestKey": planned_site_shards_manifest[0],
+                "totalFiles": len(planned_site_shards) + 1,
+                "uploadedCount": len(ss_up) + len(ss_m_up),
+                "skippedCount": len(ss_skip) + len(ss_m_skip),
+            }
         if planned_mutable:
             m_uploaded, m_skipped = _upload_mutable_objects(
                 client,
@@ -9102,6 +9978,7 @@ def publish_export_to_r2(
             pack,
             uploaded_l,
             skipped_l,
+            site_shards_res_l,
             pre_head_l,
             cas_kwargs_l,
             pre_matched_l,
@@ -9116,6 +9993,7 @@ def publish_export_to_r2(
             pack,
             uploaded,
             skipped,
+            site_shards_res,
             pre_head,
             cas_kwargs,
             pre_matched_expected,
@@ -9130,6 +10008,7 @@ def publish_export_to_r2(
                 pack,
                 uploaded,
                 skipped,
+                site_shards_res,
                 pre_head,
                 cas_kwargs,
                 pre_matched_expected,
@@ -9157,6 +10036,7 @@ def publish_export_to_r2(
             if v2_manifest is not None
             else {}
         ),
+        **({"siteShards": site_shards_res} if site_shards_res is not None else {}),
         "resolver": pack,
         "uploaded": uploaded,
         "skipped": skipped,
@@ -9280,6 +10160,7 @@ def publish_catalog(
     shard_max_bytes: int | None = _SHARD_MAX_BYTES_DEFAULT,
     emit_graph_artifacts: bool = False,
     emit_derived_tables: bool = False,
+    emit_site_shards: bool = False,
     power_diff_prev_dir: Path | None = None,
     expected_manifest_etag: str | None = None,
     expected_manifest_v2_etag: str | None = None,
@@ -9296,6 +10177,12 @@ def publish_catalog(
         raise ValueError(f"emit_v2 must be a bool, got {emit_v2!r}")
     if not isinstance(emit_legacy_v1, bool):
         raise ValueError(f"emit_legacy_v1 must be a bool, got {emit_legacy_v1!r}")
+    if not isinstance(emit_site_shards, bool):
+        raise ValueError(f"emit_site_shards must be a bool, got {emit_site_shards!r}")
+    if emit_site_shards and (not emit_v2 or not emit_graph_artifacts):
+        raise ValueError(
+            "emit_site_shards=True requires both emit_v2=True and emit_graph_artifacts=True"
+        )
     if shard_max_bytes is not _SHARD_MAX_BYTES_DEFAULT and shard_max_bytes is not None and (
         isinstance(shard_max_bytes, bool)
         or not isinstance(shard_max_bytes, int)
@@ -9332,6 +10219,7 @@ def publish_catalog(
             shard_max_bytes=shard_max_bytes,
             emit_graph_artifacts=emit_graph_artifacts,
             emit_derived_tables=emit_derived_tables,
+            emit_site_shards=emit_site_shards,
             power_diff_prev_dir=power_diff_prev_dir,
         )
         return publish_export_to_r2(
@@ -9389,6 +10277,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
     exp.add_argument("--emit-graph-artifacts", action="store_true", help="Also emit CSR graph_topology.parquet, graph_nodes.parquet, and familyShards in publication.v2.json")
     exp.add_argument("--emit-derived-tables", action="store_true", help="Also emit isolated derived_ultimate_controllers.parquet (alpha-ICON) in publication.v2.json")
+    exp.add_argument("--emit-site-shards", action="store_true", default=False, help="Also emit R2 entity site-shards (entity-connections/, entity-names/, manifest.json) in publication.v2.json (requires --emit-v2 and --emit-graph-artifacts)")
     exp.add_argument("--power-diff-prev-dir", type=Path, default=None, help="Optional previous public export directory to compute static powerDiff artifacts in publication.v2.json")
 
     aud = sub.add_parser("audit", help="Run fail-closed privacy & statutory audit on an export directory")
@@ -9427,6 +10316,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
     pub.add_argument("--emit-graph-artifacts", action="store_true", help="Also emit and publish CSR graph_topology.parquet, graph_nodes.parquet, and familyShards in publication.v2.json")
     pub.add_argument("--emit-derived-tables", action="store_true", help="Also emit and publish isolated derived_ultimate_controllers.parquet (alpha-ICON) in publication.v2.json")
+    pub.add_argument("--emit-site-shards", action="store_true", default=False, help="Also emit and publish R2 entity site-shards (entity-connections/, entity-names/, manifest.json) in publication.v2.json (requires --emit-v2 and --emit-graph-artifacts)")
     pub.add_argument("--power-diff-prev-dir", type=Path, default=None, help="Optional previous public export directory to compute static powerDiff artifacts in publication.v2.json")
     pub.add_argument("--expected-manifest-etag", default=None, help="Optional expected live ETag for publication.v1.json CAS")
     pub.add_argument("--expected-manifest-v2-etag", default=None, help="Optional expected live ETag for publication.v2.json CAS")
@@ -9478,6 +10368,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             shard_max_bytes=cli_shard_max,
             emit_graph_artifacts=args.emit_graph_artifacts,
             emit_derived_tables=args.emit_derived_tables,
+            emit_site_shards=args.emit_site_shards,
             power_diff_prev_dir=args.power_diff_prev_dir,
         )
         print(json.dumps(manifest, indent=2, sort_keys=True))
@@ -9564,6 +10455,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         shard_max_bytes=cli_pub_shard_max,
         emit_graph_artifacts=args.emit_graph_artifacts,
         emit_derived_tables=args.emit_derived_tables,
+        emit_site_shards=args.emit_site_shards,
         power_diff_prev_dir=args.power_diff_prev_dir,
         expected_manifest_etag=args.expected_manifest_etag,
         expected_manifest_v2_etag=args.expected_manifest_v2_etag,

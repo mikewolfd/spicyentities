@@ -620,22 +620,48 @@ def _verify_public_export(
     r2_prefix: str = publish_public.DEFAULT_R2_PREFIX,
     search_input_uri: str | None = None,
     emit_legacy_v1: bool = False,
+    emit_graph_artifacts: bool = False,
+    emit_derived_tables: bool = False,
+    emit_site_shards: bool = False,
 ) -> dict[str, Any]:
     """Export publishable-only Parquet release into `stage_dir`, audit fail-closed, and verify digests."""
     if not isinstance(emit_legacy_v1, bool):
         raise TypeError(
             f"emit_legacy_v1 must be a bool, got {type(emit_legacy_v1).__name__}"
         )
+    if not isinstance(emit_graph_artifacts, bool):
+        raise TypeError(
+            f"emit_graph_artifacts must be a bool, got {type(emit_graph_artifacts).__name__}"
+        )
+    if not isinstance(emit_derived_tables, bool):
+        raise TypeError(
+            f"emit_derived_tables must be a bool, got {type(emit_derived_tables).__name__}"
+        )
+    if not isinstance(emit_site_shards, bool):
+        raise TypeError(
+            f"emit_site_shards must be a bool, got {type(emit_site_shards).__name__}"
+        )
+    if emit_site_shards and not emit_graph_artifacts:
+        raise ValueError("emit_site_shards=True requires emit_graph_artifacts=True")
+    export_kwargs: dict[str, Any] = {
+        "data_dir": data_dir,
+        "base_url": base_url,
+        "expected_lock_sha256": expected_lock_sha256,
+        "search_input_uri": search_input_uri,
+        "r2_bucket": r2_bucket,
+        "r2_prefix": r2_prefix,
+        "emit_legacy_v1": emit_legacy_v1,
+    }
+    if emit_graph_artifacts:
+        export_kwargs["emit_graph_artifacts"] = True
+    if emit_derived_tables:
+        export_kwargs["emit_derived_tables"] = True
+    if emit_site_shards:
+        export_kwargs["emit_site_shards"] = True
     manifest = publish_public.export_public_release(
         catalog_dir,
         stage_dir,
-        data_dir=data_dir,
-        base_url=base_url,
-        expected_lock_sha256=expected_lock_sha256,
-        search_input_uri=search_input_uri,
-        r2_bucket=r2_bucket,
-        r2_prefix=r2_prefix,
-        emit_legacy_v1=emit_legacy_v1,
+        **export_kwargs,
     )
     verify_report = publish_public.verify_export_dir(stage_dir)
     audit_report = verify_report["audit"]
@@ -975,6 +1001,9 @@ def run_refresh(
     history_manifest: Path | None = None,
     history_sha256: str | None = None,
     emit_legacy_v1: bool = False,
+    emit_graph_artifacts: bool = False,
+    emit_derived_tables: bool = False,
+    emit_site_shards: bool = False,
 ) -> dict[str, Any]:
     """Execute the fail-closed refresh pipeline: preflight -> build -> verify -> publish."""
     if mode not in ("fixture", "full"):
@@ -987,6 +1016,20 @@ def run_refresh(
         raise TypeError(
             f"emit_legacy_v1 must be a bool, got {type(emit_legacy_v1).__name__}"
         )
+    if not isinstance(emit_graph_artifacts, bool):
+        raise TypeError(
+            f"emit_graph_artifacts must be a bool, got {type(emit_graph_artifacts).__name__}"
+        )
+    if not isinstance(emit_derived_tables, bool):
+        raise TypeError(
+            f"emit_derived_tables must be a bool, got {type(emit_derived_tables).__name__}"
+        )
+    if not isinstance(emit_site_shards, bool):
+        raise TypeError(
+            f"emit_site_shards must be a bool, got {type(emit_site_shards).__name__}"
+        )
+    if emit_site_shards and not emit_graph_artifacts:
+        raise ValueError("emit_site_shards=True requires emit_graph_artifacts=True")
 
     started_at = _utc_now_iso()
     env = os.environ if environ is None else environ
@@ -1250,6 +1293,9 @@ def run_refresh(
                 r2_prefix=r2_prefix,
                 search_input_uri=search_input_uri,
                 emit_legacy_v1=emit_legacy_v1,
+                emit_graph_artifacts=emit_graph_artifacts,
+                emit_derived_tables=emit_derived_tables,
+                emit_site_shards=emit_site_shards,
             )
             if enable_comment_bridge and local:
                 verify_checks["commentBridge"] = comment_follow.follow(local, release, ledger_path)
@@ -1576,6 +1622,24 @@ def _build_parser() -> argparse.ArgumentParser:
         default=False,
         help="Opt in to legacy publication.v1.json and unsharded monolith Parquets (default False for v2-only)",
     )
+    run.add_argument(
+        "--emit-graph-artifacts",
+        action="store_true",
+        default=False,
+        help="Also emit CSR graph_topology.parquet, graph_nodes.parquet, and familyShards in publication.v2.json",
+    )
+    run.add_argument(
+        "--emit-derived-tables",
+        action="store_true",
+        default=False,
+        help="Also emit isolated derived_ultimate_controllers.parquet (alpha-ICON) in publication.v2.json",
+    )
+    run.add_argument(
+        "--emit-site-shards",
+        action="store_true",
+        default=False,
+        help="Also emit R2 entity site-shards (entity-connections/, entity-names/, manifest.json) in publication.v2.json (requires --emit-graph-artifacts)",
+    )
     run.add_argument("--json-report", type=Path, help="Optional path to write the structured JSON receipt")
 
     gc_parser = sub.add_parser("gc", help="Read-only pointer-aware dry-run local artifact GC planner")
@@ -1666,6 +1730,9 @@ def _execute(args: argparse.Namespace) -> int:
             history_manifest=args.history_manifest,
             history_sha256=args.history_sha256,
             emit_legacy_v1=args.emit_legacy_v1,
+            emit_graph_artifacts=args.emit_graph_artifacts,
+            emit_derived_tables=args.emit_derived_tables,
+            emit_site_shards=args.emit_site_shards,
         )
 
     if args.json_report is not None:

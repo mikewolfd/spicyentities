@@ -117,7 +117,7 @@
         "target": "answers/projected-relationships",
         "mustBe": 0,
         "description": "Reporting exceptions (repex) are strictly audit-only and must never emit corporate parent edges in entity_relationships or projected_relationships.",
-        "query": "SELECT (SELECT COUNT(*) FROM entity_relationships WHERE lower(COALESCE(evidence_locator, '')) LIKE '%repex%' OR lower(COALESCE(asserted_by, '')) LIKE '%repex%') + (SELECT COUNT(*) FROM ${object} WHERE lower(COALESCE(asserted_by, '')) LIKE '%repex%') AS violations"
+        "query": "SELECT (SELECT COUNT(*) FROM entity_relationships WHERE lower(COALESCE(asserted_by, '')) LIKE '%repex%' OR ((lower(COALESCE(asserted_by, '')) LIKE '%gleif%' OR lower(COALESCE(evidence_locator, '')) LIKE '%gleif%') AND lower(COALESCE(evidence_locator, '')) LIKE '%repex%')) + (SELECT COUNT(*) FROM ${object} WHERE lower(COALESCE(asserted_by, '')) LIKE '%repex%') AS violations"
       },
       {
         "name": "guard:pudl-no-eia-bleed",

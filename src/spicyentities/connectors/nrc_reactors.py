@@ -581,6 +581,7 @@ class NrcReactorsConnector:
         pending_id_claims: list[tuple[str, str, str, str, date, date | None, str]] = []
         batch_docket_oids: dict[str, set[str]] = {}
         rel_agg: dict[tuple[str, str, str, date], dict[str, Any]] = {}
+        rel_subject_oids: dict[tuple[str, str, str, date], str] = {}
         jq_rows: list[dict[str, Any]] = []
         queued_mentions: set[str] = set()
 
@@ -615,6 +616,7 @@ class NrcReactorsConnector:
 
                 if resolved is not None:
                     oid, (subj_sys, subj_id), mode = resolved
+                    subj_oid: str | None = oid
                     subj_mention: str | None = None
                     assertion_basis = "publisher_stated"
                     loc_meta["corroboration"] = mode
@@ -626,6 +628,7 @@ class NrcReactorsConnector:
                         (oid, subj_sys, subj_id, docket, valid_from, valid_through, ev_locator)
                     )
                 else:
+                    subj_oid = None
                     norm = normalize_name(lic_name)
                     if not norm:
                         continue
@@ -677,6 +680,8 @@ class NrcReactorsConnector:
                     if p
                 ]
                 rkey = (subj_sys, subj_id, docket, valid_from)
+                if subj_oid is not None:
+                    rel_subject_oids[rkey] = subj_oid
                 existing = rel_agg.get(rkey)
                 if existing is None:
                     rel_agg[rkey] = {
@@ -707,7 +712,8 @@ class NrcReactorsConnector:
                     existing["observation_count"] += 1
 
         # Emit secondary nrc_docket id_claims ONLY when 1-entity unique in-batch AND absent from base_identifiers!
-        for _oid, subj_sys, subj_id, docket, v_from, v_through, ev_loc in sorted(
+        claimed_docket_owners: dict[str, str] = {}
+        for oid, subj_sys, subj_id, docket, v_from, v_through, ev_loc in sorted(
             pending_id_claims, key=lambda item: (item[3], item[1], item[2], item[6])
         ):
             if len(batch_docket_oids.get(docket, ())) > 1:
@@ -717,6 +723,7 @@ class NrcReactorsConnector:
             if docket in seen_id_claims:
                 continue
             seen_id_claims.add(docket)
+            claimed_docket_owners[docket] = oid
             id_claim_rows.append(
                 {
                     "entity_kind": "organization",
@@ -738,8 +745,20 @@ class NrcReactorsConnector:
         id_claim_rows.sort(
             key=lambda r: (r["anchor_system"], r["anchor_identifier"], r["source_identifier"])
         )
+        # Drop self-loops where subject and object nrc_docket resolve to the same canonical entity
+        # (guard:relationship-self-loop); single-licensee ownership is carried via id_claim above.
         rel_rows = sorted(
-            rel_agg.values(),
+            (
+                row
+                for rkey, row in rel_agg.items()
+                if not (
+                    (s_oid := rel_subject_oids.get(rkey)) is not None
+                    and (
+                        s_oid in base_docket_owners.get(row["object_identifier"], ())
+                        or claimed_docket_owners.get(row["object_identifier"]) == s_oid
+                    )
+                )
+            ),
             key=lambda r: (
                 r["subject_system"],
                 r["subject_identifier"],

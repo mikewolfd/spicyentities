@@ -453,13 +453,19 @@ def test_all_15_wave3_sql_guards_catch_violations_and_pass_on_clean_tables() -> 
         )
         assert con.execute(q).fetchone()[0] == 3
 
-        # 6. guard:gleif-no-repex-edges
+        # 6. guard:gleif-no-repex-edges (allows non-GLEIF random Base58 IDs containing 'rePEX')
         q = _df_to_duckdb(rel_rules["guard:gleif-no-repex-edges"], "projected_relationships")
         con.register(
             "entity_relationships",
-            pa.table({"asserted_by": ["gleif:rr-cdf"], "evidence_locator": ["gleif:rr-cdf#1"]}),
+            pa.table({
+                "asserted_by": ["gleif:rr-cdf", "federal:agency-enforcement"],
+                "evidence_locator": [
+                    "gleif:rr-cdf#1",
+                    'agency-enforcement:agency_enforcement_actions#{"os_id":"NK-CvyBt27LcrePEXZh45n66o"}',
+                ],
+            }),
         )
-        con.register("projected_relationships", pa.table({"asserted_by": ["gleif:rr-cdf"]}))
+        con.register("projected_relationships", pa.table({"asserted_by": ["gleif:rr-cdf", "federal:agency-enforcement"]}))
         assert con.execute(q).fetchone()[0] == 0
         con.register(
             "entity_relationships",

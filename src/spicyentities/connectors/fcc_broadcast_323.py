@@ -593,6 +593,7 @@ class FccBroadcast323Connector:
         rel_agg: dict[tuple[str, str, str, date], dict[str, Any]] = {}
         jq_rows: list[dict[str, Any]] = []
         queued_mentions: set[str] = set()
+        rel_subject_oids: dict[tuple[str, str, str, date], str] = {}
 
         def _emit_licensee_edge(
             licensee_name: str,
@@ -622,6 +623,7 @@ class FccBroadcast323Connector:
 
             if resolved is not None:
                 oid, (subj_sys, subj_id), mode = resolved
+                subj_oid: str | None = oid
                 subj_mention: str | None = None
                 assertion_basis = "publisher_stated"
                 loc_meta["corroboration"] = mode
@@ -634,6 +636,7 @@ class FccBroadcast323Connector:
                         (oid, subj_sys, subj_id, fac_id, valid_from, valid_through, pin_sha, ev_locator)
                     )
             else:
+                subj_oid = None
                 norm = normalize_name(licensee_name)
                 if not norm:
                     return
@@ -686,6 +689,8 @@ class FccBroadcast323Connector:
                 if p
             ]
             rkey = (subj_sys, subj_id, fac_id, valid_from)
+            if subj_oid is not None:
+                rel_subject_oids[rkey] = subj_oid
             existing = rel_agg.get(rkey)
             if existing is None:
                 rel_agg[rkey] = {
@@ -764,7 +769,8 @@ class FccBroadcast323Connector:
                     )
 
         # Emit secondary fcc_facility_id id_claims ONLY when 1-entity unique in-batch AND absent from base_identifiers!
-        for _oid, subj_sys, subj_id, fac_id, v_from, v_through, p_sha, ev_loc in sorted(
+        claimed_fac_owners: dict[str, str] = {}
+        for oid, subj_sys, subj_id, fac_id, v_from, v_through, p_sha, ev_loc in sorted(
             pending_id_claims, key=lambda item: (item[3], item[1], item[2], item[7])
         ):
             if len(batch_fac_oids.get(fac_id, ())) > 1:
@@ -774,6 +780,7 @@ class FccBroadcast323Connector:
             if fac_id in seen_id_claims:
                 continue
             seen_id_claims.add(fac_id)
+            claimed_fac_owners[fac_id] = oid
             id_claim_rows.append(
                 {
                     "entity_kind": "organization",
@@ -795,8 +802,20 @@ class FccBroadcast323Connector:
         id_claim_rows.sort(
             key=lambda r: (r["anchor_system"], r["anchor_identifier"], r["source_identifier"])
         )
+        # Drop self-loops where subject and object fcc_facility_id resolve to the same canonical entity
+        # (guard:relationship-self-loop); single-licensee ownership is carried via id_claim above.
         rel_rows = sorted(
-            rel_agg.values(),
+            (
+                row
+                for rkey, row in rel_agg.items()
+                if not (
+                    (s_oid := rel_subject_oids.get(rkey)) is not None
+                    and (
+                        s_oid in base_fac_owners.get(row["object_identifier"], ())
+                        or claimed_fac_owners.get(row["object_identifier"]) == s_oid
+                    )
+                )
+            ),
             key=lambda r: (
                 r["subject_system"],
                 r["subject_identifier"],

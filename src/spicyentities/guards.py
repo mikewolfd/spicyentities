@@ -3352,8 +3352,10 @@ SELECT
         """
 SELECT
   (SELECT COUNT(*) FROM entity_relationships
-   WHERE lower(COALESCE(evidence_locator, '')) LIKE '%repex%'
-      OR lower(COALESCE(asserted_by, '')) LIKE '%repex%')
+   WHERE lower(COALESCE(asserted_by, '')) LIKE '%repex%'
+      OR ((lower(COALESCE(asserted_by, '')) LIKE '%gleif%'
+           OR lower(COALESCE(evidence_locator, '')) LIKE '%gleif%')
+          AND lower(COALESCE(evidence_locator, '')) LIKE '%repex%'))
   + (SELECT COUNT(*) FROM ${object}
      WHERE lower(COALESCE(asserted_by, '')) LIKE '%repex%')
   AS violations

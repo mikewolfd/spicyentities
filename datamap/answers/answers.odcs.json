@@ -1895,7 +1895,7 @@
           "name": "guard:gleif-no-repex-edges",
           "description": "Reporting exceptions (repex) are strictly audit-only and must never emit corporate parent edges in entity_relationships or projected_relationships.",
           "type": "sql",
-          "query": "SELECT\n  (SELECT COUNT(*) FROM entity_relationships\n   WHERE lower(COALESCE(evidence_locator, '')) LIKE '%repex%'\n      OR lower(COALESCE(asserted_by, '')) LIKE '%repex%')\n  + (SELECT COUNT(*) FROM ${object}\n     WHERE lower(COALESCE(asserted_by, '')) LIKE '%repex%')\n  AS violations",
+          "query": "SELECT\n  (SELECT COUNT(*) FROM entity_relationships\n   WHERE lower(COALESCE(asserted_by, '')) LIKE '%repex%'\n      OR ((lower(COALESCE(asserted_by, '')) LIKE '%gleif%'\n           OR lower(COALESCE(evidence_locator, '')) LIKE '%gleif%')\n          AND lower(COALESCE(evidence_locator, '')) LIKE '%repex%'))\n  + (SELECT COUNT(*) FROM ${object}\n     WHERE lower(COALESCE(asserted_by, '')) LIKE '%repex%')\n  AS violations",
           "mustBe": 0
         },
         {

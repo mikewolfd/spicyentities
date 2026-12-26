@@ -445,7 +445,7 @@ def test_nrc_reactors_cross_anchor_colicensee_and_base_owner_redirect_dedupe(
             2025,
         ]
     )
-    # 3. Docket already owned by SAME base org -> skip redundant id_claim, keep rel_claim!
+    # 3. Docket already owned by SAME base org -> skip redundant id_claim AND self-loop rel_claim!
     ws.append(
         [
             "Palo Verde, Unit 3",
@@ -458,7 +458,7 @@ def test_nrc_reactors_cross_anchor_colicensee_and_base_owner_redirect_dedupe(
             2025,
         ]
     )
-    # 4. Clean unique unowned docket -> emit BOTH rel_claim and id_claim!
+    # 4. Clean unique unowned docket -> emit id_claim (single-licensee) and drop self-loop rel_claim!
     ws.append(
         [
             "Clean Plant, Unit 1",
@@ -488,13 +488,12 @@ def test_nrc_reactors_cross_anchor_colicensee_and_base_owner_redirect_dedupe(
         conn, out, allowed_source_shas=frozenset({pin.sha256}), allow_tier2_mint=True
     )
 
+    # Only non-self-loop edges kept (co-licensees on 05000346 + transferred 05000277)!
     rels = out.rel_claim.to_pylist()
     assert {(r["subject_identifier"], r["object_identifier"]) for r in rels} == {
         ("C000101", "05000346"),
         ("C000102", "05000346"),
         ("C000103", "05000277"),
-        ("C000103", "05000530"),
-        ("C000105", "05000529"),
     }
     claims = out.id_claim.to_pylist()
     assert [(c["anchor_identifier"], c["source_identifier"]) for c in claims] == [
@@ -560,13 +559,12 @@ def test_fcc_broadcast_323_cross_anchor_and_base_owner_redirect_dedupe(tmp_path:
         conn, out, allowed_source_shas=frozenset({pin.sha256}), allow_tier2_mint=True
     )
 
-    # All 4 valid broadcast_licensee_of edges kept!
+    # Non-self-loop broadcast_licensee_of edges kept (fac 300 single-licensee ownership is in id_claim)!
     rels = out.rel_claim.to_pylist()
     assert {(r["subject_identifier"], r["object_identifier"]) for r in rels} == {
         ("0001111111", "100"),
         ("0002222222", "100"),
         ("0001111111", "200"),
-        ("0002222222", "300"),
     }
     # Only fac 300 emits an id_claim; fac 100 and 200 skipped!
     claims = out.id_claim.to_pylist()
@@ -826,11 +824,8 @@ def test_same_entity_multi_anchor_resolution_emits_single_deterministic_id_claim
     _validate_connector_output_duckdb(
         nrc_conn, nrc_out, allowed_source_shas=frozenset({nrc_pin.sha256}), allow_tier2_mint=True
     )
-    nrc_rels = nrc_out.rel_claim.to_pylist()
-    assert {(r["subject_system"], r["subject_identifier"]) for r in nrc_rels} == {
-        ("sec", "0009999999"),
-        ("ferc_cid", "C000900"),
-    }
+    # Single canonical org:cur claims nrc_docket '05000900' via 1 deterministic id_claim (self-loop rels dropped!).
+    assert nrc_out.rel_claim.to_pylist() == []
     nrc_claims = nrc_out.id_claim.to_pylist()
     assert len(nrc_claims) == 1
     assert nrc_claims[0]["anchor_system"] == "ferc_cid"
@@ -915,11 +910,8 @@ def test_same_entity_multi_anchor_resolution_emits_single_deterministic_id_claim
     _validate_connector_output_duckdb(
         fcc_conn, fcc_out, allowed_source_shas=frozenset({fcc_pin.sha256}), allow_tier2_mint=True
     )
-    fcc_rels = fcc_out.rel_claim.to_pylist()
-    assert {(r["subject_system"], r["subject_identifier"]) for r in fcc_rels} == {
-        ("state_charter", "US-MO|999999"),
-        ("fcc_frn", "0009999999"),
-    }
+    # Single canonical org:cur claims fcc_facility_id '900' via 1 deterministic id_claim (self-loop rels dropped!).
+    assert fcc_out.rel_claim.to_pylist() == []
     fcc_claims = fcc_out.id_claim.to_pylist()
     assert len(fcc_claims) == 1
     assert fcc_claims[0]["anchor_system"] == "fcc_frn"

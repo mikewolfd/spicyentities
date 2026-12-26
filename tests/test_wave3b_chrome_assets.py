@@ -428,13 +428,14 @@ def test_fcc_323_strict_10_col_strip_and_cancelled_exclusion(tmp_path: Path) -> 
     )
 
     rels = out.rel_claim.to_pylist()
-    # Expect 4 edges: fac 2 (current+prior merged), fac 3 current (AJG), fac 3 prior (LEGACY), fac 173 (EMF).
+    # Expect 3 non-self-loop edges: fac 3 current (AJG), fac 3 prior (LEGACY), fac 173 (EMF).
+    # Fac 2's single-licensee ownership is carried via id_claim below (avoiding a projected self-loop).
     # Fac 87 (LICENSE CANCELLED) MUST be absent!
-    assert len(rels) == 4
+    assert len(rels) == 3
     assert all(r["relationship_type"] == "broadcast_licensee_of" for r in rels)
     assert all(r["object_system"] == "fcc_facility_id" for r in rels)
     assert "87" not in {r["object_identifier"] for r in rels}
-    assert {"2", "3", "173"} == {r["object_identifier"] for r in rels}
+    assert {"3", "173"} == {r["object_identifier"] for r in rels}
 
     # Corroborated licensee BEST BROADCASTING INC. attaches fcc_facility_id '2' as is_primary=False!
     assert out.id_claim.num_rows == 1
@@ -628,11 +629,12 @@ def test_nrc_apostrophe_normalization_colicensee_split_and_history_refusal(tmp_p
     )
 
     rels = out.rel_claim.to_pylist()
-    # 1 (Palo Verde) + 2 (Beaver Valley co-licensees) + 2 (Calvert Cliffs owner+operator) = 5 edges!
-    assert len(rels) == 5
+    # 2 (Beaver Valley co-licensees) + 2 (Calvert Cliffs owner+operator) = 4 non-self-loop edges!
+    # Single-licensee Palo Verde (05000529) is carried via id_claim below (avoiding a projected self-loop).
+    assert len(rels) == 4
     assert all(r["relationship_type"] == "nuclear_licensee_of" for r in rels)
     assert all(r["object_system"] == "nrc_docket" for r in rels)
-    assert {"05000529", "05000334", "05000317"} == {r["object_identifier"] for r in rels}
+    assert {"05000334", "05000317"} == {r["object_identifier"] for r in rels}
 
     # Corroborated Palo Verde licensee gets non-primary nrc_docket id_claim with repaired '05000529'!
     assert out.id_claim.num_rows == 1

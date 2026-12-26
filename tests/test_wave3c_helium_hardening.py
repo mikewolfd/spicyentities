@@ -1253,3 +1253,222 @@ def test_state_lobbying_40_legislature_obs_matches_state_lobbying_and_travel_and
         if r["relationship_type"] == "state_lobbied_bill"
     }
     assert bill_objs == {"state-leg:us-tx", "state-leg:us-il"}
+
+
+# ---------------------------------------------------------------------------
+# 8. P0 BLOCKER B3 + ADVISORY #1: Canonical CC-BY-NC obs dedup & scoped probe
+# ---------------------------------------------------------------------------
+
+
+def test_cc_by_nc_canonical_obs_dedup_across_opensanctions_and_hmda_passes_stage4(
+    tmp_path: Path,
+) -> None:
+    """P0 B3 regression: shared LEI across OpenSanctions & HMDA mints ONE entity_obs + alias label_claim."""
+    env = tmp_path / "env_b3"
+    project = write_catalog_declarations(env / "datamap")
+    ledger_tail = write_fixture_ledger(env / "ledger")
+    fake_docspec = env / "mock-docspec"
+    fake_docspec.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    fake_docspec.chmod(0o700)
+
+    seed = build_seed_release(
+        env / "catalog",
+        backend=_OfflineDdkBackend(),
+        docspec=fake_docspec,
+        project_path=project,
+        first_release=True,
+        fixture_only=True,
+    )
+    snap_dir = env / "base_snap"
+    manifest = freeze_base_snapshot(
+        catalog_dir=seed.catalog_dir,
+        data_dir=seed.data_dir,
+        output_dir=snap_dir,
+        ledger_path=ledger_tail,
+    )
+    base = load_base_snapshot(snap_dir, expected_lock_sha256=manifest.lock_sha256)
+
+    lei_a = "5493000KJ6VEEFTSNI20"
+    lei_b = "98450057E3K708X9HP12"
+
+    os_gz = tmp_path / "os_shared_leis.csv.gz"
+    _write_csv(
+        os_gz,
+        ["id", "schema", "name", "birth_date", "addresses", "identifiers", "sanctions", "program_ids", "first_seen"],
+        [
+            ["OS-A", "Company", "Bank of Pontiac", "", "", f"{lei_a};us_il/1111", "OFAC", "US-OFAC", "2024-01-01"],
+            ["OS-B", "Company", "Tioga-Franklin Savings Bank", "", "", lei_b, "OFAC", "US-OFAC", "2024-01-02"],
+        ],
+        gz=True,
+    )
+    hmda_csv = _write_csv(
+        tmp_path / "hmda_shared_leis.csv",
+        ["YEAR", "LEI", "TAXID", "NAMET", "RSSD", "NAMER"],
+        [
+            ["2025", lei_a, "37-0155240", "BANK OF PONTIAC", "555111", "BK OF PONTIAC"],
+            ["2025", lei_b, "23-0958380", "TIOGA-FRANKLIN SAVINGS BANK", "555222", "TIOGA FRANKLIN SVG BK"],
+        ],
+    )
+    pins = {
+        "opensanctions_targets": _pin(os_gz, system="lei"),
+        "philly_fed_hmda": _pin(hmda_csv, system="lei"),
+    }
+
+    conn = CcByNcPublicConnector(attribution_export_dir=tmp_path / "attr_b3")
+    out = conn.extract(
+        ConnectorContext(
+            as_of=AS_OF,
+            base_tables=base.tables,
+            scratch_dir=tmp_path / "scratch_b3",
+            allow_tier2_mint=True,
+            input_pins=pins,
+        )
+    )
+    connector_engine._validate_connector_output_duckdb(
+        conn,
+        out,
+        allowed_source_shas=frozenset(p.sha256 for p in out.source_pins),
+        allow_tier2_mint=True,
+    )
+
+    obs_rows = out.entity_obs.to_pylist()
+    assert len(obs_rows) == 2
+    assert {(r["obs_key"], r["anchor_system"], r["anchor_identifier"]) for r in obs_rows} == {
+        (f"ccbync:lei:{lei_a}", "lei", lei_a),
+        (f"ccbync:lei:{lei_b}", "lei", lei_b),
+    }
+
+    lbl_tuples = {(r["anchor_identifier"], r["label_kind"], r["label"]) for r in out.label_claim.to_pylist()}
+    assert (lei_a, "alias", "BANK OF PONTIAC") in lbl_tuples
+    assert (lei_b, "alias", "TIOGA-FRANKLIN SAVINGS BANK") in lbl_tuples
+    assert (lei_a, "short", "BK OF PONTIAC") in lbl_tuples
+    assert (lei_b, "short", "TIOGA FRANKLIN SVG BK") in lbl_tuples
+
+    # Must clear Stage 1-4 run_connectors() without Conflicting entity_obs definitions!
+    res = run_connectors(
+        base,
+        [conn],
+        output_dir=tmp_path / "out_b3_stage4",
+        ledger=ledger_tail,
+        options=EngineOptions(as_of=AS_OF, allow_tier2_mint=True),
+        connector_input_pins={"cc_by_nc_sources": pins},
+    )
+    assert res.tables_dir.is_dir()
+
+
+def test_cc_by_nc_scoped_base_probe_matches_unscoped_parity(tmp_path: Path) -> None:
+    """ADVISORY #1 regression: candidate semi-join _probe_base_lookup matches unscoped results identically."""
+    base_dir = tmp_path / "base_scoped"
+    base_dir.mkdir()
+    orgs_p = base_dir / "organizations.parquet"
+    ids_p = base_dir / "entity-identifiers.parquet"
+    redir_p = base_dir / "entity-redirects.parquet"
+
+    pq.write_table(
+        pa.table(
+            {
+                "org_id": [
+                    "org:1000000000000001",
+                    "org:1000000000000002",
+                    "org:1000000000000003",
+                    "org:1000000000000004",
+                    "org:1000000000000005",
+                ],
+                "canonical_name": [
+                    "Acme Tracker Corp",
+                    "Eliza Coffee Memorial Hospital",
+                    "Ambiguous Shared Name LLC",
+                    "Ambiguous Shared Name LLC",
+                    "Retired Shadow Corp",
+                ],
+                "status": ["active", "active", "active", "active", "retired"],
+                "audience": ["publishable"] * 5,
+            }
+        ),
+        orgs_p,
+    )
+    pq.write_table(
+        pa.table(
+            {
+                "entity_kind": ["organization"] * 9,
+                "org_id": [
+                    "org:1000000000000001",
+                    "org:1000000000000001",
+                    "org:1000000000000002",
+                    "org:1000000000000002",
+                    "org:1000000000000003",
+                    "org:1000000000000004",
+                    "org:old_redir_00000001",
+                    "org:old_redir_00000001",
+                    "org:1000000000000005",
+                ],
+                "source_system": [
+                    "sam",
+                    "lei",
+                    "cms_pac_id",
+                    "cms_ccn",
+                    "sam",
+                    "sam",
+                    "lei",
+                    "fed_rssd",
+                    "lei",
+                ],
+                "source_identifier": [
+                    "ZZZZ12345678",
+                    "549300ACTIVE00000001",
+                    "1234567890",
+                    "010006",
+                    "AAAA11111111",
+                    "BBBB22222222",
+                    "549300REDIR000000002",
+                    "777888",
+                    "549300RETIRED0000003",
+                ],
+                "is_primary": [True, False, True, False, True, True, False, False, True],
+                "audience": ["publishable"] * 9,
+            }
+        ),
+        ids_p,
+    )
+    pq.write_table(
+        pa.table(
+            {
+                "superseded_id": ["org:old_redir_00000001"],
+                "current_id": ["org:1000000000000001"],
+            }
+        ),
+        redir_p,
+    )
+    base_tables = {
+        "linked/organizations": orgs_p,
+        "linked/entity-identifiers": ids_p,
+        "linked/entity-redirects": redir_p,
+    }
+
+    unscoped = _probe_base_lookup(base_tables)
+    scoped = _probe_base_lookup(
+        base_tables,
+        candidate_leis={"549300ACTIVE00000001", "549300REDIR000000002", "549300RETIRED0000003", "549300MISSING0000009"},
+        candidate_rssds={"777888", "999999"},
+        candidate_ccns={"010006", "999999"},
+        candidate_norm_names={"acme tracker corp", "ambiguous shared name llc", "missing corp"},
+        scratch_dir=tmp_path / "probe_scratch",
+    )
+    assert scoped[0] == {"acme tracker corp": ("sam", "ZZZZ12345678")}
+    assert scoped[0]["acme tracker corp"] == unscoped[0]["acme tracker corp"]
+    assert "ambiguous shared name llc" not in scoped[0]
+    assert scoped[1] == {"010006": ("cms_pac_id", "1234567890")}
+    assert scoped[1] == unscoped[1]
+    assert scoped[2] == unscoped[2] == {"549300ACTIVE00000001", "549300REDIR000000002"}
+    assert scoped[3] == unscoped[3] == {"777888"}
+
+    # Empty candidate sets short-circuit cleanly with zero work!
+    empty = _probe_base_lookup(
+        base_tables,
+        candidate_leis=set(),
+        candidate_rssds=set(),
+        candidate_ccns=set(),
+        candidate_norm_names=set(),
+        scratch_dir=tmp_path / "probe_empty",
+    )
+    assert empty == ({}, {}, set(), set())

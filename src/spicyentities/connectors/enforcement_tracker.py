@@ -38,14 +38,18 @@ Hard privacy, statutory-wall, and provenance invariants:
 from __future__ import annotations
 
 import csv
+import gc
 import json
 import re
+import sqlite3
+import sys
 from collections.abc import Iterator, Mapping
 from dataclasses import dataclass, field
 from datetime import date
 from pathlib import Path
 from typing import Any
 
+import pyarrow as pa
 import spicy_docs_persons as sdp
 
 from spicyentities.connector_engine import StatutoryWallViolationError
@@ -72,7 +76,6 @@ from spicyentities.connectors._io import (
     parse_date,
     parse_iso_date,
     register_parquet_view,
-    table_from_rows,
 )
 from spicyentities.connectors._wave3c_archives import (
     assert_safe_local_path,
@@ -268,6 +271,25 @@ _KNOWN_HEADER_TOKENS: frozenset[str] = frozenset(
         "violator_name", "case_number", "activity_id", "busname", "provider name",
     }
 )
+_EPOCH_ORDINAL = date(1970, 1, 1).toordinal()
+_SQLITE_BATCH_SIZE = 20_000
+_ARROW_BATCH_SIZE = 25_000
+_PARQUET_STREAM_BATCH_ROWS = 10_000
+_CSV_FIELD_SIZE_LIMIT = min(sys.maxsize, 10 * 1024 * 1024)
+_ENF_REL_STAGE_DB_NAME = "enforcement_tracker_rel_stage.sqlite"
+
+
+def _date_to_days(d: date | None) -> int | None:
+    return (d.toordinal() - _EPOCH_ORDINAL) if d is not None else None
+
+
+def _ensure_csv_field_size_limit() -> None:
+    """Safely raise Python's CSV field-size ceiling to 10 MiB before reading wide CSV fields."""
+    if csv.field_size_limit() < _CSV_FIELD_SIZE_LIMIT:
+        try:
+            csv.field_size_limit(_CSV_FIELD_SIZE_LIMIT)
+        except OverflowError:
+            csv.field_size_limit(min(_CSV_FIELD_SIZE_LIMIT, (1 << 31) - 1))
 
 
 def _scrub_pii_text(value: object, *, max_len: int = 240, strip_street: bool = False) -> str:
@@ -320,7 +342,12 @@ def _parse_enforcement_date(value: object, *, fallback: date) -> tuple[date, str
     raw_norm = re.sub(r"\b([A-Za-z]{3})\.\s+", r"\1 ", raw_norm)
     parsed = parse_iso_date(raw_norm, allow_compact_yyyymmdd=True, min_year=1900, max_year=2100)
     if parsed is None:
-        parsed = parse_date(raw_norm, formats=_ENF_DATE_FORMATS, min_date=date(1900, 1, 1))
+        parsed = parse_date(
+            raw_norm,
+            formats=_ENF_DATE_FORMATS,
+            min_date=date(1900, 1, 1),
+            max_date=date(2100, 12, 31),
+        )
     if parsed is not None:
         return parsed, "stated"
     # Year-only fallback (e.g. sec_fcpa_cases year="2024")
@@ -397,8 +424,12 @@ def _iter_records_from_file(
             cols = [str(r[0]) for r in con.execute("DESCRIBE enf_pq").fetchall()]
             _check_enf_columns(path.name, cols)
             sql = "SELECT * FROM enf_pq" + (f" LIMIT {int(max_rows)}" if max_rows is not None else "")
-            for idx, tup in enumerate(con.execute(sql).fetchall(), start=1):
-                yield f"parquet:row={idx}", dict(zip(cols, tup, strict=True))
+            reader = con.execute(sql).to_arrow_reader(batch_size=_PARQUET_STREAM_BATCH_ROWS)
+            idx = 0
+            for batch in reader:
+                for row in batch.to_pylist():
+                    idx += 1
+                    yield f"parquet:row={idx}", row
         finally:
             con.close()
         return
@@ -428,6 +459,7 @@ def _iter_records_from_file(
         return
 
     if name_l.endswith(".zip"):
+        _ensure_csv_field_size_limit()
         for member, text_mf in iter_safe_zip_members(
             path,
             member_filter=zip_member_filter,
@@ -484,6 +516,7 @@ def _iter_records_from_file(
         return
 
     # Plain CSV/TSV or .GZ
+    _ensure_csv_field_size_limit()
     fh_ctx = (
         open_bounded_gzip_text(path, encoding="utf-8-sig")
         if name_l.endswith(".gz")
@@ -578,7 +611,7 @@ def _extract_row_target(
         if not busname or not _is_org_respondent(busname):
             return None
         npi = _get("npi")
-        excl_type = _get("excltype", "exclusion_type") or "oig_leie"
+        excl_type = _scrub_pii_text(_get("excltype", "exclusion_type"), max_len=60) or "oig_leie"
         excl_date, vbasis = _parse_enforcement_date(_get("excldate", "excl_date"), fallback=as_of)
         if _NPI_RE.fullmatch(npi) and npi != "0000000000":
             obj_sys, obj_id, obj_mention = "npi", npi, None
@@ -626,11 +659,12 @@ def _extract_row_target(
         source_list = _get("source")
         agency_slug = _resolve_csl_agency_slug(source_list)
         start_d, vbasis = _parse_enforcement_date(_get("start_date"), fallback=as_of)
-        csl_id = _get("_id", "entity_number")
+        csl_id = _scrub_pii_text(_get("_id", "entity_number"), max_len=80)
         programs = _scrub_pii_text(_get("programs"), max_len=120)
+        safe_rec_type = _scrub_pii_text(rec_type, max_len=40) or "entity"
         obj_sys = "org_mention"
         obj_id = mention_identifier("enf-csl", raw_name)
-        role_detail = f"source=trade_gov_csl;type={rec_type or 'entity'}" + (
+        role_detail = f"source=trade_gov_csl;type={safe_rec_type}" + (
             f";programs={programs}" if programs else ""
         )
         meta = {"csl_id": csl_id, "source_list": _scrub_pii_text(source_list, max_len=120)}
@@ -644,9 +678,9 @@ def _extract_row_target(
             return None
         pen_date, vbasis = _parse_enforcement_date(_get("penalty date", "penalty_date"), fallback=as_of)
         pen_type = _scrub_pii_text(_get("penalty type", "penalty_type"), max_len=60) or "penalty"
-        fine_amt = _get("fine amount", "fine_amount")
-        fine_id = _get("fine id", "fine_id")
-        if _CMS_CCN_RE.fullmatch(ccn):
+        fine_amt = _scrub_pii_text(_get("fine amount", "fine_amount"), max_len=40)
+        fine_id = _scrub_pii_text(_get("fine id", "fine_id"), max_len=80)
+        if _CMS_CCN_RE.fullmatch(ccn) and ccn != "000000":
             obj_sys, obj_id, obj_mention = "cms_ccn", ccn, None
         elif prov and _is_org_respondent(prov):
             obj_sys, obj_id, obj_mention = "org_mention", mention_identifier("enf-cms-nhp", prov), prov
@@ -673,7 +707,7 @@ def _extract_row_target(
         resp = _scrub_pii_text(
             _get("defendant_name", "facility_name", "case_name", "activity_name", "enf_conclusion_name")
         )
-        case_no = _get("case_number", "activity_id", "enf_identifier")
+        case_no = _scrub_pii_text(_get("case_number", "activity_id", "enf_identifier"), max_len=80)
         enf_date, vbasis = _parse_enforcement_date(
             _get("settlement_entered_date", "settlement_lodged_date", "achieved_date", "fiscal_year"),
             fallback=as_of,
@@ -701,8 +735,8 @@ def _extract_row_target(
     # 5. FEC Legal Dockets (MURs / ADRs / Admin Fines — 0 contributor/Schedule A!)
     if family == "fec":
         raw_cmte = _get("committee_id").upper()
-        cmte_id = raw_cmte if _FEC_CMTE_RE.fullmatch(raw_cmte) else ""
-        case_no = _get("case_serial", "no", "doc_id", "case_number")
+        cmte_id = _scrub_pii_text(raw_cmte, max_len=40) if _FEC_CMTE_RE.fullmatch(raw_cmte) else ""
+        case_no = _scrub_pii_text(_get("case_serial", "no", "doc_id", "case_number"), max_len=80)
         name = _scrub_pii_text(_get("name", "committee_name", "respondent_name"))
         # For MURs / ADRs JSONL, respondents may be in a list field
         if not name and isinstance(row.get("respondents"), list):
@@ -722,7 +756,7 @@ def _extract_row_target(
             return None
         obj_sys = "org_mention"
         obj_id = mention_identifier("enf-fec-legal", target_name)
-        docket_type = _get("type") or "fec_legal"
+        docket_type = _scrub_pii_text(_get("type"), max_len=60) or "fec_legal"
         role_detail = f"source=fec_legal;docket_type={docket_type}" + (
             f";committee_id={cmte_id}" if cmte_id else ""
         )
@@ -786,13 +820,18 @@ def _extract_row_target(
     obj_id = mention_identifier(f"enf-{family}", resp)
     obj_mention: str | None = resp
 
-    cik = _get("cik", "sec_cik").zfill(10) if _get("cik", "sec_cik").isdigit() else ""
+    raw_cik = _get("cik", "sec_cik")
+    cik = (
+        str(int(raw_cik)).zfill(10)
+        if (raw_cik.isascii() and raw_cik.isdigit() and int(raw_cik) > 0)
+        else ""
+    )
     uei = _get("uei", "sam_uei").upper()
     lei = _get("lei").upper()
     ein_digits = re.sub(r"\D+", "", _get("ein", "fein"))
     cert = _get("cert", "fdic_cert")
     ncua_ch = _get("charter_number", "ncua_charter")
-    if cik and _SEC_CIK_RE.fullmatch(cik):
+    if cik and _SEC_CIK_RE.fullmatch(cik) and cik != "0000000000":
         obj_sys, obj_id, obj_mention = "sec", cik, None
     elif uei and _SAM_UEI_RE.fullmatch(uei):
         obj_sys, obj_id, obj_mention = "sam", uei, None
@@ -856,6 +895,126 @@ def _extract_row_target(
     role_detail = f"source={family}_gov;action={action_type}"
     meta = {"case_id": case_id, "action_type": action_type}
     return (agency_slug, obj_sys, obj_id, obj_mention, enf_date, vbasis, role_detail, meta)
+
+
+def _sqlite_enf_rows_to_arrow_table(
+    cur: sqlite3.Cursor,
+    *,
+    connector_name: str,
+) -> pa.Table:
+    """Stream aggregated SQLite rows into ``REL_CLAIM_SCHEMA`` RecordBatches with fail-closed PII checks."""
+    batches: list[pa.RecordBatch] = []
+    while True:
+        chunk = cur.fetchmany(_ARROW_BATCH_SIZE)
+        if not chunk:
+            break
+        n = len(chunk)
+        cols = list(zip(*chunk, strict=True))
+        # Fail-closed PII sanity assertion on every emitted text field inside each bounded batch.
+        for field_name, col_vals in (
+            ("object_mention_text", cols[4]),
+            ("role_detail", cols[11]),
+            ("evidence_locator", cols[12]),
+        ):
+            for val in col_vals:
+                if val and (_EMAIL_RE.search(val) or _PHONE_RE.search(val) or _SSN_RE.search(val)):
+                    raise StatutoryWallViolationError(
+                        f"Personal contact PII detected in {connector_name}.{field_name}: {val!r}"
+                    )
+        batches.append(
+            pa.RecordBatch.from_arrays(
+                [
+                    pa.array(["enforcement_action_against"] * n, type=pa.string()),
+                    pa.array(["organization"] * n, type=pa.string()),
+                    pa.array(cols[0], type=pa.string()),
+                    pa.array(cols[1], type=pa.string()),
+                    pa.nulls(n, type=pa.string()),
+                    pa.array(["organization"] * n, type=pa.string()),
+                    pa.array(cols[2], type=pa.string()),
+                    pa.array(cols[3], type=pa.string()),
+                    pa.array(cols[4], type=pa.string()),
+                    pa.array(cols[5], type=pa.date32()),
+                    pa.array(cols[6], type=pa.date32()),
+                    pa.array(cols[7], type=pa.string()),
+                    pa.array(cols[8], type=pa.date32()),
+                    pa.array(cols[9], type=pa.date32()),
+                    pa.array(cols[10], type=pa.int64()),
+                    pa.array(cols[11], type=pa.string()),
+                    pa.array([ENFORCEMENT_TRACKER_ASSERTER] * n, type=pa.string()),
+                    pa.array([ENFORCEMENT_TRACKER_METHOD_VERSION] * n, type=pa.string()),
+                    pa.array(cols[12], type=pa.string()),
+                    pa.array(cols[13], type=pa.string()),
+                    pa.array(["publishable"] * n, type=pa.string()),
+                    pa.array(cols[14], type=pa.string()),
+                ],
+                schema=REL_CLAIM_SCHEMA,
+            )
+        )
+    if not batches:
+        return REL_CLAIM_SCHEMA.empty_table()
+    return pa.Table.from_batches(batches, schema=REL_CLAIM_SCHEMA)
+
+
+def _aggregate_staged_enf_rels(
+    sql_con: sqlite3.Connection,
+    *,
+    connector_name: str,
+) -> pa.Table:
+    """Aggregate ``rel_stage`` deterministically in SQLite (preserving open-ended NULL ``valid_through``)."""
+    sql_con.execute(
+        """
+        CREATE TABLE rel_agg_keys AS
+        SELECT
+            MIN(seq) AS first_seq,
+            COUNT(*) AS observation_count,
+            MIN(valid_from) AS valid_from,
+            CASE
+                WHEN COUNT(*) > COUNT(valid_through) THEN NULL
+                ELSE MAX(valid_through)
+            END AS valid_through,
+            MIN(first_observed_on) AS first_observed_on,
+            MAX(last_observed_on) AS last_observed_on
+        FROM rel_stage
+        GROUP BY
+            subject_system,
+            subject_identifier,
+            object_system,
+            object_identifier,
+            valid_from
+        """
+    )
+    cur = sql_con.execute(
+        """
+        SELECT
+            s.subject_system,
+            s.subject_identifier,
+            s.object_system,
+            s.object_identifier,
+            s.object_mention_text,
+            k.valid_from,
+            k.valid_through,
+            s.validity_basis,
+            k.first_observed_on,
+            k.last_observed_on,
+            k.observation_count,
+            s.role_detail,
+            s.evidence_locator,
+            s.assertion_basis,
+            s.source_sha256
+        FROM rel_agg_keys AS k
+        JOIN rel_stage AS s ON s.seq = k.first_seq
+        ORDER BY
+            s.subject_system,
+            s.subject_identifier,
+            s.object_system,
+            s.object_identifier,
+            k.valid_from
+        """
+    )
+    try:
+        return _sqlite_enf_rows_to_arrow_table(cur, connector_name=connector_name)
+    finally:
+        cur.close()
 
 
 @dataclass(frozen=True, slots=True)
@@ -936,104 +1095,171 @@ class EnforcementTrackerConnector:
                 "EnforcementTrackerConnector requires at least one direct .gov enforcement pin in ctx.input_pins"
             )
 
-        rel_agg: dict[tuple[str, str, str, str, date], dict[str, Any]] = {}
         used_pins: list[ConnectorInputPin] = []
 
-        for pin_key, family, pin in matched_pins:
-            used_pins.append(pin)
-            zip_filter: tuple[str, ...] = ()
-            if family == "epa":
-                zip_filter = ("case_facilities", "case_defendants", "case_enforcements", "epa_informal")
-            elif family == "msha":
-                zip_filter = ("assessedviolations", "mines")
-            elif family == "bsee":
-                zip_filter = ("mv_incs_by_oper", "mv_incs_shutins", "mv_incs_fac_shutins", "mv_incs_warnings")
-
-            license_meta = SOURCE_LICENSE_METADATA.get(
-                family,
-                {
-                    "agency_slug": ENFORCEMENT_AGENCY_SLUGS.get(family, "justice-department"),
-                    "license": US_PUBLIC_DOMAIN_LICENSE,
-                    "publisher_tier": "direct_gov_public_domain",
-                },
+        # Stream & aggregate relationships in a bounded on-disk SQLite scratch DB inside
+        # ctx.scratch_dir (~16 MiB cache) so 3.47M EPA ECHO + 3.8M MSHA rows never OOM RAM.
+        if ctx.scratch_dir.is_symlink():
+            raise ValueError(
+                f"enforcement_tracker: refusing symlink scratch directory: {ctx.scratch_dir}"
             )
+        ctx.scratch_dir.mkdir(parents=True, exist_ok=True)
+        stage_db = ctx.scratch_dir / _ENF_REL_STAGE_DB_NAME
+        if stage_db.is_symlink() or stage_db.is_dir():
+            raise ValueError(
+                f"enforcement_tracker: refusing symlink/directory scratch database: {stage_db}"
+            )
+        stage_db.unlink(missing_ok=True)
 
-            for row_loc, record in _iter_records_from_file(
-                Path(pin.path),
-                zip_member_filter=zip_filter,
-                headerless=(family == "nhtsa"),
-                max_rows=self.max_rows_per_pin,
-            ):
-                extracted = _extract_row_target(family, record, as_of=ctx.as_of)
-                if extracted is None:
-                    continue
-                agency_slug, obj_sys, obj_id, obj_mention, vfrom, vbasis, role_detail, meta = extracted
-                ep_key = ("federal_agencies", agency_slug, obj_sys, obj_id, vfrom)
-                loc_payload: dict[str, Any] = {
-                    "agency": agency_slug,
-                    "dataset": family,
-                    "license": license_meta["license"],
-                    "pin_key": pin_key,
-                    "row": row_loc,
-                }
-                for mk, mv in meta.items():
-                    if mv:
-                        loc_payload[mk] = mv
-                ev_locator = (
-                    f"{ENFORCEMENT_TRACKER_LOCATOR_NS}:{ENFORCEMENT_TRACKER_LOCATOR_TABLE}"
-                    f"@sha256:{pin.sha256}#{compact_json(loc_payload)}"
+        sql_con = sqlite3.connect(str(stage_db))
+        try:
+            sql_con.execute("PRAGMA journal_mode = OFF")
+            sql_con.execute("PRAGMA synchronous = OFF")
+            sql_con.execute("PRAGMA temp_store = FILE")
+            sql_con.execute("PRAGMA cache_size = -16384")
+            sql_con.execute(
+                """
+                CREATE TABLE rel_stage (
+                    seq INTEGER PRIMARY KEY,
+                    subject_system TEXT NOT NULL,
+                    subject_identifier TEXT NOT NULL,
+                    object_system TEXT NOT NULL,
+                    object_identifier TEXT NOT NULL,
+                    object_mention_text TEXT,
+                    valid_from INTEGER NOT NULL,
+                    valid_through INTEGER,
+                    validity_basis TEXT NOT NULL,
+                    first_observed_on INTEGER,
+                    last_observed_on INTEGER,
+                    role_detail TEXT,
+                    evidence_locator TEXT NOT NULL,
+                    assertion_basis TEXT NOT NULL,
+                    source_sha256 TEXT NOT NULL
                 )
-                existing = rel_agg.get(ep_key)
-                if existing is None:
-                    rel_agg[ep_key] = {
-                        "relationship_type": "enforcement_action_against",
-                        "subject_kind": "organization",
-                        "subject_system": "federal_agencies",
-                        "subject_identifier": agency_slug,
-                        "subject_mention_text": None,
-                        "object_kind": "organization",
-                        "object_system": obj_sys,
-                        "object_identifier": obj_id,
-                        "object_mention_text": obj_mention,
-                        "valid_from": vfrom,
-                        "valid_through": None,
-                        "validity_basis": vbasis,
-                        "first_observed_on": vfrom,
-                        "last_observed_on": vfrom,
-                        "observation_count": 1,
-                        "role_detail": role_detail,
-                        "asserted_by": ENFORCEMENT_TRACKER_ASSERTER,
-                        "method_version": ENFORCEMENT_TRACKER_METHOD_VERSION,
-                        "evidence_locator": ev_locator,
-                        "assertion_basis": (
-                            "publisher_stated_name_endpoint"
-                            if obj_sys == "org_mention"
-                            else "publisher_stated"
-                        ),
-                        "audience": "publishable",
-                        "source_sha256": pin.sha256,
-                    }
-                else:
-                    existing["observation_count"] += 1
-                    if vfrom < existing["first_observed_on"]:
-                        existing["first_observed_on"] = vfrom
-                    if vfrom > existing["last_observed_on"]:
-                        existing["last_observed_on"] = vfrom
+                """
+            )
+            pending: list[tuple[Any, ...]] = []
+            seq_num = 0
 
-        rel_rows = [rel_agg[k] for k in sorted(rel_agg)]
-        # Final fail-closed PII / statutory sanity assertion across ALL emitted text fields
-        for r in rel_rows:
-            for field_name in ("object_mention_text", "role_detail", "evidence_locator"):
-                val = r.get(field_name) or ""
-                if _EMAIL_RE.search(val) or _PHONE_RE.search(val) or _SSN_RE.search(val):
-                    raise StatutoryWallViolationError(
-                        f"Personal contact PII detected in {self.name}.{field_name}: {val!r}"
+            def _flush_pending() -> None:
+                if not pending:
+                    return
+                sql_con.executemany(
+                    "INSERT INTO rel_stage VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                    pending,
+                )
+                pending.clear()
+
+            for pin_key, family, pin in matched_pins:
+                used_pins.append(pin)
+                zip_filter: tuple[str, ...] = ()
+                if family == "epa":
+                    zip_filter = (
+                        "case_facilities",
+                        "case_defendants",
+                        "case_enforcements",
+                        "epa_informal",
                     )
+                elif family == "msha":
+                    zip_filter = ("assessedviolations", "mines")
+                elif family == "bsee":
+                    zip_filter = (
+                        "mv_incs_by_oper",
+                        "mv_incs_shutins",
+                        "mv_incs_fac_shutins",
+                        "mv_incs_warnings",
+                    )
+
+                license_meta = SOURCE_LICENSE_METADATA.get(
+                    family,
+                    {
+                        "agency_slug": ENFORCEMENT_AGENCY_SLUGS.get(family, "justice-department"),
+                        "license": US_PUBLIC_DOMAIN_LICENSE,
+                        "publisher_tier": "direct_gov_public_domain",
+                    },
+                )
+                safe_pin_key = _scrub_pii_text(pin_key, max_len=120) or family
+
+                for row_loc, record in _iter_records_from_file(
+                    Path(pin.path),
+                    zip_member_filter=zip_filter,
+                    headerless=(family == "nhtsa"),
+                    max_rows=self.max_rows_per_pin,
+                ):
+                    extracted = _extract_row_target(family, record, as_of=ctx.as_of)
+                    if extracted is None:
+                        continue
+                    (
+                        agency_slug,
+                        obj_sys,
+                        obj_id,
+                        obj_mention,
+                        vfrom,
+                        vbasis,
+                        role_detail,
+                        meta,
+                    ) = extracted
+                    loc_payload: dict[str, Any] = {
+                        "agency": agency_slug,
+                        "dataset": family,
+                        "license": license_meta["license"],
+                        "pin_key": safe_pin_key,
+                        "row": _scrub_pii_text(row_loc, max_len=160),
+                    }
+                    for mk, mv in meta.items():
+                        if mv:
+                            cleaned_mv = _scrub_pii_text(mv, max_len=160)
+                            if cleaned_mv:
+                                loc_payload[mk] = cleaned_mv
+                    ev_locator = (
+                        f"{ENFORCEMENT_TRACKER_LOCATOR_NS}:{ENFORCEMENT_TRACKER_LOCATOR_TABLE}"
+                        f"@sha256:{pin.sha256}#{compact_json(loc_payload)}"
+                    )
+                    vfrom_days = _date_to_days(vfrom)
+                    assert vfrom_days is not None
+                    seq_num += 1
+                    pending.append(
+                        (
+                            seq_num,
+                            "federal_agencies",
+                            agency_slug,
+                            obj_sys,
+                            obj_id,
+                            obj_mention,
+                            vfrom_days,
+                            None,
+                            vbasis,
+                            vfrom_days,
+                            vfrom_days,
+                            role_detail,
+                            ev_locator,
+                            (
+                                "publisher_stated_name_endpoint"
+                                if obj_sys == "org_mention"
+                                else "publisher_stated"
+                            ),
+                            pin.sha256,
+                        )
+                    )
+                    if len(pending) >= _SQLITE_BATCH_SIZE:
+                        _flush_pending()
+
+            _flush_pending()
+            sql_con.commit()
+
+            if seq_num == 0:
+                rel_table = REL_CLAIM_SCHEMA.empty_table()
+            else:
+                rel_table = _aggregate_staged_enf_rels(sql_con, connector_name=self.name)
+        finally:
+            sql_con.close()
+            stage_db.unlink(missing_ok=True)
+            gc.collect()
 
         output = ConnectorOutput(
             entity_obs=ENTITY_OBS_SCHEMA.empty_table(),
             id_claim=ID_CLAIM_SCHEMA.empty_table(),
-            rel_claim=table_from_rows(rel_rows, REL_CLAIM_SCHEMA),
+            rel_claim=rel_table,
             label_claim=LABEL_CLAIM_SCHEMA.empty_table(),
             judgement_or_queue=JUDGEMENT_OR_QUEUE_SCHEMA.empty_table(),
             source_pins=tuple(used_pins),

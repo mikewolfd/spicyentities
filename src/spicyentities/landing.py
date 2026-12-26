@@ -2096,6 +2096,13 @@ class _Lander:
 
         # Leave `existing_org_identifiers=None`; `_seed_data.py` computes live `audience` for every
         # `appointed_to` edge via `apply_relationship_audience_policy()` without reloading agency_view.
+        from spicyentities.acquisitions.official_tenures import PIN as TENURE_PIN
+
+        judge_services = [
+            (r["subject_identifier"], r["object_identifier"], r["valid_from"], r["valid_through"])
+            for r in (self.pins.rows(TENURE_PIN) if TENURE_PIN in self.pins else ())
+            if r["relationship_type"] == "judge_of"
+        ]
         nom = build_nominations_landing(
             bundle,
             existing_fjc_nids=existing_fjc_nids,
@@ -2104,6 +2111,7 @@ class _Lander:
             existing_org_identifiers=None,
             reserved_identifiers=reserved_identifiers,
             person_audience_by_key=person_audience_by_key,
+            judge_services=judge_services,
         )
         self.landing.nominations = nom
 

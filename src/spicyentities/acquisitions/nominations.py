@@ -93,6 +93,7 @@ from spicyentities.acquisitions.manifest import (
     utc_now_iso,
     verify_receipt_digests,
 )
+from spicyentities.acquisitions.succession import SUCCESSION_METHOD, appointment_ends, judge_service_ends
 from spicyentities.agencies import load_agency_view
 from spicyentities.bundles import Pins
 from spicyentities.guards import (
@@ -3125,9 +3126,14 @@ def build_nominations_landing(
     existing_org_identifiers: Iterable[tuple[str, str]] | None = None,
     reserved_identifiers: Iterable[tuple[str, str]] = (),
     person_audience_by_key: Mapping[tuple[str, str], str | tuple[str, str]] | None = None,
+    judge_services: Iterable[tuple[str, str, date, date | None]] = (),
     actor: str = ACTOR,
 ) -> NominationsLanding:
-    """Transform a loaded ``NominationsBundle`` into Integrator-ready landing & ``BulkRows`` objects."""
+    """Transform a loaded ``NominationsBundle`` into Integrator-ready landing & ``BulkRows`` objects.
+
+    ``judge_services`` holds Federal Judicial Center service records as (nid, court, commission date,
+    end date); with the later nominations in the bundle they date the end of ``appointed_to`` edges.
+    """
     spine_fjc = frozenset(existing_fjc_nids) if existing_fjc_nids is not None else None
     spine_bio = frozenset(existing_bioguide_ids) if existing_bioguide_ids is not None else None
     spine_non_a3 = frozenset(existing_non_a3_ids) if existing_non_a3_ids is not None else None
@@ -3334,6 +3340,16 @@ def build_nominations_landing(
     # 5. Confirmed-only `appointed_to` edges & `org_mention` rows (with `source_sha256` & live audience check).
     edges_sha = bundle.source_sha_by_table["appointed_to_edges"]
     mentions_sha = bundle.source_sha_by_table["appointed_to_mentions"]
+    ends = dict(appointment_ends(bundle.parsed_nominations.to_pylist()))
+    fjc_by_nom = {r["nomination_id"]: r["target_identifier"] for r in bundle.nom_fjc_links.to_pylist()}
+    # A judge's own service record outranks what a later nomination implies, and may say they still serve.
+    ends.update(judge_service_ends(
+        [
+            (r["subject_identifier"], fjc_by_nom[r["subject_identifier"]], r["valid_from"])
+            for r in bundle.appointed_to_edges.to_pylist() if r["subject_identifier"] in fjc_by_nom
+        ],
+        judge_services,
+    ))
     landed_edges: list[dict[str, Any]] = []
     used_mentions: set[str] = set()
     for row in bundle.appointed_to_edges.to_pylist():
@@ -3349,7 +3365,16 @@ def build_nominations_landing(
             and (spine_orgs is None or (obj_sys, obj_id) in spine_orgs)
         )
         aud = PUBLIC_AUDIENCE if (subj_pub and obj_pub) else INTERNAL_AUDIENCE
-        landed_edges.append({**row, "audience": aud, "source_sha256": edges_sha})
+        edge = {**row, "audience": aud, "source_sha256": edges_sha}
+        end = ends.get(subj_id)
+        if end is not None:
+            edge |= {
+                "valid_through": end.ended_by,
+                "method_version": SUCCESSION_METHOD,
+                "evidence_locator": f"{row['evidence_locator']};ended-by={end.rule}:{end.evidence}",
+            }
+        result.stats[f"appointed_to_edges:end:{end.rule if end else 'none'}"] += 1
+        landed_edges.append(edge)
         if obj_sys == "org_mention":
             used_mentions.add(obj_id)
         result.stats[f"appointed_to_edges:landed:{aud}"] += 1

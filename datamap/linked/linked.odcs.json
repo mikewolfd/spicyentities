@@ -345,7 +345,7 @@
           "name": "valid_through",
           "logicalType": "date",
           "physicalType": "DATE",
-          "description": "Last day of the episode (inclusive); null while open."
+          "description": "Last day of the episode (inclusive); null while open. For appointed_to from Senate nominations it is the day by which the appointee had left, read from a later nomination or the judge's service record named in evidence_locator."
         },
         {
           "name": "validity_basis",

@@ -446,8 +446,14 @@ _STRUCTURED_ENCLAVE_MARKERS: tuple[str, ...] = tuple(
     "littlesis/",
 )
 
+_PROVENANCE_JSON_KEY_ALT = (
+    r"source|src|dataset|origin|provider|table|system|enclave|file|"
+    r"provenance|asserted_by|source_system|ref|bench|benchmark"
+)
+
 # RE2-compatible regex patterns evaluated identically in both Python (`re.search`) and DuckDB
-# (`regexp_matches`) whenever `structured_enclave_only=True` on Parquet `evidence_locator`/`rationale`.
+# (`regexp_matches`) whenever `structured_enclave_only=True` on Parquet `evidence_locator`/`rationale`
+# and site-shard `packed.details`/`supportingRelationshipKeys`.
 _STRUCTURED_ENCLAVE_PATTERNS: tuple[tuple[str, str, re.Pattern[str]], ...] = tuple(
     (label, pat, re.compile(pat))
     for label, pat in (
@@ -455,15 +461,15 @@ _STRUCTURED_ENCLAVE_PATTERNS: tuple[tuple[str, str, re.Pattern[str]], ...] = tup
         ("icij", r"(?:^|[^a-z0-9])icij(?:[^a-z0-9]|$)"),
         (
             "marquette",
-            r'"(?:source|src|dataset|origin|provider|table|system|enclave|file)"\s*:\s*"marquette(?:[^a-z0-9]|$)',
+            rf'"(?:{_PROVENANCE_JSON_KEY_ALT})"\s*:\s*"marquette(?:[^a-z0-9]|$)',
         ),
         (
             "marquette",
-            r"(?:^|[#?&])(?:source|src|dataset|origin|system)=marquette(?:[^a-z0-9]|$)",
+            r"(?:^|[#?&])(?:source|src|dataset|origin|system|provenance)=marquette(?:[^a-z0-9]|$)",
         ),
         (
             "marquette",
-            r"(?:^|[^a-z0-9])(?:source|dataset|origin)\s*[:=]\s*marquette(?:[^a-z0-9]|$)",
+            r"(?:^|[^a-z0-9])(?:source|dataset|origin|provenance)\s*[:=]\s*marquette(?:[^a-z0-9]|$)",
         ),
         (
             "marquette",
@@ -482,19 +488,19 @@ _DISPLAY_NAME_ENCLAVE_PATTERNS: tuple[tuple[str, str, re.Pattern[str]], ...] = t
         ("littlesis", r"(?:^|[^a-z0-9])littlesis(?:[^a-z0-9]|$)"),
         (
             "icij",
-            r'(?:"(?:source|src|dataset|origin|provider|table|system|enclave|file)"\s*:\s*"icij|(?:^|[#?&])(?:source|src|dataset|origin|system)=icij|(?:^|[^a-z0-9])icij\.(?:org|zip|csv|json|parquet)|(?:^|[^a-z0-9])(?:source|dataset|origin|via|from)\s*[:=]?\s*icij)(?:[^a-z0-9]|$)',
+            rf'(?:"(?:{_PROVENANCE_JSON_KEY_ALT})"\s*:\s*"icij|(?:^|[#?&])(?:source|src|dataset|origin|system|provenance)=icij|(?:^|[^a-z0-9])icij\.(?:org|zip|csv|json|jsonl|parquet|xlsx|xls|tsv|gz)|(?:^|[^a-z0-9])(?:source|dataset|origin|provenance|via|from)\s*[:=]?\s*icij)(?:[^a-z0-9]|$)',
         ),
         (
             "marquette",
-            r'"(?:source|src|dataset|origin|provider|table|system|enclave|file)"\s*:\s*"marquette(?:[^a-z0-9]|$)',
+            rf'"(?:{_PROVENANCE_JSON_KEY_ALT})"\s*:\s*"marquette(?:[^a-z0-9]|$)',
         ),
         (
             "marquette",
-            r"(?:^|[#?&])(?:source|src|dataset|origin|system)=marquette(?:[^a-z0-9]|$)",
+            r"(?:^|[#?&])(?:source|src|dataset|origin|system|provenance)=marquette(?:[^a-z0-9]|$)",
         ),
         (
             "marquette",
-            r"(?:^|[^a-z0-9])(?:source|dataset|origin)\s*[:=]\s*marquette(?:[^a-z0-9]|$)",
+            r"(?:^|[^a-z0-9])(?:source|dataset|origin|provenance)\s*[:=]\s*marquette(?:[^a-z0-9]|$)",
         ),
         (
             "marquette",
@@ -589,7 +595,8 @@ def _audit_site_shard_json(
         return False
 
     strict_parts: list[Any] = []
-    display_parts: list[Any] = []
+    structured_text_parts: list[str] = []
+    display_name_parts: list[str] = []
     local_findings: list[ContaminationFinding] = []
 
     if "releaseId" in doc:
@@ -608,7 +615,7 @@ def _audit_site_shard_json(
             dv = doc[disp_key]
             if not isinstance(dv, list) or not all(isinstance(x, str) for x in dv):
                 return False
-            display_parts.append(dv)
+            display_name_parts.extend(dv)
 
     for int_list_key in ("connections", "groupsPerName", "groupKinds", "groupRows", "places"):
         if int_list_key in doc:
@@ -678,7 +685,7 @@ def _audit_site_shard_json(
     if isinstance(texts_v, list):
         for idx, txt in enumerate(texts_v):
             if idx in detail_only_indices:
-                display_parts.append(txt)
+                structured_text_parts.append(txt)
             else:
                 strict_parts.append(txt)
 
@@ -730,7 +737,7 @@ def _audit_site_shard_json(
             if "ultimateControllerName" in ctrl and ctrl["ultimateControllerName"] is not None:
                 if not isinstance(ctrl["ultimateControllerName"], str):
                     return False
-                display_parts.append(ctrl["ultimateControllerName"])
+                display_name_parts.append(ctrl["ultimateControllerName"])
             if "conduitNames" in ctrl:
                 cnames = ctrl["conduitNames"]
                 if not isinstance(cnames, dict) or not all(
@@ -738,7 +745,7 @@ def _audit_site_shard_json(
                 ):
                     return False
                 strict_parts.extend(cnames.keys())
-                display_parts.extend(cnames.values())
+                display_name_parts.extend(cnames.values())
             if "supportingRelationshipKeys" in ctrl:
                 rkeys = ctrl["supportingRelationshipKeys"]
                 if not isinstance(rkeys, list) or not all(isinstance(x, str) for x in rkeys):
@@ -753,24 +760,34 @@ def _audit_site_shard_json(
                         strict_parts.append(parts[1])
                     else:
                         strict_parts.append(rkey)
-                display_parts.append(rkeys)
+                structured_text_parts.extend(rkeys)
 
     findings.extend(local_findings)
     _scan_text_for_contamination(
-        json.dumps(strict_parts, separators=(",", ":")),
+        json.dumps(strict_parts, ensure_ascii=False, separators=(",", ":")),
         file_rel=file_rel,
         context_label="site_shard_metadata",
         findings=findings,
         structured_enclave_only=False,
     )
-    _scan_text_for_contamination(
-        json.dumps(display_parts, separators=(",", ":")),
-        file_rel=file_rel,
-        context_label="site_shard_display_text",
-        findings=findings,
-        structured_enclave_only=True,
-        display_names_mode=True,
-    )
+    if structured_text_parts:
+        _scan_text_for_contamination(
+            "\n".join(structured_text_parts),
+            file_rel=file_rel,
+            context_label="site_shard_structured_text",
+            findings=findings,
+            structured_enclave_only=True,
+            display_names_mode=False,
+        )
+    if display_name_parts:
+        _scan_text_for_contamination(
+            "\n".join(display_name_parts),
+            file_rel=file_rel,
+            context_label="site_shard_display_names",
+            findings=findings,
+            structured_enclave_only=True,
+            display_names_mode=True,
+        )
     return True
 
 
@@ -989,7 +1006,7 @@ def _parquet_audit_column_specs(col: str, col_type: str) -> list[tuple[str, str,
     # Non-scalar STRUCT/MAP/JSON/LIST/VARCHAR[N] columns always scan full values with bare markers.
     if col_l in {"evidence_locator", "locator"} and is_scalar_varchar:
         header_expr = (
-            f"lower(COALESCE(CASE WHEN strpos(CAST({q_col} AS VARCHAR), '#') = 1 "
+            f"lower(COALESCE(CASE WHEN trim(split_part(CAST({q_col} AS VARCHAR), '#', 1)) = '' "
             f"THEN CAST({q_col} AS VARCHAR) "
             f"ELSE split_part(CAST({q_col} AS VARCHAR), '#', 1) END, ''))"
         )
@@ -1159,15 +1176,21 @@ def audit_public_export_dir(
                             context_label="gz_json_fallback",
                             findings=findings,
                         )
-                        if "internal_evidence_only" in raw_text.lower():
-                            findings.append(
-                                ContaminationFinding(
-                                    rel,
-                                    "internal_audience_leak",
-                                    "internal_evidence_only",
-                                    "malformed site-shard JSON contains internal_evidence_only",
-                                )
+                        if parsed_doc is not None:
+                            _scan_text_for_contamination(
+                                json.dumps(parsed_doc, ensure_ascii=False, separators=(",", ":")),
+                                file_rel=rel,
+                                context_label="gz_json_decoded_fallback",
+                                findings=findings,
                             )
+                        findings.append(
+                            ContaminationFinding(
+                                rel,
+                                "internal_audience_leak",
+                                "invalid_site_shard",
+                                "site-shard JSON failed canonical schema or duplicate-key validation",
+                            )
+                        )
                 else:
                     for idx, line in enumerate(fh, start=1):
                         _scan_text_for_contamination(

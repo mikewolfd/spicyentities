@@ -577,7 +577,9 @@ def test_audit_public_export_dir_zero_false_positives_on_legit_names_and_leis(tm
     neg_v73_cases = [
         ("ev_header_marquette", {"evidence_locator": ['marquette:pe@sha256:aaaa#{"row":1}'], "audience": ["publishable"]}, "enclave_contamination"),
         ("ev_leading_hash_marquette", {"evidence_locator": ["#marquette"], "audience": ["publishable"]}, "enclave_contamination"),
+        ("ev_leading_ws_hash_marquette", {"evidence_locator": [" #marquette"], "audience": ["publishable"]}, "enclave_contamination"),
         ("ev_leading_hash_littlesis", {"evidence_locator": ["#littlesis"], "audience": ["publishable"]}, "enclave_contamination"),
+        ("ev_fragment_provenance_marquette", {"evidence_locator": ['spicy-regs:x@sha256:aa#{"provenance":"marquette"}'], "audience": ["publishable"]}, "enclave_contamination"),
         ("ev_fragment_littlesis_prefix", {"evidence_locator": ['spicy-regs:foo@sha256:aaaa#{"src":"littlesis:12345"}'], "audience": ["publishable"]}, "enclave_contamination"),
         ("ev_fragment_json_littlesis", {"evidence_locator": ['spicy-regs:foo@sha256:aaaa#{"source":"littlesis"}'], "audience": ["publishable"]}, "enclave_contamination"),
         ("ev_fragment_json_icij", {"evidence_locator": ['spicy-regs:foo@sha256:aaaa#{"source":"icij"}'], "audience": ["publishable"]}, "enclave_contamination"),
@@ -649,6 +651,13 @@ def test_audit_public_export_dir_zero_false_positives_on_legit_names_and_leis(tm
         ("nested_recursion_fallback", "entity-connections/00/0001.json.gz", "[" * 1500 + '"fec_receipts"' + "]" * 1500, "statutory_52_usc_30111_a_4"),
         ("display_icij_url_leak", "entity-names/a00.json.gz", json.dumps({"ids": ["org:1"], "names": ["https://offshoreleaks.icij.org/node/1"], "connections": [1]}), "enclave_contamination"),
         ("display_littlesis_word_leak", "entity-names/a00.json.gz", json.dumps({"ids": ["org:1"], "names": ["Matched via LittleSis"], "connections": [1]}), "enclave_contamination"),
+        ("display_json_source_icij", "entity-names/a00.json.gz", json.dumps({"ids": ["org:1"], "names": ['{"source":"icij"}'], "connections": [1]}), "enclave_contamination"),
+        ("display_json_source_marquette", "entity-names/a00.json.gz", json.dumps({"ids": ["org:1"], "names": ['{"source":"marquette"}'], "connections": [1]}), "enclave_contamination"),
+        ("packed_details_word_icij", "entity-connections/00/0001.json.gz", json.dumps({"releaseId": "r", "ids": ["org:1"], "texts": ["ICIJ Offshore database"], "packed": {"details": [0]}}), "enclave_contamination"),
+        ("controller_relkey_id_icij", "entity-connections/00/0001.json.gz", json.dumps({"releaseId": "r", "ids": ["org:1"], "controllers": {"org:1": {"audience": "publishable", "supportingRelationshipKeys": ["lei:icij|gleif_direct_parent|lei:54930012345678901234"]}}}), "enclave_contamination"),
+        ("controller_enclave_only_extra_key", "entity-connections/00/0001.json.gz", json.dumps({"releaseId": "r", "ids": ["org:1"], "controllers": {"org:1": {"audience": "enclave_only", "extra": 1}}}), "internal_audience_leak"),
+        ("controller_dup_key_enclave_only", "entity-connections/00/0001.json.gz", '{"releaseId":"r","ids":["org:1"],"controllers":{"org:1":{"audience":"enclave_only","audience":"publishable"}}}', "internal_audience_leak"),
+        ("unicode_escape_extra_key_fallback", "entity-names/a00.json.gz", '{"ids":["\\u0066ec_receipts"],"extra":1}', "statutory_52_usc_30111_a_4"),
     ]
     for case_name, rel_sub, raw_payload, expected_cat in ss_neg_cases:
         d_ss = tmp_path / f"neg_ss_{case_name}"

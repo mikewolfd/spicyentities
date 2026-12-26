@@ -575,6 +575,39 @@ def _scan_text_for_contamination(
 _AUDIT_TEXT_SUFFIXES: tuple[str, ...] = (".json", ".jsonl", ".csv", ".tsv", ".txt")
 _AUDIT_GZ_TEXT_SUFFIXES: tuple[str, ...] = (".json.gz", ".jsonl.gz", ".csv.gz", ".tsv.gz", ".txt.gz")
 
+# Scope Parquet substring scans strictly to provenance/metadata columns so legitimate
+# entity names ("MARQUETTE UNIVERSITY", "ITContingency, LLC") and opaque ID values
+# (ISO-17442 LEIs containing "ICIJ" like "549300T0RPKKICIJCJ96") never trigger false positives.
+_PROVENANCE_COLUMN_RE = re.compile(
+    r"(?i)(?:provenance|source|locator|assert|system|scheme|table|method|ruling|"
+    r"rationale|notes?|url|dataset|origin|evidence|citation|attribution|pin|license|reason|actor)"
+)
+_NON_PROVENANCE_VALUE_COL_RE = re.compile(
+    r"(?i)(?:^|_)(?:identifier|sha256|hash|digest|raw_value|relationship_key|member_key)$"
+)
+
+
+def _parquet_audit_column_expr(col: str, col_type: str) -> str | None:
+    """Return a DuckDB lowercase VARCHAR expression for provenance/metadata columns, else ``None``."""
+    if not any(tok in col_type for tok in ("VARCHAR", "JSON", "STRUCT", "MAP")):
+        return None
+    q_col = '"' + col.replace('"', '""') + '"'
+    col_l = col.lower()
+    # For search_entities.identifiers (VARCHAR[] of "<scheme>:<id>" or "<id>"), scan ONLY
+    # scheme prefixes before ":" so leaked schemes ("littlesis:12345", "icij:1") fail closed
+    # while valid ISO-17442 LEIs containing "ICIJ" ("lei:549300T0RPKKICIJCJ96") never false-positive.
+    if col_l == "identifiers" and ("[]" in col_type or "LIST" in col_type):
+        return (
+            f"lower(COALESCE(CAST("
+            f"list_transform({q_col}, x -> CASE WHEN strpos(x, ':') > 0 THEN split_part(x, ':', 1) ELSE '' END)"
+            f" AS VARCHAR), ''))"
+        )
+    if _NON_PROVENANCE_VALUE_COL_RE.search(col_l):
+        return None
+    if not _PROVENANCE_COLUMN_RE.search(col_l):
+        return None
+    return f"lower(COALESCE(CAST({q_col} AS VARCHAR), ''))"
+
 
 def audit_public_export_dir(
     export_dir: Path | str,
@@ -634,30 +667,40 @@ def audit_public_export_dir(
                             )
                         )
 
-                # Scan VARCHAR, VARCHAR[], STRUCT, MAP, and JSON columns via CAST(... AS VARCHAR) in DuckDB!
-                text_like_cols = [
-                    c
-                    for c in cols
-                    if any(tok in col_types.get(c, "") for tok in ("VARCHAR", "JSON", "STRUCT", "MAP"))
-                ]
+                # Scan provenance/metadata VARCHAR, VARCHAR[], STRUCT, MAP, and JSON columns in one
+                # vectorized DuckDB pass per Parquet file (never scanning entity names or opaque ID values).
+                audit_cols: list[tuple[str, str]] = []
+                for c in cols:
+                    expr = _parquet_audit_column_expr(c, col_types.get(c, ""))
+                    if expr is not None:
+                        audit_cols.append((c, expr))
+
                 marker_groups = (
                     ("statutory_52_usc_30111_a_4", STATUTORY_52_USC_MARKERS),
                     ("statutory_5_usc_13107", STATUTORY_5_USC_MARKERS),
                     ("enclave_contamination", ENCLAVE_CONTAMINATION_MARKERS),
                 )
-                for col in text_like_cols:
-                    q_col = '"' + col.replace('"', '""') + '"'
-                    col_expr = f"lower(COALESCE(CAST({q_col} AS VARCHAR), ''))"
-                    for cat, markers in marker_groups:
-                        conds = " OR ".join(
-                            f"strpos({col_expr}, '{m.replace(chr(39), chr(39) * 2)}') > 0"
-                            for m in markers
-                        )
-                        hits = con.execute(
-                            f"SELECT CAST({q_col} AS VARCHAR) FROM pub_tbl WHERE {conds} LIMIT 3"
-                        ).fetchall()
-                        for (val,) in hits:
-                            low_v = str(val or "").lower()
+                if audit_cols:
+                    select_items: list[str] = []
+                    slot_meta: list[tuple[str, str, tuple[str, ...]]] = []
+                    for col, col_expr in audit_cols:
+                        for cat, markers in marker_groups:
+                            conds = " OR ".join(
+                                f"strpos({col_expr}, '{m.replace(chr(39), chr(39) * 2)}') > 0"
+                                for m in markers
+                            )
+                            select_items.append(
+                                f"ANY_VALUE({col_expr}) FILTER (WHERE {conds})"
+                            )
+                            slot_meta.append((col, cat, markers))
+                    hit_row = con.execute(
+                        "SELECT " + ", ".join(select_items) + " FROM pub_tbl"
+                    ).fetchone()
+                    if hit_row is not None:
+                        for val, (col, cat, markers) in zip(hit_row, slot_meta, strict=True):
+                            if val is None:
+                                continue
+                            low_v = str(val).lower()
                             matched_m = next((m for m in markers if m in low_v), markers[0])
                             findings.append(
                                 ContaminationFinding(

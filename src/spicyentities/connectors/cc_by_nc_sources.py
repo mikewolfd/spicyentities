@@ -54,6 +54,7 @@ import csv
 import json
 import os
 import re
+import sys
 from collections.abc import Iterator, Mapping
 from dataclasses import dataclass, field
 from datetime import date
@@ -62,6 +63,7 @@ from typing import Any, ClassVar
 from uuid import uuid4
 
 import openpyxl
+import pyarrow as pa
 import spicy_docs_persons as sdp
 
 from spicyentities.connector_engine import StatutoryWallViolationError
@@ -101,7 +103,7 @@ from spicyentities.connectors._wavec_common import (
     is_natural_person_or_placeholder_org,
 )
 from spicyentities.guards import NON_MERGE_KEY_SYSTEMS
-from spicyentities.names import normalize_name
+from spicyentities.names import normalize_name, normalized_sql
 from spicyentities.relationships import mention_identifier
 
 CC_BY_NC_METHOD_VERSION = "cc-by-nc-public-connector@1.0"
@@ -207,6 +209,17 @@ _PLACEHOLDER_EINS: frozenset[str] = frozenset(
 _OS_ALLOWED_ORG_SCHEMAS: frozenset[str] = frozenset(
     {"Company", "Organization", "PublicBody", "Vessel", "Airplane", "LegalEntity"}
 )
+_CSV_FIELD_SIZE_LIMIT = min(sys.maxsize, 10 * 1024 * 1024)
+_PARQUET_STREAM_BATCH_ROWS = 10_000
+
+
+def _ensure_csv_field_size_limit() -> None:
+    """Safely raise Python's CSV field-size ceiling to 10 MiB before reading wide CSV fields."""
+    if csv.field_size_limit() < _CSV_FIELD_SIZE_LIMIT:
+        try:
+            csv.field_size_limit(_CSV_FIELD_SIZE_LIMIT)
+        except OverflowError:
+            csv.field_size_limit(min(_CSV_FIELD_SIZE_LIMIT, (1 << 31) - 1))
 
 
 class EnclaveOrUnverifiedSourceRefusedError(ValueError):
@@ -275,7 +288,7 @@ def _iter_tabular_rows(path: Path, *, max_rows: int | None) -> Iterator[tuple[st
     emitted = 0
 
     if nl.endswith(".parquet"):
-        con = open_bounded_duckdb()
+        con = open_bounded_duckdb(preserve_insertion_order=True)
         try:
             register_parquet_view(con, "nc_pq", path, reject_symlinks=True, require_file=True)
             cols = [str(r[0]) for r in con.execute("DESCRIBE nc_pq").fetchall()]
@@ -285,8 +298,15 @@ def _iter_tabular_rows(path: Path, *, max_rows: int | None) -> Iterator[tuple[st
                 view_name=path.name,
             )
             sql = "SELECT * FROM nc_pq" + (f" LIMIT {int(max_rows)}" if max_rows is not None else "")
-            for idx, tup in enumerate(con.execute(sql).fetchall(), start=1):
-                yield f"parquet:row={idx}", dict(zip(cols, tup, strict=True))
+            reader = con.execute(sql).to_arrow_reader(batch_size=_PARQUET_STREAM_BATCH_ROWS)
+            idx = 0
+            try:
+                for batch in reader:
+                    for row in batch.to_pylist():
+                        idx += 1
+                        yield f"parquet:row={idx}", row
+            finally:
+                reader.close()
         finally:
             con.close()
         return
@@ -351,6 +371,7 @@ def _iter_tabular_rows(path: Path, *, max_rows: int | None) -> Iterator[tuple[st
             wb.close()
         return
 
+    _ensure_csv_field_size_limit()
     fh_ctx = (
         open_bounded_gzip_text(path, encoding="utf-8-sig")
         if nl.endswith(".gz")
@@ -371,110 +392,468 @@ def _iter_tabular_rows(path: Path, *, max_rows: int | None) -> Iterator[tuple[st
             yield f"csv:line={idx}", dict(row)
 
 
+def _collect_candidate_keys(
+    resolved_pins: list[tuple[str, str, ConnectorInputPin]],
+    *,
+    max_rows_per_pin: int | None,
+) -> tuple[set[str], set[str], set[str], set[str]]:
+    """Fast streaming pass collecting bounded candidate base-lookup keys from input pins."""
+    candidate_leis: set[str] = set()
+    candidate_rssds: set[str] = set()
+    candidate_ccns: set[str] = set()
+    candidate_norm_names: set[str] = set()
+
+    for _pin_key, src_key, pin in resolved_pins:
+        path = Path(pin.path)
+        nl = path.name.lower()
+
+        if src_key == "opensanctions_targets":
+            # Fast indexed CSV(.GZ) path avoids allocating 1M+ per-row dicts on full targets.simple.csv.gz.
+            if nl.endswith((".csv", ".csv.gz")):
+                _ensure_csv_field_size_limit()
+                fh_ctx = (
+                    open_bounded_gzip_text(path, encoding="utf-8-sig")
+                    if nl.endswith(".gz")
+                    else path.open("rt", encoding="utf-8-sig", errors="replace", newline="")
+                )
+                with fh_ctx as fh:
+                    reader = csv.reader(fh)
+                    header = next(reader, None)
+                    if not header:
+                        continue
+                    hdr_lower = [clean_text(c).lower() for c in header]
+                    assert_no_forbidden_columns(
+                        {c for c in hdr_lower if c},
+                        connector_name="cc_by_nc_sources",
+                        view_name=path.name,
+                    )
+                    col_idx = {c: i for i, c in enumerate(hdr_lower) if c}
+                    schema_i = col_idx.get("schema")
+                    birth_i = col_idx.get("birth_date")
+                    addr_i = col_idx.get("addresses")
+                    ids_i = col_idx.get("identifiers")
+                    if ids_i is None:
+                        continue
+                    emitted = 0
+                    for vals in reader:
+                        if max_rows_per_pin is not None and emitted >= max_rows_per_pin:
+                            break
+                        emitted += 1
+                        if schema_i is not None:
+                            sv = clean_text(vals[schema_i]) if schema_i < len(vals) else ""
+                            if sv not in _OS_ALLOWED_ORG_SCHEMAS:
+                                continue
+                        if birth_i is not None and birth_i < len(vals) and clean_text(vals[birth_i]):
+                            continue
+                        if addr_i is not None and addr_i < len(vals) and _INMATE_RE.search(clean_text(vals[addr_i])):
+                            continue
+                        raw_ids = clean_text(vals[ids_i]) if ids_i < len(vals) else ""
+                        if raw_ids:
+                            lei, _ = _extract_os_identifiers(raw_ids)
+                            if lei is not None:
+                                candidate_leis.add(lei)
+            else:
+                for _loc, row in _iter_tabular_rows(path, max_rows=max_rows_per_pin):
+                    ci = {clean_text(k).lower(): v for k, v in row.items() if k is not None}
+                    if clean_text(ci.get("schema")) not in _OS_ALLOWED_ORG_SCHEMAS:
+                        continue
+                    if clean_text(ci.get("birth_date")):
+                        continue
+                    if _INMATE_RE.search(clean_text(ci.get("addresses"))):
+                        continue
+                    lei, _ = _extract_os_identifiers(clean_text(ci.get("identifiers")))
+                    if lei is not None:
+                        candidate_leis.add(lei)
+
+        elif src_key == "ddg_tracker_radar":
+            for _loc, obj in _iter_tabular_rows(path, max_rows=max_rows_per_pin):
+                name = _scrub_pii(obj.get("name"), max_len=180)
+                if name:
+                    nn = normalize_name(name)
+                    if nn:
+                        candidate_norm_names.add(nn)
+
+        elif src_key == "uva_duke_prosecutions":
+            for _loc, row in _iter_tabular_rows(path, max_rows=max_rows_per_pin):
+                ci = {clean_text(k).lower(): v for k, v in row.items() if k is not None}
+                company = _scrub_pii(ci.get("company"), max_len=180)
+                if company:
+                    nn = normalize_name(company)
+                    if nn:
+                        candidate_norm_names.add(nn)
+
+        elif src_key == "philly_fed_hmda":
+            for _loc, row in _iter_tabular_rows(path, max_rows=max_rows_per_pin):
+                ci = {clean_text(k).lower(): v for k, v in row.items() if k is not None}
+                lei = clean_text(ci.get("lei")).upper()
+                rssd_raw = re.sub(r"\.0+$", "", clean_text(ci.get("rssd")))
+                if _LEI_RE.fullmatch(lei):
+                    candidate_leis.add(lei)
+                elif _FED_RSSD_RE.fullmatch(rssd_raw):
+                    candidate_rssds.add(rssd_raw)
+
+        elif src_key == "kim_2026_pe_hospitals":
+            for _loc, row in _iter_tabular_rows(path, max_rows=max_rows_per_pin):
+                ci = {clean_text(k).lower(): v for k, v in row.items() if k is not None}
+                raw_ccn = re.sub(
+                    r"\.0+$", "", clean_text(ci.get("hospital_cms_id") or ci.get("cms_ccn"))
+                ).upper()
+                if raw_ccn.isdigit() and len(raw_ccn) < 6:
+                    raw_ccn = raw_ccn.zfill(6)
+                if _CMS_CCN_RE.fullmatch(raw_ccn):
+                    candidate_ccns.add(raw_ccn)
+
+    return candidate_leis, candidate_rssds, candidate_ccns, candidate_norm_names
+
+
 def _probe_base_lookup(
     base_tables: Mapping[str, Path],
-) -> tuple[dict[str, tuple[str, str]], dict[str, tuple[str, str]], set[str]]:
-    """Build lightweight base lookups over active publishable orgs (resolving redirects, excluding non-merge keys)."""
+    *,
+    candidate_leis: set[str] | frozenset[str] | None = None,
+    candidate_rssds: set[str] | frozenset[str] | None = None,
+    candidate_ccns: set[str] | frozenset[str] | None = None,
+    candidate_norm_names: set[str] | frozenset[str] | None = None,
+    scratch_dir: Path | None = None,
+) -> tuple[dict[str, tuple[str, str]], dict[str, tuple[str, str]], set[str], set[str]]:
+    """Build bounded base lookups over active/inactive publishable orgs using candidate semi-joins.
+
+    When candidate key sets are supplied (normal ``extract()`` execution), registers only
+    those small candidate Arrow tables in DuckDB and semi-joins ``b_orgs``/``b_ids``/``b_redir``
+    strictly on those candidates so peak RSS stays well below 1 GiB even on 21M+ org catalogs.
+    When all four candidate sets are ``None``, scans the full base tables (backwards-compatible
+    for small unit-test fixtures).
+    """
     by_norm_name: dict[str, list[tuple[str, str]]] = {}
     by_ccn: dict[str, list[tuple[str, str]]] = {}
     existing_leis: set[str] = set()
+    existing_rssds: set[str] = set()
 
     ids_path = base_tables.get("linked/entity-identifiers")
     orgs_path = base_tables.get("linked/organizations")
     redir_path = base_tables.get("linked/entity-redirects")
     if not ids_path or not Path(ids_path).is_file():
-        return {}, {}, set()
+        return {}, {}, set(), set()
+
+    scoped = any(
+        c is not None
+        for c in (candidate_leis, candidate_rssds, candidate_ccns, candidate_norm_names)
+    )
+    leis = {clean_text(x).upper() for x in (candidate_leis or ()) if clean_text(x)}
+    rssds = {clean_text(x) for x in (candidate_rssds or ()) if clean_text(x)}
+    ccns = {clean_text(x).upper() for x in (candidate_ccns or ()) if clean_text(x)}
+    names = {clean_text(x) for x in (candidate_norm_names or ()) if clean_text(x)}
+    if scoped and not (leis or rssds or ccns or names):
+        return {}, {}, set(), set()
 
     non_merge_sql = ", ".join(f"'{s}'" for s in sorted(NON_MERGE_KEY_SYSTEMS))
+    spill_dir: Path | None = None
+    if scratch_dir is not None:
+        safe_scratch = assert_safe_local_path(
+            scratch_dir, label="cc_by_nc_sources.scratch_dir", require_dir=True
+        )
+        spill_dir = safe_scratch / "cc_by_nc_probe_spill"
 
-    con = open_bounded_duckdb()
+    con = open_bounded_duckdb(
+        temp_dir=spill_dir,
+        memory_limit="640MB" if scoped else "2GB",
+        threads=3,
+    )
     try:
         register_parquet_view(con, "b_ids", Path(ids_path), reject_symlinks=True, require_file=True)
+        id_cols = {str(r[0]).lower() for r in con.execute("DESCRIBE b_ids").fetchall()}
+        has_id_aud = "audience" in id_cols
+        id_aud_filter = "AND i.audience = 'publishable'" if has_id_aud else ""
         has_redir = bool(redir_path and Path(redir_path).is_file())
         if has_redir:
             assert redir_path is not None
             register_parquet_view(con, "b_redir", Path(redir_path), reject_symlinks=True, require_file=True)
             redir_join = "LEFT JOIN b_redir AS r ON r.superseded_id = i.org_id"
             res_org = "COALESCE(r.current_id, i.org_id)"
+            not_superseded = (
+                "AND NOT EXISTS (SELECT 1 FROM b_redir AS r2 WHERE r2.superseded_id = o.org_id)"
+            )
         else:
             redir_join = ""
             res_org = "i.org_id"
+            not_superseded = ""
 
         has_orgs = bool(orgs_path and Path(orgs_path).is_file())
         if has_orgs:
             assert orgs_path is not None
             register_parquet_view(con, "b_orgs", Path(orgs_path), reject_symlinks=True, require_file=True)
 
-        prim_by_org: dict[str, tuple[str, str]] = {}
-        if has_orgs:
-            prim_sql = f"""
-                SELECT {res_org} AS resolved_org_id, i.source_system, i.source_identifier
-                FROM b_ids AS i
-                {redir_join}
-                JOIN b_orgs AS o ON o.org_id = {res_org}
-                WHERE i.entity_kind = 'organization'
-                  AND i.is_primary = TRUE
-                  AND i.org_id IS NOT NULL
-                  AND i.source_system NOT IN ({non_merge_sql})
-                  AND o.status = 'active'
-                  AND o.audience = 'publishable'
-                ORDER BY resolved_org_id, i.source_system, i.source_identifier
-            """
+        if scoped:
+            # 1. Single semi-join over b_ids strictly for candidate (lei, fed_rssd, cms_ccn) keys.
+            has_id_cands = bool(leis or rssds or ccns)
+            if has_id_cands:
+                cand_sys = (
+                    ["lei"] * len(leis)
+                    + ["fed_rssd"] * len(rssds)
+                    + ["cms_ccn"] * len(ccns)
+                )
+                cand_val = sorted(leis) + sorted(rssds) + sorted(ccns)
+                con.register(
+                    "cand_ids",
+                    pa.table(
+                        {
+                            "source_system": pa.array(cand_sys, type=pa.string()),
+                            "source_identifier": pa.array(cand_val, type=pa.string()),
+                        }
+                    ),
+                )
+                id_aud_sel = "i.audience" if has_id_aud else "'publishable'"
+                con.execute(
+                    f"""
+                    CREATE TEMP TABLE _id_hits AS
+                    SELECT
+                        {res_org} AS resolved_org_id,
+                        i.source_system,
+                        upper(i.source_identifier) AS norm_id,
+                        i.source_identifier AS raw_id,
+                        {id_aud_sel} AS id_audience
+                    FROM b_ids AS i
+                    {redir_join}
+                    SEMI JOIN cand_ids AS ci
+                      ON ci.source_system = i.source_system
+                     AND ci.source_identifier = upper(i.source_identifier)
+                    WHERE i.entity_kind = 'organization'
+                      AND i.org_id IS NOT NULL
+                    """
+                )
+                if has_orgs:
+                    con.execute(
+                        f"""
+                        CREATE TEMP TABLE _id_hit_orgs AS
+                        SELECT o.org_id, o.status
+                        FROM b_orgs AS o
+                        SEMI JOIN _id_hits AS h ON h.resolved_org_id = o.org_id
+                        WHERE o.audience = 'publishable'
+                          AND o.status IN ('active', 'inactive')
+                          {not_superseded}
+                        """
+                    )
+                    if leis or rssds:
+                        cur = con.execute(
+                            """
+                            SELECT DISTINCT h.source_system, h.norm_id, h.raw_id
+                            FROM _id_hits AS h
+                            JOIN _id_hit_orgs AS ho ON ho.org_id = h.resolved_org_id
+                            WHERE h.source_system IN ('lei', 'fed_rssd')
+                              AND h.id_audience = 'publishable'
+                            """
+                        )
+                        while batch := cur.fetchmany(_PARQUET_STREAM_BATCH_ROWS):
+                            for ssys, norm_id, raw_id in batch:
+                                if ssys == "lei" and norm_id:
+                                    existing_leis.add(str(norm_id))
+                                elif ssys == "fed_rssd" and raw_id:
+                                    existing_rssds.add(str(raw_id))
+                elif leis or rssds:
+                    cur = con.execute(
+                        """
+                        SELECT DISTINCT source_system, norm_id, raw_id
+                        FROM _id_hits
+                        WHERE source_system IN ('lei', 'fed_rssd')
+                          AND id_audience = 'publishable'
+                        """
+                    )
+                    while batch := cur.fetchmany(_PARQUET_STREAM_BATCH_ROWS):
+                        for ssys, norm_id, raw_id in batch:
+                            if ssys == "lei" and norm_id:
+                                existing_leis.add(str(norm_id))
+                            elif ssys == "fed_rssd" and raw_id:
+                                existing_rssds.add(str(raw_id))
+
+            # 2. Pure semi-join over b_orgs strictly for candidate normalized legal names.
+            if has_orgs and names:
+                con.register(
+                    "cand_names",
+                    pa.table({"norm_name": pa.array(sorted(names), type=pa.string())}),
+                )
+                norm_expr = normalized_sql("o.canonical_name")
+                con.execute(
+                    f"""
+                    CREATE TEMP TABLE _name_hits AS
+                    SELECT o.org_id, {norm_expr} AS norm_name
+                    FROM b_orgs AS o
+                    SEMI JOIN cand_names AS cn ON cn.norm_name = {norm_expr}
+                    WHERE o.status = 'active'
+                      AND o.audience = 'publishable'
+                      {not_superseded}
+                    """
+                )
+
+            # 3. Fetch primary non-merge anchors ONLY for the tiny matched org_id union.
+            if has_orgs and (names or ccns):
+                prim_parts: list[str] = []
+                if names:
+                    prim_parts.append("SELECT DISTINCT org_id FROM _name_hits")
+                if ccns:
+                    prim_parts.append(
+                        """
+                        SELECT DISTINCT h.resolved_org_id AS org_id
+                        FROM _id_hits AS h
+                        JOIN _id_hit_orgs AS ho ON ho.org_id = h.resolved_org_id
+                        WHERE h.source_system = 'cms_ccn' AND ho.status = 'active'
+                        """
+                    )
+                con.execute(
+                    "CREATE TEMP TABLE _need_prim_orgs AS " + " UNION ".join(prim_parts)
+                )
+                need_cnt = int(con.execute("SELECT COUNT(*) FROM _need_prim_orgs").fetchone()[0])
+                if need_cnt > 0:
+                    con.execute(
+                        f"""
+                        CREATE TEMP TABLE _matched_prims AS
+                        SELECT
+                            {res_org} AS resolved_org_id,
+                            MIN(struct_pack(sys := i.source_system, id := i.source_identifier)) AS prim
+                        FROM b_ids AS i
+                        {redir_join}
+                        SEMI JOIN _need_prim_orgs AS np ON np.org_id = {res_org}
+                        WHERE i.entity_kind = 'organization'
+                          AND i.is_primary = TRUE
+                          AND i.org_id IS NOT NULL
+                          AND i.source_system NOT IN ({non_merge_sql})
+                        GROUP BY {res_org}
+                        """
+                    )
+                    if names:
+                        cur = con.execute(
+                            """
+                            SELECT nh.norm_name, mp.prim.sys, mp.prim.id
+                            FROM _name_hits AS nh
+                            JOIN _matched_prims AS mp ON mp.resolved_org_id = nh.org_id
+                            """
+                        )
+                        while batch := cur.fetchmany(_PARQUET_STREAM_BATCH_ROWS):
+                            for nn, ssys, sid in batch:
+                                if nn and ssys and sid:
+                                    by_norm_name.setdefault(str(nn), []).append((str(ssys), str(sid)))
+                    if ccns:
+                        cur = con.execute(
+                            """
+                            SELECT DISTINCT h.norm_id, mp.prim.sys, mp.prim.id
+                            FROM _id_hits AS h
+                            JOIN _id_hit_orgs AS ho ON ho.org_id = h.resolved_org_id
+                            JOIN _matched_prims AS mp ON mp.resolved_org_id = h.resolved_org_id
+                            WHERE h.source_system = 'cms_ccn' AND ho.status = 'active'
+                            """
+                        )
+                        while batch := cur.fetchmany(_PARQUET_STREAM_BATCH_ROWS):
+                            for ccn, ssys, sid in batch:
+                                if ccn and ssys and sid:
+                                    by_ccn.setdefault(str(ccn).upper(), []).append((str(ssys), str(sid)))
         else:
-            prim_sql = f"""
-                SELECT {res_org} AS resolved_org_id, i.source_system, i.source_identifier
-                FROM b_ids AS i
-                {redir_join}
-                WHERE i.entity_kind = 'organization'
-                  AND i.is_primary = TRUE
-                  AND i.org_id IS NOT NULL
-                  AND i.source_system NOT IN ({non_merge_sql})
-                ORDER BY resolved_org_id, i.source_system, i.source_identifier
-            """
-        for oid, ssys, sid in con.execute(prim_sql).fetchall():
-            prim_by_org.setdefault(str(oid), (str(ssys), str(sid)))
-
-        for (lei,) in con.execute(
-            "SELECT DISTINCT source_identifier FROM b_ids "
-            "WHERE entity_kind = 'organization' AND source_system = 'lei'"
-        ).fetchall():
-            if lei:
-                existing_leis.add(str(lei).upper())
-
-        if has_orgs:
-            for oid, ccn in con.execute(
-                f"""
-                SELECT {res_org} AS resolved_org_id, i.source_identifier
-                FROM b_ids AS i
-                {redir_join}
-                JOIN b_orgs AS o ON o.org_id = {res_org}
-                WHERE i.entity_kind = 'organization'
-                  AND i.source_system = 'cms_ccn'
-                  AND i.org_id IS NOT NULL
-                  AND o.status = 'active'
-                  AND o.audience = 'publishable'
+            prim_by_org: dict[str, tuple[str, str]] = {}
+            if has_orgs:
+                prim_sql = f"""
+                    SELECT {res_org} AS resolved_org_id, i.source_system, i.source_identifier
+                    FROM b_ids AS i
+                    {redir_join}
+                    JOIN b_orgs AS o ON o.org_id = {res_org}
+                    WHERE i.entity_kind = 'organization'
+                      AND i.is_primary = TRUE
+                      AND i.org_id IS NOT NULL
+                      AND i.source_system NOT IN ({non_merge_sql})
+                      AND o.status = 'active'
+                      AND o.audience = 'publishable'
+                      {not_superseded}
+                    ORDER BY resolved_org_id, i.source_system, i.source_identifier
                 """
-            ).fetchall():
-                prim = prim_by_org.get(str(oid))
-                if prim and ccn:
-                    by_ccn.setdefault(str(ccn).upper(), []).append(prim)
+            else:
+                prim_sql = f"""
+                    SELECT {res_org} AS resolved_org_id, i.source_system, i.source_identifier
+                    FROM b_ids AS i
+                    {redir_join}
+                    WHERE i.entity_kind = 'organization'
+                      AND i.is_primary = TRUE
+                      AND i.org_id IS NOT NULL
+                      AND i.source_system NOT IN ({non_merge_sql})
+                    ORDER BY resolved_org_id, i.source_system, i.source_identifier
+                """
+            cur = con.execute(prim_sql)
+            while batch := cur.fetchmany(_PARQUET_STREAM_BATCH_ROWS):
+                for oid, ssys, sid in batch:
+                    prim_by_org.setdefault(str(oid), (str(ssys), str(sid)))
 
-            for oid, cname in con.execute(
-                "SELECT org_id, canonical_name FROM b_orgs "
-                "WHERE status = 'active' AND audience = 'publishable'"
-            ).fetchall():
-                prim = prim_by_org.get(str(oid))
-                if prim is None:
-                    continue
-                nn = normalize_name(str(cname or ""))
-                if nn:
-                    by_norm_name.setdefault(nn, []).append(prim)
+            if has_orgs:
+                anchor_sql = f"""
+                    SELECT DISTINCT i.source_system, i.source_identifier
+                    FROM b_ids AS i
+                    {redir_join}
+                    JOIN b_orgs AS o ON o.org_id = {res_org}
+                    WHERE i.entity_kind = 'organization'
+                      AND i.org_id IS NOT NULL
+                      AND i.source_system IN ('lei', 'fed_rssd')
+                      {id_aud_filter}
+                      AND o.status IN ('active', 'inactive')
+                      AND o.audience = 'publishable'
+                      {not_superseded}
+                """
+            else:
+                anchor_sql = f"""
+                    SELECT DISTINCT i.source_system, i.source_identifier
+                    FROM b_ids AS i
+                    WHERE i.entity_kind = 'organization'
+                      AND i.org_id IS NOT NULL
+                      AND i.source_system IN ('lei', 'fed_rssd')
+                      {id_aud_filter}
+                """
+            cur = con.execute(anchor_sql)
+            while batch := cur.fetchmany(_PARQUET_STREAM_BATCH_ROWS):
+                for ssys, sid in batch:
+                    if not sid:
+                        continue
+                    if ssys == "lei":
+                        existing_leis.add(str(sid).upper())
+                    elif ssys == "fed_rssd":
+                        existing_rssds.add(str(sid))
+
+            if has_orgs:
+                cur = con.execute(
+                    f"""
+                    SELECT {res_org} AS resolved_org_id, i.source_identifier
+                    FROM b_ids AS i
+                    {redir_join}
+                    JOIN b_orgs AS o ON o.org_id = {res_org}
+                    WHERE i.entity_kind = 'organization'
+                      AND i.source_system = 'cms_ccn'
+                      AND i.org_id IS NOT NULL
+                      AND o.status = 'active'
+                      AND o.audience = 'publishable'
+                      {not_superseded}
+                    """
+                )
+                while batch := cur.fetchmany(_PARQUET_STREAM_BATCH_ROWS):
+                    for oid, ccn in batch:
+                        prim = prim_by_org.get(str(oid))
+                        if prim and ccn:
+                            by_ccn.setdefault(str(ccn).upper(), []).append(prim)
+
+                cur = con.execute(
+                    f"""
+                    SELECT o.org_id, o.canonical_name
+                    FROM b_orgs AS o
+                    WHERE o.status = 'active'
+                      AND o.audience = 'publishable'
+                      {not_superseded}
+                    """
+                )
+                while batch := cur.fetchmany(_PARQUET_STREAM_BATCH_ROWS):
+                    for oid, cname in batch:
+                        prim = prim_by_org.get(str(oid))
+                        if prim is None:
+                            continue
+                        nn = normalize_name(str(cname or ""))
+                        if nn:
+                            by_norm_name.setdefault(nn, []).append(prim)
     finally:
         con.close()
 
     unique_by_name = {k: v[0] for k, v in by_norm_name.items() if len(set(v)) == 1}
     unique_by_ccn = {k: v[0] for k, v in by_ccn.items() if len(set(v)) == 1}
-    return unique_by_name, unique_by_ccn, existing_leis
+    return unique_by_name, unique_by_ccn, existing_leis, existing_rssds
 
 
 def _extract_os_identifiers(raw_ids: str) -> tuple[str | None, str | None]:
@@ -526,7 +905,7 @@ class CcByNcPublicConnector:
     name: str = "cc_by_nc_sources"
     version: str = "3c.1.0"
     export_tier: ExportTier = "public_clean"
-    mint_tier: MintTier = "tier2_ref"
+    mint_tier: MintTier = "hybrid"
     statutory_wall_attestation: StatutoryWallAttestation = field(
         default_factory=lambda: StatutoryWallAttestation(
             excludes_52_usc_30111_a_4=True,
@@ -602,13 +981,79 @@ class CcByNcPublicConnector:
             verify_input_pin(pin)
             resolved_pins.append((pin_key, src_key, pin))
 
-        unique_by_name, unique_by_ccn, existing_leis = _probe_base_lookup(ctx.base_tables)
+        cand_leis, cand_rssds, cand_ccns, cand_norm_names = _collect_candidate_keys(
+            resolved_pins, max_rows_per_pin=self.max_rows_per_pin
+        )
+        unique_by_name, unique_by_ccn, existing_leis, existing_rssds = _probe_base_lookup(
+            ctx.base_tables,
+            candidate_leis=cand_leis,
+            candidate_rssds=cand_rssds,
+            candidate_ccns=cand_ccns,
+            candidate_norm_names=cand_norm_names,
+            scratch_dir=ctx.scratch_dir,
+        )
 
-        obs_by_key: dict[str, dict[str, Any]] = {}
+        # Canonically keyed by (anchor_system, anchor_identifier) across ALL sub-sources
+        # so OpenSanctions and Philly Fed HMDA NEVER emit conflicting entity_obs for the same anchor.
+        obs_by_key: dict[tuple[str, str], dict[str, Any]] = {}
+        minted_anchors: set[tuple[str, str]] = set()
         id_claims: dict[tuple[str, str, str, str], dict[str, Any]] = {}
         rel_agg: dict[tuple[str, str, str, str, date], dict[str, Any]] = {}
         label_claims: dict[tuple[str, str, str, str], dict[str, Any]] = {}
         used_pins: list[ConnectorInputPin] = []
+
+        def _register_minted_obs(
+            *,
+            anchor_sys: str,
+            anchor_id: str,
+            canonical_name: str,
+            role_or_kind: str,
+            country: str | None,
+            vfrom: date,
+            pin_sha: str,
+            ev_locator: str,
+        ) -> None:
+            key = (anchor_sys, anchor_id)
+            existing_obs = obs_by_key.get(key)
+            if existing_obs is None:
+                obs_by_key[key] = {
+                    "obs_key": f"ccbync:{anchor_sys}:{anchor_id}",
+                    "entity_kind": "organization",
+                    "anchor_system": anchor_sys,
+                    "anchor_identifier": anchor_id,
+                    "canonical_name": canonical_name,
+                    "normalized_name": normalize_name(canonical_name) or canonical_name.lower(),
+                    "role_or_kind": role_or_kind,
+                    "parent_anchor_system": None,
+                    "parent_anchor_identifier": None,
+                    "state": None,
+                    "country": country,
+                    "birth_year": None,
+                    "status": "active",
+                    "audience": "publishable",
+                    "mint_tier": "tier2_ref",
+                    "source_sha256": pin_sha,
+                    "evidence_locator": ev_locator,
+                }
+                minted_anchors.add(key)
+                return
+            alt_name = canonical_name.strip()
+            cur_name = str(existing_obs["canonical_name"]).strip()
+            if alt_name and alt_name != cur_name:
+                label_claims.setdefault(
+                    (anchor_sys, anchor_id, "alias", alt_name),
+                    {
+                        "entity_kind": "organization",
+                        "anchor_system": anchor_sys,
+                        "anchor_identifier": anchor_id,
+                        "label_kind": "alias",
+                        "label": alt_name,
+                        "tenure": 0,
+                        "valid_from": vfrom,
+                        "valid_through": None,
+                        "source_sha256": pin_sha,
+                    },
+                )
 
         attribution_sources: list[dict[str, Any]] = []
         ddg_domain_records: list[dict[str, Any]] = []
@@ -649,7 +1094,7 @@ class CcByNcPublicConnector:
                         rows_dropped_privacy += 1
                         continue
 
-                    os_id = clean_text(ci.get("id"))
+                    os_id = _scrub_pii(ci.get("id"), max_len=120)
                     lei, oc_id = _extract_os_identifiers(clean_text(ci.get("identifiers")))
                     sanctions_txt = _scrub_pii(ci.get("sanctions"), max_len=120)
                     prog_ids = _scrub_pii(ci.get("program_ids"), max_len=100)
@@ -673,50 +1118,39 @@ class CcByNcPublicConnector:
                     anchor_sys: str | None = None
                     anchor_id: str | None = None
                     if lei is not None:
-                        anchor_sys, anchor_id = "lei", lei
-                        if ctx.allow_tier2_mint and lei not in existing_leis:
-                            ok = f"ccbync-os:lei:{lei}"
-                            obs_by_key.setdefault(
-                                ok,
-                                {
-                                    "obs_key": ok,
-                                    "entity_kind": "organization",
-                                    "anchor_system": "lei",
-                                    "anchor_identifier": lei,
-                                    "canonical_name": name,
-                                    "normalized_name": normalize_name(name) or name.lower(),
-                                    "role_or_kind": "sanctioned_or_watched_organization",
-                                    "parent_anchor_system": None,
-                                    "parent_anchor_identifier": None,
-                                    "state": None,
-                                    "country": None,
-                                    "birth_year": None,
-                                    "status": "active",
-                                    "audience": "publishable",
-                                    "mint_tier": "tier2_ref",
-                                    "source_sha256": pin.sha256,
-                                    "evidence_locator": nc_locator,
-                                },
+                        lei_in_base = lei in existing_leis
+                        if ctx.allow_tier2_mint and not lei_in_base:
+                            _register_minted_obs(
+                                anchor_sys="lei",
+                                anchor_id=lei,
+                                canonical_name=name,
+                                role_or_kind="sanctioned_or_watched_organization",
+                                country=None,
+                                vfrom=vfrom,
+                                pin_sha=pin.sha256,
+                                ev_locator=nc_locator,
                             )
-                        if oc_id is not None:
-                            id_claims.setdefault(
-                                ("lei", lei, "opencorporates_id", oc_id),
-                                {
-                                    "entity_kind": "organization",
-                                    "anchor_system": "lei",
-                                    "anchor_identifier": lei,
-                                    "source_system": "opencorporates_id",
-                                    "source_identifier": oc_id,
-                                    "is_primary": False,
-                                    "valid_from": vfrom,
-                                    "valid_through": None,
-                                    "audience": "publishable",
-                                    "evidence_grade": "E3",
-                                    "method_version": CC_BY_NC_METHOD_VERSION,
-                                    "source_sha256": pin.sha256,
-                                    "evidence_locator": nc_locator,
-                                },
-                            )
+                        if lei_in_base or ("lei", lei) in minted_anchors:
+                            anchor_sys, anchor_id = "lei", lei
+                            if oc_id is not None:
+                                id_claims.setdefault(
+                                    ("lei", lei, "opencorporates_id", oc_id),
+                                    {
+                                        "entity_kind": "organization",
+                                        "anchor_system": "lei",
+                                        "anchor_identifier": lei,
+                                        "source_system": "opencorporates_id",
+                                        "source_identifier": oc_id,
+                                        "is_primary": False,
+                                        "valid_from": vfrom,
+                                        "valid_through": None,
+                                        "audience": "publishable",
+                                        "evidence_grade": "E3",
+                                        "method_version": CC_BY_NC_METHOD_VERSION,
+                                        "source_sha256": pin.sha256,
+                                        "evidence_locator": nc_locator,
+                                    },
+                                )
 
                     if sanctions_txt or prog_ids:
                         if anchor_sys is not None and anchor_id is not None:
@@ -856,7 +1290,11 @@ class CcByNcPublicConnector:
                     case_id = _scrub_pii(ci.get("case_id"), max_len=60)
                     parsed_uva_dt = (
                         parse_iso_date(ci.get("date") or ci.get("judgment_date") or ci.get("plea_date"), min_year=1950, max_year=2100)
-                        or parse_date(ci.get("date"), min_date=date(1950, 1, 1))
+                        or parse_date(
+                            ci.get("date"),
+                            min_date=date(1950, 1, 1),
+                            max_date=date(2100, 12, 31),
+                        )
                     )
                     vfrom = parsed_uva_dt if parsed_uva_dt is not None else ctx.as_of
                     uva_vbasis = "stated" if parsed_uva_dt is not None else "observed_span"
@@ -954,30 +1392,24 @@ class CcByNcPublicConnector:
                     }
                     ev_loc = f"cc-by-nc:philly_fed_hmda@sha256:{pin.sha256}#{compact_json(loc_payload)}"
 
-                    if ctx.allow_tier2_mint and not (anchor_sys == "lei" and anchor_id in existing_leis):
-                        ok = f"ccbync-hmda:{anchor_sys}:{anchor_id}"
-                        obs_by_key.setdefault(
-                            ok,
-                            {
-                                "obs_key": ok,
-                                "entity_kind": "organization",
-                                "anchor_system": anchor_sys,
-                                "anchor_identifier": anchor_id,
-                                "canonical_name": name,
-                                "normalized_name": normalize_name(name) or name.lower(),
-                                "role_or_kind": "hmda_reporting_lender",
-                                "parent_anchor_system": None,
-                                "parent_anchor_identifier": None,
-                                "state": None,
-                                "country": "US",
-                                "birth_year": None,
-                                "status": "active",
-                                "audience": "publishable",
-                                "mint_tier": "tier2_ref",
-                                "source_sha256": pin.sha256,
-                                "evidence_locator": ev_loc,
-                            },
+                    anchor_in_base = (
+                        (anchor_sys == "lei" and anchor_id in existing_leis)
+                        or (anchor_sys == "fed_rssd" and anchor_id in existing_rssds)
+                    )
+                    if ctx.allow_tier2_mint and not anchor_in_base:
+                        _register_minted_obs(
+                            anchor_sys=anchor_sys,
+                            anchor_id=anchor_id,
+                            canonical_name=name,
+                            role_or_kind="hmda_reporting_lender",
+                            country="US",
+                            vfrom=vfrom,
+                            pin_sha=pin.sha256,
+                            ev_locator=ev_loc,
                         )
+
+                    if not (anchor_in_base or (anchor_sys, anchor_id) in minted_anchors):
+                        continue
 
                     if valid_lei is not None and valid_rssd is not None:
                         id_claims.setdefault(

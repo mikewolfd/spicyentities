@@ -357,3 +357,109 @@ def test_audit_public_export_dir_catches_planted_statutory_enclave_internal_and_
         fh.write('{"source":"littlesis_enclave_tail"}\n')
     with pytest.raises(PublicExportContaminationError, match="enclave_contamination"):
         audit_public_export_dir(d8_long)
+
+
+def test_audit_public_export_dir_zero_false_positives_on_legit_names_and_leis(tmp_path: Path) -> None:
+    """ADVISORY #3 regression: legit org names & ISO LEIs pass cleanly while provenance leaks fail closed."""
+    clean_dir = tmp_path / "clean_legit_pub"
+    clean_dir.mkdir()
+    pq.write_table(
+        pa.table(
+            {
+                "org_id": ["org:1000000000000001", "org:1000000000000002"],
+                "canonical_name": ["MARQUETTE UNIVERSITY", "ITContingency, LLC"],
+                "org_kind": ["university", "sam_registrant"],
+                "status": ["active", "active"],
+                "audience": ["publishable", "publishable"],
+            }
+        ),
+        clean_dir / "organizations.parquet",
+    )
+    pq.write_table(
+        pa.table(
+            {
+                "entity_id": ["org:1000000000000001", "org:1000000000000002"],
+                "label_kind": ["canonical", "canonical"],
+                "label": ["MARQUETTE UNIVERSITY", "ITContingency, LLC"],
+                "entity_kind": ["organization", "organization"],
+            }
+        ),
+        clean_dir / "entity_labels.parquet",
+    )
+    pq.write_table(
+        pa.table(
+            {
+                "entity_kind": ["organization", "organization"],
+                "org_id": ["org:1000000000000001", "org:1000000000000002"],
+                "source_system": ["lei", "lei"],
+                "source_identifier": ["549300T0RPKKICIJCJ96", "5493004PJICIJEFVY428"],
+                "is_primary": [True, True],
+                "audience": ["publishable", "publishable"],
+            }
+        ),
+        clean_dir / "entity_identifiers.parquet",
+    )
+    pq.write_table(
+        pa.table(
+            {
+                "source_id": ["organizations", "organizations"],
+                "title": ["MARQUETTE UNIVERSITY", "ITContingency, LLC"],
+                "summary": ["MARQUETTE UNIVERSITY (university)", "ITContingency, LLC (sam_registrant)"],
+                "body": ["MARQUETTE UNIVERSITY university active", "ITContingency LLC active"],
+                "canonical_name": ["MARQUETTE UNIVERSITY", "ITContingency, LLC"],
+                "identifier_schemes": pa.array([["lei"], ["lei"]], type=pa.list_(pa.string())),
+                "identifiers": pa.array(
+                    [
+                        ["org:1000000000000001", "lei:549300T0RPKKICIJCJ96", "549300T0RPKKICIJCJ96"],
+                        ["org:1000000000000002", "lei:5493004PJICIJEFVY428", "5493004PJICIJEFVY428"],
+                    ],
+                    type=pa.list_(pa.string()),
+                ),
+            }
+        ),
+        clean_dir / "search_entities.parquet",
+    )
+    pq.write_table(
+        pa.table(
+            {
+                "relationship_key": ["lei:549300T0RPKKICIJCJ96|gleif_direct_parent|lei:5493004PJICIJEFVY428"],
+                "subject_system": ["lei"],
+                "subject_identifier": ["549300T0RPKKICIJCJ96"],
+                "object_system": ["lei"],
+                "object_identifier": ["5493004PJICIJEFVY428"],
+                "role_detail": ["affiliation=Marquette University"],
+                "asserted_by": ["gleif:rr-cdf"],
+                "audience": ["publishable"],
+            }
+        ),
+        clean_dir / "projected_relationships.parquet",
+    )
+
+    rep_clean = audit_public_export_dir(clean_dir)
+    assert rep_clean.clean is True
+    assert rep_clean.findings == ()
+
+    # Every provenance / audience leak MUST still fail closed!
+    planted_cases = [
+        ("ev_icij", {"evidence_locator": ["icij:offshore-leaks#1"], "audience": ["publishable"]}, "enclave_contamination"),
+        ("sys_littlesis", {"source_system": ["littlesis"], "source_identifier": ["12345"], "audience": ["publishable"]}, "enclave_contamination"),
+        ("asserter_marquette", {"asserter": ["marquette:pe"], "audience": ["publishable"]}, "enclave_contamination"),
+        ("ev_fec", {"evidence_locator": ["fec_receipts#1"], "audience": ["publishable"]}, "statutory_52_usc_30111_a_4"),
+        (
+            "list_scheme",
+            {"identifier_schemes": pa.array([["littlesis"]], type=pa.list_(pa.string())), "audience": ["publishable"]},
+            "enclave_contamination",
+        ),
+        (
+            "list_ident_prefix",
+            {"identifiers": pa.array([["icij:10000001"]], type=pa.list_(pa.string())), "audience": ["publishable"]},
+            "enclave_contamination",
+        ),
+        ("aud_internal", {"org_id": ["org:1000000000000001"], "audience": ["internal_evidence_only"]}, "internal_audience_leak"),
+    ]
+    for case_name, cols_dict, expected_cat in planted_cases:
+        d_bad = tmp_path / f"bad_{case_name}"
+        d_bad.mkdir()
+        pq.write_table(pa.table(cols_dict), d_bad / "table.parquet")
+        with pytest.raises(PublicExportContaminationError, match=expected_cat):
+            audit_public_export_dir(d_bad)

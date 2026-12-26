@@ -40,6 +40,7 @@ import csv
 import hashlib
 import json
 import re
+import sys
 from collections.abc import Iterator, Mapping
 from dataclasses import dataclass, field
 from datetime import date, datetime
@@ -86,11 +87,25 @@ from spicyentities.connectors._wavec_common import (
     has_corporate_or_institutional_marker,
     is_natural_person_or_placeholder_org,
 )
+from spicyentities.connectors.state_lobbying_and_travel import (
+    STATE_LEGISLATURE_OFFICIAL_NAMES,
+)
 from spicyentities.names import normalize_name
 
 STATE_LOBBYING_40_METHOD_VERSION = "state-lobbying-40-connector@1.0"
 STATE_LOBBYING_40_ASSERTER = "state-lobbying:filings"
 MIN_SPOT_RECONCILIATION_ROWS = 25
+_CSV_FIELD_SIZE_LIMIT = min(sys.maxsize, 10 * 1024 * 1024)
+_PARQUET_STREAM_BATCH_ROWS = 10_000
+
+
+def _ensure_csv_field_size_limit() -> None:
+    """Safely raise Python's CSV field-size ceiling to 10 MiB before reading wide CSV fields."""
+    if csv.field_size_limit() < _CSV_FIELD_SIZE_LIMIT:
+        try:
+            csv.field_size_limit(_CSV_FIELD_SIZE_LIMIT)
+        except OverflowError:
+            csv.field_size_limit(min(_CSV_FIELD_SIZE_LIMIT, (1 << 31) - 1))
 
 _STATE_CODE_RE = re.compile(r"^[a-z]{2}$")
 _SLOB_FIRM_RE = re.compile(r"^slob-firm:[a-z]{2}:[a-z0-9_.-]{1,48}$")
@@ -627,14 +642,21 @@ def _iter_lobbying_records(
     emitted = 0
 
     if nl.endswith(".parquet"):
-        con = open_bounded_duckdb()
+        con = open_bounded_duckdb(preserve_insertion_order=True)
         try:
             register_parquet_view(con, "lob_pq", p, reject_symlinks=True, require_file=True)
             cols = [str(r[0]) for r in con.execute("DESCRIBE lob_pq").fetchall()]
             _check_lob_columns(pin_key, cols)
             sql = "SELECT * FROM lob_pq" + (f" LIMIT {int(max_rows)}" if max_rows is not None else "")
-            for idx, tup in enumerate(con.execute(sql).fetchall(), start=1):
-                yield f"parquet:row={idx}", _strip_pii_columns(dict(zip(cols, tup, strict=True)))
+            reader = con.execute(sql).to_arrow_reader(batch_size=_PARQUET_STREAM_BATCH_ROWS)
+            idx = 0
+            try:
+                for batch in reader:
+                    for row in batch.to_pylist():
+                        idx += 1
+                        yield f"parquet:row={idx}", _strip_pii_columns(row)
+            finally:
+                reader.close()
         finally:
             con.close()
         return
@@ -677,6 +699,7 @@ def _iter_lobbying_records(
                 yield f"json:item={idx}", _strip_pii_columns(obj)
         return
 
+    _ensure_csv_field_size_limit()
     fh_ctx = open_bounded_gzip_text(p, encoding="utf-8-sig") if nl.endswith(".gz") else p.open("rt", encoding="utf-8-sig", errors="replace", newline="")
     with fh_ctx as fh:
         reader = csv.DictReader(fh)
@@ -782,7 +805,11 @@ def _extract_names_and_bill(
     )
     parsed_d = parse_iso_date(raw_date, min_year=1950, max_year=2100)
     if parsed_d is None:
-        parsed_d = parse_date(raw_date, min_date=date(1950, 1, 1))
+        parsed_d = parse_date(
+            raw_date,
+            min_date=date(1950, 1, 1),
+            max_date=date(2100, 12, 31),
+        )
     if parsed_d is not None:
         vfrom, vbasis = parsed_d, "stated"
     else:
@@ -794,6 +821,68 @@ def _extract_names_and_bill(
             vfrom, vbasis = as_of, "observed_span"
 
     return (st, firm_name, client_name, lob_name, bill_ref, vfrom, vbasis)
+
+
+def _probe_existing_state_legislatures(base_tables: Mapping[str, Path]) -> set[str]:
+    """Return existing active/inactive publishable ``state-leg:us-<st>`` identifiers in ``base_tables``."""
+    ids_path = base_tables.get("linked/entity-identifiers")
+    orgs_path = base_tables.get("linked/organizations")
+    redir_path = base_tables.get("linked/entity-redirects")
+    if not ids_path or not Path(ids_path).is_file():
+        return set()
+
+    existing: set[str] = set()
+    con = open_bounded_duckdb()
+    try:
+        register_parquet_view(con, "b_ids", Path(ids_path), reject_symlinks=True, require_file=True)
+        id_cols = {str(r[0]).lower() for r in con.execute("DESCRIBE b_ids").fetchall()}
+        id_aud_filter = "AND i.audience = 'publishable'" if "audience" in id_cols else ""
+        has_redir = bool(redir_path and Path(redir_path).is_file())
+        if has_redir:
+            assert redir_path is not None
+            register_parquet_view(con, "b_redir", Path(redir_path), reject_symlinks=True, require_file=True)
+            redir_join = "LEFT JOIN b_redir AS r ON r.superseded_id = i.org_id"
+            res_org = "COALESCE(r.current_id, i.org_id)"
+            not_superseded = (
+                "AND NOT EXISTS (SELECT 1 FROM b_redir AS r2 WHERE r2.superseded_id = o.org_id)"
+            )
+        else:
+            redir_join = ""
+            res_org = "i.org_id"
+            not_superseded = ""
+
+        if orgs_path and Path(orgs_path).is_file():
+            register_parquet_view(con, "b_orgs", Path(orgs_path), reject_symlinks=True, require_file=True)
+            sql = f"""
+                SELECT DISTINCT i.source_identifier
+                FROM b_ids AS i
+                {redir_join}
+                JOIN b_orgs AS o ON o.org_id = {res_org}
+                WHERE i.entity_kind = 'organization'
+                  AND i.org_id IS NOT NULL
+                  AND i.source_system = 'state_legislature'
+                  {id_aud_filter}
+                  AND o.status IN ('active', 'inactive')
+                  AND o.audience = 'publishable'
+                  {not_superseded}
+            """
+        else:
+            sql = f"""
+                SELECT DISTINCT i.source_identifier
+                FROM b_ids AS i
+                WHERE i.entity_kind = 'organization'
+                  AND i.org_id IS NOT NULL
+                  AND i.source_system = 'state_legislature'
+                  {id_aud_filter}
+            """
+        cur = con.execute(sql)
+        while batch := cur.fetchmany(_PARQUET_STREAM_BATCH_ROWS):
+            for (ident,) in batch:
+                if ident:
+                    existing.add(str(ident))
+    finally:
+        con.close()
+    return existing
 
 
 @dataclass(frozen=True, slots=True)
@@ -933,6 +1022,7 @@ class StateLobbying40Connector:
                 )
             used_pins.append(pin)
 
+        existing_state_legs = _probe_existing_state_legislatures(ctx.base_tables)
         obs_by_key: dict[str, dict[str, Any]] = {}
         rel_agg: dict[tuple[str, str, str, str, str, date], dict[str, Any]] = {}
 
@@ -1134,16 +1224,20 @@ class StateLobbying40Connector:
                 if bill_ref and (client_id is not None or firm_id is not None):
                     leg_id = f"state-leg:us-{st}"
                     if _STATE_LEG_RE.fullmatch(leg_id):
-                        _ensure_obs(
-                            entity_kind="organization",
-                            anchor_system="state_legislature",
-                            anchor_identifier=leg_id,
-                            canonical_name=f"{st_upper} State Legislature",
-                            role_or_kind="state_legislature",
-                            state_upper=st_upper,
-                            source_sha256=pin.sha256,
-                            ev_locator=ev_locator,
-                        )
+                        if leg_id not in existing_state_legs:
+                            leg_name = STATE_LEGISLATURE_OFFICIAL_NAMES.get(
+                                st_upper, f"{st_upper} State Legislature"
+                            )
+                            _ensure_obs(
+                                entity_kind="organization",
+                                anchor_system="state_legislature",
+                                anchor_identifier=leg_id,
+                                canonical_name=leg_name,
+                                role_or_kind="state_legislative_body",
+                                state_upper=st_upper,
+                                source_sha256=pin.sha256,
+                                ev_locator=ev_locator,
+                            )
                         actor_sys = "state_lobbying_client" if client_id is not None else "state_lobbying_firm"
                         actor_id = client_id if client_id is not None else firm_id
                         assert actor_id is not None

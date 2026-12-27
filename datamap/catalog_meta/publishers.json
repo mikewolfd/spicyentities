@@ -46,11 +46,11 @@
     "other_federal": {"name": "Other federal records: .gov domains, E-Rate, FARA, the Plum Book and the Toxics Release Inventory"},
     "state_business": {"name": "State business registries"},
     "state_registries": {"name": "State business and lobbying registries"},
-    "scorecards": {"name": "Groups that rate members of Congress", "url": "https://github.com/mikewolfd/spicy-regs/blob/main/docs/tables/scorecard_publishers.md"},
+    "scorecards": {"name": "Groups that rate members of Congress", "url": "https://ddk.spicygov.ai/?catalog=spicygov&dataset=scorecard-publishers"},
     "data_and_democracy": {"name": "Data & Democracy (election offices and vendors)"},
     "data_and_democracy_places": {"name": "Data & Democracy (state and county lists)"},
     "census": {"name": "U.S. Census Bureau", "url": "https://www.census.gov/programs-surveys/geography/technical-documentation/county-changes.html"},
-    "spicygov_reviews": {"name": "SpicyGov (reviewed matches between people)", "url": "https://github.com/mikewolfd/spicy-regs/blob/main/docs/tables/person_identity_decisions.md"}
+    "spicygov_reviews": {"name": "SpicyGov (reviewed matches between people)", "url": "https://ddk.spicygov.ai/?catalog=spicygov&dataset=person-identity-decisions"}
   },
   "tables": {
     "people": ["congress_legislators", "congress_gov", "fjc", "courtlistener", "fec", "lda", "sec", "openstates", "congressional_tech", "opm"],

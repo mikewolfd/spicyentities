@@ -3,21 +3,29 @@
 from __future__ import annotations
 
 from datetime import date
+from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
+import pyarrow as pa
+import pyarrow.parquet as pq
 import pytest
 
 from spicyentities.acquisitions.nominations import (
+    NOM_APPOINTED_METHOD,
+    end_base_appointments,
     is_confirmed_nomination,
     parse_nomination_description,
 )
 from spicyentities.acquisitions.succession import (
+    SUCCESSION_METHOD,
     AppointmentEnd,
     appointment_ends,
     judge_service_ends,
     office_of,
     parse_predecessor,
 )
+from spicyentities.connectors.ferc_561_fed_boards import FERC_FED_FVRA_METHOD_VERSION
 
 CONFIRMED = "Confirmed by the Senate by Voice Vote."
 RETURNED = "Returned to the President."
@@ -191,3 +199,62 @@ def test_judges_follow_their_service_record() -> None:
         "111-pn-2": None,
         "111-pn-3": AppointmentEnd(date(2019, 1, 1), "fjc-service", "3:2010-04-01"),
     }
+
+
+def _bundle(*nominations: dict[str, Any]) -> SimpleNamespace:
+    empty = pa.array([], pa.string())
+    return SimpleNamespace(
+        parsed_nominations=pa.Table.from_pylist(list(nominations)),
+        nom_fjc_links=pa.table({"nomination_id": empty, "target_identifier": empty}),
+        appointed_to_edges=pa.table({"subject_identifier": empty}),
+    )
+
+
+def _edge(nid: str, start: date, locator: str, method: str = NOM_APPOINTED_METHOD, **changes: Any) -> dict[str, Any]:
+    return {
+        "relationship_type": "appointed_to", "subject_identifier": nid, "object_system": "federal_agencies",
+        "object_identifier": "agency", "valid_from": start, "valid_through": None, "method_version": method,
+        "evidence_locator": locator, "asserted_by": "congress:nominations", **changes,
+    }
+
+
+EDGE_SCHEMA = pa.schema([
+    (name, pa.date32() if name.startswith("valid_") else pa.string()) for name in _edge("n", date(2020, 1, 1), "l")
+])
+
+
+def test_a_base_snapshot_gets_the_ends_it_was_built_without(tmp_path: Path) -> None:
+    patel = _row("119-pn-1", PATEL + ", vice Christopher A. Wray, resigned", date(2025, 1, 20), date(2025, 2, 20))
+    gao = FERC_FED_FVRA_METHOD_VERSION
+    rows = [
+        _edge("115-pn-715", date(2017, 8, 1), "n#1"),
+        _edge("119-pn-1", date(2025, 2, 20), "n#2"),
+        # GAO repeats Wray's appointment, dated from his nomination.
+        _edge("115-pn-715", date(2017, 6, 26), "g#1", gao),
+        # Too long before the confirmation, another agency, and acting service are not that appointment.
+        _edge("115-pn-715", date(2015, 1, 1), "g#2", gao),
+        _edge("115-pn-715", date(2017, 6, 26), "g#3", gao, object_identifier="other"),
+        _edge("115-pn-715", date(2017, 6, 26), "g#4", gao, asserted_by="opm:plum-book"),
+    ]
+    path = tmp_path / "entity-relationships.parquet"
+    pq.write_table(pa.Table.from_pylist(rows, schema=EDGE_SCHEMA), path, row_group_size=2)
+    bundle = _bundle(WRAY, patel)
+    assert end_base_appointments(path, bundle) == {"named-departed": 1, "none": 1, "gao:named-departed": 1, "gao:none": 2}
+    ended = {"valid_through": date(2025, 1, 20), "method_version": SUCCESSION_METHOD}
+    after = pq.read_table(path)
+    assert after.schema.equals(EDGE_SCHEMA)
+    assert after.to_pylist() == [
+        {**rows[0], **ended, "evidence_locator": "n#1;ended-by=named-departed:119-pn-1"}, rows[1],
+        {**rows[2], **ended, "evidence_locator": "g#1;ended-by=named-departed:119-pn-1"}, *rows[3:],
+    ]
+    assert end_base_appointments(path, bundle) == {"none": 1, "gao:none": 2}
+    assert [p.name for p in tmp_path.iterdir()] == [path.name]
+
+
+def test_a_gao_record_that_fits_two_appointments_stays_open(tmp_path: Path) -> None:
+    second = {**WRAY, "nomination_id": "115-pn-900", "latest_action_date": date(2017, 12, 1)}
+    path = tmp_path / "entity-relationships.parquet"
+    row = _edge("115-pn-715", date(2017, 6, 26), "g#1", FERC_FED_FVRA_METHOD_VERSION)
+    pq.write_table(pa.Table.from_pylist([row], schema=EDGE_SCHEMA), path)
+    patel = _row("119-pn-1", PATEL + ", vice Christopher A. Wray, resigned", date(2025, 1, 20), date(2025, 2, 20))
+    assert end_base_appointments(path, _bundle(WRAY, second, patel)) == {"gao:none": 1}

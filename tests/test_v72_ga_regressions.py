@@ -46,7 +46,7 @@ def test_seed_v72_version_and_production_docspec_limits() -> None:
 
     from spicyentities import build, entity_graph, publish_public
 
-    assert SEED_VERSION == "seed-v73"
+    assert SEED_VERSION == "seed-v74"
     assert "phase_cache_dir" in inspect.signature(build.build_seed_release).parameters
     assert SEED_JOB_LIMITS["memory_bytes"] >= 24 << 30
     assert SEED_JOB_LIMITS["scratch_bytes"] >= 32 << 30

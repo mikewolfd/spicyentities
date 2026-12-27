@@ -373,8 +373,27 @@ class OpmPlumConnector:
                 ORDER BY position_record_id ASC
                 """
             ).fetchall()
+            source_formats = (
+                {str(r[0]) for r in con.execute(f"SELECT DISTINCT {plum_cols['source_format']} FROM plum_raw").fetchall()}
+                if "source_format" in plum_cols
+                else set()
+            )
         finally:
             con.close()
+
+        # OPM's export lists people who have left beside those who serve. Without its status an extract
+        # shows every one of them as serving, so refuse it instead of publishing departed officials as current.
+        if (
+            "opm_spa_csv" in source_formats
+            and "position_status" not in plum_cols
+            and not any(
+                {"position_status", "Position Status"} & _parse_source_locator(row[9]).keys() for row in rows
+            )
+        ):
+            raise ValueError(
+                "opm_plum_positions has no position_status, so departed appointees cannot be told from current ones; "
+                "rebuild it with OPM's Position Status and Vacate Date"
+            )
 
         entity_obs_by_anchor: dict[str, dict[str, Any]] = {}
         rel_claim_by_key: dict[

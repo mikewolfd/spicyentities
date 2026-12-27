@@ -1653,6 +1653,7 @@ def test_wave3_cross_stream_end_to_end_engine_guards_alpha_icon_v2_csr_freeze_an
                 "expiration_date": None,
                 "publication_date": "2024-12-01",
                 "source_format": "opm_spa_csv",
+                "position_status": "Filled",
                 "source_locator_json": "{}",
             },
             {
@@ -1667,6 +1668,7 @@ def test_wave3_cross_stream_end_to_end_engine_guards_alpha_icon_v2_csr_freeze_an
                 "expiration_date": None,
                 "publication_date": "2024-12-01",
                 "source_format": "opm_spa_csv",
+                "position_status": "Filled",
                 "source_locator_json": "{}",
             },
         ]),

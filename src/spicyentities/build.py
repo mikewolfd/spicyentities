@@ -338,7 +338,9 @@ MATERIALIZED_RECIPE_IDS: frozenset[str] = frozenset({
 # publication (dropping legacy v1 monoliths and graph_nodes.node), R2 site-shards offloading,
 # and zstd-compressed Ring-1 Resolver v2 packs. Senate appointments also end when a later nomination
 # or the judge's service record shows the office was vacated (acquisitions/succession.py).
-SEED_VERSION = "seed-v73"
+# seed-v74 ends the Senate appointments that seed-v73 carried over open from its base snapshot, lets a publisher's
+# stated end close an appointment the base holds open, and calls appointments open or ended, not one-day events.
+SEED_VERSION = "seed-v74"
 # Pinned inputs that decide rows of a linked dataset without being any identifier's L1 record (R8).
 DECIDING_INPUTS: dict[str, tuple[str, ...]] = {
     "linked/organization-history": ("zz-organization-history",),
@@ -2001,6 +2003,20 @@ def _materialize_from_base_snapshot(
 
         s16_promo_stats = promote_base_sec_section16(tables_dir, as_of=as_of_date)
 
+    appointment_end_stats: dict[str, int] | None = None
+    if not is_fixture_snapshot:
+        # A base snapshot keeps the rows of the build that landed them, so rules added since must be applied here.
+        from spicyentities.acquisitions.nominations import end_base_appointments, load_nominations_bundle
+        from spicyentities.acquisitions.official_tenures import judge_services
+
+        pins = load_pins()
+        nominations = load_nominations_bundle(pins)
+        if nominations is None:
+            raise ValueError("The pinned nominations bundle is required to end the base snapshot's appointments")
+        appointment_end_stats = end_base_appointments(
+            tables_dir / "linked/entity-relationships.parquet", nominations, judge_services(pins)
+        )
+
     parquet_paths: dict[str, Path] = {}
     input_digests: dict[str, str] = {}
     row_counts: dict[str, int] = {}
@@ -2104,6 +2120,7 @@ def _materialize_from_base_snapshot(
                 "asOf": base.manifest.as_of,
                 "connectors": list(engine_res.connector_summaries),
                 **({"secSection16Promotion": s16_promo_stats} if s16_promo_stats is not None else {}),
+                **({"appointmentEnds": appointment_end_stats} if appointment_end_stats is not None else {}),
             },
             "scope": manifest_scope,
             "matchCoverage": match_coverage,

@@ -237,6 +237,15 @@ def compile_episodes(repo: Path, raw: Path, pins: Pins) -> tuple[pa.Table, Count
     return pa.Table.from_pylist(sorted(rows, key=lambda r: r["relationship_id"])), stats
 
 
+def judge_services(pins: Pins) -> list[tuple[str, str, date, date | None]]:
+    """Federal Judicial Center service records as (nid, court, commission date, end date)."""
+    return [
+        (r["subject_identifier"], r["object_identifier"], r["valid_from"], r["valid_through"])
+        for r in (pins.rows(PIN) if PIN in pins else ())
+        if r["relationship_type"] == "judge_of"
+    ]
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--legislators-git", required=True, type=Path)

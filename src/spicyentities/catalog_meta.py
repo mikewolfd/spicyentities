@@ -18,7 +18,8 @@ from typing import Any
 from spicyentities.paths import DATAMAP_ROOT
 
 DEFAULT_CATALOG_META_DIR: Path = DATAMAP_ROOT / "catalog_meta"
-DEFAULT_PUBLISHER_NAME = "SpicyEntities civic entity catalog"
+# The site refuses a dataset that names more publishers than this.
+MAX_PUBLISHERS = 20
 
 STATUTORY_BOUNDARIES_DISCLOSURE = (
     "Strictly publishable-only public slice: private individuals (internal_evidence_only), "
@@ -55,12 +56,20 @@ _TABLE_META_REQUIRED_STR_FIELDS: tuple[str, ...] = (
     "technical_notes",
 )
 _TABLE_META_ALLOWED_FIELDS: frozenset[str] = frozenset(
-    (*_TABLE_META_REQUIRED_STR_FIELDS, "publisher_name", "hosted_parquet")
+    (*_TABLE_META_REQUIRED_STR_FIELDS, "hosted_parquet")
 )
 
 
 class CatalogMetaError(ValueError):
     """Raised fail-closed when declarative catalog metadata is missing or invalid."""
+
+
+@dataclass(frozen=True, slots=True)
+class Publisher:
+    """An original source that a table's rows come from."""
+
+    name: str
+    url: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -80,7 +89,7 @@ class PublicTableMeta:
     limitations: str
     caution_summary: str
     technical_notes: str
-    publisher_name: str = DEFAULT_PUBLISHER_NAME
+    publishers: tuple[Publisher, ...]
     hosted_parquet: bool = True
 
 
@@ -172,6 +181,7 @@ def _parse_table_meta_map(
     raw: Any,
     *,
     variables: Mapping[str, str],
+    publishers: Mapping[str, tuple[Publisher, ...]],
     expected_hosted_parquet: bool,
     expected_layer: str | None = None,
     context: str,
@@ -222,16 +232,8 @@ def _parse_table_meta_map(
                 f"{context}[{table_key!r}].layer {str_values['layer']!r} != expected {expected_layer!r}"
             )
 
-        publisher_name = entry.get("publisher_name", DEFAULT_PUBLISHER_NAME)
-        if not isinstance(publisher_name, str) or not publisher_name:
-            raise CatalogMetaError(
-                f"{context}[{table_key!r}].publisher_name must be a non-empty string"
-            )
-        publisher_name = _expand_placeholders(
-            publisher_name,
-            variables,
-            context=f"{context}[{table_key!r}].publisher_name",
-        )
+        if table_key not in publishers:
+            raise CatalogMetaError(f"publishers.json names no source for {table_key!r}")
 
         hosted_parquet = entry.get("hosted_parquet", expected_hosted_parquet)
         if not isinstance(hosted_parquet, bool):
@@ -267,11 +269,41 @@ def _parse_table_meta_map(
             limitations=str_values["limitations"],
             caution_summary=str_values["caution_summary"],
             technical_notes=str_values["technical_notes"],
-            publisher_name=publisher_name,
+            publishers=publishers[table_key],
             hosted_parquet=hosted_parquet,
         )
 
     return parsed
+
+
+def _parse_publishers(raw: Any) -> dict[str, tuple[Publisher, ...]]:
+    """Read ``publishers.json``: each source once, then the sources of each table."""
+    context = "publishers.json"
+    raw = _require_exact_keys(raw, frozenset({"publishers", "tables"}), context=context)
+    known: dict[str, Publisher] = {}
+    for key, entry in raw["publishers"].items():
+        if not isinstance(entry, dict) or not {"name"} <= set(entry) <= {"name", "url"}:
+            raise CatalogMetaError(f"{context}.publishers[{key!r}] must have a name and may have a url")
+        name, url = entry["name"], entry.get("url")
+        if not isinstance(name, str) or not name.strip():
+            raise CatalogMetaError(f"{context}.publishers[{key!r}].name must be a non-empty string")
+        if "url" in entry and (not isinstance(url, str) or not url.startswith("https://")):
+            raise CatalogMetaError(f"{context}.publishers[{key!r}].url must be an https address")
+        known[key] = Publisher(name, url)
+
+    tables: dict[str, tuple[Publisher, ...]] = {}
+    for table, keys in raw["tables"].items():
+        if not isinstance(keys, list) or not 1 <= len(keys) <= MAX_PUBLISHERS:
+            raise CatalogMetaError(
+                f"{context}.tables[{table!r}] must name 1 to {MAX_PUBLISHERS} publishers"
+            )
+        unknown = [key for key in keys if key not in known]
+        if unknown or len(set(keys)) != len(keys):
+            raise CatalogMetaError(
+                f"{context}.tables[{table!r}] has unknown or repeated publishers: {unknown or keys}"
+            )
+        tables[table] = tuple(known[key] for key in keys)
+    return tables
 
 
 def _parse_dict_tuple(raw: Any, *, context: str) -> tuple[dict[str, Any], ...]:
@@ -412,10 +444,14 @@ def load_catalog_meta(
         "PUBLIC_BOUNDARIES": public_boundaries,
     }
 
+    publishers = _parse_publishers(
+        _read_json(root / "publishers.json", root_resolved=root_resolved)
+    )
     tables_raw = _read_json(root / "tables.json", root_resolved=root_resolved)
     public_table_meta = _parse_table_meta_map(
         tables_raw,
         variables=base_vars,
+        publishers=publishers,
         expected_hosted_parquet=True,
         context="tables.json",
     )
@@ -440,10 +476,15 @@ def load_catalog_meta(
     public_l1_source_meta = _parse_table_meta_map(
         upstream_raw["sources"],
         variables=upstream_vars,
+        publishers=publishers,
         expected_hosted_parquet=False,
         expected_layer="source",
         context="upstream_l1.json.sources",
     )
+
+    undeclared = set(publishers) - set(public_table_meta) - set(public_l1_source_meta)
+    if undeclared:
+        raise CatalogMetaError(f"publishers.json names unknown tables: {sorted(undeclared)}")
 
     overlap_tables = set(public_table_meta) & set(public_l1_source_meta)
     if overlap_tables:

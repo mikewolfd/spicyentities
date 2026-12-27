@@ -15,7 +15,6 @@
       "limitations": "${UPSTREAM_L1_NOT_REHOSTED} ${PUBLIC_BOUNDARIES}",
       "caution_summary": "This catalog describes the list but doesn't hold its rows.",
       "technical_notes": "Upstream bulk directory of U.S. Senators and Representatives keyed by Bioguide ID, supplying canonical legislator names, birth/death years, chamber, state, and party. Reference schema for the Bioguide legislator feed normalized into SpicyEntities people, entity-identifiers, and entity-labels. Schema and provenance metadata only — rows are hosted by the upstream federal publisher rather than re-hosted as Parquet in SpicyEntities.",
-      "publisher_name": "Office of the Historian, U.S. House of Representatives / congress-legislators",
       "hosted_parquet": false
     },
     "fjc_judges_ref": {
@@ -32,7 +31,6 @@
       "limitations": "${UPSTREAM_L1_NOT_REHOSTED} ${PUBLIC_BOUNDARIES}",
       "caution_summary": "This catalog describes the list but doesn't hold its rows.",
       "technical_notes": "Upstream bulk roster of Article III federal judges keyed by FJC NID, supplying judicial names, birth/death years, commission dates, and primary CourtListener court IDs. Reference schema for the FJC biographical feed normalized into SpicyEntities people, entity-identifiers, and entity-labels. Schema and provenance metadata only — rows are hosted by the upstream federal publisher rather than re-hosted as Parquet in SpicyEntities.",
-      "publisher_name": "Federal Judicial Center (FJC)",
       "hosted_parquet": false
     },
     "federal_agencies": {
@@ -49,7 +47,6 @@
       "limitations": "${UPSTREAM_L1_NOT_REHOSTED} ${PUBLIC_BOUNDARIES}",
       "caution_summary": "This catalog describes the list but doesn't hold its rows.",
       "technical_notes": "Canonical upstream roster of U.S. federal departments, independent agencies, and sub-tier bureaus compiled from the Federal Register API, GSA Federal Hierarchy, and Regulations.gov agency codes. Reference schema for the RefSpec Agency Registry View feeding SpicyEntities organizations, entity-identifiers, entity-labels, and entity-lifecycle-events. Schema and provenance metadata only — rows are hosted by the upstream federal publisher rather than re-hosted as Parquet in SpicyEntities.",
-      "publisher_name": "Office of the Federal Register & RefSpec Agency Registry View",
       "hosted_parquet": false
     },
     "agency_fiscal_codes": {
@@ -66,7 +63,6 @@
       "limitations": "${UPSTREAM_L1_NOT_REHOSTED} ${PUBLIC_BOUNDARIES}",
       "caution_summary": "This catalog describes the list but doesn't hold its rows.",
       "technical_notes": "Upstream mapping of CGAC, OMB toptier, and subtier fiscal codes attached to Federal Hierarchy agency records. Reference schema for federal agency budget/fiscal code bridges normalized into SpicyEntities entity-identifiers. Schema and provenance metadata only — rows are hosted by the upstream federal publisher rather than re-hosted as Parquet in SpicyEntities.",
-      "publisher_name": "U.S. Treasury Bureau of the Fiscal Service (USAspending / OMB)",
       "hosted_parquet": false
     },
     "sam_entities_ref": {
@@ -83,7 +79,6 @@
       "limitations": "${UPSTREAM_L1_NOT_REHOSTED} ${PUBLIC_BOUNDARIES}",
       "caution_summary": "This catalog describes the list but doesn't hold its rows.",
       "technical_notes": "Upstream public federal contractor and grant recipient registrations keyed by 12-character Unique Entity Identifier (UEI), including legal names, CAGE codes, and corporate parent links. Reference schema for the public SAM.gov extract normalized into SpicyEntities organizations, entity-identifiers, entity-labels, and parent-company projected-relationships. Schema and provenance metadata only — rows are hosted by the upstream federal publisher rather than re-hosted as Parquet in SpicyEntities.",
-      "publisher_name": "U.S. General Services Administration (SAM.gov)",
       "hosted_parquet": false
     },
     "sec_issuers_ref": {
@@ -100,7 +95,6 @@
       "limitations": "${UPSTREAM_L1_NOT_REHOSTED} ${PUBLIC_BOUNDARIES}",
       "caution_summary": "This catalog describes the list but doesn't hold its rows.",
       "technical_notes": "Upstream bulk roster of SEC EDGAR corporate registrants and public issuers keyed by 10-digit zero-padded Central Index Key (CIK). Reference schema for public SEC EDGAR issuer metadata feeding SpicyEntities organizations, entity-identifiers, entity-labels, and cross-registry entity-judgements. Schema and provenance metadata only — rows are hosted by the upstream federal publisher rather than re-hosted as Parquet in SpicyEntities.",
-      "publisher_name": "U.S. Securities and Exchange Commission (EDGAR)",
       "hosted_parquet": false
     },
     "irs_exempt_organizations_ref": {
@@ -117,7 +111,6 @@
       "limitations": "${UPSTREAM_L1_NOT_REHOSTED} ${PUBLIC_BOUNDARIES}",
       "caution_summary": "This catalog describes the list but doesn't hold its rows.",
       "technical_notes": "Upstream public tax-exempt nonprofit registry keyed by 9-digit Employer Identification Number (EIN), including legal name, NTEE classification, and state. Reference schema for the IRS EO BMF public extract feeding SpicyEntities organizations, entity-identifiers, entity-labels, and corroborating entity-judgements. Schema and provenance metadata only — rows are hosted by the upstream federal publisher rather than re-hosted as Parquet in SpicyEntities.",
-      "publisher_name": "Internal Revenue Service (IRS EO BMF)",
       "hosted_parquet": false
     },
     "irs527_ein_attributes": {
@@ -134,7 +127,6 @@
       "limitations": "${UPSTREAM_L1_NOT_REHOSTED} ${PUBLIC_BOUNDARIES}",
       "caution_summary": "This catalog describes the list but doesn't hold its rows.",
       "technical_notes": "Upstream corroborating EIN attributes from IRS Form 8871 political organization notices used to support cross-registry entity matching (never as a standalone merge key). Reference schema for IRS Form 8871 attributes feeding corroborating cross-registry evidence in entity-judgements. Schema and provenance metadata only — rows are hosted by the upstream federal publisher rather than re-hosted as Parquet in SpicyEntities.",
-      "publisher_name": "Internal Revenue Service (Form 8871)",
       "hosted_parquet": false
     },
     "nppes_providers_ref": {
@@ -151,7 +143,6 @@
       "limitations": "${UPSTREAM_L1_NOT_REHOSTED} Individual doctors and other clinicians are never published here. ${PUBLIC_BOUNDARIES}",
       "caution_summary": "This catalog describes the list but doesn't hold its rows.",
       "technical_notes": "Upstream CMS National Plan and Provider Enumeration System registry keyed by 10-digit NPI, used strictly for public organizational healthcare entities. Reference schema for CMS NPPES organizational records feeding SpicyEntities organizations, entity-identifiers, and cross-registry entity-judgements. Individual private clinicians are excluded from public SpicyEntities exports. Schema and provenance metadata only — rows are hosted by the upstream federal publisher rather than re-hosted as Parquet in SpicyEntities.",
-      "publisher_name": "Centers for Medicare & Medicaid Services (CMS NPPES)",
       "hosted_parquet": false
     },
     "fec_candidates_ref": {
@@ -168,7 +159,6 @@
       "limitations": "${UPSTREAM_L1_NOT_REHOSTED} It lists candidates, not contributions. ${PUBLIC_BOUNDARIES}",
       "caution_summary": "This catalog describes the list but doesn't hold its rows.",
       "technical_notes": "Upstream bulk federal candidate master registry keyed by FEC candidate_id, supplying candidate names, offices sought, parties, and principal campaign committees. Reference schema for FEC candidate master records normalized into SpicyEntities people, entity-identifiers, and candidate-committee projected-relationships. Candidate registration roster only; campaign contribution records are strictly excluded under 52 U.S.C. 30111(a)(4). Schema and provenance metadata only — rows are hosted by the upstream federal publisher rather than re-hosted as Parquet in SpicyEntities.",
-      "publisher_name": "Federal Election Commission (FEC)",
       "hosted_parquet": false
     },
     "fec_committees_ref": {
@@ -185,7 +175,6 @@
       "limitations": "${UPSTREAM_L1_NOT_REHOSTED} It lists committees, not contributions or donors. ${PUBLIC_BOUNDARIES}",
       "caution_summary": "This catalog describes the list but doesn't hold its rows.",
       "technical_notes": "Upstream bulk registered political committee roster (campaign committees, PACs, and party committees) keyed by FEC committee_id. Reference schema for FEC committee master records normalized into SpicyEntities organizations, entity-identifiers, entity-labels, and projected-relationships. Committee registration roster only; contribution receipts and donor records are strictly excluded under 52 U.S.C. 30111(a)(4). Schema and provenance metadata only — rows are hosted by the upstream federal publisher rather than re-hosted as Parquet in SpicyEntities.",
-      "publisher_name": "Federal Election Commission (FEC)",
       "hosted_parquet": false
     },
     "lda_registrants_ref": {
@@ -202,7 +191,6 @@
       "limitations": "${UPSTREAM_L1_NOT_REHOSTED} ${PUBLIC_BOUNDARIES}",
       "caution_summary": "This catalog describes the list but doesn't hold its rows.",
       "technical_notes": "Upstream bulk registry of registered lobbying firms and self-filing organizations from Senate Lobbying Disclosure Act filings keyed by registrant_id. Reference schema for Senate LDA registrant records normalized into SpicyEntities organizations, entity-identifiers, entity-labels, and lobbying projected-relationships. Schema and provenance metadata only — rows are hosted by the upstream federal publisher rather than re-hosted as Parquet in SpicyEntities.",
-      "publisher_name": "U.S. Senate Office of Public Records (LDA)",
       "hosted_parquet": false
     },
     "lda_clients_ref": {
@@ -219,7 +207,6 @@
       "limitations": "${UPSTREAM_L1_NOT_REHOSTED} ${PUBLIC_BOUNDARIES}",
       "caution_summary": "This catalog describes the list but doesn't hold its rows.",
       "technical_notes": "Upstream bulk registry of organizations represented in Senate Lobbying Disclosure Act filings keyed by client_id and linked to filing registrants. Reference schema for Senate LDA client records normalized into SpicyEntities organizations, entity-identifiers, entity-labels, and lobbying projected-relationships. Schema and provenance metadata only — rows are hosted by the upstream federal publisher rather than re-hosted as Parquet in SpicyEntities.",
-      "publisher_name": "U.S. Senate Office of Public Records (LDA)",
       "hosted_parquet": false
     }
   }

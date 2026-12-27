@@ -19,7 +19,7 @@ def _reconstruct_sidecar_table_map(
     loaded: dict[str, cm.PublicTableMeta] | object,
 ) -> dict[str, ds.PublicTableMeta]:
     assert isinstance(loaded, dict)
-    return {name: ds.PublicTableMeta(**asdict(meta)) for name, meta in loaded.items()}
+    return {name: ds.PublicTableMeta(**{f.name: getattr(meta, f.name) for f in fields(meta)}) for name, meta in loaded.items()}
 
 
 def test_public_table_meta_dataclass_shape_matches_sidecar() -> None:
@@ -35,6 +35,7 @@ def test_catalog_meta_expected_files_and_placeholders_present() -> None:
     meta_dir = cm.DEFAULT_CATALOG_META_DIR
     expected_json = {
         "tables.json",
+        "publishers.json",
         "upstream_l1.json",
         "relationships.json",
         "derivations.json",
@@ -369,3 +370,20 @@ def test_fail_closed_validation_errors(tmp_path: Path) -> None:
     (d_overlap / "upstream_l1.json").write_text(json.dumps(upstream), encoding="utf-8")
     with pytest.raises(cm.CatalogMetaError, match="appear in both"):
         cm.load_catalog_meta(d_overlap)
+
+
+def test_every_public_table_names_its_original_sources() -> None:
+    for name, meta in ds.ALL_PUBLIC_CATALOG_META.items():
+        assert 1 <= len(meta.publishers) <= cm.MAX_PUBLISHERS, name
+
+    # Only tables of our own IDs may name nobody but us.
+    ours = {name for name, meta in ds.ALL_PUBLIC_CATALOG_META.items() if [p.name for p in meta.publishers] == ["SpicyEntities"]}
+    assert ours == {"entity_resolution", "entity_redirects"}
+
+
+def test_unknown_or_missing_publishers_are_refused() -> None:
+    known = {"fec": {"name": "Federal Election Commission", "url": "https://www.fec.gov/data/"}}
+    assert cm._parse_publishers({"publishers": known, "tables": {"people": ["fec"]}})["people"][0].url
+    for keys in ([], ["irs"], ["fec", "fec"]):
+        with pytest.raises(cm.CatalogMetaError):
+            cm._parse_publishers({"publishers": known, "tables": {"people": keys}})

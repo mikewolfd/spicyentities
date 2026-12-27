@@ -1351,7 +1351,8 @@ def _build_public_discovery_extension(*, publication: ValidatedPublication, cont
         meta = ALL_PUBLIC_CATALOG_META[tn]
         rec: dict[str, Any] = {
             "target": _tgt(tn), "coverage": coverage if meta.hosted_parquet else upstream_cov,
-            "dates": [{"kind": "dataUpdated", "value": observed_at}], "publishers": [{"name": meta.publisher_name}],
+            "dates": [{"kind": "dataUpdated", "value": observed_at}],
+            "publishers": [{"name": p.name, **({"url": p.url} if p.url else {})} for p in meta.publishers],
             "terms": _terms(tn, meta), "cautions": [{"summary": meta.caution_summary, "evidence": evidence}],
             "unknowns": [{
                 "fact": "Whether the list is complete and up to date",

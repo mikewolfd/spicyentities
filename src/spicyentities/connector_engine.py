@@ -4840,7 +4840,8 @@ def _run_connectors_single_phase(
                         k.subject_mention_text,
                         k.object_mention_text,
                         (br.relationship_id IS NULL) AS _is_net_new,
-                        br.audience AS _base_audience
+                        br.audience AS _base_audience,
+                        br.valid_through AS _base_valid_through
                     FROM _rel_keyed AS k
                     SEMI JOIN _rel_winners AS w ON w.win_rn = k._rn
                     LEFT JOIN base_relationships AS br
@@ -4864,6 +4865,11 @@ def _run_connectors_single_phase(
                 FROM scored
                 WHERE _is_net_new
                    OR (_base_audience = 'internal_evidence_only' AND audience = 'publishable')
+                   -- The base holds an appointment open and its own publisher now states an end.
+                   -- Evidence less public than the base row never replaces it.
+                   OR (relationship_type = 'appointed_to'
+                       AND _base_valid_through IS NULL AND valid_through IS NOT NULL
+                       AND (audience = 'publishable' OR _base_audience = 'internal_evidence_only'))
                 """
             )
 

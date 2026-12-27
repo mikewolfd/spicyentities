@@ -9,7 +9,8 @@
 -- the same (subject_entity_id, object_entity_id) onto a single canonical key (preferring house_committee),
 -- leaving linked/entity-relationships and all mention judgements untouched.
 -- Coalescing merges only contiguous or overlapping intervals within the same (relationship_key, asserted_by);
--- it never bridges gaps and never merges distinct point events or unknown-date placeholder hearings.
+-- it never bridges gaps and never merges distinct point events, separate appointments of one person to one
+-- agency, or unknown-date placeholder hearings.
 WITH obj_keys AS (
   SELECT DISTINCT object_system AS source_system, object_identifier AS source_identifier,
     CAST($as_of AS DATE) AS cutoff
@@ -412,7 +413,8 @@ SELECT
     WHEN (CASE WHEN MAX(date_precision) IS NULL THEN CAST(NULL AS VARCHAR)
                WHEN MIN(date_precision) = MAX(date_precision) THEN MAX(date_precision) ELSE 'mixed' END) = 'unknown'
       THEN 'unknown'
-    WHEN relationship_type IN ('testified_representing', 'appointed_to')
+    -- An appointment lasts: it is open or ended like any other role. Only a hearing is a single day.
+    WHEN relationship_type = 'testified_representing'
       THEN 'point_event'
     WHEN MAX(end_sort) = DATE '9999-12-31'
       THEN 'open_as_of'

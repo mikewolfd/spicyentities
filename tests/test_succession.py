@@ -3,15 +3,22 @@
 from __future__ import annotations
 
 from datetime import date
+from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
+import pyarrow as pa
+import pyarrow.parquet as pq
 import pytest
 
 from spicyentities.acquisitions.nominations import (
+    NOM_APPOINTED_METHOD,
+    end_base_appointments,
     is_confirmed_nomination,
     parse_nomination_description,
 )
 from spicyentities.acquisitions.succession import (
+    SUCCESSION_METHOD,
     AppointmentEnd,
     appointment_ends,
     judge_service_ends,
@@ -191,3 +198,35 @@ def test_judges_follow_their_service_record() -> None:
         "111-pn-2": None,
         "111-pn-3": AppointmentEnd(date(2019, 1, 1), "fjc-service", "3:2010-04-01"),
     }
+
+
+def test_a_base_snapshot_gets_the_ends_it_was_built_without(tmp_path: Path) -> None:
+    patel = _row("119-pn-1", PATEL + ", vice Christopher A. Wray, resigned", date(2025, 1, 20), date(2025, 2, 20))
+    edge = {"valid_through": None, "asserted_by": "congress:nominations"}
+    rows = [
+        {**edge, "subject_identifier": "115-pn-715", "method_version": NOM_APPOINTED_METHOD, "evidence_locator": "n#1"},
+        {**edge, "subject_identifier": "119-pn-1", "method_version": NOM_APPOINTED_METHOD, "evidence_locator": "n#2"},
+        # Another source's record of the same nomination is not this rule's to end.
+        {**edge, "subject_identifier": "115-pn-715", "method_version": "gao@1", "evidence_locator": "g#1"},
+    ]
+    schema = pa.schema([
+        ("subject_identifier", pa.string()), ("valid_through", pa.date32()), ("method_version", pa.string()),
+        ("evidence_locator", pa.string()), ("asserted_by", pa.string()),
+    ])
+    path = tmp_path / "entity-relationships.parquet"
+    pq.write_table(pa.Table.from_pylist(rows, schema=schema), path, row_group_size=2)
+    bundle = SimpleNamespace(
+        parsed_nominations=pa.Table.from_pylist([WRAY, patel]),
+        nom_fjc_links=pa.table({"nomination_id": pa.array([], pa.string()), "target_identifier": pa.array([], pa.string())}),
+        appointed_to_edges=pa.table({"subject_identifier": pa.array([], pa.string())}),
+    )
+    assert end_base_appointments(path, bundle) == {"named-departed": 1, "none": 1}
+    after = pq.read_table(path)
+    assert after.schema.equals(schema)
+    assert after.to_pylist() == [
+        {**rows[0], "valid_through": date(2025, 1, 20), "method_version": SUCCESSION_METHOD,
+         "evidence_locator": "n#1;ended-by=named-departed:119-pn-1"},
+        rows[1], rows[2],
+    ]
+    assert end_base_appointments(path, bundle) == {"none": 1}
+    assert [p.name for p in tmp_path.iterdir()] == [path.name]

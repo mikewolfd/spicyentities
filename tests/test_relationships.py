@@ -1237,3 +1237,44 @@ def test_relationship_episodes_identifier_audience_and_open_sec_precedence() -> 
     }
     assert proj_map[k_int] == ("internal_evidence_only", False)
     assert proj_map[k_sec] == ("publishable", False)
+
+
+def test_an_appointment_is_open_or_ended_and_a_later_job_keeps_it_current() -> None:
+    """An appointment is not a one-day event, and an ended job never hides that a later one is open."""
+    con = duckdb.connect()
+    con.execute("""CREATE TABLE entity_identifiers AS SELECT * FROM (VALUES
+        ('person', 'opm_plum_appointee', 'left', 'person:0000000000000001', NULL, NULL::DATE, NULL::DATE, 'publishable'),
+        ('person', 'opm_plum_appointee', 'moved', 'person:0000000000000002', NULL, NULL::DATE, NULL::DATE, 'publishable'),
+        ('organization', 'federal_agencies', 'epa', NULL, 'org:0000000000000001', NULL::DATE, NULL::DATE, 'publishable'))
+        AS t(entity_kind, source_system, source_identifier, person_id, org_id, valid_from, valid_through, audience)""")
+    con.execute("CREATE TABLE entity_redirects (superseded_id VARCHAR, current_id VARCHAR)")
+    con.execute("""CREATE TABLE entity_judgements (entity_kind VARCHAR, left_source_system VARCHAR,
+        left_source_identifier VARCHAR, right_source_system VARCHAR, right_source_identifier VARCHAR,
+        judgement VARCHAR, retracted_at TIMESTAMP)""")
+    con.execute("""CREATE TABLE people AS SELECT * FROM (VALUES
+        ('person:0000000000000001', 'publishable'), ('person:0000000000000002', 'publishable')) AS t(person_id, audience)""")
+    con.execute("CREATE TABLE organizations AS SELECT 'org:0000000000000001' AS org_id, 'publishable' AS audience")
+    con.execute("""CREATE TABLE entity_relationships (
+        relationship_id VARCHAR, relationship_key VARCHAR, relationship_type VARCHAR,
+        subject_kind VARCHAR, subject_system VARCHAR, subject_identifier VARCHAR,
+        object_kind VARCHAR, object_system VARCHAR, object_identifier VARCHAR,
+        valid_from DATE, valid_through DATE, role_detail VARCHAR, asserted_by VARCHAR,
+        audience VARCHAR, first_observed_on DATE, last_observed_on DATE,
+        validity_basis VARCHAR, evidence_locator VARCHAR)""")
+    for who, start, end in (
+        ("left", "2019-01-19", "2025-01-24"),
+        ("moved", "2025-01-20", "2025-07-31"), ("moved", "2025-02-09", None),
+    ):
+        key = relationship_key("opm_plum_appointee", who, "appointed_to", "federal_agencies", "epa")
+        con.execute("INSERT INTO entity_relationships VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", (
+            relationship_id(key, "opm:plum-book", start), key, "appointed_to", "person", "opm_plum_appointee", who,
+            "organization", "federal_agencies", "epa", start, end, "Title", "opm:plum-book", "publishable",
+            start, end or "2026-12-24", "stated" if end else "snapshot", f"loc#{who}-{start}",
+        ))
+    projected = con.execute(f"""SELECT subject_identifier, valid_through, is_current, episode_count
+        FROM ({_run_projection(con, "2026-12-26")}) ORDER BY 1""").fetchall()
+    assert projected == [("left", date(2025, 1, 24), False, 1), ("moved", None, True, 2)]
+    assert con.execute("""SELECT subject_identifier, valid_through, end_kind FROM relationship_episodes
+        ORDER BY subject_identifier, valid_from""").fetchall() == [
+        ("left", date(2025, 1, 24), "exact"), ("moved", date(2025, 7, 31), "exact"), ("moved", None, "open_as_of"),
+    ]

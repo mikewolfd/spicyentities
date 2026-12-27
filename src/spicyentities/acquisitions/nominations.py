@@ -76,6 +76,7 @@ from typing import Any
 
 import duckdb
 import pyarrow as pa
+import pyarrow.compute as pc
 import pyarrow.parquet as pq
 import spicy_docs_persons as sdp
 from refspec.spicyentities import KeyErrorDiagnostic, SenateNominationIdKey
@@ -93,7 +94,12 @@ from spicyentities.acquisitions.manifest import (
     utc_now_iso,
     verify_receipt_digests,
 )
-from spicyentities.acquisitions.succession import SUCCESSION_METHOD, appointment_ends, judge_service_ends
+from spicyentities.acquisitions.succession import (
+    SUCCESSION_METHOD,
+    AppointmentEnd,
+    appointment_ends,
+    judge_service_ends,
+)
 from spicyentities.agencies import load_agency_view
 from spicyentities.bundles import Pins
 from spicyentities.guards import (
@@ -3117,6 +3123,75 @@ def _resolve_target_audience(
     return entry, default_ruling
 
 
+def nomination_ends(
+    bundle: NominationsBundle,
+    judge_services: Iterable[tuple[str, str, date, date | None]] = (),
+) -> dict[str, AppointmentEnd | None]:
+    """The end of each confirmed nomination's appointment, where a later nomination or a service record shows one."""
+    ends: dict[str, AppointmentEnd | None] = dict(appointment_ends(bundle.parsed_nominations.to_pylist()))
+    fjc_by_nom = {r["nomination_id"]: r["target_identifier"] for r in bundle.nom_fjc_links.to_pylist()}
+    # A judge's own service record outranks what a later nomination implies, and may say they still serve.
+    ends.update(judge_service_ends(
+        [
+            (r["subject_identifier"], fjc_by_nom[r["subject_identifier"]], r["valid_from"])
+            for r in bundle.appointed_to_edges.to_pylist() if r["subject_identifier"] in fjc_by_nom
+        ],
+        judge_services,
+    ))
+    return ends
+
+
+def _ended(edge: Mapping[str, Any], end: AppointmentEnd) -> dict[str, Any]:
+    return {
+        "valid_through": end.ended_by,
+        "method_version": SUCCESSION_METHOD,
+        "evidence_locator": f"{edge['evidence_locator']};ended-by={end.rule}:{end.evidence}",
+    }
+
+
+def end_base_appointments(
+    relationships_path: Path,
+    bundle: NominationsBundle,
+    judge_services: Iterable[tuple[str, str, date, date | None]] = (),
+) -> dict[str, int]:
+    """End the open nomination appointments a base snapshot carried over, rewriting the table in place.
+
+    A snapshot built before the succession rules holds every confirmation open, and an incremental
+    build copies its rows. Only rows this module landed are touched; every other row keeps its bytes,
+    and no row is added or removed. Returns the number of appointments ended by each rule.
+    """
+    ends = nomination_ends(bundle, judge_services)
+    source = pq.ParquetFile(relationships_path)
+    stats: Counter[str] = Counter()
+    partial = relationships_path.with_name(relationships_path.name + ".partial")
+    try:
+        with pq.ParquetWriter(partial, source.schema_arrow, compression="zstd") as writer:
+            for group in range(source.num_row_groups):
+                table = source.read_row_group(group)
+                mask = pc.and_(
+                    pc.equal(table["method_version"], NOM_APPOINTED_METHOD), pc.is_null(table["valid_through"])
+                )
+                if pc.any(mask).as_py():
+                    changed = {name: table[name].to_pylist() for name in ("valid_through", "method_version", "evidence_locator")}
+                    for index in pc.indices_nonzero(mask).to_pylist():
+                        end = ends.get(table["subject_identifier"][index].as_py())
+                        if end is None:
+                            stats["none"] += 1
+                            continue
+                        stats[end.rule] += 1
+                        for name, value in _ended({"evidence_locator": changed["evidence_locator"][index]}, end).items():
+                            changed[name][index] = value
+                    for name, values in changed.items():
+                        at = table.schema.get_field_index(name)
+                        table = table.set_column(at, table.schema.field(at), pa.array(values, table.schema.field(at).type))
+                writer.write_table(table)
+        partial.replace(relationships_path)
+    finally:
+        source.close()
+        partial.unlink(missing_ok=True)
+    return dict(stats)
+
+
 def build_nominations_landing(
     bundle: NominationsBundle,
     *,
@@ -3340,16 +3415,7 @@ def build_nominations_landing(
     # 5. Confirmed-only `appointed_to` edges & `org_mention` rows (with `source_sha256` & live audience check).
     edges_sha = bundle.source_sha_by_table["appointed_to_edges"]
     mentions_sha = bundle.source_sha_by_table["appointed_to_mentions"]
-    ends = dict(appointment_ends(bundle.parsed_nominations.to_pylist()))
-    fjc_by_nom = {r["nomination_id"]: r["target_identifier"] for r in bundle.nom_fjc_links.to_pylist()}
-    # A judge's own service record outranks what a later nomination implies, and may say they still serve.
-    ends.update(judge_service_ends(
-        [
-            (r["subject_identifier"], fjc_by_nom[r["subject_identifier"]], r["valid_from"])
-            for r in bundle.appointed_to_edges.to_pylist() if r["subject_identifier"] in fjc_by_nom
-        ],
-        judge_services,
-    ))
+    ends = nomination_ends(bundle, judge_services)
     landed_edges: list[dict[str, Any]] = []
     used_mentions: set[str] = set()
     for row in bundle.appointed_to_edges.to_pylist():
@@ -3368,11 +3434,7 @@ def build_nominations_landing(
         edge = {**row, "audience": aud, "source_sha256": edges_sha}
         end = ends.get(subj_id)
         if end is not None:
-            edge |= {
-                "valid_through": end.ended_by,
-                "method_version": SUCCESSION_METHOD,
-                "evidence_locator": f"{row['evidence_locator']};ended-by={end.rule}:{end.evidence}",
-            }
+            edge |= _ended(row, end)
         result.stats[f"appointed_to_edges:end:{end.rule if end else 'none'}"] += 1
         landed_edges.append(edge)
         if obj_sys == "org_mention":

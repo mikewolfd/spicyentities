@@ -327,6 +327,7 @@ def test_plum_connector_senior_publishable_sc_held_and_career_vacant_excluded(
                     "expiration_date": None,
                     "publication_date": "2024-12-01",
                     "source_format": "opm_spa_csv",
+                    "position_status": "Filled",
                     "source_locator_json": "{}",
                 },
                 {
@@ -341,6 +342,7 @@ def test_plum_connector_senior_publishable_sc_held_and_career_vacant_excluded(
                     "expiration_date": None,
                     "publication_date": "2024-12-01",
                     "source_format": "govinfo_pdf",
+                    "position_status": None,
                     "source_locator_json": "{}",
                 },
                 # Finding 2 reproducer: DOE Schedule C "John Smith" shares bare name with unrelated lda_lobbyist "John Smith"!
@@ -357,6 +359,7 @@ def test_plum_connector_senior_publishable_sc_held_and_career_vacant_excluded(
                     "expiration_date": None,
                     "publication_date": "2024-12-01",
                     "source_format": "opm_spa_csv",
+                    "position_status": "Filled",
                     "source_locator_json": "{}",
                 },
                 # Agency-corroborated SC official (has verified DOE former_official_of edge in base!) -> links cleanly onto bioguide K000999!
@@ -372,6 +375,7 @@ def test_plum_connector_senior_publishable_sc_held_and_career_vacant_excluded(
                     "expiration_date": None,
                     "publication_date": "2024-12-01",
                     "source_format": "opm_spa_csv",
+                    "position_status": "Filled",
                     "source_locator_json": "{}",
                 },
                 {
@@ -386,6 +390,7 @@ def test_plum_connector_senior_publishable_sc_held_and_career_vacant_excluded(
                     "expiration_date": None,
                     "publication_date": "2024-12-01",
                     "source_format": "opm_spa_csv",
+                    "position_status": "Filled",
                     "source_locator_json": "{}",
                 },
                 {
@@ -400,6 +405,7 @@ def test_plum_connector_senior_publishable_sc_held_and_career_vacant_excluded(
                     "expiration_date": None,
                     "publication_date": "2024-12-01",
                     "source_format": "opm_spa_csv",
+                    "position_status": "Filled",
                     "source_locator_json": "{}",
                 },
                 # Finding 3 reproducer: shares name + DOE relationship with multi-ID judge (primary_role='legislator' + secondary fjc ID)!
@@ -416,6 +422,7 @@ def test_plum_connector_senior_publishable_sc_held_and_career_vacant_excluded(
                     "expiration_date": None,
                     "publication_date": "2024-12-01",
                     "source_format": "opm_spa_csv",
+                    "position_status": "Filled",
                     "source_locator_json": "{}",
                 },
                 # Finding 2 (senior PAS bare-name guard): senior PAS "John Smith" shares bare name with unrelated
@@ -432,6 +439,7 @@ def test_plum_connector_senior_publishable_sc_held_and_career_vacant_excluded(
                     "expiration_date": None,
                     "publication_date": "2024-12-01",
                     "source_format": "opm_spa_csv",
+                    "position_status": "Filled",
                     "source_locator_json": "{}",
                 },
             ]
@@ -860,6 +868,7 @@ def test_all_5_stream_3d_connectors_full_stage1_to_4_run_connectors_and_sql_guar
             "expiration_date": None,
             "publication_date": "2024-12-01",
             "source_format": "opm_spa_csv",
+            "position_status": "Filled",
             "source_locator_json": "{}",
         },
         {
@@ -874,6 +883,7 @@ def test_all_5_stream_3d_connectors_full_stage1_to_4_run_connectors_and_sql_guar
             "expiration_date": None,
             "publication_date": "2024-12-01",
             "source_format": "opm_spa_csv",
+            "position_status": "Filled",
             "source_locator_json": "{}",
         },
     ]
@@ -1493,3 +1503,19 @@ def test_j0_8_plum_secretary_of_war_eop_oig_html_entities_and_negative_controls(
         base_anchors=frozenset({("federal_agencies", "labor-department")}),
         has_base=True,
     ) == ("federal_agencies", "labor-department")
+
+
+def test_plum_refuses_an_opm_export_without_position_status(tmp_path: Path) -> None:
+    """Without OPM's status a departed appointee looks current (Carla Hayden left on 2025-05-08)."""
+    row = {
+        "position_record_id": "plum-1", "agency_name": "Library of Congress", "organization_name": None,
+        "position_title": "Librarian of Congress", "incumbent_name": "Carla Hayden", "appointment_type": "PAS",
+        "incumbent_start_date": "2016-09-14", "expiration_date": None, "publication_date": "2026-12-24",
+        "source_format": "opm_spa_csv", "source_locator_json": '{"csv_record": 2}',
+    }
+    pin = _write_pin(tmp_path / "plum.parquet", pa.Table.from_pylist([row]), "opm_plum_appointee")
+    with pytest.raises(ValueError, match="no position_status"):
+        OpmPlumConnector().extract(ConnectorContext(
+            as_of=AS_OF, base_tables=_write_base_plum_tables(tmp_path / "base"), scratch_dir=tmp_path / "scratch",
+            input_pins={"opm_plum_positions": pin},
+        ))

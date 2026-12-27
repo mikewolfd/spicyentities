@@ -68,9 +68,9 @@ import json
 import random
 import re
 from collections import Counter, defaultdict
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -138,6 +138,8 @@ INTERNAL_AUDIENCE = "internal_evidence_only"
 NOM_AUDIENCE_RULING = PUBLIC_FEDERAL_RECORDS
 
 APPOINTED_TO_TYPE = "appointed_to"
+# A nomination lapses when its Congress ends, and is rarely confirmed more than a year after it is made.
+CONFIRMATION_WINDOW = timedelta(days=400)
 APPOINTED_TO_ASSERTER = "congress:nominations"
 APPOINTED_TO_VALIDITY_BASIS = "stated"
 APPOINTED_TO_MENTION_FAMILY = "senate-nomination-office"
@@ -3149,18 +3151,47 @@ def _ended(edge: Mapping[str, Any], end: AppointmentEnd) -> dict[str, Any]:
     }
 
 
+def gao_nominee_end(
+    bundle: NominationsBundle, ends: Mapping[str, AppointmentEnd | None],
+) -> Callable[[str, str, str, date], AppointmentEnd | None]:
+    """Find the end of the appointment that a GAO vacancy record of a confirmed nominee repeats.
+
+    GAO dates such a record from the nomination and never gives an end. It repeats the appointment of the
+    same person at the same agency that the Senate confirmed soon after; two such appointments decide nothing.
+    """
+    confirmed: dict[tuple[str, str, str], list[tuple[date, str]]] = defaultdict(list)
+    person_of: dict[str, str] = {}
+    for r in bundle.parsed_nominations.to_pylist():
+        person_of[r["nomination_id"]] = r["cluster_anchor_nomination_id"]
+        if r["is_confirmed"] and r["latest_action_date"] is not None:
+            office = r["cluster_anchor_nomination_id"], r["office_object_system"], r["office_object_identifier"]
+            confirmed[office].append((r["latest_action_date"], r["nomination_id"]))
+
+    def find(subject: str, system: str, identifier: str, nominated_on: date) -> AppointmentEnd | None:
+        same = [
+            nomination for confirmed_on, nomination in confirmed.get((person_of.get(subject, ""), system, identifier), ())
+            if nominated_on <= confirmed_on <= nominated_on + CONFIRMATION_WINDOW
+        ]
+        return ends.get(same[0]) if len(same) == 1 else None
+
+    return find
+
+
 def end_base_appointments(
     relationships_path: Path,
     bundle: NominationsBundle,
     judge_services: Iterable[tuple[str, str, date, date | None]] = (),
 ) -> dict[str, int]:
-    """End the open nomination appointments a base snapshot carried over, rewriting the table in place.
+    """End the open Senate appointments in a release's relationships, rewriting the table in place.
 
-    A snapshot built before the succession rules holds every confirmation open, and an incremental
-    build copies its rows. Only rows this module landed are touched; every other row keeps its bytes,
-    and no row is added or removed. Returns the number of appointments ended by each rule.
+    A base snapshot built before the succession rules holds every confirmation open, and an incremental
+    build copies its rows. GAO's record of a confirmed nominee ends with the appointment it repeats.
+    Every other row keeps its values, and no row is added or removed. Returns the count for each rule.
     """
+    from spicyentities.connectors.ferc_561_fed_boards import ASSERTER_FVRA_NOMINEE, FERC_FED_FVRA_METHOD_VERSION
+
     ends = nomination_ends(bundle, judge_services)
+    gao_end = gao_nominee_end(bundle, ends)
     source = pq.ParquetFile(relationships_path)
     stats: Counter[str] = Counter()
     partial = relationships_path.with_name(relationships_path.name + ".partial")
@@ -3169,18 +3200,24 @@ def end_base_appointments(
             for group in range(source.num_row_groups):
                 table = source.read_row_group(group)
                 mask = pc.and_(
-                    pc.equal(table["method_version"], NOM_APPOINTED_METHOD), pc.is_null(table["valid_through"])
+                    pc.and_(
+                        pc.is_in(table["method_version"], pa.array([NOM_APPOINTED_METHOD, FERC_FED_FVRA_METHOD_VERSION])),
+                        pc.equal(table["asserted_by"], ASSERTER_FVRA_NOMINEE),
+                    ),
+                    pc.and_(pc.equal(table["relationship_type"], APPOINTED_TO_TYPE), pc.is_null(table["valid_through"])),
                 )
                 if pc.any(mask).as_py():
                     changed = {name: table[name].to_pylist() for name in ("valid_through", "method_version", "evidence_locator")}
-                    for index in pc.indices_nonzero(mask).to_pylist():
-                        end = ends.get(table["subject_identifier"][index].as_py())
-                        if end is None:
-                            stats["none"] += 1
-                            continue
-                        stats[end.rule] += 1
-                        for name, value in _ended({"evidence_locator": changed["evidence_locator"][index]}, end).items():
-                            changed[name][index] = value
+                    at_rows = pc.indices_nonzero(mask)
+                    for index, row in zip(at_rows.to_pylist(), table.take(at_rows).to_pylist(), strict=True):
+                        gao = row["method_version"] == FERC_FED_FVRA_METHOD_VERSION
+                        end = gao_end(
+                            row["subject_identifier"], row["object_system"], row["object_identifier"], row["valid_from"]
+                        ) if gao else ends.get(row["subject_identifier"])
+                        stats[("gao:" if gao else "") + (end.rule if end else "none")] += 1
+                        if end is not None:
+                            for name, value in _ended(row, end).items():
+                                changed[name][index] = value
                     for name, values in changed.items():
                         at = table.schema.get_field_index(name)
                         table = table.set_column(at, table.schema.field(at), pa.array(values, table.schema.field(at).type))

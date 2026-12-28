@@ -1519,3 +1519,120 @@ def test_plum_refuses_an_opm_export_without_position_status(tmp_path: Path) -> N
             as_of=AS_OF, base_tables=_write_base_plum_tables(tmp_path / "base"), scratch_dir=tmp_path / "scratch",
             input_pins={"opm_plum_positions": pin},
         ))
+
+
+def _plum_row(name: str, record: str, start: str, **extra: Any) -> dict[str, Any]:
+    return {
+        "position_record_id": record, "agency_name": "Department of Energy", "organization_name": None,
+        "position_title": "Assistant Secretary", "incumbent_name": name, "appointment_type": "PAS",
+        "incumbent_start_date": start, "expiration_date": None, "vacate_date": None, "position_status": "Filled",
+        "publication_date": "2026-12-24", "source_format": "opm_spa_csv", "source_locator_json": "{}", **extra,
+    }
+
+
+def _extract_plum(tmp_path: Path, rows: list[dict[str, Any]], base: dict[str, Path]) -> Any:
+    schema = pa.schema([(name, pa.string()) for name in rows[0]])
+    pin = _write_pin(tmp_path / "plum.parquet", pa.Table.from_pylist(rows, schema=schema), "opm_plum_appointee")
+    return OpmPlumConnector().extract(ConnectorContext(
+        as_of=AS_OF, base_tables=base, scratch_dir=tmp_path / "scratch", input_pins={"opm_plum_positions": pin},
+    ))
+
+
+def _with_people(base: dict[str, Path], people: list[tuple[str, str, str, str]], rels: list[dict[str, Any]]) -> None:
+    """Add (person ID, name, system, identifier) rows and relationships to the base tables."""
+    from spicyentities.names import normalize_name
+
+    additions = {
+        "linked/people": [
+            {"person_id": pid, "canonical_name": name, "normalized_name": normalize_name(name), "birth_year": None,
+             "primary_role": "executive_official", "status": "active", "audience": "publishable"}
+            for pid, name, _, _ in people
+        ],
+        "linked/entity-identifiers": [
+            {"entity_kind": "person", "source_system": system, "source_identifier": identifier, "person_id": pid,
+             "org_id": None, "is_primary": True, "valid_from": None, "valid_through": None, "audience": "publishable"}
+            for pid, _, system, identifier in people
+        ],
+        "linked/entity-relationships": [
+            {"subject_kind": "person", "object_kind": "organization", "object_system": "federal_agencies", **rel}
+            for rel in rels
+        ],
+    }
+    for alias, rows in additions.items():
+        table = pq.read_table(base[alias])
+        pq.write_table(
+            pa.concat_tables([table, pa.Table.from_pylist(rows)], promote_options="permissive"), base[alias]
+        )
+
+
+def _stored_appointment(system: str, identifier: str, start: date, role: str) -> dict[str, Any]:
+    return {
+        "relationship_type": "appointed_to", "subject_system": system, "subject_identifier": identifier,
+        "object_identifier": "energy-department", "asserted_by": "opm:plum-book",
+        "method_version": "opm-plum-connector@1.0", "valid_from": start, "role_detail": role,
+    }
+
+
+def test_plum_namesake_elsewhere_does_not_make_a_new_person(tmp_path: Path) -> None:
+    """Jeffrey Kessler: one of two namesakes is tied to the agency. Two tied to it stay unresolved."""
+    base = _write_base_plum_tables(tmp_path / "base")
+    tie = {"relationship_type": "former_official_of", "object_identifier": "energy-department"}
+    _with_people(
+        base,
+        [("person:k1", "Jeffrey Kessler", "senate_nomination", "115-pn-1202"),
+         ("person:k2", "Jeffrey Kessler", "opm_plum_appointee", "plum:2019:eb42e94aa7228dee"),
+         ("person:t1", "Pat Twin", "senate_nomination", "115-pn-1"),
+         ("person:t2", "Pat Twin", "senate_nomination", "115-pn-2")],
+        [{**tie, "subject_system": "senate_nomination", "subject_identifier": pn}
+         for pn in ("115-pn-1202", "115-pn-1", "115-pn-2")],
+    )
+    out = _extract_plum(tmp_path, [
+        _plum_row("JEFFREY KESSLER", "p1", "2025-03-02"), _plum_row("PAT TWIN", "p2", "2025-03-03"),
+        _plum_row("JEFFREY KESSLER", "p3", "2025-04-01", appointment_type="SC"),
+    ], base)
+    subjects = [(r["subject_system"], r["subject_identifier"]) for r in out.rel_claim.to_pylist()]
+    assert subjects[0] == ("senate_nomination", "115-pn-1202") and len(subjects) == 2
+    assert [r["canonical_name"] for r in out.entity_obs.to_pylist()] == ["PAT TWIN"]
+    assert {r["category"] for r in out.judgement_or_queue.to_pylist()} == {"opm-plum-crosslink", "opm-plum-schedule-c"}
+
+
+def test_plum_term_expiration_is_not_a_departure(tmp_path: Path) -> None:
+    """A holdover member stays open past the term, and a departure before the term's end keeps its own day."""
+    out = _extract_plum(tmp_path, [
+        _plum_row("Holdover Member", "p1", "2010-05-05", expiration_date="2012-06-05"),
+        _plum_row("Serving Member", "p2", "2025-10-20", expiration_date="2030-06-30"),
+        _plum_row("Removed Member", "p3", "2023-08-28", expiration_date="2029-12-16", vacate_date="2025-01-27",
+                  position_status="Historical"),
+        _plum_row("Late Leaver", "p4", "2015-01-01", expiration_date="2020-01-01", vacate_date="2025-02-01",
+                  position_status="Historical"),
+    ], _write_base_plum_tables(tmp_path / "base"))
+    ends = {r["valid_from"]: r["valid_through"] for r in out.rel_claim.to_pylist()}
+    assert ends == {
+        date(2010, 5, 5): None, date(2025, 10, 20): None,
+        date(2023, 8, 28): date(2025, 1, 27), date(2015, 1, 1): date(2025, 2, 1),
+    }
+
+
+def test_plum_dates_every_stored_copy_of_an_appointment(tmp_path: Path) -> None:
+    """The base can hold one appointment under two records of a person, one with its apostrophe stored as a code."""
+    base = _write_base_plum_tables(tmp_path / "base")
+    start = date(2025, 1, 27)
+    _with_people(
+        base,
+        [("person:o1", "MARK O&amp;#039;NEILL", "opm_plum_appointee", "plum:2026:00000000000000a1"),
+         ("person:o2", "MARK O'NEILL", "senate_nomination", "119-pn-9"),
+         ("person:s1", "Sam Staffer", "opm_plum_appointee", "plum:2026:00000000000000b1")],
+        [_stored_appointment("opm_plum_appointee", "plum:2026:00000000000000a1", start, "Chief of Staff [NA]"),
+         _stored_appointment("senate_nomination", "119-pn-9", start, "Chief of Staff [NA]"),
+         _stored_appointment("opm_plum_appointee", "plum:2026:00000000000000b1", start, "Counselor [NA]")],
+    )
+    left = {"vacate_date": "2025-08-09", "position_status": "Historical"}
+    out = _extract_plum(tmp_path, [
+        _plum_row("MARK O'NEILL", "p1", "2025-01-27", appointment_type="NA", **left),
+        _plum_row("SAM STAFFER", "p2", "2025-01-27", appointment_type="SC", **left),
+    ], base)
+    assert {(r["subject_identifier"], r["valid_through"]) for r in out.rel_claim.to_pylist()} == {
+        ("plum:2026:00000000000000a1", date(2025, 8, 9)), ("119-pn-9", date(2025, 8, 9)),
+    }
+    assert out.entity_obs.num_rows == 0
+    assert [r["category"] for r in out.judgement_or_queue.to_pylist()] == ["opm-plum-schedule-c"]

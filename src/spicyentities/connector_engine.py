@@ -4842,6 +4842,7 @@ def _run_connectors_single_phase(
                         (br.relationship_id IS NULL) AS _is_net_new,
                         br.audience AS _base_audience,
                         br.valid_through AS _base_valid_through,
+                        br.method_version AS _base_method_version,
                         br.role_detail AS _base_role_detail
                     FROM _rel_keyed AS k
                     SEMI JOIN _rel_winners AS w ON w.win_rn = k._rn
@@ -4870,6 +4871,13 @@ def _run_connectors_single_phase(
                    -- Evidence less public than the base row never replaces it.
                    OR (relationship_type = 'appointed_to'
                        AND _base_valid_through IS NULL AND valid_through IS NOT NULL
+                       AND (audience = 'publishable' OR _base_audience = 'internal_evidence_only'))
+                   -- OPM's newest Plum Book restates every appointment it lists, so its dates replace the ones an
+                   -- older extract left, such as a planned term end stored as a departure.
+                   OR (relationship_type = 'appointed_to'
+                       AND asserted_by = 'opm:plum-book' AND method_version LIKE 'opm-plum-connector@%'
+                       AND _base_method_version LIKE 'opm-plum-connector@%'
+                       AND valid_through IS DISTINCT FROM _base_valid_through
                        AND (audience = 'publishable' OR _base_audience = 'internal_evidence_only'))
                    -- Releases before seed-v74 cut a conviction's text. The same text, now whole, replaces it.
                    OR (relationship_type = 'lobbyist_conviction_recorded'

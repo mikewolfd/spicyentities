@@ -1632,6 +1632,11 @@ def audit_sidecar_bundle(sidecar: SidecarBundle) -> dict[str, Any]:
     if not found_discovery:
         violations.append("catalog.ddk.json is missing urn:ddk:publisher:discovery project extension")
 
+    req_index_prefix = f"{sidecar.publication.public_base_url}/{sidecar.sidecar_prefix}/key-indexes/v1/"
+    for entry in ((cat_doc.get("extensions") or {}).get(dp.KEY_INDEXES_EXT) or {}).get("indexes") or ():
+        if entry["dataset"] not in hosted_aliases or entry["url"] != f"{req_index_prefix}{entry['sha256']}.parquet":
+            violations.append(f"Key index {entry['dataset']!r} {entry['columns']!r} is outside {req_index_prefix!r} or a non-hosted dataset")
+
     search_map = (cat_doc.get("extensions") or {}).get(SEARCH_SOURCE_MAP_EXT)
     dataset_defs = asm_ext.get("datasetDefinitions") or {}
     if not isinstance(search_map, Mapping) or set(search_map) != set(pp.SEARCH_ENTITIES_SOURCES):
@@ -1805,11 +1810,19 @@ def build_sidecar_bundle(
     require_docspec_recipe_gate: bool = False,
     peer_imports: Mapping[str, Mapping[str, Any]] | None = None,
     peer_catalogs: Mapping[str, Any] | None = None,
+    key_indexes: Sequence[Mapping[str, Any]] = (),
 ) -> SidecarBundle:
     """Build and fail-closed audit a zero-copy DDK remote catalog sidecar bundle over v1 or v2 public tables."""
     clean_prefix = validate_sidecar_prefix(sidecar_prefix)
     clean_base = validate_public_base_url(publication.public_base_url, allow_insecure_http=allow_insecure_http)
     clean_peer_imports = _validate_peer_imports(peer_imports)
+    # Lookup files: sorted keys that point at rows of the release's own files. Uploaded by content name beside this catalog.
+    located_key_indexes = [{**entry, "url": f"{clean_base}/{clean_prefix}/key-indexes/v1/{entry['sha256']}.parquet"} for entry in key_indexes]
+    # Row positions only mean something against this release's files; assembly checks an entry's shape but not its row count.
+    rows_by_alias = {t.meta.alias: t.rows for t in publication.tables.values()}
+    for entry in located_key_indexes:
+        if entry["rows"] != rows_by_alias.get(entry["dataset"]):
+            raise SidecarError(f"Key index {entry['dataset']!r} {entry['columns']!r} covers {entry['rows']} rows, but this release has {rows_by_alias.get(entry['dataset'])}")
     resolved_docspec = _resolve_docspec_binary(docspec)
     if require_docspec_recipe_gate and resolved_docspec is None:
         raise SidecarError("DocSpec binary is required for recipe SQL gating (pass --docspec or set DDK_DOCSPEC_BINARY).")
@@ -1880,6 +1893,7 @@ def build_sidecar_bundle(
         "sidecar_prefix": clean_prefix, "public_base_url": clean_base, "bucket": bucket, "relationships": list(active_rels),
         "recipes": [{"id": s["id"], "title": s["title"], "inputs": dict(s["inputs"]), "relationships": list(s["relationships"]), "parameters": deepcopy(s["parameters"]), "resultDataset": s["resultDataset"], "sql_sha256": sha256(s["sql_text"].encode("utf-8")).hexdigest()} for s in _PUBLIC_RECIPE_SPECS],
         **({"peer_imports": clean_peer_imports} if clean_peer_imports else {}),
+        **({"key_indexes": located_key_indexes} if located_key_indexes else {}),
         "derivations": list(active_derivs), "read_presets": list(_PUBLIC_READ_PRESETS), "lookup_keys": list(active_lks),
         "search_source_map": deepcopy(dict(_PUBLIC_SEARCH_SOURCE_MAP)), "discovery": discovery_ext, "product": product_doc,
         "upstream_product": upstream_prod, "concepts": [{"alias": c["alias"], "document": c["document"]} for c in concepts],
@@ -1948,6 +1962,8 @@ def build_sidecar_bundle(
             staged_recipes.append({"id": rs["id"], "title": rs["title"], "notes": list(rs["notes"]), "sql": f"recipes/{rs['filename']}", "dialect": rs["dialect"], "inputs": dict(rs["inputs"]), "relationships": list(rs["relationships"]), "parameters": deepcopy(rs["parameters"]), "resultDataset": rs["resultDataset"]})
             extra_ids.add(str(rs["id"]))
         project_extensions = {LOOKUP_KEYS_EXT: list(active_lks), SEARCH_SOURCE_MAP_EXT: deepcopy(dict(_PUBLIC_SEARCH_SOURCE_MAP)), DERIVATIONS_EXT: list(active_derivs), READ_PRESETS_EXT: list(_PUBLIC_READ_PRESETS), DISCOVERY_EXT: discovery_ext}
+        if located_key_indexes:
+            project_extensions[dp.KEY_INDEXES_EXT] = {"schemaVersion": 1, "indexes": located_key_indexes}
         catalog_cfg: dict[str, Any] = {"id": catalog_id, "ports": catalog_ports, "relationships": list(active_rels), "recipes": staged_recipes}
         if clean_peer_imports:
             catalog_cfg["imports"] = deepcopy(clean_peer_imports)
@@ -1993,6 +2009,10 @@ def build_sidecar_bundle(
         assembled = assemble_catalog(project_path, **akw)
         if assembled.report.get("decision") != "passed":
             raise SidecarError(f"DDK public catalog assembly failed: {json_dumps(assembled.report)}")
+    # Assembly silently drops an index on a column that the catalog doesn't disclose.
+    kept_indexes = (json.loads((cat_dir / "catalog.ddk.json").read_bytes())["extensions"].get(dp.KEY_INDEXES_EXT) or {}).get("indexes") or []
+    if kept_indexes != located_key_indexes:
+        raise SidecarError(f"Catalog keeps {len(kept_indexes)} of {len(located_key_indexes)} key indexes; check their column names")
 
     (cat_dir / "catalog.lock.json").write_bytes(dp.bind_iceberg_snapshots_to_lock((cat_dir / "catalog.lock.json").read_bytes(), iceberg_specs))
     frozen_release = export_frozen_catalog_release(cat_dir)
@@ -2083,7 +2103,7 @@ def dry_run_sidecar(
     public_base_url: str = DEFAULT_PUBLIC_BASE_URL, sidecar_prefix: str = SIDECAR_PREFIX, bucket: str = DEFAULT_BUCKET,
     storage: Any | None = None, fetcher: AnonymousPublicFetcher | None = None, output_dir: Path | str | None = None,
     bundle_dir: Path | str | None = None, expected_prior_release_id: Any = "auto", observed_at: str | None = None,
-    user_agent: str = SIDECAR_USER_AGENT, allow_insecure_http: bool = False, docspec: Path | str | None = None, require_docspec_recipe_gate: bool = False,
+    user_agent: str = SIDECAR_USER_AGENT, allow_insecure_http: bool = False, docspec: Path | str | None = None, require_docspec_recipe_gate: bool = False, key_indexes: Sequence[Mapping[str, Any]] = (),
 ) -> dict[str, Any]:
     active_fetcher = fetcher or AnonymousPublicFetcher(public_base_url, user_agent=user_agent, allow_insecure_http=allow_insecure_http)
     active_storage = storage if storage is not None else PublicHttpReadOnlyStorage(active_fetcher)
@@ -2091,7 +2111,7 @@ def dry_run_sidecar(
     pointer_key = f"{validate_sidecar_prefix(sidecar_prefix)}/current.json"
     eff_prior = _resolve_live_prior_release_id(pointer_key, storage=active_storage, fetcher=active_fetcher) if expected_prior_release_id == "auto" else (None if expected_prior_release_id == "none" else expected_prior_release_id)
     with tempfile.TemporaryDirectory(prefix="spicyentities-ddk-dryrun-") as tmp_dir:
-        sidecar = build_sidecar_bundle(publication, output_dir=Path(output_dir) if output_dir is not None else Path(tmp_dir) / "catalog", bundle_dir=bundle_dir, bucket=bucket, sidecar_prefix=sidecar_prefix, expected_prior_release_id=eff_prior, storage=active_storage, pointer_storage=storage if storage is not None else active_storage, verify_schema_parity=True, observed_at=observed_at, user_agent=user_agent, allow_insecure_http=allow_insecure_http, docspec=docspec, require_docspec_recipe_gate=require_docspec_recipe_gate)
+        sidecar = build_sidecar_bundle(publication, key_indexes=key_indexes, output_dir=Path(output_dir) if output_dir is not None else Path(tmp_dir) / "catalog", bundle_dir=bundle_dir, bucket=bucket, sidecar_prefix=sidecar_prefix, expected_prior_release_id=eff_prior, storage=active_storage, pointer_storage=storage if storage is not None else active_storage, verify_schema_parity=True, observed_at=observed_at, user_agent=user_agent, allow_insecure_http=allow_insecure_http, docspec=docspec, require_docspec_recipe_gate=require_docspec_recipe_gate)
         dry_receipt = dp.dry_run_remote_publication(sidecar.bundle, storage=active_storage, expected_prior_release_id=eff_prior, verify_schema_parity=False, allow_insecure_http=allow_insecure_http)
     return {**dry_receipt, "dry_run": True, "source_release_id": publication.release_id, "source_lock_sha256": publication.lock_sha256, "tables": len(publication.tables), "iceberg_snapshots": len(sidecar.bundle.iceberg_snapshots), "iceberg_avro_artifacts": len(sidecar.iceberg_avro_artifacts), "planned_avro_keys": [a.remote_key for a in sidecar.iceberg_avro_artifacts], "schema_parity_passed": len(sidecar.bundle.schema_parity), "lock_sha256": sidecar.bundle.lock_sha256, "catalog_sha256": sidecar.bundle.catalog_sha256, "observed_at": sidecar.observed_at}
 
@@ -2109,7 +2129,7 @@ def publish_sidecar(
     publication_url: str = DEFAULT_PUBLICATION_URL, public_base_url: str = DEFAULT_PUBLIC_BASE_URL, sidecar_prefix: str = SIDECAR_PREFIX,
     bucket: str = DEFAULT_BUCKET, fetcher: AnonymousPublicFetcher | None = None, output_dir: Path | str | None = None,
     bundle_dir: Path | str | None = None, expected_prior_release_id: Any = "auto", observed_at: str | None = None,
-    user_agent: str = SIDECAR_USER_AGENT, allow_insecure_http: bool = False, docspec: Path | str | None = None, require_docspec_recipe_gate: bool = False,
+    user_agent: str = SIDECAR_USER_AGENT, allow_insecure_http: bool = False, docspec: Path | str | None = None, require_docspec_recipe_gate: bool = False, key_indexes: Sequence[Mapping[str, Any]] = (),
 ) -> dict[str, Any]:
     clean_prefix = validate_sidecar_prefix(sidecar_prefix)
     active_fetcher = fetcher or AnonymousPublicFetcher(public_base_url, user_agent=user_agent, allow_insecure_http=allow_insecure_http)
@@ -2129,7 +2149,8 @@ def publish_sidecar(
 
     read_storage = storage if all(p.local_path is None for t in publication.tables.values() for p in t.parts) and _storage_has_key(storage, publication.tables["people"].parts[0].remote_key) else PublicHttpReadOnlyStorage(active_fetcher)
     with tempfile.TemporaryDirectory(prefix="spicyentities-ddk-publish-") as tmp_dir:
-        sidecar = build_sidecar_bundle(publication, output_dir=Path(output_dir) if output_dir is not None else Path(tmp_dir) / "catalog", bundle_dir=bundle_dir, bucket=bucket, sidecar_prefix=clean_prefix, expected_prior_release_id=eff_prior, expected_pointer=origin_ptr, storage=read_storage, pointer_storage=storage, verify_schema_parity=True, observed_at=observed_at, user_agent=user_agent, allow_insecure_http=allow_insecure_http, docspec=docspec, require_docspec_recipe_gate=require_docspec_recipe_gate)
+        sidecar = build_sidecar_bundle(publication, key_indexes=key_indexes, output_dir=Path(output_dir) if output_dir is not None else Path(tmp_dir) / "catalog", bundle_dir=bundle_dir, bucket=bucket, sidecar_prefix=clean_prefix, expected_prior_release_id=eff_prior, expected_pointer=origin_ptr, storage=read_storage, pointer_storage=storage, verify_schema_parity=True, observed_at=observed_at, user_agent=user_agent, allow_insecure_http=allow_insecure_http, docspec=docspec, require_docspec_recipe_gate=require_docspec_recipe_gate)
+        _check_key_index_files(json.loads((sidecar.bundle.catalog_dir / "catalog.ddk.json").read_bytes()), fetcher=active_fetcher)
         pub_receipt = dp.publish_and_verify_remote_publication(sidecar.bundle, storage=storage, anonymous_fetch=active_fetcher, expected_prior_release_id=eff_prior, verify_schema_parity=False, verify_member_bytes=False, allow_insecure_http=allow_insecure_http, user_agent=active_fetcher.user_agent)
 
     avro_keys = {a.remote_key for a in sidecar.iceberg_avro_artifacts if a.remote_key is not None}
@@ -2183,6 +2204,16 @@ def verify_local_bundle(bundle_dir: Path | str, *, public_base_url: str = DEFAUL
     return {"verified": True, "release_id": rel_id, "tables": len(hosted_aliases), "catalog_datasets": len(seen_aliases), "upstream_l1_sources": len(PUBLIC_L1_SOURCE_META), "iceberg_snapshots": len(pointer_doc.get("iceberg_snapshots") or ()), "iceberg_avro_checked": avro_checked}
 
 
+def _check_key_index_files(cat_doc: Mapping[str, Any], *, fetcher: AnonymousPublicFetcher) -> int:
+    """Require every declared lookup file at its public address with its declared size."""
+    entries = ((cat_doc.get("extensions") or {}).get(dp.KEY_INDEXES_EXT) or {}).get("indexes") or ()
+    for entry in entries:
+        size = fetcher.head_url(entry["url"])["size"]
+        if size != entry["byteSize"]:
+            raise SidecarError(f"Key index {entry['dataset']!r} {entry['columns']!r} has {size} bytes at {entry['url']!r}, expected {entry['byteSize']}")
+    return len(entries)
+
+
 def verify_live_sidecar(
     *, public_base_url: str = DEFAULT_PUBLIC_BASE_URL, sidecar_prefix: str = SIDECAR_PREFIX, bucket: str = DEFAULT_BUCKET,
     fetcher: AnonymousPublicFetcher | None = None, expected_release_id: str | None = None, user_agent: str = SIDECAR_USER_AGENT,
@@ -2229,7 +2260,8 @@ def verify_live_sidecar(
         man_verified += 1
     if any(not str(m.get("url") or "").startswith(req_parquet_prefix) for lt in logical_tables for m in (lt.get("members") or ())):
         raise SidecarError(f"Live member URL outside {req_parquet_prefix!r}")
-    return {"verified": True, "release_id": readback["release_id"], "pointer_key": dest.pointer_key, "pointer_url": f"{clean_base}/{dest.pointer_key}", "tables": len(hosted_aliases), "catalog_datasets": len(live_aliases), "upstream_l1_sources": len(PUBLIC_L1_SOURCE_META), "verified_iceberg_snapshots": len(readback["verified_iceberg_snapshots"]), "verified_manifest_lists": ml_verified, "verified_manifests": man_verified, "verified_members": len(readback["verified_members"]), "public_bytes_read": readback["public_bytes_read"]}
+    key_indexes_verified = _check_key_index_files(cat_doc, fetcher=active)
+    return {"verified": True, "release_id": readback["release_id"], "pointer_key": dest.pointer_key, "pointer_url": f"{clean_base}/{dest.pointer_key}", "tables": len(hosted_aliases), "catalog_datasets": len(live_aliases), "upstream_l1_sources": len(PUBLIC_L1_SOURCE_META), "verified_iceberg_snapshots": len(readback["verified_iceberg_snapshots"]), "verified_manifest_lists": ml_verified, "verified_manifests": man_verified, "verified_key_indexes": key_indexes_verified, "verified_members": len(readback["verified_members"]), "public_bytes_read": readback["public_bytes_read"]}
 
 
 def _json_safe(value: Any) -> Any:
@@ -2258,6 +2290,7 @@ def build_parser() -> argparse.ArgumentParser:
         p.add_argument("--user-agent", default=SIDECAR_USER_AGENT)
         p.add_argument("--docspec", type=Path, default=None)
         p.add_argument("--allow-insecure-http", action="store_true")
+        p.add_argument("--key-indexes", type=Path, default=None, help="JSON list of lookup files to declare")
     bld = sub.add_parser("build", help="Build and audit a local zero-copy DDK sidecar bundle")
     _src(bld)
     bld.add_argument("--output-dir", type=Path, required=True)
@@ -2296,11 +2329,12 @@ def main(argv: Sequence[str] | None = None) -> int:
 
 
 def _run_with_public_dir(args: argparse.Namespace, parser: argparse.ArgumentParser, *, public_dir: Path | None) -> int:
-    common = dict(publication_manifest=getattr(args, "publication_manifest", None), public_dir=public_dir, publication_url=getattr(args, "publication_url", DEFAULT_PUBLICATION_URL), public_base_url=args.public_base_url, sidecar_prefix=args.sidecar_prefix, bucket=args.bucket, observed_at=getattr(args, "observed_at", None), user_agent=args.user_agent, allow_insecure_http=args.allow_insecure_http, docspec=getattr(args, "docspec", None))
+    key_indexes = json.loads(args.key_indexes.read_bytes()) if getattr(args, "key_indexes", None) else ()
+    common = dict(key_indexes=key_indexes, publication_manifest=getattr(args, "publication_manifest", None), public_dir=public_dir, publication_url=getattr(args, "publication_url", DEFAULT_PUBLICATION_URL), public_base_url=args.public_base_url, sidecar_prefix=args.sidecar_prefix, bucket=args.bucket, observed_at=getattr(args, "observed_at", None), user_agent=args.user_agent, allow_insecure_http=args.allow_insecure_http, docspec=getattr(args, "docspec", None))
     if args.command == "build":
         out_root = args.output_dir.resolve()
         pub = load_publication_manifest(publication_manifest=args.publication_manifest, public_dir=public_dir, publication_url=args.publication_url, public_base_url=args.public_base_url, user_agent=args.user_agent, allow_insecure_http=args.allow_insecure_http)
-        sc = build_sidecar_bundle(pub, output_dir=out_root / "catalog", bundle_dir=out_root, bucket=args.bucket, sidecar_prefix=args.sidecar_prefix, observed_at=args.observed_at, user_agent=args.user_agent, allow_insecure_http=args.allow_insecure_http, docspec=args.docspec)
+        sc = build_sidecar_bundle(pub, key_indexes=key_indexes, output_dir=out_root / "catalog", bundle_dir=out_root, bucket=args.bucket, sidecar_prefix=args.sidecar_prefix, observed_at=args.observed_at, user_agent=args.user_agent, allow_insecure_http=args.allow_insecure_http, docspec=args.docspec)
         result: dict[str, Any] = {"status": "built", "output_dir": str(out_root), "release_id": sc.bundle.release_id, "source_release_id": pub.release_id, "lock_sha256": sc.bundle.lock_sha256, "catalog_sha256": sc.bundle.catalog_sha256, "tables": len(pub.tables), "iceberg_snapshots": len(sc.bundle.iceberg_snapshots), "iceberg_avro_artifacts": len(sc.iceberg_avro_artifacts), "schema_parity_passed": len(sc.bundle.schema_parity)}
     elif args.command == "verify":
         result = verify_local_bundle(args.bundle_dir, public_base_url=args.public_base_url) if args.bundle_dir is not None else verify_live_sidecar(public_base_url=args.public_base_url, sidecar_prefix=args.sidecar_prefix, bucket=args.bucket, expected_release_id=args.expected_release_id, user_agent=args.user_agent, allow_insecure_http=args.allow_insecure_http)

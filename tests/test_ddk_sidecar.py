@@ -1011,6 +1011,96 @@ def test_cli_build_and_verify_local(tmp_path: Path, capsys: pytest.CaptureFixtur
     assert verified["tables"] == 12
 
 
+def _people_key_index(manifest: dict[str, Any], **changes: Any) -> dict[str, Any]:
+    rows = manifest["tables"]["people"]["rows"]
+    return {"dataset": "people", "columns": ["person_id"], "sha256": "ab" * 32, "byteSize": 9, "rows": rows, "unique": True, **changes}
+
+
+def test_key_indexes_are_declared_beside_the_catalog_and_change_the_release(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    export_dir, manifest = _build_realistic_12_table_export(tmp_path)
+    entry = _people_key_index(manifest)
+    (tmp_path / "lookups.json").write_text(json.dumps([entry]))
+
+    def build(name: str, *extra: str) -> tuple[str, dict[str, Any]]:
+        out = tmp_path / name
+        assert ds.main(["build", "--public-dir", str(export_dir), "--output-dir", str(out), "--observed-at", "2026-12-28T00:00:00Z", *extra]) == 0
+        catalog = json.loads((out / "catalog" / "catalog.ddk.json").read_bytes())
+        return json.loads(capsys.readouterr().out)["release_id"], catalog["extensions"]
+
+    plain_id, plain = build("plain")
+    again_id, _ = build("again")
+    indexed_id, indexed = build("indexed", "--key-indexes", str(tmp_path / "lookups.json"))
+
+    assert ds.dp.KEY_INDEXES_EXT not in plain
+    assert plain_id == again_id != indexed_id
+    url = f"{ds.DEFAULT_PUBLIC_BASE_URL}/ddk-catalogs/spicyentities/key-indexes/v1/{entry['sha256']}.parquet"
+    assert indexed[ds.dp.KEY_INDEXES_EXT] == {"schemaVersion": 1, "indexes": [{**entry, "url": url}]}
+
+
+@pytest.mark.parametrize("changes", [{"dataset": "no-such-table"}, {"columns": ["no_such_column"]}, {"rows": 10**6}])
+def test_refuses_key_index_that_does_not_fit_the_release(tmp_path: Path, changes: dict[str, Any]) -> None:
+    export_dir, manifest = _build_realistic_12_table_export(tmp_path)
+    pub = ds.validate_publication_manifest(manifest, public_dir=export_dir)
+    with pytest.raises(ds.SidecarError, match="(?i)key index"):
+        ds.build_sidecar_bundle(pub, output_dir=tmp_path / "catalog", key_indexes=[_people_key_index(manifest, **changes)])
+
+
+def test_audit_refuses_key_index_outside_the_catalog_prefix(tmp_path: Path) -> None:
+    export_dir, manifest = _build_realistic_12_table_export(tmp_path)
+    pub = ds.validate_publication_manifest(manifest, public_dir=export_dir)
+    sidecar = ds.build_sidecar_bundle(pub, output_dir=tmp_path / "catalog", key_indexes=[_people_key_index(manifest)])
+    path = sidecar.bundle.catalog_dir / "catalog.ddk.json"
+    path.write_bytes(path.read_bytes().replace(b"/key-indexes/v1/", b"/elsewhere/"))
+    with pytest.raises(ds.SidecarError, match="Key index 'people'"):
+        ds.audit_sidecar_bundle(sidecar)
+
+
+@mock_aws
+def test_publish_and_live_verify_require_uploaded_key_index_files(tmp_path: Path) -> None:
+    bucket, base_url = "spicy-regs", "https://public.example.test"
+    s3 = boto3.client("s3", region_name="us-east-1")
+    s3.create_bucket(Bucket=bucket)
+    server, loopback = _start_s3_http_server(s3, bucket)
+    try:
+        export_dir, manifest = _build_realistic_12_table_export(tmp_path, public_base_url=base_url, r2_bucket=bucket)
+        pp.publish_export_to_r2(export_dir, client=s3, bucket=bucket, prefix="spicyentities")
+        local = ds.AnonymousPublicFetcher(loopback, allow_insecure_http=True)
+
+        class TestFetcher(ds.AnonymousPublicFetcher):
+            def fetch_url(self, url, *, byte_range=None):
+                return local.fetch_url(loopback + url.removeprefix(base_url), byte_range=byte_range)
+
+            def head_url(self, url):
+                return local.head_url(loopback + url.removeprefix(base_url))
+
+        fetcher = TestFetcher(base_url)
+        entry = _people_key_index(manifest)
+        index_key = f"ddk-catalogs/spicyentities/key-indexes/v1/{entry['sha256']}.parquet"
+
+        def publish() -> dict[str, Any]:
+            return ds.publish_sidecar(
+                storage=ds.SidecarStorageAdapter(s3, bucket=bucket), publication_url=f"{base_url}/spicyentities/publication.v1.json",
+                public_base_url=base_url, bucket=bucket, fetcher=fetcher, key_indexes=[entry],
+            )
+
+        with pytest.raises(ds.CatalogError, match="missing"):
+            publish()
+        s3.put_object(Bucket=bucket, Key=index_key, Body=b"short")
+        with pytest.raises(ds.SidecarError, match="has 5 bytes"):
+            publish()
+        assert "Contents" not in s3.list_objects_v2(Bucket=bucket, Prefix="ddk-catalogs/spicyentities/current.json")
+
+        s3.put_object(Bucket=bucket, Key=index_key, Body=b"nine byte")
+        publish()
+        assert ds.verify_live_sidecar(public_base_url=base_url, bucket=bucket, fetcher=fetcher)["verified_key_indexes"] == 1
+        s3.delete_object(Bucket=bucket, Key=index_key)
+        with pytest.raises(ds.CatalogError, match="missing"):
+            ds.verify_live_sidecar(public_base_url=base_url, bucket=bucket, fetcher=fetcher)
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
 def _locate_sibling_repo_src(env_var: str, rel_candidates: tuple[tuple[str, ...], ...], sentinel: tuple[str, ...]) -> Path | None:
     """Resolve a sibling repository src/ directory without hardcoding developer paths."""
     override = os.environ.get(env_var)

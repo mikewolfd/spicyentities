@@ -620,17 +620,19 @@ class OpmPlumConnector:
 
             corroborated_people = {hit[0] for hit in corroborated_hits}
 
-            # The base may hold this appointment already, sometimes under two records of one person.
+            # The base may hold this appointment already, sometimes under two records of one person, or under the
+            # parent department, where an older extract filed it.
             # A Schedule C row reuses only a Schedule C subject, never a Plum Book identity (privacy gate below).
             stored = [
-                (ssys, sid)
-                for ssys, sid, role in stored_subjects.get((norm_incumbent, agency_anchor, eff_from), ())
+                (ssys, sid, anchor)
+                for anchor in dict.fromkeys((agency_anchor, parent_agency_anchor or agency_anchor))
+                for ssys, sid, role in stored_subjects.get((norm_incumbent, anchor, eff_from), ())
                 if (ssys != "opm_plum_appointee" and role.endswith("[SC]") if appt == "SC" else not role.endswith("[SC]"))
             ]
 
             resolved_subject: tuple[str, str] | None = None
             if stored:
-                resolved_subject = stored[0]
+                resolved_subject = stored[0][:2]
             elif appt in SENIOR_PUBLISHABLE_TYPES and exact_plum_candidate in existing_plum_ids:
                 resolved_subject = ("opm_plum_appointee", exact_plum_candidate)
             elif (
@@ -748,8 +750,7 @@ class OpmPlumConnector:
             if resolved_subject is None:
                 continue
 
-            for subj_sys, subj_id in stored or [resolved_subject]:
-                obj_sys, obj_id = agency_anchor
+            for subj_sys, subj_id, (obj_sys, obj_id) in stored or [(*resolved_subject, agency_anchor)]:
                 rkey = (subj_sys, subj_id, obj_sys, obj_id, eff_from)
                 # Monotonic date invariant: handle incumbent_start_date > publication_date and vacated Historical rows safely!
                 last_obs = (

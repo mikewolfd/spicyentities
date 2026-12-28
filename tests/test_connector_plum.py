@@ -1565,10 +1565,12 @@ def _with_people(base: dict[str, Path], people: list[tuple[str, str, str, str]],
         )
 
 
-def _stored_appointment(system: str, identifier: str, start: date, role: str) -> dict[str, Any]:
+def _stored_appointment(
+    system: str, identifier: str, start: date, role: str, agency: str = "energy-department"
+) -> dict[str, Any]:
     return {
         "relationship_type": "appointed_to", "subject_system": system, "subject_identifier": identifier,
-        "object_identifier": "energy-department", "asserted_by": "opm:plum-book",
+        "object_identifier": agency, "asserted_by": "opm:plum-book",
         "method_version": "opm-plum-connector@1.0", "valid_from": start, "role_detail": role,
     }
 
@@ -1636,3 +1638,33 @@ def test_plum_dates_every_stored_copy_of_an_appointment(tmp_path: Path) -> None:
     }
     assert out.entity_obs.num_rows == 0
     assert [r["category"] for r in out.judgement_or_queue.to_pylist()] == ["opm-plum-schedule-c"]
+
+
+def test_plum_dates_the_copy_filed_under_the_parent_department(tmp_path: Path) -> None:
+    """An older extract filed a CISA job under Homeland Security. Both copies end together, and none is added."""
+    base = _write_base_plum_tables(tmp_path / "base")
+    start = date(2025, 1, 27)
+    organizations = pq.read_table(base["linked/organizations"]).to_pylist()
+    identifiers = pq.read_table(base["linked/entity-identifiers"]).to_pylist()
+    department = {**organizations[0], "org_id": "org:dhs0000000000001", "canonical_name": "Department of Homeland Security"}
+    anchor = {**identifiers[0], "source_identifier": "homeland-security-department", "org_id": department["org_id"]}
+    pq.write_table(pa.Table.from_pylist([*organizations, department]), base["linked/organizations"])
+    pq.write_table(pa.Table.from_pylist([*identifiers, anchor]), base["linked/entity-identifiers"])
+    _with_people(
+        base, [("person:m1", "Andre Both", "senate_nomination", "119-pn-1"),
+               ("person:m2", "Dana Department", "senate_nomination", "119-pn-2")],
+        [{**_stored_appointment("senate_nomination", "119-pn-1", start, "Counselor [NA]", "500044551"),
+          "object_system": "federal_hierarchy_org"},
+         _stored_appointment("senate_nomination", "119-pn-1", start, "Counselor [NA]", "homeland-security-department"),
+         _stored_appointment("senate_nomination", "119-pn-2", start, "Counselor [NA]", "homeland-security-department")],
+    )
+    job = {"agency_name": "Department of Homeland Security", "appointment_type": "NA", "vacate_date": "2025-08-09",
+           "organization_name": "Cybersecurity and Infrastructure Security Agency", "position_status": "Historical"}
+    out = _extract_plum(tmp_path, [
+        _plum_row("ANDRE BOTH", "p1", "2025-01-27", **job), _plum_row("DANA DEPARTMENT", "p2", "2025-01-27", **job),
+    ], base)
+    assert {(r["subject_identifier"], r["object_identifier"], r["valid_through"]) for r in out.rel_claim.to_pylist()} == {
+        ("119-pn-1", "500044551", date(2025, 8, 9)),
+        ("119-pn-1", "homeland-security-department", date(2025, 8, 9)),
+        ("119-pn-2", "homeland-security-department", date(2025, 8, 9)),
+    }

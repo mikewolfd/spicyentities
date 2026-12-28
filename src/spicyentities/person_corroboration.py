@@ -374,7 +374,7 @@ DEFAULT_TARGET_POOLS: tuple[PersonOrgPool, ...] = (
     PersonOrgPool(
         pool_slug="state_lobbyist",
         source_systems=("state_lobbyist",),
-        relationship_types=("state_lobbyist_at",),
+        relationship_types=("state_lobbyist_at", "canada_lobbyist_at"),
     ),
 )
 

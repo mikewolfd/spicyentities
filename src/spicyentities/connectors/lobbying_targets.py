@@ -529,7 +529,7 @@ class LobbyingTargetsConnector:
                 for lob_id, cdate, cnt, prim_fid, prim_idx, prim_desc in conv_rows:
                     if not _LDA_LOBBYIST_ID_RE.fullmatch(str(lob_id)):
                         continue
-                    desc = clean_text(prim_desc)[:160]
+                    desc = clean_text(prim_desc)
                     ev_locator = (
                         f"spicy-regs:lobbying_conviction_disclosures@sha256:{conv_pin.sha256}"
                         f"#{compact_json({'conviction_index': int(prim_idx or 0), 'count': int(cnt), 'filing_uuid': str(prim_fid), 'lobbyist_id': str(lob_id)})}"

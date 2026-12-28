@@ -5,7 +5,7 @@
       "id": "lobbying_fara",
       "label": "Lobbying and foreign agents",
       "shortLabel": "Lobbying",
-      "description": "Federal and state lobbying, labor consultants, public comments to agencies, FCC filings, and agents of foreign governments and companies."
+      "description": "Federal, state and Canadian lobbying, labor consultants, public comments to agencies, FCC filings, and agents of foreign governments and companies."
     },
     "boards_leadership": {
       "id": "boards_leadership",
@@ -113,6 +113,30 @@
       "includeInOwnershipScc": false,
       "dossierBucket": "ownership",
       "introducedIn": "v73"
+    },
+    "canada_lobbied_institution": {
+      "family": "lobbying_fara",
+      "temporality": "periodic_filing",
+      "ownershipOrientation": null,
+      "includeInOwnershipScc": false,
+      "dossierBucket": "lobbying",
+      "introducedIn": "v74"
+    },
+    "canada_lobbies_for": {
+      "family": "lobbying_fara",
+      "temporality": "periodic_filing",
+      "ownershipOrientation": null,
+      "includeInOwnershipScc": false,
+      "dossierBucket": "lobbying",
+      "introducedIn": "v74"
+    },
+    "canada_lobbyist_at": {
+      "family": "lobbying_fara",
+      "temporality": "periodic_filing",
+      "ownershipOrientation": null,
+      "includeInOwnershipScc": false,
+      "dossierBucket": "lobbying",
+      "introducedIn": "v74"
     },
     "cms_chow_successor_of": {
       "family": "ownership_control",

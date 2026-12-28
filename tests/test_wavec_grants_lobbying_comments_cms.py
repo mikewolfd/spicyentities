@@ -240,6 +240,12 @@ def test_irs990_grants_refuses_planted_personal_recipient_column(tmp_path: Path)
 # ---------------------------------------------------------------------------
 
 
+_WHOLE_CONVICTION = (
+    "Federal convictions: three counts of honest services wire fraud; one count of paying a gratuity to a public "
+    "official; and one count of conspiracy to commit honest services fraud."
+)
+
+
 def test_lobbying_targets_deduplicates_amendments_maps_agencies_and_dedups_convictions(tmp_path: Path) -> None:
     base = _build_base_tables(tmp_path / "base")
 
@@ -284,7 +290,7 @@ def test_lobbying_targets_deduplicates_amendments_maps_agencies_and_dedups_convi
             "conviction_disclosure_index": [0, 1],
             "lobbyist_id": ["123456", "123456"],
             "date": [date(2021, 6, 15), date(2021, 6, 15)],
-            "description": ["Conspiracy conviction disclosed under LD-203", "Amended disclosure same conviction"],
+            "description": [_WHOLE_CONVICTION, "Amended disclosure same conviction"],
         }),
     )
 
@@ -329,6 +335,7 @@ def test_lobbying_targets_deduplicates_amendments_maps_agencies_and_dedups_convi
     assert conv_edges[0]["subject_system"] == "lda_lobbyist"
     assert conv_edges[0]["subject_identifier"] == "123456"
     assert conv_edges[0]["observation_count"] == 2
+    assert conv_edges[0]["role_detail"] == f"conviction_summary={_WHOLE_CONVICTION}"
 
     jq = out.judgement_or_queue.to_pylist()
     assert len(jq) == 1

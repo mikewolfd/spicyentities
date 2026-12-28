@@ -2,7 +2,7 @@
 
 Reads ``spicyentities/data/schema_contract.v1.json`` as a read-only, validated singleton covering:
 - All 6 canonical relationship families (including ``grants_payments``),
-- All 99 canonical relationship predicates (87 ``v72`` + 12 ``v73``, with user-approved
+- All 102 canonical relationship predicates (87 ``v72`` + 12 ``v73`` + 3 ``v74``, with user-approved
   ``bank_holding_subsidiary_of`` and ``telecom_holding_subsidiary_of`` renames),
 - Predicate temporality (``standing`` | ``periodic_filing`` | ``dated_event``),
 - Unified ownership/succession orientation and Phase 3B Tarjan SCC quarantine membership,
@@ -74,7 +74,7 @@ VALID_DOSSIER_BUCKETS: frozenset[str] = frozenset(
         "other",
     }
 )
-VALID_INTRODUCED_IN: frozenset[str] = frozenset({"v72", "v73"})
+VALID_INTRODUCED_IN: frozenset[str] = frozenset({"v72", "v73", "v74"})
 
 CANONICAL_HUB_CLASSES: tuple[str, ...] = (
     "none",

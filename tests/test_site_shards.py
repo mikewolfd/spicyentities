@@ -372,7 +372,7 @@ def test_standing_and_presidential_term_start_parity() -> None:
 
 
 def test_connection_detail_golden_vectors() -> None:
-    # Exact 24 golden cases from spicydash/src/utils/entities/connectionDetail.test.ts
+    # The golden cases of spicydash/src/utils/entities/connectionDetail.test.ts
     cases: list[tuple[str | None, str | None]] = [
         ("tax_year=2024;total_cash_usd=9000;grant_count=1;filing_id=202543189349305969", "$9,000 in tax year 2024"),
         ("tax_year=2021;total_cash_usd=218432;grant_count=3;filing_id=1", "$218,432 in tax year 2021, 3 grants"),
@@ -396,6 +396,19 @@ def test_connection_detail_golden_vectors() -> None:
         ("Attorney Advisor ; ; Senate Finance Committee", "Attorney Advisor; Senate Finance Committee"),
         ("CHIEF FINANCIAL OFFICER [NA]", "Chief Financial Officer, a political appointment to a senior staff job"),
         ("UNITED STATES MARSHAL, MASSACHUSETTS [PAS]", "United States Marshal, Massachusetts, a post that needs Senate confirmation"),
+        # Real rows, whose values hold semicolons. A release before seed-v74 cut the first inside a word.
+        (
+            "conviction_summary=Federal convictions: three counts of honest services wire fraud; one count of paying a gratuity to a public official; and one count of conspiracy to commit hone",
+            "Federal convictions: three counts of honest services wire fraud; one count of paying a gratuity to a public official; and one count of conspiracy to commit…",
+        ),
+        (
+            "conviction_summary=Federal convictions: three counts of honest services wire fraud; one count of paying a gratuity to a public official; and one count of conspiracy to commit honest services fraud.",
+            "Federal convictions: three counts of honest services wire fraud; one count of paying a gratuity to a public official; and one count of conspiracy to commit honest services fraud.",
+        ),
+        ("conviction_summary=Violation of one count of 18 USC 1341; sentenced to two years of probation", "Violation of one count of 18 USC 1341; sentenced to two years of probation"),
+        ("jurisdiction=CA-FED;role=in_house_lobbyist;position=President", "Registered with the Government of Canada"),
+        ("jurisdiction=CA-FED;role=consultant_lobbyist;former_poh:Director, Space Division / Industry, Science and Technology Canada", "Registered with the Government of Canada, formerly Director, Space Division / Industry, Science and Technology Canada"),
+        ("role=custodian;;", "Custodian"),
         ("  ", None),
         (None, None),
     ]

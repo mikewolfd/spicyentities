@@ -1364,7 +1364,7 @@ def test_wave4_relationship_family_57_of_57_parity() -> None:
         "state_legislator_in": "revolving_door_hearings",
         "testified_representing": "revolving_door_hearings",
     }
-    assert len(guards.RELATIONSHIP_TYPES) == 99
+    assert len(guards.RELATIONSHIP_TYPES) == 102
     assert set(expected_families).issubset(set(guards.RELATIONSHIP_TYPES))
     for rel_type, expected_fam in sorted(expected_families.items()):
         got = entity_graph.classify_relationship_family(rel_type)

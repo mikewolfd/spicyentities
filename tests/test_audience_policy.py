@@ -368,7 +368,10 @@ def test_audience_policy_constants_and_discovery_classification() -> None:
         "lobbied_bill_sponsored_by",
         "state_official_dual_employment",
         "sponsored_official_travel",
-        # Wave v73 predicates (99/99 parity with schema_contract.v1.json)
+        "canada_lobbies_for",
+        "canada_lobbyist_at",
+        "canada_lobbied_institution",
+        # Wave v73 predicates (102/102 parity with schema_contract.v1.json)
         "audited_by",
         "bank_holding_subsidiary_of",
         "broadcast_licensee_of",

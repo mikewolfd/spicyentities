@@ -2384,6 +2384,10 @@ RELATIONSHIP_TYPES: Mapping[str, tuple[tuple[str, ...], tuple[str, ...]]] = {
         ("state_lobbying_client", "state_lobbying_firm", "state_charter", "sam", "sec"),
         ("ocd_organization", "cisa_dotgov_org", "state_legislature", "org_mention"),
     ),
+    # Canada's federal registry. Its firms, clients and lobbyists keep the identifier systems they were issued under.
+    "canada_lobbies_for": (("state_lobbying_firm",), ("state_lobbying_client",)),
+    "canada_lobbyist_at": (("state_lobbyist",), ("state_lobbying_firm", "state_lobbying_client")),
+    "canada_lobbied_institution": (("state_lobbying_client", "state_lobbying_firm"), ("org_mention",)),
     "lobbied_bill_sponsored_by": (
         ("state_lobbying_client", "state_lobbying_firm", "state_charter", "sam", "sec"),
         ("ocd_person", "bioguide"),
@@ -2567,6 +2571,9 @@ RELATIONSHIP_AUDIENCE_RULES: Mapping[str, str] = {
     "state_lobbies_for": PUBLIC_FEDERAL_RECORDS,
     "state_lobbyist_at": PUBLIC_FEDERAL_RECORDS,
     "state_lobbied_bill": PUBLIC_FEDERAL_RECORDS,
+    "canada_lobbies_for": PUBLIC_FEDERAL_RECORDS,
+    "canada_lobbyist_at": PUBLIC_FEDERAL_RECORDS,
+    "canada_lobbied_institution": PUBLIC_FEDERAL_RECORDS,
     "lobbied_bill_sponsored_by": PUBLIC_FEDERAL_RECORDS,
     "state_official_dual_employment": PUBLIC_FEDERAL_RECORDS,
     "sponsored_official_travel": PUBLIC_FEDERAL_RECORDS,

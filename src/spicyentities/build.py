@@ -340,6 +340,7 @@ MATERIALIZED_RECIPE_IDS: frozenset[str] = frozenset({
 # or the judge's service record shows the office was vacated (acquisitions/succession.py).
 # seed-v74 ends the Senate appointments that seed-v73 carried over open from its base snapshot, lets a publisher's
 # stated end close an appointment the base holds open, and calls appointments open or ended, not one-day events.
+# A Plum Book appointment ends when OPM says the person left, not when a term was due to end, and keeps its subject.
 # It also gives Canadian federal lobbying its own relationship types, and keeps the whole text of a conviction.
 SEED_VERSION = "seed-v74"
 # Pinned inputs that decide rows of a linked dataset without being any identifier's L1 record (R8).

@@ -4016,34 +4016,41 @@ def _rerun_over_base(
 def test_a_stated_end_closes_an_appointment_the_base_holds_open(
     frozen_fixture_env: dict[str, Any], tmp_path: Path,
 ) -> None:
-    """A rerun connector that now knows the end replaces the base's open row, and an open claim never reopens an ended one."""
+    """A rerun connector that now knows the end replaces the base's open row. Only OPM's own newer Plum Book reopens one."""
     pin = _make_pin(tmp_path / "pins", "plum.json", b'{"plum": true}\n', system="opm_plum_appointee")
     start = date(2016, 9, 14)
     left = date(2025, 5, 8)
 
-    def edge(who: str, end: date | None, loc: str) -> dict[str, Any]:
+    def edge(who: str, end: date | None, loc: str, method: str = "opm-plum-connector@1.0") -> dict[str, Any]:
         return {
             "relationship_type": "appointed_to", "subject_kind": "person", "subject_system": "opm_plum_appointee",
             "subject_identifier": who, "object_kind": "organization", "object_system": "federal_agencies",
             "object_identifier": "library-of-congress", "valid_from": start, "valid_through": end,
             "validity_basis": "stated" if end else "snapshot", "first_observed_on": start,
             "last_observed_on": end or date(2026, 12, 24), "observation_count": 1, "role_detail": "Librarian [PAS]",
-            "asserted_by": "opm:plum-book", "method_version": "opm-plum-connector@1.0",
+            "asserted_by": "opm:plum-book", "method_version": method,
             "evidence_locator": f"spicy-regs:opm_plum_positions@sha256:{pin.sha256}#{loc}",
             "assertion_basis": "publisher_stated", "audience": "internal_evidence_only", "source_sha256": pin.sha256,
         }
 
     open_id, ended_id = "plum:2026:00000000000000aa", "plum:2026:00000000000000bb"
+    planned_id, moved_id = "plum:2026:00000000000000cc", "plum:2026:00000000000000dd"
+    term_end = date(2030, 6, 30)
+    other = "ferc-561-fed-fvra-connector@1.0"
     added, rows = _rerun_over_base(
         frozen_fixture_env, tmp_path, pin=pin, relationship_type="appointed_to", asserter="opm:plum-book",
-        carried=[edge(open_id, None, "old"), edge(ended_id, left, "old")],
-        claims=[edge(open_id, left, "new"), edge(ended_id, None, "new")],
+        carried=[edge(open_id, None, "old"), edge(ended_id, left, "old"),
+                 edge(planned_id, term_end, "old"), edge(moved_id, term_end, "old")],
+        claims=[edge(open_id, left, "new"), edge(ended_id, None, "new", other),
+                edge(planned_id, None, "new"), edge(moved_id, left, "new")],
     )
-    assert added == 2
-    got = {r["subject_identifier"]: r for r in rows if r["subject_identifier"] in (open_id, ended_id)}
+    assert added == 4
+    got = {r["subject_identifier"]: r for r in rows if r["subject_identifier"].startswith("plum:2026:0")}
     assert (got[open_id]["valid_through"], got[open_id]["relationship_id"]) == (left, "rel-0000000000000001")
     assert got[open_id]["evidence_locator"].endswith("#new")
     assert got[ended_id]["valid_through"] == left and got[ended_id]["evidence_locator"].endswith("#old")
+    assert (got[planned_id]["valid_through"], got[planned_id]["relationship_id"]) == (None, "rel-0000000000000003")
+    assert (got[moved_id]["valid_through"], got[moved_id]["relationship_id"]) == (left, "rel-0000000000000004")
 
 
 def test_a_whole_conviction_replaces_the_text_the_base_cut(

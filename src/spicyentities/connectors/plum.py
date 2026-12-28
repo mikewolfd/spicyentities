@@ -274,6 +274,55 @@ def _probe_base_context(
         con.close()
 
 
+def _stored_plum_subjects(
+    base_tables: Mapping[str, Path],
+) -> dict[tuple[str, tuple[str, str], date], list[tuple[str, str, str]]]:
+    """Return who already holds each Plum Book appointment in the base.
+
+    Keyed by (normalized name, agency anchor, first day), each value lists ``(subject_system, subject_identifier,
+    role_detail)``. An appointment keeps its subject when OPM lists it again, so its dates are updated in place
+    and no second person is minted. Older extracts stored names with HTML codes (``O&amp;#039;Neill``).
+    """
+    paths = [base_tables.get(f"linked/{name}") for name in ("entity-relationships", "entity-identifiers", "people")]
+    if not all(path and Path(path).is_file() for path in paths):
+        return {}
+    con = _open_duckdb()
+    try:
+        for view, path in zip(("b_rels", "b_ids", "b_people"), paths, strict=True):
+            _register_parquet_literal(con, view, Path(str(path)))
+        columns = {str(row[0]) for row in con.execute("DESCRIBE b_rels").fetchall()}
+        if not {"asserted_by", "method_version", "valid_from", "role_detail"} <= columns:
+            return {}
+        redirects = base_tables.get("linked/entity-redirects")
+        redirect_join, person_id = "", "i.person_id"
+        if redirects and Path(redirects).is_file():
+            _register_parquet_literal(con, "b_redir", Path(redirects))
+            redirect_join = "LEFT JOIN b_redir AS r ON r.superseded_id = i.person_id"
+            person_id = "COALESCE(r.current_id, i.person_id)"
+        rows = con.execute(
+            f"""
+            SELECT DISTINCT p.canonical_name, rel.object_system, rel.object_identifier, rel.valid_from,
+                   rel.subject_system, rel.subject_identifier, COALESCE(rel.role_detail, '')
+            FROM b_rels AS rel
+            JOIN b_ids AS i
+              ON i.entity_kind = 'person'
+             AND i.source_system = rel.subject_system AND i.source_identifier = rel.subject_identifier
+            {redirect_join}
+            JOIN b_people AS p ON p.person_id = {person_id}
+            WHERE rel.asserted_by = 'opm:plum-book' AND rel.method_version = '{OPM_PLUM_METHOD_VERSION}'
+              AND rel.relationship_type = 'appointed_to' AND rel.valid_from IS NOT NULL
+            ORDER BY ALL
+            """
+        ).fetchall()
+    finally:
+        con.close()
+    subjects: dict[tuple[str, tuple[str, str], date], list[tuple[str, str, str]]] = {}
+    for name, osys, oid, start, ssys, sid, role in rows:
+        key = (normalize_name(clean_agency_text(clean_agency_text(name))), (str(osys), str(oid)), start)
+        subjects.setdefault(key, []).append((str(ssys), str(sid), str(role)))
+    return subjects
+
+
 @dataclass(frozen=True, slots=True)
 class OpmPlumConnector:
     """Declarative Wave 3D connector for OPM Plum Book political appointees."""
@@ -336,6 +385,7 @@ class OpmPlumConnector:
             base_people_by_name,
             person_corroborated_orgs,
         ) = _probe_base_context(ctx.base_tables)
+        stored_subjects = _stored_plum_subjects(ctx.base_tables)
         fa_index = load_federal_agency_index(ctx.base_tables)
         now_utc = datetime(ctx.as_of.year, ctx.as_of.month, ctx.as_of.day, tzinfo=UTC)
 
@@ -451,10 +501,9 @@ class OpmPlumConnector:
             pub_date = _parse_iso_date(pub_raw) or ctx.as_of
             start_date = _parse_iso_date(start_raw)
             exp_date = _parse_iso_date(exp_raw)
-            if vacate_date is not None and exp_date is not None:
-                effective_end: date | None = min(vacate_date, exp_date)
-            else:
-                effective_end = vacate_date or exp_date
+            # A term's expiration date is a plan, not a departure: holdover members serve past it and others leave
+            # before it. It dates the end only for someone OPM says has left without giving the day.
+            effective_end: date | None = vacate_date or (exp_date if is_historical else None)
 
             # Hard temporal guard: NEVER emit a departed Historical appointee as an open-ended current incumbent!
             if is_historical and effective_end is None:
@@ -569,8 +618,22 @@ class OpmPlumConnector:
                 else None
             )
 
+            corroborated_people = {hit[0] for hit in corroborated_hits}
+
+            # The base may hold this appointment already, sometimes under two records of one person, or under the
+            # parent department, where an older extract filed it.
+            # A Schedule C row reuses only a Schedule C subject, never a Plum Book identity (privacy gate below).
+            stored = [
+                (ssys, sid, anchor)
+                for anchor in dict.fromkeys((agency_anchor, parent_agency_anchor or agency_anchor))
+                for ssys, sid, role in stored_subjects.get((norm_incumbent, anchor, eff_from), ())
+                if (ssys != "opm_plum_appointee" and role.endswith("[SC]") if appt == "SC" else not role.endswith("[SC]"))
+            ]
+
             resolved_subject: tuple[str, str] | None = None
-            if appt in SENIOR_PUBLISHABLE_TYPES and exact_plum_candidate in existing_plum_ids:
+            if stored:
+                resolved_subject = stored[0][:2]
+            elif appt in SENIOR_PUBLISHABLE_TYPES and exact_plum_candidate in existing_plum_ids:
                 resolved_subject = ("opm_plum_appointee", exact_plum_candidate)
             elif (
                 appt in SENIOR_PUBLISHABLE_TYPES
@@ -578,8 +641,11 @@ class OpmPlumConnector:
                 and parent_plum_candidate in existing_plum_ids
             ):
                 resolved_subject = ("opm_plum_appointee", parent_plum_candidate)
-            elif len(corroborated_hits) == 1 and len(base_hits) == 1:
-                _bpid, _brole, bsys, bid = corroborated_hits[0]
+            elif len(corroborated_people) == 1 and (appt != "SC" or len(base_hits) == 1):
+                # One namesake is tied to this agency. Others elsewhere do not make a senior appointee a new person.
+                _bpid, _brole, bsys, bid = min(
+                    corroborated_hits, key=lambda hit: (_ALLOWED_BASE_PERSON_SYSTEMS.index(hit[2]), hit[3])
+                )
                 resolved_subject = (bsys, bid)
             elif appt == "SC":
                 # Hard Schedule C privacy gate: ANY SC staffer lacking unambiguous agency-corroborated proof
@@ -684,55 +750,54 @@ class OpmPlumConnector:
             if resolved_subject is None:
                 continue
 
-            subj_sys, subj_id = resolved_subject
-            obj_sys, obj_id = agency_anchor
-            rkey = (subj_sys, subj_id, obj_sys, obj_id, eff_from)
-            # Monotonic date invariant: handle incumbent_start_date > publication_date and vacated Historical rows safely!
-            last_obs = (
-                max(eff_from, effective_end)
-                if effective_end is not None
-                else max(eff_from, pub_date)
-            )
-            candidate_rel = {
-                "relationship_type": "appointed_to",
-                "subject_kind": "person",
-                "subject_system": subj_sys,
-                "subject_identifier": subj_id,
-                "subject_mention_text": None,
-                "object_kind": "organization",
-                "object_system": obj_sys,
-                "object_identifier": obj_id,
-                "object_mention_text": None,
-                "valid_from": eff_from,
-                "valid_through": effective_end,
-                "validity_basis": "stated" if effective_end is not None else "snapshot",
-                "first_observed_on": eff_from,
-                "last_observed_on": last_obs,
-                "observation_count": 1,
-                "role_detail": f"{title} [{appt}]",
-                "asserted_by": "opm:plum-book",
-                "method_version": OPM_PLUM_METHOD_VERSION,
-                "evidence_locator": loc,
-                "assertion_basis": "publisher_stated",
-                "audience": "publishable",
-                "source_sha256": pin_sha,
-            }
-            cand_is_open = (not is_historical) and (effective_end is None)
-            existing = rel_claim_by_key.get(rkey)
-            if existing is None:
-                rel_claim_by_key[rkey] = (cand_is_open, candidate_rel)
-            else:
-                prev_is_open, prev_rel = existing
-                if cand_is_open and not prev_is_open:
+            for subj_sys, subj_id, (obj_sys, obj_id) in stored or [(*resolved_subject, agency_anchor)]:
+                rkey = (subj_sys, subj_id, obj_sys, obj_id, eff_from)
+                # Monotonic date invariant: handle incumbent_start_date > publication_date and vacated Historical rows safely!
+                last_obs = (
+                    max(eff_from, effective_end)
+                    if effective_end is not None
+                    else max(eff_from, pub_date)
+                )
+                candidate_rel = {
+                    "relationship_type": "appointed_to",
+                    "subject_kind": "person",
+                    "subject_system": subj_sys,
+                    "subject_identifier": subj_id,
+                    "subject_mention_text": None,
+                    "object_kind": "organization",
+                    "object_system": obj_sys,
+                    "object_identifier": obj_id,
+                    "object_mention_text": None,
+                    "valid_from": eff_from,
+                    "valid_through": effective_end,
+                    "validity_basis": "stated" if effective_end is not None else "snapshot",
+                    "first_observed_on": eff_from,
+                    "last_observed_on": last_obs,
+                    "observation_count": 1,
+                    "role_detail": f"{title} [{appt}]",
+                    "asserted_by": "opm:plum-book",
+                    "method_version": OPM_PLUM_METHOD_VERSION,
+                    "evidence_locator": loc,
+                    "assertion_basis": "publisher_stated",
+                    "audience": "publishable",
+                    "source_sha256": pin_sha,
+                }
+                cand_is_open = (not is_historical) and (effective_end is None)
+                existing = rel_claim_by_key.get(rkey)
+                if existing is None:
                     rel_claim_by_key[rkey] = (cand_is_open, candidate_rel)
-                elif (
-                    not cand_is_open
-                    and not prev_is_open
-                    and effective_end is not None
-                    and prev_rel["valid_through"] is not None
-                    and effective_end > prev_rel["valid_through"]
-                ):
-                    rel_claim_by_key[rkey] = (cand_is_open, candidate_rel)
+                else:
+                    prev_is_open, prev_rel = existing
+                    if cand_is_open and not prev_is_open:
+                        rel_claim_by_key[rkey] = (cand_is_open, candidate_rel)
+                    elif (
+                        not cand_is_open
+                        and not prev_is_open
+                        and effective_end is not None
+                        and prev_rel["valid_through"] is not None
+                        and effective_end > prev_rel["valid_through"]
+                    ):
+                        rel_claim_by_key[rkey] = (cand_is_open, candidate_rel)
 
         rel_claim_rows = [row for _, row in rel_claim_by_key.values()]
 

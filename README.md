@@ -383,7 +383,7 @@ and reviewed corrections separately.
   uv run --frozen python -m spicyentities.acquisitions list
   ```
 - `src/spicyentities/publish_public.py`: Publishable-only entity-sorted Parquet exporter, fail-closed privacy auditor, manifest verifier, and atomic Cloudflare R2 publisher (`export`, `audit`, `verify`, `publish`).
-- `src/spicyentities/ddk_sidecar.py`: Zero-copy `ddk-remote-pointer-v1` + Iceberg v2 DDK sidecar publisher targeting `ddk-catalogs/spicyentities/` for live serving on `https://ddk.spicygov.ai`.
+- `src/spicyentities/ddk_sidecar.py`: Zero-copy `ddk-remote-pointer-v1` + Iceberg v2 DDK sidecar publisher targeting `ddk-catalogs/spicyentities/` for live serving on `https://ddk.spicygov.ai`. `--key-indexes lookups.json` declares lookup files, which let DDK find a record without reading a whole table. They are built with SpicyRegs' `key_index.build_key_index` over the exact files of the release, uploaded first to `ddk-catalogs/spicyentities/key-indexes/v1/<sha256>.parquet`, and must be rebuilt when a table's files change. A publish without the option leaves them out.
 - `src/spicyentities/refresh.py` and `.github/workflows/release-refresh.yml`: Fail-closed `seed-vNext` refresh orchestrator (`check`, `run`, `summary`) and scheduled/manual GitHub Actions release refresh workflow.
 - `src/spicyentities/viewer.py` and `viewer/theme.json`: DDK viewer configuration generator and Entity Profile theme.
 - `fixtures/`: Digest-pinned in-repo inputs (RefSpec Agency Registry View 1.9 and earlier issuance and judgement inputs, agency termination history, 3M SAM public fixture).

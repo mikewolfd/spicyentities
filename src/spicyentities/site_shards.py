@@ -348,7 +348,9 @@ _EMPTY_NOTES: frozenset[str] = frozenset(
 _FRACTION_OWNED_RE = re.compile(r'"fraction_owned":\s*([\d.]+)')
 _KV_DETECT_RE = re.compile(r"(?:^|[;|])\s*[a-z][a-z0-9_]*=")
 _KV_REPEAT_SPLIT_RE = re.compile(r"\|(?=[a-z][a-z0-9_]*=)")
-_KV_PART_RE = re.compile(r"^\s*([a-z][a-z0-9_]*)=(.*)$")
+_KV_PART_RE = re.compile(r"^\s*([a-z][a-z0-9_]*(?==)|former_poh)[=:](.*)$")
+_KV_FIELD_START_RE = re.compile(r";(?=\s*(?:[a-z][a-z0-9_]*=|former_poh:))")
+_LAST_WORD_RE = re.compile(r"\s+\S*$")
 _RANGE_GTE_RE = re.compile(r"^>=\s*(\d+%)$")
 _RANGE_SPAN_RE = re.compile(r"^(\d+%)\s*-\s*(\d+%)$")
 _APPOINTMENT_POST_RE = re.compile(r"^([^;\[]+) \[(PAS|PA|NA|SC)\]$")
@@ -1058,10 +1060,23 @@ def _range_owned(rng: str) -> str | None:
     return None
 
 
+def _with_ellipsis(text: str, cut_at: int) -> str:
+    """Mark a text that a release cut at ``cut_at``. A space at the cut is lost, so it can be one shorter."""
+    if len(text) not in (cut_at - 1, cut_at):
+        return text
+    return f"{text if len(text) < cut_at else _LAST_WORD_RE.sub('', text)}…"
+
+
 def _words_of_fields(fields: Mapping[str, str]) -> str | None:
     period = _period_of(fields)
     if fields.get("conviction_summary"):
-        return fields["conviction_summary"]
+        return _with_ellipsis(fields["conviction_summary"], 160)
+    if fields.get("jurisdiction") == "CA-FED":
+        office = fields.get("former_poh")
+        return _joined([
+            "Registered with the Government of Canada",
+            f"formerly {_with_ellipsis(office, 149)}" if office else None,
+        ])
     if fields.get("dual_role"):
         return _joined([fields.get("dual_role"), fields.get("state"), fields.get("year")])
     if fields.get("dedup_spend_usd"):
@@ -1110,12 +1125,13 @@ def _words_of_fields(fields: Mapping[str, str]) -> str | None:
 def _fields_of(text: str) -> tuple[str, dict[str, str]]:
     notes: list[str] = []
     fields: dict[str, str] = {}
-    for part in text.split(";"):
+    # A value can hold semicolons of its own, as the counts of a conviction do. Only a new field ends it.
+    for part in _KV_FIELD_START_RE.split(text):
         m = _KV_PART_RE.match(part)
         if m:
-            fields[m.group(1)] = m.group(2).strip()
+            fields[m.group(1)] = re.sub(r"[;\s]+$", "", m.group(2)).strip()
         elif part.strip():
-            notes.append(part.strip())
+            notes.append(re.sub(r"(?:\s*;)+\s*$", "", part).strip())
     return "; ".join(notes), fields
 
 

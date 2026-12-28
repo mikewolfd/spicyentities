@@ -769,7 +769,7 @@ def test_ci_invariant_every_guard_relationship_type_maps_to_explicit_disjoint_6_
             seen[pred] = fam
 
     # Every single registered guards.RELATIONSHIP_TYPES predicate must be explicitly listed.
-    assert len(guards.RELATIONSHIP_TYPES) == 99
+    assert len(guards.RELATIONSHIP_TYPES) == 102
     for pred in sorted(guards.RELATIONSHIP_TYPES):
         fam = graph.classify_relationship_family(pred)
         assert fam is not None, f"Unmapped guards.RELATIONSHIP_TYPES predicate: {pred!r}"

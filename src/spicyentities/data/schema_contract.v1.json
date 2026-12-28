@@ -114,6 +114,30 @@
       "dossierBucket": "ownership",
       "introducedIn": "v73"
     },
+    "canada_lobbied_institution": {
+      "family": "lobbying_fara",
+      "temporality": "periodic_filing",
+      "ownershipOrientation": null,
+      "includeInOwnershipScc": false,
+      "dossierBucket": "lobbying",
+      "introducedIn": "v74"
+    },
+    "canada_lobbies_for": {
+      "family": "lobbying_fara",
+      "temporality": "periodic_filing",
+      "ownershipOrientation": null,
+      "includeInOwnershipScc": false,
+      "dossierBucket": "lobbying",
+      "introducedIn": "v74"
+    },
+    "canada_lobbyist_at": {
+      "family": "lobbying_fara",
+      "temporality": "periodic_filing",
+      "ownershipOrientation": null,
+      "includeInOwnershipScc": false,
+      "dossierBucket": "lobbying",
+      "introducedIn": "v74"
+    },
     "cms_chow_successor_of": {
       "family": "ownership_control",
       "temporality": "dated_event",

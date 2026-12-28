@@ -87,7 +87,7 @@ def test_six_canonical_families_pairwise_disjoint_and_grants_payments_clean() ->
     assert by_fam["grants_payments"] == expected_grants
     assert by_fam["ownership_control"].isdisjoint(expected_grants)
 
-    # All 6 family predicate sets are pairwise disjoint and partition all 99 predicates.
+    # All 6 family predicate sets are pairwise disjoint and partition all 102 predicates.
     fam_list = list(by_fam.items())
     for i, (fam_a, set_a) in enumerate(fam_list):
         assert set_a, f"{fam_a} must be non-empty"
@@ -95,18 +95,21 @@ def test_six_canonical_families_pairwise_disjoint_and_grants_payments_clean() ->
             assert set_a.isdisjoint(set_b), f"Overlap between {fam_a} and {fam_b}: {set_a & set_b}"
     union_all = set().union(*by_fam.values())
     assert union_all == set(contract["predicates"].keys())
-    assert len(union_all) == 99
+    assert len(union_all) == 102
 
 
-def test_exact_99_canonical_predicates_and_user_approved_holding_renames() -> None:
+def test_exact_102_canonical_predicates_and_user_approved_holding_renames() -> None:
     contract = sc.load_schema_contract()
     preds = contract["predicates"]
-    assert len(preds) == 99
+    assert len(preds) == 102
 
     v72_preds = {p for p, m in preds.items() if m["introducedIn"] == "v72"}
     v73_preds = {p for p, m in preds.items() if m["introducedIn"] == "v73"}
     assert len(v72_preds) == 87
     assert len(v73_preds) == 12
+    assert {p for p, m in preds.items() if m["introducedIn"] == "v74"} == {
+        "canada_lobbied_institution", "canada_lobbies_for", "canada_lobbyist_at",
+    }
     assert set(preds.keys()) == set(guards.RELATIONSHIP_TYPES.keys())
     assert v73_preds == {
         "audited_by",

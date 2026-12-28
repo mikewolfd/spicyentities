@@ -340,6 +340,7 @@ MATERIALIZED_RECIPE_IDS: frozenset[str] = frozenset({
 # or the judge's service record shows the office was vacated (acquisitions/succession.py).
 # seed-v74 ends the Senate appointments that seed-v73 carried over open from its base snapshot, lets a publisher's
 # stated end close an appointment the base holds open, and calls appointments open or ended, not one-day events.
+# It also gives Canadian federal lobbying its own relationship types, and keeps the whole text of a conviction.
 SEED_VERSION = "seed-v74"
 # Pinned inputs that decide rows of a linked dataset without being any identifier's L1 record (R8).
 DECIDING_INPUTS: dict[str, tuple[str, ...]] = {
@@ -2017,6 +2018,10 @@ def _materialize_from_base_snapshot(
             tables_dir / "linked/entity-relationships.parquet", nominations, judge_services(pins)
         )
 
+    from spicyentities.connectors.canada_lobbying import retype_base_canada_lobbying
+
+    canada_type_stats = retype_base_canada_lobbying(tables_dir / "linked/entity-relationships.parquet")
+
     parquet_paths: dict[str, Path] = {}
     input_digests: dict[str, str] = {}
     row_counts: dict[str, int] = {}
@@ -2121,6 +2126,7 @@ def _materialize_from_base_snapshot(
                 "connectors": list(engine_res.connector_summaries),
                 **({"secSection16Promotion": s16_promo_stats} if s16_promo_stats is not None else {}),
                 **({"appointmentEnds": appointment_end_stats} if appointment_end_stats is not None else {}),
+                **({"canadaLobbyingTypes": canada_type_stats} if canada_type_stats else {}),
             },
             "scope": manifest_scope,
             "matchCoverage": match_coverage,

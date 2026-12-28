@@ -20,7 +20,7 @@ from __future__ import annotations
 
 import json
 import re
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from datetime import date, datetime
 from pathlib import Path
 from typing import Any
@@ -28,6 +28,7 @@ from typing import Any
 import duckdb
 import pyarrow as pa
 import pyarrow.dataset as ds
+import pyarrow.parquet as pq
 
 DEFAULT_DUCKDB_MEMORY_LIMIT = "2GB"
 DEFAULT_DUCKDB_THREADS = 3
@@ -43,6 +44,20 @@ _SQL_IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 # leading whitespace while never colliding with 1-char Windows drive letters.
 _REMOTE_SCHEME_RE = re.compile(r"(?i)^\s*(?:[a-z][a-z0-9+.-]+://|(?:md|motherduck):)")
 _GLOB_METACHARS = "*?[]"
+
+
+def rewrite_row_groups(path: Path, change: Callable[[pa.Table], pa.Table]) -> None:
+    """Replace a Parquet file with ``change`` applied to one row group at a time, or leave it whole on an error."""
+    source = pq.ParquetFile(path)
+    partial = path.with_name(path.name + ".partial")
+    try:
+        with pq.ParquetWriter(partial, source.schema_arrow, compression="zstd") as writer:
+            for group in range(source.num_row_groups):
+                writer.write_table(change(source.read_row_group(group)))
+        partial.replace(path)
+    finally:
+        source.close()
+        partial.unlink(missing_ok=True)
 
 
 def _escape_sql_literal(value: str) -> str:

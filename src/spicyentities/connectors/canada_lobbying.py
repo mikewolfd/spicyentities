@@ -33,8 +33,8 @@ Enforces all mandatory PII stripping rules from ``manifest.json`` fail-closed:
    corporate clients & corporate beneficiaries (``state_lobbying_client``
    ``slob-client:ca:ocl-...``), registered public lobbyists (``state_lobbyist``
    ``slob-person:ca:ocl-...``), bilingual French/English aliases in
-   ``label_claim``, and ``state_lobbies_for`` / ``state_lobbyist_at`` /
-   ``state_lobbied_bill`` edges (including monthly DPOH communication logs)
+   ``label_claim``, and ``canada_lobbies_for`` / ``canada_lobbyist_at`` /
+   ``canada_lobbied_institution`` edges (including monthly DPOH communication logs)
    under registered asserter ``state-lobbying:filings``.
 """
 
@@ -47,6 +47,7 @@ import re
 import sqlite3
 import sys
 import zipfile
+from collections import Counter
 from collections.abc import Iterator, Mapping
 from dataclasses import dataclass, field
 from datetime import date
@@ -54,6 +55,8 @@ from pathlib import Path
 from typing import Any
 
 import pyarrow as pa
+import pyarrow.compute as pc
+import pyarrow.parquet as pq
 
 from spicyentities.connector_spec import (
     ENTITY_OBS_SCHEMA,
@@ -75,6 +78,7 @@ from spicyentities.connectors._io import (
     clean_text,
     compact_json,
     parse_iso_date,
+    rewrite_row_groups,
     table_from_rows,
 )
 from spicyentities.connectors._wave3b_zip import (
@@ -82,10 +86,18 @@ from spicyentities.connectors._wave3b_zip import (
     validate_local_path,
     validate_zip_archive,
 )
+from spicyentities.guards import relationship_id
 from spicyentities.names import normalize_name
 from spicyentities.relationships import NO_VALUE_NAMES, mention_identifier
 
-CANADA_OCL_METHOD_VERSION = "canada-ocl-lobbying-connector@1.0"
+CANADA_OCL_METHOD_VERSION = "canada-ocl-lobbying-connector@1.1"
+# Version 1.0 filed these federal records under the types of U.S. states. The identifier systems keep their
+# ``state_`` names, because every issued entity ID is anchored on them.
+CANADA_TYPES_BEFORE_1_1: Mapping[str, str] = {
+    "state_lobbies_for": "canada_lobbies_for",
+    "state_lobbyist_at": "canada_lobbyist_at",
+    "state_lobbied_bill": "canada_lobbied_institution",
+}
 CANADA_OCL_ASSERTER = "state-lobbying:filings"
 
 # Mandatory 7 PII columns stripped from Registration_PrimaryExport.csv per manifest.json.
@@ -438,12 +450,65 @@ def _idx_cell(row: list[str], pos: int | None) -> str:
     return clean_ocl_text(row[pos]) if (pos is not None and pos < len(row)) else ""
 
 
+def retype_base_canada_lobbying(relationships_path: Path) -> dict[str, int]:
+    """Give Canadian rows that a release carried over from its base snapshot their own types, in place.
+
+    An incremental build copies its base's rows, so those of version 1.0 keep a state type until this runs. A row
+    that a rerun of the connector has already landed under the new type replaces the old one. Returns the count
+    for each new type, and of the rows replaced.
+    """
+    landed = set(pq.read_table(
+        relationships_path,
+        columns=["relationship_id"],
+        filters=pc.field("relationship_type").isin(list(CANADA_TYPES_BEFORE_1_1.values())),
+    )["relationship_id"].to_pylist())
+    stats: Counter[str] = Counter()
+
+    def change(table: pa.Table) -> pa.Table:
+        old = pc.and_(
+            pc.equal(table["method_version"], "canada-ocl-lobbying-connector@1.0"),
+            pc.is_in(table["relationship_type"], pa.array(list(CANADA_TYPES_BEFORE_1_1))),
+        )
+        at = pc.indices_nonzero(old).to_pylist()
+        if not at:
+            return table
+        changed = {
+            name: table[name].to_pylist()
+            for name in ("relationship_id", "relationship_key", "relationship_type", "method_version")
+        }
+        dates, asserters = table["valid_from"].to_pylist(), table["asserted_by"].to_pylist()
+        replaced = set()
+        for row in at:
+            before = changed["relationship_type"][row]
+            after = CANADA_TYPES_BEFORE_1_1[before]
+            # A key's identifiers hold no bare "|", so this can only be the type.
+            key = changed["relationship_key"][row].replace(f"|{before}|", f"|{after}|")
+            new_id = relationship_id(key, asserters[row], dates[row].isoformat())
+            if new_id in landed:
+                replaced.add(row)
+                stats["replaced"] += 1
+                continue
+            stats[after] += 1
+            for name, value in (
+                ("relationship_id", new_id), ("relationship_key", key),
+                ("relationship_type", after), ("method_version", CANADA_OCL_METHOD_VERSION),
+            ):
+                changed[name][row] = value
+        for name, values in changed.items():
+            index = table.schema.get_field_index(name)
+            table = table.set_column(index, table.schema.field(index), pa.array(values, table.schema.field(index).type))
+        return table.take([row for row in range(table.num_rows) if row not in replaced]) if replaced else table
+
+    rewrite_row_groups(relationships_path, change)
+    return dict(stats)
+
+
 @dataclass(frozen=True, slots=True)
 class CanadaLobbyingConnector:
     """Declarative Wave 3B connector for Canada OCL/CAL lobbying registrations & communications."""
 
     name: str = "canada_lobbying"
-    version: str = "73.1.0"
+    version: str = "74.0.0"
     export_tier: ExportTier = "public_clean"
     mint_tier: MintTier = "tier2_ref"
     statutory_wall_attestation: StatutoryWallAttestation = field(
@@ -486,9 +551,9 @@ class CanadaLobbyingConnector:
         "state_lobbyist",
     )
     relationship_types: tuple[str, ...] = (
-        "state_lobbies_for",
-        "state_lobbyist_at",
-        "state_lobbied_bill",
+        "canada_lobbies_for",
+        "canada_lobbyist_at",
+        "canada_lobbied_institution",
     )
     asserters: tuple[str, ...] = (CANADA_OCL_ASSERTER,)
 
@@ -827,7 +892,7 @@ class CanadaLobbyingConnector:
 
                         if firm_anchor_id and client_anchor_id:
                             _stage_rel(
-                                relationship_type="state_lobbies_for",
+                                relationship_type="canada_lobbies_for",
                                 subject_kind="organization",
                                 subject_system="state_lobbying_firm",
                                 subject_identifier=firm_anchor_id,
@@ -880,7 +945,7 @@ class CanadaLobbyingConnector:
                             )
                             if target_sys and target_id:
                                 _stage_rel(
-                                    relationship_type="state_lobbyist_at",
+                                    relationship_type="canada_lobbyist_at",
                                     subject_kind="person",
                                     subject_system="state_lobbyist",
                                     subject_identifier=lob_id,
@@ -977,7 +1042,7 @@ class CanadaLobbyingConnector:
                                     poh_note,
                                 ]
                                 _stage_rel(
-                                    relationship_type="state_lobbyist_at",
+                                    relationship_type="canada_lobbyist_at",
                                     subject_kind="person",
                                     subject_system="state_lobbyist",
                                     subject_identifier=lob_id,
@@ -1056,7 +1121,7 @@ class CanadaLobbyingConnector:
                         if rmeta is not None and rmeta[1] is not None:
                             _, firm_anchor_id, eff_dt, end_dt = rmeta
                             _stage_rel(
-                                relationship_type="state_lobbies_for",
+                                relationship_type="canada_lobbies_for",
                                 subject_kind="organization",
                                 subject_system="state_lobbying_firm",
                                 subject_identifier=firm_anchor_id,
@@ -1185,7 +1250,7 @@ class CanadaLobbyingConnector:
                     )
                     SELECT
                         ? + ROW_NUMBER() OVER (ORDER BY k.first_seq),
-                        'state_lobbied_bill',
+                        'canada_lobbied_institution',
                         'organization',
                         s.subject_system,
                         s.subject_identifier,
@@ -1329,7 +1394,7 @@ class CanadaLobbyingConnector:
                                 else "jurisdiction=CA-FED;channel=dpoh_communication"
                             )[:500]
                             _stage_rel(
-                                relationship_type="state_lobbied_bill",
+                                relationship_type="canada_lobbied_institution",
                                 subject_kind="organization",
                                 subject_system="state_lobbying_client",
                                 subject_identifier=client_anchor_id,

@@ -3974,62 +3974,105 @@ def test_build_seed_release_base_snapshot_multifile_connector_same_system_passes
 
 
 
+def _rerun_over_base(
+    env: dict[str, Any], tmp_path: Path, *, pin: Any, relationship_type: str, asserter: str,
+    carried: list[dict[str, Any]], claims: list[dict[str, Any]],
+) -> tuple[int, list[dict[str, Any]]]:
+    """Add edges to the base, rerun a connector that claims edges, and return the row count added and the type's rows."""
+    import dataclasses
+
+    base = env["base"]
+    original = pq.read_table(base.tables["linked/entity-relationships"])
+    rows = [
+        {**edge, "relationship_id": f"rel-{n:016x}", "relationship_key": relationship_key(
+            edge["subject_system"], edge["subject_identifier"], relationship_type,
+            edge["object_system"], edge["object_identifier"])}
+        for n, edge in enumerate(carried, start=1)
+    ]
+    patched = tmp_path / "entity-relationships.parquet"
+    pq.write_table(pa.concat_tables([original, pa.Table.from_pylist(rows, schema=original.schema)]), patched)
+
+    def extract(_ctx: ConnectorContext) -> ConnectorOutput:
+        table = [{**edge, "subject_mention_text": None, "object_mention_text": None} for edge in claims]
+        return ConnectorOutput(
+            entity_obs=ENTITY_OBS_SCHEMA.empty_table(), id_claim=ID_CLAIM_SCHEMA.empty_table(),
+            rel_claim=pa.Table.from_pylist(table, schema=REL_CLAIM_SCHEMA),
+            label_claim=LABEL_CLAIM_SCHEMA.empty_table(),
+            judgement_or_queue=JUDGEMENT_OR_QUEUE_SCHEMA.empty_table(), source_pins=(pin,),
+        )
+
+    res = run_connectors(
+        dataclasses.replace(base, tables={**base.tables, "linked/entity-relationships": patched}),
+        (_CustomConnector(output_fn=extract, name="rerun", mint_tier="tier2_ref",
+                          relationship_types=(relationship_type,), asserters=(asserter,)),),
+        output_dir=tmp_path / "out", ledger=load_ledger(env["ledger_tail"]), options=EngineOptions(as_of=AS_OF),
+    )
+    merged = pq.read_table(res.tables_dir / "linked/entity-relationships.parquet")
+    return merged.num_rows - original.num_rows, [
+        r for r in merged.to_pylist() if r["relationship_type"] == relationship_type and r["asserted_by"] == asserter
+    ]
+
+
 def test_a_stated_end_closes_an_appointment_the_base_holds_open(
     frozen_fixture_env: dict[str, Any], tmp_path: Path,
 ) -> None:
     """A rerun connector that now knows the end replaces the base's open row, and an open claim never reopens an ended one."""
-    import dataclasses
-
-    base = frozen_fixture_env["base"]
     pin = _make_pin(tmp_path / "pins", "plum.json", b'{"plum": true}\n', system="opm_plum_appointee")
     start = date(2016, 9, 14)
     left = date(2025, 5, 8)
 
-    def edge(who: str, end: date | None, loc: str, method: str = "opm-plum-connector@1.0") -> dict[str, Any]:
+    def edge(who: str, end: date | None, loc: str) -> dict[str, Any]:
         return {
             "relationship_type": "appointed_to", "subject_kind": "person", "subject_system": "opm_plum_appointee",
             "subject_identifier": who, "object_kind": "organization", "object_system": "federal_agencies",
             "object_identifier": "library-of-congress", "valid_from": start, "valid_through": end,
             "validity_basis": "stated" if end else "snapshot", "first_observed_on": start,
             "last_observed_on": end or date(2026, 12, 24), "observation_count": 1, "role_detail": "Librarian [PAS]",
-            "asserted_by": "opm:plum-book", "method_version": method,
+            "asserted_by": "opm:plum-book", "method_version": "opm-plum-connector@1.0",
             "evidence_locator": f"spicy-regs:opm_plum_positions@sha256:{pin.sha256}#{loc}",
             "assertion_basis": "publisher_stated", "audience": "internal_evidence_only", "source_sha256": pin.sha256,
         }
 
     open_id, ended_id = "plum:2026:00000000000000aa", "plum:2026:00000000000000bb"
-    base_path = base.tables["linked/entity-relationships"]
-    original = pq.read_table(base_path)
-    carried = [
-        {**edge(who, end, "old"), "relationship_id": f"rel-{n:016x}",
-         "relationship_key": f"opm_plum_appointee:{who}|appointed_to|federal_agencies:library-of-congress"}
-        for n, (who, end) in enumerate(((open_id, None), (ended_id, left)), start=1)
-    ]
-    patched = tmp_path / "entity-relationships.parquet"
-    pq.write_table(pa.concat_tables([original, pa.Table.from_pylist(carried, schema=original.schema)]), patched)
-    patched_base = dataclasses.replace(base, tables={**base.tables, "linked/entity-relationships": patched})
-
-    def extract(_ctx: ConnectorContext) -> ConnectorOutput:
-        claims = [
-            {**edge(who, end, "new"), "subject_mention_text": None, "object_mention_text": None}
-            for who, end in ((open_id, left), (ended_id, None))
-        ]
-        return ConnectorOutput(
-            entity_obs=ENTITY_OBS_SCHEMA.empty_table(), id_claim=ID_CLAIM_SCHEMA.empty_table(),
-            rel_claim=pa.Table.from_pylist(claims, schema=REL_CLAIM_SCHEMA),
-            label_claim=LABEL_CLAIM_SCHEMA.empty_table(),
-            judgement_or_queue=JUDGEMENT_OR_QUEUE_SCHEMA.empty_table(), source_pins=(pin,),
-        )
-
-    res = run_connectors(
-        patched_base, (_CustomConnector(output_fn=extract, name="appointment-end", mint_tier="tier2_ref",
-                                        relationship_types=("appointed_to",), asserters=("opm:plum-book",)),),
-        output_dir=tmp_path / "out", ledger=load_ledger(frozen_fixture_env["ledger_tail"]),
-        options=EngineOptions(as_of=AS_OF),
+    added, rows = _rerun_over_base(
+        frozen_fixture_env, tmp_path, pin=pin, relationship_type="appointed_to", asserter="opm:plum-book",
+        carried=[edge(open_id, None, "old"), edge(ended_id, left, "old")],
+        claims=[edge(open_id, left, "new"), edge(ended_id, None, "new")],
     )
-    merged = pq.read_table(res.tables_dir / "linked/entity-relationships.parquet")
-    assert merged.num_rows == original.num_rows + 2
-    got = {r["subject_identifier"]: r for r in merged.to_pylist() if r["subject_identifier"] in (open_id, ended_id)}
+    assert added == 2
+    got = {r["subject_identifier"]: r for r in rows if r["subject_identifier"] in (open_id, ended_id)}
     assert (got[open_id]["valid_through"], got[open_id]["relationship_id"]) == (left, "rel-0000000000000001")
     assert got[open_id]["evidence_locator"].endswith("#new")
     assert got[ended_id]["valid_through"] == left and got[ended_id]["evidence_locator"].endswith("#old")
+
+
+def test_a_whole_conviction_replaces_the_text_the_base_cut(
+    frozen_fixture_env: dict[str, Any], tmp_path: Path,
+) -> None:
+    """Only the same text, now longer, replaces the base's. A different summary leaves the base's row in place."""
+    pin = _make_pin(tmp_path / "pins", "conv.json", b'{"conv": true}\n', system="lobbying_conviction_disclosures")
+    day = date(2010, 11, 15)
+
+    def edge(who: str, text: str) -> dict[str, Any]:
+        return {
+            "relationship_type": "lobbyist_conviction_recorded", "subject_kind": "person",
+            "subject_system": "lda_lobbyist", "subject_identifier": who, "object_kind": "organization",
+            "object_system": "congressional_institution", "object_identifier": "us-senate", "valid_from": day,
+            "valid_through": day, "validity_basis": "stated", "first_observed_on": day, "last_observed_on": day,
+            "observation_count": 1, "role_detail": f"conviction_summary={text}", "asserted_by": "lda:conviction-records",
+            "method_version": "lda-lobbying-targets@1.0",
+            "evidence_locator": f"spicy-regs:lobbying_conviction_disclosures@sha256:{pin.sha256}#{who}",
+            "assertion_basis": "publisher_stated", "audience": "internal_evidence_only", "source_sha256": pin.sha256,
+        }
+
+    added, rows = _rerun_over_base(
+        frozen_fixture_env, tmp_path, pin=pin, relationship_type="lobbyist_conviction_recorded",
+        asserter="lda:conviction-records",
+        carried=[edge("9101", "one count of conspiracy to commit hone"), edge("9102", "wire fraud")],
+        claims=[edge("9101", "one count of conspiracy to commit honest services fraud."), edge("9102", "a different, longer text")],
+    )
+    assert added == 2
+    assert {r["subject_identifier"]: (r["relationship_id"], r["role_detail"]) for r in rows} == {
+        "9101": ("rel-0000000000000001", "conviction_summary=one count of conspiracy to commit honest services fraud."),
+        "9102": ("rel-0000000000000002", "conviction_summary=wire fraud"),
+    }

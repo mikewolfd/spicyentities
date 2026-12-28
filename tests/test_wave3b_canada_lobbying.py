@@ -9,6 +9,7 @@ import hashlib
 import io
 import json
 import zipfile
+from collections import Counter
 from datetime import date
 from pathlib import Path
 from typing import Any
@@ -41,6 +42,7 @@ from spicyentities.connectors.canada_lobbying import (
     clean_ocl_text,
     is_non_corporate_beneficiary,
     scrub_ocl_contact_pii,
+    retype_base_canada_lobbying,
     strip_canada_beneficiary_row,
     strip_canada_primary_row,
 )
@@ -52,6 +54,7 @@ from spicyentities.connectors.gsa_faca import GsaFacaConnector
 from spicyentities.connectors.nrc_reactors import NrcReactorsConnector
 from spicyentities.ddk_backend import DdkSeedCatalogBackend
 from spicyentities.fixtures import write_fixture_ledger
+from spicyentities.guards import relationship_id, relationship_key
 
 
 def _pin_file(path: Path, system: str) -> ConnectorInputPin:
@@ -314,10 +317,12 @@ def test_canada_lobbying_end_to_end_and_planted_pii_negative_control(tmp_path: P
     lbls = {r["label"] for r in out.label_claim.to_pylist()}
     assert {"Groupe Devon", "Energie Schneider Inc."} == lbls
 
-    # Relationships: state_lobbies_for (2: firm->client + firm->corp beneficiary), state_lobbyist_at (3),
-    # state_lobbied_bill (4: reg target + 3 DPOH comm logs across 3 institutions) = 9!
+    # Relationships: canada_lobbies_for (2: firm->client + firm->corp beneficiary), canada_lobbyist_at (3),
+    # canada_lobbied_institution (4: reg target + 3 DPOH comm logs across 3 institutions) = 9!
     rels = out.rel_claim.to_pylist()
-    assert len(rels) == 9
+    assert Counter(r["relationship_type"] for r in rels) == {
+        "canada_lobbies_for": 2, "canada_lobbyist_at": 3, "canada_lobbied_institution": 4,
+    }
     assert any("former_dpoh:Senior Policy Advisor / Natural Resources Canada" in (r["role_detail"] or "") for r in rels)
     assert any("channel=dpoh_communication" in (r["role_detail"] or "") and "Joseph Hincke" in (r["role_detail"] or "") for r in rels)
     assert any("dpoh=Mary Coyle" in (r["role_detail"] or "") for r in rels)
@@ -778,6 +783,37 @@ def test_wave3b_all_seven_connectors_e2e_run_connectors_and_phase_cache(
         assert dangling_appointed == [], f"Dangling appointed_to subjects: {dangling_appointed}"
     finally:
         con.close()
+
+
+def test_canadian_rows_of_an_older_release_get_their_own_types(tmp_path: Path) -> None:
+    """A row that a rerun has already landed is not doubled, and California's rows stay as they are."""
+    def row(firm: str, kind: str, method: str, detail: str) -> dict[str, str | date]:
+        key = relationship_key("state_lobbying_firm", firm, kind, "state_lobbying_client", "slob-client:ca:x")
+        return {
+            "relationship_id": relationship_id(key, "state-lobbying:filings", "2020-01-02"), "relationship_key": key,
+            "relationship_type": kind, "valid_from": date(2020, 1, 2), "asserted_by": "state-lobbying:filings",
+            "method_version": method, "role_detail": detail,
+        }
+
+    old, new = "canada-ocl-lobbying-connector@1.0", "canada-ocl-lobbying-connector@1.1"
+    california = row("slob-firm:ca:acme", "state_lobbies_for", "state-lobbying-travel-connector@1.0", "state=CA")
+    path = tmp_path / "relationships.parquet"
+    pq.write_table(pa.Table.from_pylist([
+        california,
+        row("slob-firm:ca:ocl-carried", "state_lobbies_for", old, "carried"),
+        row("slob-firm:ca:ocl-rerun", "state_lobbies_for", old, "carried"),
+        row("slob-firm:ca:ocl-rerun", "canada_lobbies_for", new, "rerun"),
+    ]), path, row_group_size=2)
+
+    assert retype_base_canada_lobbying(path) == {"canada_lobbies_for": 1, "replaced": 1}
+    expected = [
+        california,
+        row("slob-firm:ca:ocl-carried", "canada_lobbies_for", new, "carried"),
+        row("slob-firm:ca:ocl-rerun", "canada_lobbies_for", new, "rerun"),
+    ]
+    assert pq.read_table(path).to_pylist() == expected
+    assert retype_base_canada_lobbying(path) == {}
+    assert pq.read_table(path).to_pylist() == expected
 
 
 def test_canada_ocl_preserves_open_ended_null_valid_through_and_scratch_symlink_guard(

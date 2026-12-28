@@ -4841,7 +4841,8 @@ def _run_connectors_single_phase(
                         k.object_mention_text,
                         (br.relationship_id IS NULL) AS _is_net_new,
                         br.audience AS _base_audience,
-                        br.valid_through AS _base_valid_through
+                        br.valid_through AS _base_valid_through,
+                        br.role_detail AS _base_role_detail
                     FROM _rel_keyed AS k
                     SEMI JOIN _rel_winners AS w ON w.win_rn = k._rn
                     LEFT JOIN base_relationships AS br
@@ -4869,6 +4870,11 @@ def _run_connectors_single_phase(
                    -- Evidence less public than the base row never replaces it.
                    OR (relationship_type = 'appointed_to'
                        AND _base_valid_through IS NULL AND valid_through IS NOT NULL
+                       AND (audience = 'publishable' OR _base_audience = 'internal_evidence_only'))
+                   -- Releases before seed-v74 cut a conviction's text. The same text, now whole, replaces it.
+                   OR (relationship_type = 'lobbyist_conviction_recorded'
+                       AND length(role_detail) > length(_base_role_detail)
+                       AND starts_with(role_detail, _base_role_detail)
                        AND (audience = 'publishable' OR _base_audience = 'internal_evidence_only'))
                 """
             )

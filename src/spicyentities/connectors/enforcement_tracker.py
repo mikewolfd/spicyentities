@@ -95,7 +95,7 @@ from spicyentities.connectors._wavec_common import (
 from spicyentities.names import normalize_name
 from spicyentities.relationships import mention_identifier
 
-ENFORCEMENT_TRACKER_METHOD_VERSION = "enforcement-tracker-connector@1.2"
+ENFORCEMENT_TRACKER_METHOD_VERSION = "enforcement-tracker-connector@1.3"
 ENFORCEMENT_TRACKER_ASSERTER = "federal:agency-enforcement"
 ENFORCEMENT_TRACKER_LOCATOR_NS = "agency-enforcement"
 ENFORCEMENT_TRACKER_LOCATOR_TABLE = "agency_enforcement_actions"
@@ -321,7 +321,7 @@ def _assert_direct_gov_pin_safe(pin_key: str, pin: ConnectorInputPin) -> None:
     assert_statutory_walls_on_pin(pin_key, pin, connector_name="enforcement_tracker")
 
 
-def _is_org_respondent(raw_name: object, *, strict_corporate: bool = False) -> bool:
+def _is_org_respondent(raw_name: object, *, strict_corporate: bool = False, allow_ampersand: bool = False) -> bool:
     """Return True iff ``raw_name`` represents an organization/facility rather than a natural person."""
     cleaned = _scrub_pii_text(raw_name)
     if not cleaned or len(cleaned) < 2:
@@ -335,7 +335,8 @@ def _is_org_respondent(raw_name: object, *, strict_corporate: bool = False) -> b
         return False
     if has_corporate_or_institutional_marker(cleaned):
         return True
-    if sdp.non_person_reason(cleaned) == "organization":
+    reason = sdp.non_person_reason(cleaned)
+    if reason == "organization" or (allow_ampersand and "&" in cleaned and reason == "organization_or_multi_entity"):
         return True
     if strict_corporate:
         return False
@@ -658,19 +659,17 @@ def _extract_row_target(
         raw_name = _scrub_pii_text(_get("name", "entity_name"))
         if not raw_name:
             return None
-        # When type is blank, require strict corporate/institutional proof (blocks blank-type BIS individuals!)
-        if rec_type not in {"entity", "vessel", "aircraft"}:
-            if not _is_org_respondent(raw_name, strict_corporate=True):
+        if rec_type in {"vessel", "aircraft"}:
+            if _INMATE_RE.search(raw_name) or is_natural_person_or_placeholder_org(raw_name):
                 return None
-        else:
-            if not _is_org_respondent(raw_name, strict_corporate=False):
-                # Allow non-US sanctioned entities/vessels/aircraft that are NOT detected as natural persons
-                if _INMATE_RE.search(raw_name) or is_natural_person_or_placeholder_org(raw_name):
-                    return None
-                if rec_type == "entity" and sdp.non_person_reason(raw_name) is None:
-                    # Guard against mislabeled person names in CSL entity rows regardless of word count
-                    if not has_corporate_or_institutional_marker(raw_name):
-                        return None
+            if sdp.non_person_reason(raw_name) in {"placeholder", "error_marker", "empty_or_non_alpha", "empty"}:
+                return None
+        elif rec_type == "entity":
+            if not _is_org_respondent(raw_name, allow_ampersand=True):
+                return None
+        elif not _is_org_respondent(raw_name, strict_corporate=True):
+            # A blank or unknown type requires independent corporate evidence.
+            return None
         source_list = _get("source")
         agency_slug = _resolve_csl_agency_slug(source_list)
         start_d, vbasis, evidence = enforcement_date(ci, ("start_date", "effective_date", "listing_date"), listed_on)
@@ -1034,7 +1033,7 @@ class EnforcementTrackerConnector:
     """Declarative Wave 3C connector for direct ``.gov`` corporate enforcement actions."""
 
     name: str = "enforcement_tracker"
-    version: str = "3c.1.2"
+    version: str = "3c.1.3"
     export_tier: ExportTier = "public_clean"
     mint_tier: MintTier = "tier2_ref"
     statutory_wall_attestation: StatutoryWallAttestation = field(

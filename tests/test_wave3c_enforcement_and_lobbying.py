@@ -32,12 +32,14 @@ from spicyentities.connectors.enforcement_tracker import (
     ENFORCEMENT_TRACKER_ASSERTER,
     US_PUBLIC_DOMAIN_LICENSE,
     EnforcementTrackerConnector,
+    _extract_row_target,
 )
 from spicyentities.connectors.state_lobbying_40 import (
     MIN_SPOT_RECONCILIATION_ROWS,
     GovSpotReconciliationReceipt,
     StateLobbying40Connector,
     ThirdPartyMirrorRefusedError,
+    _is_valid_lobbying_org,
     _normalize_state_code,
 )
 
@@ -86,6 +88,34 @@ def _valid_spot_receipt(mirror_sha: str, feed_key: str) -> GovSpotReconciliation
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.parametrize(("kind", "name"), [
+    ("vessel", "UNASSIGNED UNASSIGNED"),
+    ("vessel", "N/A N/A"),
+    ("vessel", "UNKNOWN UNKNOWN"),
+    ("aircraft", "UNASSIGNED UNASSIGNED"),
+    ("aircraft", "DELETE / ERROR"),
+    ("vessel", "12/30/2026"),
+    ("entity", "John & Mary Smith"),
+    ("entity", "Mr. & Mrs. Doe"),
+    ("entity", "Avery Example & Robin Sample"),
+    ("", "Smith & Wesson"),
+])
+def test_trade_gov_rejects_junk_and_unconfirmed_entities(kind: str, name: str) -> None:
+    assert _extract_row_target("trade_gov", {"type": kind, "name": name}, listed_on=AS_OF) is None
+
+
+@pytest.mark.parametrize(("kind", "name"), [
+    ("entity", "Al-Noor & Sons"),
+    ("entity", "Smith & Wesson"),
+    ("entity", "Avery Example & Robin Sample LLP"),
+    ("vessel", "Example Voyager"),
+    ("aircraft", "N123AB"),
+])
+def test_trade_gov_keeps_commercial_entities_and_named_assets(kind: str, name: str) -> None:
+    target = _extract_row_target("trade_gov", {"type": kind, "name": name}, listed_on=AS_OF)
+    assert target is not None and target[3] == name
+
+
 def test_enforcement_tracker_direct_gov_org_only_and_pii_hygiene(tmp_path: Path) -> None:
     conn = EnforcementTrackerConnector()
     assert validate_connector_registration(conn, allow_tier2_mint=True) == []
@@ -107,7 +137,7 @@ def test_enforcement_tracker_direct_gov_org_only_and_pii_hygiene(tmp_path: Path)
         ],
     )
 
-    # Trade.gov CSL: 1 explicit Entity + 1 explicit Individual + 1 blank-type BIS individual + 1 DOB-bearing row!
+    # Only the first Trade.gov row supplies evidence of an organization.
     csl_csv = _write_csv(
         tmp_path / "csl_consolidated.csv",
         [
@@ -120,6 +150,7 @@ def test_enforcement_tracker_direct_gov_org_only_and_pii_hygiene(tmp_path: Path)
             ["101", "Specially Designated Nationals (SDN) - Treasury Department", "101", "Individual", "SDGT", "IVAN PETROV", "", "Moscow", "", "2022-03-01", "", "1975-01-01", "Moscow", "RU", "RU"],
             ["102", "Entity List (EL) - Bureau of Industry and Security", "", "", "", "Abdul Satar Ghoura", "", "Kabul", "76 FR 71867", "2011-11-21", "", "", "", "", ""],
             ["103", "Entity List (EL) - Bureau of Industry and Security", "", "Entity", "", "Ghost Shell Corp", "", "Dubai", "", "2023-05-05", "", "1980-02-02", "", "", ""],
+            ["104", "Entity List", "", "Entity", "", "UNASSIGNED UNASSIGNED", "", "", "", "2023-05-05", "", "", "", "", ""],
         ],
     )
 
@@ -372,6 +403,41 @@ def test_enforcement_tracker_refuses_mirrors_enclaves_statutory_walls_and_symlin
 # ---------------------------------------------------------------------------
 # 2. StateLobbying40Connector: CHORUS + states + PII strip + 25-row mirror gate
 # ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("name", [
+    "Covington & Burling", "Ernst & Young", "K&L Gates", "Procter & Gamble",
+    "Skadden & Arps", "S&P Global", "H&R Block",
+    "Avery Example & Robin Sample LLP",
+])
+def test_state_lobbying_accepts_ampersand_firms(name: str) -> None:
+    assert _is_valid_lobbying_org(name)
+
+
+@pytest.mark.parametrize("name", [
+    "N/A N/A", "UNKNOWN UNKNOWN", "NONE / NONE", "DELETE / ERROR",
+    "John & Mary Smith", "Mr. & Mrs. Doe", "Avery Example & Robin Sample",
+    "12/30/2026", "January 2, 2026",
+    "https://example.com/association",
+])
+def test_state_lobbying_rejects_junk_and_joint_personal_names(name: str) -> None:
+    assert not _is_valid_lobbying_org(name)
+
+
+def test_state_lobbying_ignores_repeated_placeholders(tmp_path: Path) -> None:
+    feed = _write_csv(
+        tmp_path / "lobbying.csv",
+        ["Type", "Lobbying Firm", "Client_Name", "Lobbyist_Name", "State"],
+        [["Lobbying", "Example Advisors LLC", "N/A N/A", "UNKNOWN UNKNOWN", "MA"]],
+    )
+    out = StateLobbying40Connector().extract(ConnectorContext(
+        as_of=AS_OF,
+        base_tables={},
+        scratch_dir=tmp_path / "scratch",
+        input_pins={"muni_lobbying:boston": _pin(feed, system="state_lobbying_firm")},
+    ))
+    assert out.entity_obs.column("canonical_name").to_pylist() == ["Example Advisors LLC"]
+    assert out.rel_claim.num_rows == 0
 
 
 def test_state_lobbying_40_chorus_states_pii_strip_and_contribution_drop(tmp_path: Path) -> None:

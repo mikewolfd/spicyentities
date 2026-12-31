@@ -84,7 +84,7 @@ from spicyentities.sec_owner_kind import (
     has_trust_or_family_marker,
 )
 
-SEC_EDGAR_SPINE_METHOD_VERSION = "sec-edgar-spine@1.0"
+SEC_EDGAR_SPINE_METHOD_VERSION = "sec-edgar-spine@1.1"
 
 _CIK_DIGITS_RE = re.compile(r"^[0-9]{1,10}$")
 _NON_DIGIT_RE = re.compile(r"\D+")
@@ -409,18 +409,17 @@ def _is_confirmed_edgar_org_name(entity_name: str) -> bool:
 
     Combines ``sec_owner_kind.has_corporate_marker`` (with its ``CO``/``BANK``/``NV`` guards),
     unambiguous legal-entity designators (``INC``, ``CORP``, ``LLC``, ``LP``, ``LTD``, etc.),
-    and ``spicy_docs_persons.is_non_person_or_error_name`` (blocked on trailing ``/ST/`` tags).
+    and an explicit organization classification from ``spicy_docs_persons`` (except on trailing ``/ST/`` tags).
     """
     if has_corporate_marker(entity_name):
         return True
     if _EDGAR_LEGAL_ENTITY_RE.search(entity_name):
         return True
-    # Allow spicy_docs_persons non-person confirmation only when no trailing /ST/ tag could be a person.
     slash_match = _SLASH_STATE_RE.search(entity_name)
-    if not (slash_match and slash_match.group(1).upper() in US_STATE_POSTAL_CODES):
-        if sdp.is_non_person_or_error_name(entity_name):
-            return True
-    return False
+    if slash_match and slash_match.group(1).upper() in US_STATE_POSTAL_CODES:
+        return False
+    # Placeholders and error rows also fail the person check.
+    return sdp.non_person_reason(entity_name) == "organization"
 
 
 def _classify_edgar_issuer(
@@ -475,7 +474,7 @@ class SecEdgarSpineConnector:
     """Declarative Tier-0 spine connector for SEC EDGAR submissions (`sec_edgar_entities.parquet`)."""
 
     name: str = "sec_edgar_spine"
-    version: str = "1.0.0"
+    version: str = "1.0.1"
     export_tier: ExportTier = "public_clean"
     mint_tier: MintTier = "tier2_ref"
     include_all_corporate_filers: bool = False

@@ -92,7 +92,7 @@ from spicyentities.connectors.state_lobbying_and_travel import (
 )
 from spicyentities.names import normalize_name
 
-STATE_LOBBYING_40_METHOD_VERSION = "state-lobbying-40-connector@1.0"
+STATE_LOBBYING_40_METHOD_VERSION = "state-lobbying-40-connector@1.1"
 STATE_LOBBYING_40_ASSERTER = "state-lobbying:filings"
 MIN_SPOT_RECONCILIATION_ROWS = 25
 _CSV_FIELD_SIZE_LIMIT = min(sys.maxsize, 10 * 1024 * 1024)
@@ -554,16 +554,20 @@ def _is_valid_lobbying_org(raw_name: object, *, lobbyist_name: str = "") -> bool
         return False
     if lobbyist_name and norm == normalize_name(lobbyist_name):
         return False
-    if has_corporate_or_institutional_marker(cleaned) or sdp.non_person_reason(cleaned) == "organization":
+    reason = sdp.non_person_reason(cleaned)
+    if reason in {"placeholder", "error_marker", "empty_or_non_alpha", "empty", "calendar_date", "contact_or_url"}:
+        return False
+    if has_corporate_or_institutional_marker(cleaned) or reason == "organization":
         return True
     toks = set(norm.split())
     if toks & _CIVIC_ORG_TOKENS:
         return True
-    if len(toks) >= 2 and sdp.non_person_reason(cleaned) != "person":
-        # Allow multi-word trade/civic entities that do not look like personal first+last names
-        if any(ch.isdigit() or ch in "&/" for ch in cleaned):
-            return True
-    return False
+    # The person filter above already rejects joint names such as "John & Mary Smith".
+    return (
+        len(toks) >= 2
+        and reason in (None, "organization_or_multi_entity")
+        and any(ch.isdigit() or ch in "&/" for ch in cleaned)
+    )
 
 
 def _is_valid_lobbyist_person(raw_name: object) -> bool:
@@ -580,9 +584,7 @@ def _is_valid_lobbyist_person(raw_name: object) -> bool:
         return False
     if has_corporate_or_institutional_marker(cleaned):
         return False
-    if sdp.non_person_reason(cleaned) == "organization":
-        return False
-    return True
+    return not sdp.is_non_person_or_error_name(cleaned)
 
 
 _NORMALIZED_PII_COLUMNS: frozenset[str] = frozenset(
@@ -890,7 +892,7 @@ class StateLobbying40Connector:
     """Declarative Wave 3C connector for 40-state, 10-city, and CHORUS lobbying feeds."""
 
     name: str = "state_lobbying_40"
-    version: str = "3c.1.0"
+    version: str = "3c.1.1"
     export_tier: ExportTier = "public_clean"
     mint_tier: MintTier = "tier2_ref"
     statutory_wall_attestation: StatutoryWallAttestation = field(

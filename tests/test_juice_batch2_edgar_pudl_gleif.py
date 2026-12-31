@@ -263,6 +263,16 @@ def test_sec_edgar_spine_minting_former_names_ein_and_privacy_negative_controls(
                 "has_form_d": True,
                 "source_locator": "CIK0007000009.json",
             },
+            # A repeated placeholder supplies no evidence that a Form D filer is a corporation.
+            {
+                "cik": "0007000013",
+                "entity_name": "UNKNOWN UNKNOWN",
+                "entity_type": "other",
+                "has_10k": False,
+                "has_13f": False,
+                "has_form_d": True,
+                "source_locator": "CIK0007000013.json",
+            },
             # 12. P0-1 regression: corporate Form-D /DE/ filer -> MUST mint publishable!
             {
                 "cik": "0007000010",
@@ -355,6 +365,7 @@ def test_sec_edgar_spine_minting_former_names_ein_and_privacy_negative_controls(
     obs_all_ciks = {r["anchor_identifier"] for r in out_all.entity_obs.to_pylist()}
     assert "0007000011" in obs_all_ciks
     assert "0007000012" not in obs_all_ciks
+    assert "0007000013" not in obs_all_ciks
     assert "0007000008" not in obs_all_ciks
     assert "0007000009" not in obs_all_ciks
     assert obs_by_cik["0007000001"]["audience"] == "publishable"

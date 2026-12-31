@@ -493,7 +493,7 @@ class SpicyDocsPersonsNormalizer:
       (`"bentsen, lloyd m jr vice president"`) normalize cleanly while preserving `has_ticket_role_marker`.
     """
 
-    version: str = f"spicy-docs-persons@0.1.0:{sdp.nickname_table_sha256()[:12]}"
+    version: str = f"spicy-docs-persons@{sdp.__version__}:{sdp.nickname_table_sha256()[:12]}"
 
     def normalize(self, raw_name: str) -> NormalizedPersonName:
         text = (raw_name or "").strip()

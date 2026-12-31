@@ -332,7 +332,8 @@ _MARRIED_COUPLE_TITLE_RE = re.compile(
     re.I,
 )
 _JOINT_PERSONAL_NAME_RE = re.compile(
-    r"^[A-Za-z][A-Za-z'-]{1,20}\s+(?:&|and)\s+[A-Za-z][A-Za-z'-]{1,20}\s+[A-Za-z][A-Za-z'-]{1,24}$",
+    r"^(?:[A-Za-z][A-Za-z'-]{1,20}\s+){1,2}(?:&|and)\s+"
+    r"[A-Za-z][A-Za-z'-]{1,20}\s+[A-Za-z][A-Za-z'-]{1,24}$",
     re.I,
 )
 # "SMITH, JOHN" / "BANK, JOHN" / "CHURCH, MARY A." / "SMITH, JOHN & MARY"
@@ -803,7 +804,7 @@ def is_natural_person_or_placeholder_org(raw_name: object) -> bool:
     # NEVER allow ambiguous surnames ("BANK, JOHN", "CHURCH, MARY", "LAW, DAVID") to bypass comma-person check!
     if _LAST_FIRST_COMMA_RE.fullmatch(cleaned) and not _STRICT_TRAILING_CORP_RE.search(cleaned):
         return True
-    # Reject joint individual / married-couple names ("John & Mary Smith", "John and Mary Smith")
+    # Reject joint names with either a shared surname or two separate surnames
     # unless explicitly carrying a legal designator / institutional phrase.
     if (
         _JOINT_PERSONAL_NAME_RE.fullmatch(cleaned)

@@ -11,8 +11,8 @@ resolution-markers = [
 overrides = [
     { name = "rulespec-artifacts", url = "https://raw.githubusercontent.com/Formspec-Labs/RefSpec/0053f9c8e5003ded2317695cbc85cb77cd95140d/vendor/rulespec_artifacts-1.1.4-py3-none-any.whl" },
     { name = "rulespec-conformance", url = "https://raw.githubusercontent.com/Formspec-Labs/RefSpec/0053f9c8e5003ded2317695cbc85cb77cd95140d/vendor/rulespec_conformance-0.2.0rc20-py3-none-any.whl" },
-    { name = "spicy-docs", extras = ["acquisition", "pdf-pypdf"], url = "https://raw.githubusercontent.com/Formspec-Labs/RefSpec/0053f9c8e5003ded2317695cbc85cb77cd95140d/vendor/spicy_docs-0.85.0%2Breaders.20261203.5-py3-none-any.whl" },
-    { name = "spicy-docs-citations", url = "https://raw.githubusercontent.com/Formspec-Labs/RefSpec/0053f9c8e5003ded2317695cbc85cb77cd95140d/vendor/spicy_docs_citations-1.2.3-py3-none-any.whl" },
+    { name = "spicy-docs", extras = ["acquisition", "pdf-pypdf"], url = "https://raw.githubusercontent.com/Formspec-Labs/RefSpec/de259fc5420249197db6baedbaf8bc8a04bd7701/vendor/spicy_docs-0.85.0%2Breaders.20261231.2-py3-none-any.whl" },
+    { name = "spicy-docs-citations", url = "https://raw.githubusercontent.com/Formspec-Labs/RefSpec/de259fc5420249197db6baedbaf8bc8a04bd7701/vendor/spicy_docs_citations-1.2.3%2Bss.kew8.20261231.2-py3-none-any.whl" },
 ]
 
 [[package]]
@@ -1006,8 +1006,8 @@ wheels = [
 
 [[package]]
 name = "spicy-docs"
-version = "0.85.0+readers.20261203.5"
-source = { url = "https://raw.githubusercontent.com/Formspec-Labs/RefSpec/0053f9c8e5003ded2317695cbc85cb77cd95140d/vendor/spicy_docs-0.85.0%2Breaders.20261203.5-py3-none-any.whl" }
+version = "0.85.0+readers.20261231.2"
+source = { url = "https://raw.githubusercontent.com/Formspec-Labs/RefSpec/de259fc5420249197db6baedbaf8bc8a04bd7701/vendor/spicy_docs-0.85.0%2Breaders.20261231.2-py3-none-any.whl" }
 dependencies = [
     { name = "inflate64" },
     { name = "jsonschema" },
@@ -1015,7 +1015,7 @@ dependencies = [
     { name = "spicy-docs-citations" },
 ]
 wheels = [
-    { url = "https://raw.githubusercontent.com/Formspec-Labs/RefSpec/0053f9c8e5003ded2317695cbc85cb77cd95140d/vendor/spicy_docs-0.85.0%2Breaders.20261203.5-py3-none-any.whl", hash = "sha256:f8521e9bd57b89fcc086eac779483d818cabc141eba7ee709c9cf9098b5f6f43" },
+    { url = "https://raw.githubusercontent.com/Formspec-Labs/RefSpec/de259fc5420249197db6baedbaf8bc8a04bd7701/vendor/spicy_docs-0.85.0%2Breaders.20261231.2-py3-none-any.whl", hash = "sha256:53634467ec2c7a7e7447061516c819e2274ef488394e1035b2aa628e93bcee3c" },
 ]
 
 [package.optional-dependencies]
@@ -1036,6 +1036,8 @@ requires-dist = [
     { name = "beautifulsoup4", marker = "extra == 'record-speeches'", specifier = "==4.14.3" },
     { name = "boto3", marker = "extra == 'acquisition'" },
     { name = "congressionalrecord", marker = "extra == 'record-speeches'", specifier = "==2.3.0" },
+    { name = "defusedxml", marker = "extra == 'workbooks'", specifier = ">=0.7,<1" },
+    { name = "defusedxml", marker = "extra == 'xlsx'", specifier = ">=0.7,<1" },
     { name = "deltatrack", marker = "extra == 'bill-diff'", specifier = "==0.1.0" },
     { name = "docling", extras = ["ocrmac", "rapidocr"], marker = "extra == 'pdf-docling'", specifier = "==2.131.0" },
     { name = "duckdb", marker = "extra == 'courtlistener-local'", specifier = ">=1.5.5,<2" },
@@ -1048,8 +1050,12 @@ requires-dist = [
     { name = "loguru", marker = "extra == 'acquisition'" },
     { name = "lxml", marker = "extra == 'courtlistener-local'", specifier = ">=6,<7" },
     { name = "lxml", marker = "extra == 'reconstruct'", specifier = ">=6,<7" },
+    { name = "lxml", marker = "extra == 'word'", specifier = ">=6,<7" },
     { name = "mlx-vlm", marker = "platform_machine == 'arm64' and sys_platform == 'darwin' and extra == 'pdf-mlx'", specifier = "==0.7.0" },
     { name = "ocrmac", marker = "sys_platform == 'darwin' and extra == 'pdf-apple'", specifier = ">=1.0.1,<2" },
+    { name = "olefile", marker = "extra == 'word'", specifier = "==0.47" },
+    { name = "openpyxl", marker = "extra == 'workbooks'", specifier = "==3.1.5" },
+    { name = "openpyxl", marker = "extra == 'xlsx'", specifier = "==3.1.5" },
     { name = "pillow", marker = "extra == 'pdf'", specifier = ">=12,<13" },
     { name = "polars", marker = "extra == 'public-table'" },
     { name = "pyarrow", marker = "extra == 'courtlistener-local'" },
@@ -1060,25 +1066,26 @@ requires-dist = [
     { name = "rapidocr-onnxruntime", marker = "extra == 'pdf-rapidocr'", specifier = ">=1.4.4,<2" },
     { name = "rulespec-artifacts", specifier = "==1.1.3" },
     { name = "spicy-docs-citations", specifier = "==1.2.3" },
+    { name = "striprtf", marker = "extra == 'word'", specifier = ">=0.0.28,<0.1" },
     { name = "tqdm", marker = "extra == 'acquisition'" },
     { name = "warcio", marker = "extra == 'acquisition'", specifier = "==1.7.5" },
 ]
-provides-extras = ["acquisition", "bill-diff", "courtlistener-local", "html", "pdf", "pdf-apple", "pdf-docling", "pdf-gemini", "pdf-mlx", "pdf-openai", "pdf-pypdf", "pdf-rapidocr", "public-table", "reconstruct", "record-speeches", "yaml"]
+provides-extras = ["acquisition", "bill-diff", "courtlistener-local", "html", "pdf", "pdf-apple", "pdf-docling", "pdf-gemini", "pdf-mlx", "pdf-openai", "pdf-pypdf", "pdf-rapidocr", "public-table", "reconstruct", "record-speeches", "word", "workbooks", "xlsx", "yaml"]
 
 [[package]]
 name = "spicy-docs-citations"
-version = "1.2.3"
-source = { url = "https://raw.githubusercontent.com/Formspec-Labs/RefSpec/0053f9c8e5003ded2317695cbc85cb77cd95140d/vendor/spicy_docs_citations-1.2.3-py3-none-any.whl" }
+version = "1.2.3+ss.kew8.20261231.2"
+source = { url = "https://raw.githubusercontent.com/Formspec-Labs/RefSpec/de259fc5420249197db6baedbaf8bc8a04bd7701/vendor/spicy_docs_citations-1.2.3%2Bss.kew8.20261231.2-py3-none-any.whl" }
 wheels = [
-    { url = "https://raw.githubusercontent.com/Formspec-Labs/RefSpec/0053f9c8e5003ded2317695cbc85cb77cd95140d/vendor/spicy_docs_citations-1.2.3-py3-none-any.whl", hash = "sha256:c43bff00d97ca80940691be91ecbb8d8bdb1db16f07c65f4a45d9e0b14e36ed9" },
+    { url = "https://raw.githubusercontent.com/Formspec-Labs/RefSpec/de259fc5420249197db6baedbaf8bc8a04bd7701/vendor/spicy_docs_citations-1.2.3%2Bss.kew8.20261231.2-py3-none-any.whl", hash = "sha256:514aea9639b3ad24f50fb9ac005ebf75586aebd545a8600ae504191687e03d10" },
 ]
 
 [[package]]
 name = "spicy-docs-persons"
-version = "0.1.0"
-source = { url = "https://raw.githubusercontent.com/Formspec-Labs/RefSpec/0053f9c8e5003ded2317695cbc85cb77cd95140d/vendor/spicy_docs_persons-0.1.0-py3-none-any.whl" }
+version = "0.1.5"
+source = { url = "https://raw.githubusercontent.com/Formspec-Labs/RefSpec/de259fc5420249197db6baedbaf8bc8a04bd7701/vendor/spicy_docs_persons-0.1.5-py3-none-any.whl" }
 wheels = [
-    { url = "https://raw.githubusercontent.com/Formspec-Labs/RefSpec/0053f9c8e5003ded2317695cbc85cb77cd95140d/vendor/spicy_docs_persons-0.1.0-py3-none-any.whl", hash = "sha256:c5c6735d504dc026cdcb160c8e6ac87749f542d60c603316f272ef83cec983b8" },
+    { url = "https://raw.githubusercontent.com/Formspec-Labs/RefSpec/de259fc5420249197db6baedbaf8bc8a04bd7701/vendor/spicy_docs_persons-0.1.5-py3-none-any.whl", hash = "sha256:b1b96cde7a8ff08922b7b8512bbe58e64ac1b4c7a8ae06c09b460b4d6b1fbe00" },
 ]
 
 [[package]]
@@ -1115,7 +1122,7 @@ requires-dist = [
     { name = "pyarrow", specifier = ">=18.0" },
     { name = "pyyaml", specifier = ">=6.0" },
     { name = "refspec", git = "https://github.com/mikewolfd/RefSpec.git?rev=980afa7ac293c1e5f08e7347b9d925eb23ab2c37" },
-    { name = "spicy-docs-persons", url = "https://raw.githubusercontent.com/Formspec-Labs/RefSpec/0053f9c8e5003ded2317695cbc85cb77cd95140d/vendor/spicy_docs_persons-0.1.0-py3-none-any.whl" },
+    { name = "spicy-docs-persons", url = "https://raw.githubusercontent.com/Formspec-Labs/RefSpec/de259fc5420249197db6baedbaf8bc8a04bd7701/vendor/spicy_docs_persons-0.1.5-py3-none-any.whl" },
     { name = "splink", specifier = ">=4.0" },
 ]
 

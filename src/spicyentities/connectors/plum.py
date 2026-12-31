@@ -28,6 +28,8 @@ from datetime import UTC, date, datetime
 from pathlib import Path
 from typing import Any
 
+import spicy_docs_persons as sdp
+
 from spicyentities.connector_spec import (
     ENTITY_OBS_SCHEMA,
     ID_CLAIM_SCHEMA,
@@ -328,7 +330,7 @@ class OpmPlumConnector:
     """Declarative Wave 3D connector for OPM Plum Book political appointees."""
 
     name: str = "plum"
-    version: str = "3d.1.0"
+    version: str = "3d.1.1"
     export_tier: ExportTier = "public_clean"
     mint_tier: MintTier = "tier1_minted"
     statutory_wall_attestation: StatutoryWallAttestation = field(
@@ -470,10 +472,13 @@ class OpmPlumConnector:
                 continue  # Defense-in-depth exclusion of career CA / unknown codes.
 
             incumbent = clean_agency_text(incumbent_raw)
-            if incumbent.lower() in _VACANT_TOKENS or incumbent.lower().startswith(
-                "vacant "
+            incumbent_lower = incumbent.lower()
+            if (
+                incumbent_lower in _VACANT_TOKENS
+                or incumbent_lower.startswith("vacant ")
+                or sdp.non_person_reason(incumbent) in {"placeholder", "bare_title_or_role"}
             ):
-                continue  # Defense-in-depth exclusion of vacant seats.
+                continue  # A filled position can still list a vacancy or a title instead of a name.
 
             # Unescape HTML entities (e.g. &#039;, &AMP;) BEFORE any ';' handling or agency lookup!
             agency_name = clean_agency_text(agency_raw)

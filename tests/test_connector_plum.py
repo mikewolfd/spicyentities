@@ -1575,6 +1575,19 @@ def _stored_appointment(
     }
 
 
+def test_plum_excludes_placeholder_incumbents_even_when_marked_filled(tmp_path: Path) -> None:
+    out = _extract_plum(tmp_path, [
+        _plum_row("Open Seat", "p1", "2025-03-02"),
+        _plum_row("Position To Be Filled", "p2", "2025-03-02", appointment_type="SC"),
+        _plum_row("Vacancy", "p3", "2025-03-02"),
+        _plum_row("Chief Judge", "p4", "2025-03-02"),
+        _plum_row("Alex Vacancy", "p5", "2025-03-02"),
+    ], _write_base_plum_tables(tmp_path / "base"))
+    assert out.entity_obs["canonical_name"].to_pylist() == ["Alex Vacancy"]
+    assert out.rel_claim["subject_identifier"].to_pylist() == out.entity_obs["anchor_identifier"].to_pylist()
+    assert out.judgement_or_queue.num_rows == 0
+
+
 def test_plum_namesake_elsewhere_does_not_make_a_new_person(tmp_path: Path) -> None:
     """Jeffrey Kessler: one of two namesakes is tied to the agency. Two tied to it stay unresolved."""
     base = _write_base_plum_tables(tmp_path / "base")

@@ -779,3 +779,166 @@ def test_openstates_merges_exact_name_birth_year_legislator_and_blocks_conflicts
     judgements = [r for r in out.judgement_or_queue.to_pylist() if r["record_kind"] == "judgement"]
     assert len(judgements) == 1
     assert "normalized_name,birth_year" in judgements[0]["rationale_or_detail"]
+
+
+def test_openstates_p0_redirects_state_corroboration_and_explicit_priority(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """P0-1 & P0-2 counterexamples:
+    - redirected fjc ID blocks fallback merge (Daniel Anderl);
+    - unknown base state (no fec_candidate) NEVER wildcards against TX;
+    - contradictory unmatched bioguide=Z999999 blocks fallback merge;
+    - weak fallback row B never cancels verified explicit bioguide=T000222 row A;
+    - non-'legislature' role_bucket never invokes fallback merge.
+    """
+    _patch_stream_3d_registries(monkeypatch)
+    base_dir = tmp_path / "base_p0"
+    base_dir.mkdir()
+    pq.write_table(
+        pa.Table.from_pylist(
+            [
+                # P0-1: redirected FJC judge merged into legislator person_id
+                {
+                    "person_id": "person:bb00000000000001",
+                    "canonical_name": "Jordan Redirectjudge",
+                    "normalized_name": "jordan redirectjudge",
+                    "birth_year": 1975,
+                    "primary_role": "legislator",
+                    "status": "active",
+                    "audience": "publishable",
+                },
+                # P0-2a: unknown state (no fec_candidate)
+                {
+                    "person_id": "person:bb00000000000002",
+                    "canonical_name": "Robin Nostate",
+                    "normalized_name": "robin nostate",
+                    "birth_year": 1976,
+                    "primary_role": "legislator",
+                    "status": "active",
+                    "audience": "publishable",
+                },
+                # P0-2b: valid CA legislator, tested with contradictory bioguide=Z999999
+                {
+                    "person_id": "person:bb00000000000003",
+                    "canonical_name": "Casey Contra",
+                    "normalized_name": "casey contra",
+                    "birth_year": 1977,
+                    "primary_role": "legislator",
+                    "status": "active",
+                    "audience": "publishable",
+                },
+                # P0-2c: verified explicit bioguide=T000222 + weak fallback claimant
+                {
+                    "person_id": "person:bb00000000000004",
+                    "canonical_name": "Taylor Verified",
+                    "normalized_name": "taylor verified",
+                    "birth_year": 1979,
+                    "primary_role": "legislator",
+                    "status": "active",
+                    "audience": "publishable",
+                },
+                # P0-2d: valid CA legislator, tested with role_bucket='other'
+                {
+                    "person_id": "person:bb00000000000005",
+                    "canonical_name": "Morgan Otherbucket",
+                    "normalized_name": "morgan otherbucket",
+                    "birth_year": 1980,
+                    "primary_role": "legislator",
+                    "status": "active",
+                    "audience": "publishable",
+                },
+                # Superseded judge person holding fjc ID (redirected -> bb00000000000001)
+                {
+                    "person_id": "person:bb00000000000099",
+                    "canonical_name": "Jordan Redirectjudge",
+                    "normalized_name": "jordan redirectjudge",
+                    "birth_year": 1975,
+                    "primary_role": "judge",
+                    "status": "merged",
+                    "audience": "publishable",
+                },
+            ]
+        ),
+        base_dir / "people.parquet",
+    )
+    pq.write_table(
+        pa.Table.from_pylist(
+            [
+                {"entity_kind": "person", "source_system": "bioguide", "source_identifier": "J000101", "person_id": "person:bb00000000000001", "org_id": None, "is_primary": True, "valid_from": None, "valid_through": None, "audience": "publishable"},
+                {"entity_kind": "person", "source_system": "fec_candidate", "source_identifier": "H8CA11101", "person_id": "person:bb00000000000001", "org_id": None, "is_primary": False, "valid_from": None, "valid_through": None, "audience": "publishable"},
+                {"entity_kind": "person", "source_system": "fjc", "source_identifier": "5551234", "person_id": "person:bb00000000000099", "org_id": None, "is_primary": True, "valid_from": None, "valid_through": None, "audience": "publishable"},
+                {"entity_kind": "person", "source_system": "bioguide", "source_identifier": "N000102", "person_id": "person:bb00000000000002", "org_id": None, "is_primary": True, "valid_from": None, "valid_through": None, "audience": "publishable"},
+                {"entity_kind": "person", "source_system": "bioguide", "source_identifier": "C000103", "person_id": "person:bb00000000000003", "org_id": None, "is_primary": True, "valid_from": None, "valid_through": None, "audience": "publishable"},
+                {"entity_kind": "person", "source_system": "fec_candidate", "source_identifier": "H8CA11103", "person_id": "person:bb00000000000003", "org_id": None, "is_primary": False, "valid_from": None, "valid_through": None, "audience": "publishable"},
+                {"entity_kind": "person", "source_system": "bioguide", "source_identifier": "T000222", "person_id": "person:bb00000000000004", "org_id": None, "is_primary": True, "valid_from": None, "valid_through": None, "audience": "publishable"},
+                {"entity_kind": "person", "source_system": "fec_candidate", "source_identifier": "H8CA11104", "person_id": "person:bb00000000000004", "org_id": None, "is_primary": False, "valid_from": None, "valid_through": None, "audience": "publishable"},
+                {"entity_kind": "person", "source_system": "bioguide", "source_identifier": "O000105", "person_id": "person:bb00000000000005", "org_id": None, "is_primary": True, "valid_from": None, "valid_through": None, "audience": "publishable"},
+                {"entity_kind": "person", "source_system": "fec_candidate", "source_identifier": "H8CA11105", "person_id": "person:bb00000000000005", "org_id": None, "is_primary": False, "valid_from": None, "valid_through": None, "audience": "publishable"},
+            ]
+        ),
+        base_dir / "entity-identifiers.parquet",
+    )
+    pq.write_table(
+        pa.Table.from_pylist(
+            [
+                {
+                    "superseded_id": "person:bb00000000000099",
+                    "current_id": "person:bb00000000000001",
+                    "entity_kind": "person",
+                    "reason": "merged",
+                    "since": date(2025, 1, 1),
+                }
+            ]
+        ),
+        base_dir / "entity-redirects.parquet",
+    )
+
+    p_redir = "ocd-person/20000000-0000-4000-8000-000000000001"
+    p_nostate = "ocd-person/20000000-0000-4000-8000-000000000002"
+    p_contra = "ocd-person/20000000-0000-4000-8000-000000000003"
+    p_exp = "ocd-person/20000000-0000-4000-8000-000000000004"
+    p_weak = "ocd-person/20000000-0000-4000-8000-000000000005"
+    p_other = "ocd-person/20000000-0000-4000-8000-000000000006"
+
+    p_pin = _write_pin(
+        tmp_path / "os_p_p0.parquet",
+        pa.Table.from_pylist(
+            [
+                {"ocd_person_id": p_redir, "name": "Jordan Redirectjudge", "given_name": "Jordan", "family_name": "Redirectjudge", "birth_year": 1975, "primary_party": "D", "other_names_json": "[]", "external_ids_json": "{}", "state_code": "CA", "record_status": "active", "role_bucket": "legislature", "source_locator_json": "{}"},
+                {"ocd_person_id": p_nostate, "name": "Robin Nostate", "given_name": "Robin", "family_name": "Nostate", "birth_year": 1976, "primary_party": "D", "other_names_json": "[]", "external_ids_json": "{}", "state_code": "TX", "record_status": "active", "role_bucket": "legislature", "source_locator_json": "{}"},
+                {"ocd_person_id": p_contra, "name": "Casey Contra", "given_name": "Casey", "family_name": "Contra", "birth_year": 1977, "primary_party": "D", "other_names_json": "[]", "external_ids_json": json.dumps({"bioguide": ["Z999999"]}), "state_code": "CA", "record_status": "active", "role_bucket": "legislature", "source_locator_json": "{}"},
+                {"ocd_person_id": p_exp, "name": "Taylor Verified", "given_name": "Taylor", "family_name": "Verified", "birth_year": 1979, "primary_party": "D", "other_names_json": "[]", "external_ids_json": json.dumps({"bioguide": ["T000222"]}), "state_code": "CA", "record_status": "active", "role_bucket": "legislature", "source_locator_json": "{}"},
+                {"ocd_person_id": p_weak, "name": "Taylor Verified", "given_name": "Taylor", "family_name": "Verified", "birth_year": 1979, "primary_party": "D", "other_names_json": "[]", "external_ids_json": "{}", "state_code": "CA", "record_status": "active", "role_bucket": "legislature", "source_locator_json": "{}"},
+                {"ocd_person_id": p_other, "name": "Morgan Otherbucket", "given_name": "Morgan", "family_name": "Otherbucket", "birth_year": 1980, "primary_party": "D", "other_names_json": "[]", "external_ids_json": "{}", "state_code": "CA", "record_status": "active", "role_bucket": "other", "source_locator_json": "{}"},
+            ]
+        ),
+        "ocd_person",
+    )
+    o_pin = _write_pin(
+        tmp_path / "os_o_p0.parquet",
+        pa.Table.from_pylist([{"ocd_organization_id": "ocd-organization/f47ac10b-58cc-4372-a567-0e02b2c3d479", "name": "CA Leg", "classification": "legislature", "chamber": None, "jurisdiction": "ocd-jurisdiction/country:us/state:ca/government", "state_code": "CA", "parent_organization_id": None, "source_locator_json": "{}"}]),
+        "ocd_organization",
+    )
+    r_pin = _write_pin(
+        tmp_path / "os_r_p0.parquet",
+        pa.schema([("role_record_id", pa.string()), ("ocd_person_id", pa.string()), ("role_kind", pa.string()), ("role_type", pa.string()), ("ocd_organization_id", pa.string()), ("jurisdiction", pa.string()), ("state_code", pa.string()), ("district", pa.string()), ("party", pa.string()), ("role_title", pa.string()), ("start_date", pa.string()), ("end_date", pa.string()), ("source_locator_json", pa.string())]).empty_table(),
+        "ocd_person",
+    )
+    out = OpenStatesConnector().extract(
+        ConnectorContext(
+            as_of=AS_OF,
+            base_tables={
+                "linked/people": base_dir / "people.parquet",
+                "linked/entity-identifiers": base_dir / "entity-identifiers.parquet",
+                "linked/entity-redirects": base_dir / "entity-redirects.parquet",
+            },
+            scratch_dir=tmp_path / "scratch_p0",
+            input_pins={"openstates_people": p_pin, "openstates_organizations": o_pin, "openstates_roles": r_pin},
+        )
+    )
+    minted = {r["anchor_identifier"] for r in out.entity_obs.to_pylist() if r["entity_kind"] == "person"}
+    assert minted == {p_redir, p_nostate, p_contra, p_weak, p_other}
+    claims = out.id_claim.to_pylist()
+    assert len(claims) == 1
+    assert claims[0]["source_identifier"] == p_exp
+    assert claims[0]["anchor_identifier"] == "T000222"

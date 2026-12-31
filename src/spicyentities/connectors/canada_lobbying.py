@@ -353,13 +353,17 @@ def _normalize_country_iso2(raw: str) -> str:
     return "CA"
 
 
+def _bounded_first_observed(eff_dt: date, as_of: date) -> date:
+    """Clamp ``first_observed_on`` to ``as_of`` so future sentinel dates never leak."""
+    return min(eff_dt, as_of)
+
+
 def _bounded_last_observed(eff_dt: date, end_dt: date | None, as_of: date) -> date:
-    """Derive ``last_observed_on`` without leaking future/sentinel ``end_dt`` values."""
-    if eff_dt > as_of:
-        return eff_dt
+    """Derive ``last_observed_on <= as_of`` without leaking future/sentinel ``end_dt`` or ``eff_dt``."""
+    first_obs = _bounded_first_observed(eff_dt, as_of)
     if end_dt is None or end_dt <= eff_dt:
-        return eff_dt
-    return min(end_dt, as_of)
+        return first_obs
+    return max(first_obs, min(end_dt, as_of))
 
 
 def _iter_zip_csv_indexed(
@@ -835,6 +839,7 @@ class CanadaLobbyingConnector:
                         end_dt = _parse_ocl_date(_idx_cell(row, idx_map.get("END_DATE_FIN")))
                         if end_dt is not None and end_dt < eff_dt:
                             end_dt = None
+                        first_obs = _bounded_first_observed(eff_dt, ctx.as_of)
                         last_obs = _bounded_last_observed(eff_dt, end_dt, ctx.as_of)
 
                         loc_meta: dict[str, Any] = {
@@ -917,7 +922,7 @@ class CanadaLobbyingConnector:
                                 object_mention_text=None,
                                 valid_from=eff_dt,
                                 valid_through=end_dt,
-                                first_observed_on=eff_dt,
+                                first_observed_on=first_obs,
                                 last_observed_on=last_obs,
                                 role_detail=(
                                     f"jurisdiction=CA-FED;reg_num={reg_num}"
@@ -970,7 +975,7 @@ class CanadaLobbyingConnector:
                                     object_mention_text=None,
                                     valid_from=eff_dt,
                                     valid_through=end_dt,
-                                    first_observed_on=eff_dt,
+                                    first_observed_on=first_obs,
                                     last_observed_on=last_obs,
                                     role_detail="jurisdiction=CA-FED;role=consultant_registrant",
                                     evidence_locator=ev_locator,
@@ -1067,7 +1072,7 @@ class CanadaLobbyingConnector:
                                     object_mention_text=None,
                                     valid_from=t_from,
                                     valid_through=t_to,
-                                    first_observed_on=t_from,
+                                    first_observed_on=_bounded_first_observed(t_from, ctx.as_of),
                                     last_observed_on=_bounded_last_observed(t_from, t_to, ctx.as_of),
                                     role_detail=";".join(p for p in detail_parts if p)[:500],
                                     evidence_locator=ev_locator,
@@ -1146,7 +1151,7 @@ class CanadaLobbyingConnector:
                                 object_mention_text=None,
                                 valid_from=eff_dt,
                                 valid_through=end_dt,
-                                first_observed_on=eff_dt,
+                                first_observed_on=first_obs,
                                 last_observed_on=_bounded_last_observed(eff_dt, end_dt, ctx.as_of),
                                 role_detail=f"jurisdiction=CA-FED;beneficiary_type={bnf_type}",
                                 evidence_locator=ev_locator,
@@ -1384,6 +1389,7 @@ class CanadaLobbyingConnector:
                             )
                             or ctx.as_of
                         )
+                        comm_obs_dt = _bounded_first_observed(comm_dt, ctx.as_of)
                         client_anchor_id = _ocl_client_id(
                             client_num, normalize_name(client_name)
                         )
@@ -1419,8 +1425,8 @@ class CanadaLobbyingConnector:
                                 object_mention_text=inst_clean,
                                 valid_from=comm_dt,
                                 valid_through=comm_dt,
-                                first_observed_on=comm_dt,
-                                last_observed_on=comm_dt,
+                                first_observed_on=comm_obs_dt,
+                                last_observed_on=comm_obs_dt,
                                 role_detail=role_detail,
                                 evidence_locator=ev_locator,
                                 assertion_basis="publisher_stated_name_endpoint",

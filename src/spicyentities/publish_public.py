@@ -81,9 +81,6 @@ SHARDED_TABLE_PARTITION_COLUMNS: Mapping[str, str] = {
     "entity_labels": "entity_kind",
     "entity_resolution": "entity_kind",
 }
-ALWAYS_PARTITIONED_V2_TABLES: frozenset[str] = frozenset(
-    {"projected_relationships", "relationship_episodes", "organization_crosswalk"}
-)
 GRAPH_ARTIFACT_FILENAMES: frozenset[str] = frozenset({"graph_topology.parquet", "graph_nodes.parquet"})
 GRAPH_ACTIVE_ARTIFACT_FILENAMES: frozenset[str] = frozenset(
     {"graph_topology_active.parquet", "graph_nodes_active.parquet"}
@@ -1796,13 +1793,23 @@ def build_search_entities_table(
                     pc.and_kleene(
                         pc.is_valid(raw_lkind),
                         # P1-3 (P5 D6): `matching_alias` is kept for matching only, never displayed in public search_entities.
-                        pc.not_equal(pc.utf8_lower(raw_lkind), "matching_alias"),
+                        pc.invert(
+                            pc.is_in(
+                                pc.utf8_lower(pc.utf8_trim_whitespace(raw_lkind)),
+                                value_set=pa.array(PUBLIC_EXCLUDED_LABEL_KINDS, type=pa.string()),
+                            )
+                        ),
                     ),
                     pc.is_valid(raw_lbl),
                 ),
             ),
             False,
         )
+        if "export_public" in entity_labels.column_names:
+            base_valid = pc.fill_null(
+                pc.and_kleene(base_valid, _to_fail_closed_bool_array(entity_labels["export_public"])),
+                False,
+            )
         valid_count = int(pc.sum(base_valid).as_py() or 0)
         lbl_dropped_invalid = n_labels_in - valid_count
         dropped_invalid += lbl_dropped_invalid
@@ -2202,20 +2209,29 @@ def _filter_publishable_audience(table: pa.Table) -> pa.Table:
     return table.filter(mask)
 
 
-def _entity_labels_excluded_mask(table: pa.Table) -> pa.Array | None:
+def _to_fail_closed_bool_array(col: pa.Array | pa.ChunkedArray) -> pa.Array | pa.ChunkedArray:
+    """Normalize bool/int/string ``export_public`` values fail-closed (invalid/empty/NULL -> False)."""
+    if pa.types.is_boolean(col.type):
+        return pc.fill_null(col, False)
+    if pa.types.is_integer(col.type):
+        return pc.fill_null(pc.not_equal(col, 0), False)
+    if pa.types.is_string(col.type) or pa.types.is_large_string(col.type):
+        norm = pc.utf8_lower(pc.utf8_trim_whitespace(col))
+        return pc.fill_null(pc.is_in(norm, value_set=pa.array(["true", "1", "yes", "t", "y"], type=norm.type)), False)
+    return pa.repeat(pa.scalar(False, type=pa.bool_()), len(col))
+
+
+def _entity_labels_excluded_mask(table: pa.Table) -> pa.Array | pa.ChunkedArray | None:
     """Return boolean mask for non-public ``entity_labels`` rows (``matching_alias`` or ``export_public != True``)."""
     if table.num_rows == 0:
         return None
-    bad: pa.Array | None = None
+    bad: pa.Array | pa.ChunkedArray | None = None
     if "label_kind" in table.column_names:
         lk = pc.utf8_lower(pc.utf8_trim_whitespace(_as_string_col(table["label_kind"])))
         exc = pa.array(PUBLIC_EXCLUDED_LABEL_KINDS, type=pa.string())
-        bad_kind = pc.fill_null(pc.is_in(lk, value_set=exc), False)
-        bad = bad_kind
+        bad = pc.fill_null(pc.is_in(lk, value_set=exc), False)
     if "export_public" in table.column_names:
-        exp_col = table["export_public"]
-        exp_bool = exp_col if pa.types.is_boolean(exp_col.type) else exp_col.cast(pa.bool_())
-        bad_exp = pc.invert(pc.fill_null(exp_bool, False))
+        bad_exp = pc.invert(_to_fail_closed_bool_array(table["export_public"]))
         bad = bad_exp if bad is None else pc.or_(bad, bad_exp)
     return bad
 
@@ -2244,23 +2260,39 @@ def _parse_optional_iso_date(raw: object) -> date | None:
     return None
 
 
+def _coerce_date32_for_sentinel(col: pa.Array | pa.ChunkedArray) -> pa.Array | pa.ChunkedArray | None:
+    """Project date, UTC timestamp, or ISO date-string columns to ``date32`` (non-dates -> NULL)."""
+    if len(col) == 0:
+        return None
+    if pa.types.is_date(col.type):
+        return col.cast(pa.date32()) if col.type != pa.date32() else col
+    if pa.types.is_timestamp(col.type):
+        ts_utc = col.cast(pa.timestamp(col.type.unit, tz="UTC")) if col.type.tz else pc.assume_timezone(col, "UTC")
+        return ts_utc.cast(pa.date32())
+    if pa.types.is_string(col.type) or pa.types.is_large_string(col.type):
+        return pa.array([_parse_optional_iso_date(v) for v in col.to_pylist()], type=pa.date32())
+    return None
+
+
 def _temporal_sentinel_mask(
     col: pa.Array | pa.ChunkedArray,
     *,
     max_date_col: pa.Array | pa.ChunkedArray | None = None,
     max_date_scalar: date | None = None,
     reject_far_future_sentinels: bool = False,
-) -> pa.Array | None:
+) -> pa.Array | pa.ChunkedArray | None:
     """Return boolean mask of sentinel dates (``1753-01-01``, ``1899-12-30``, optional future cutoff)."""
-    if len(col) == 0 or not pa.types.is_date(col.type):
+    c32 = _coerce_date32_for_sentinel(col)
+    if c32 is None:
         return None
-    c32 = col.cast(pa.date32()) if col.type != pa.date32() else col
     sentinels = list(SENTINEL_DATES)
     if reject_far_future_sentinels:
         sentinels.extend([date(2099, 12, 31), date(9999, 12, 31)])
     bad = pc.fill_null(pc.is_in(c32, value_set=pa.array(sentinels, type=pa.date32())), False)
-    if max_date_col is not None and pa.types.is_date(max_date_col.type):
-        m32 = max_date_col.cast(pa.date32()) if max_date_col.type != pa.date32() else max_date_col
+    m32 = _coerce_date32_for_sentinel(max_date_col) if max_date_col is not None else None
+    if m32 is not None and max_date_scalar is not None:
+        m32 = pc.fill_null(m32, pa.scalar(max_date_scalar, type=pa.date32()))
+    if m32 is not None:
         bad_fut = pc.fill_null(pc.and_kleene(pc.is_valid(c32), pc.and_kleene(pc.is_valid(m32), pc.greater(c32, m32))), False)
         bad = pc.or_(bad, bad_fut)
     elif max_date_scalar is not None:
@@ -2305,7 +2337,7 @@ def _scrub_public_temporal_sentinels(
         bad = _temporal_sentinel_mask(
             out["observed_at"],
             max_date_col=as_of_col,
-            max_date_scalar=None if as_of_col is not None else release_as_of,
+            max_date_scalar=release_as_of,
             reject_far_future_sentinels=True,
         )
         if bad is not None and pc.any(bad).as_py():
@@ -2349,7 +2381,7 @@ def _temporal_sentinel_violations(
         bad = _temporal_sentinel_mask(
             table["observed_at"],
             max_date_col=as_of_col,
-            max_date_scalar=None if as_of_col is not None else release_as_of,
+            max_date_scalar=release_as_of,
             reject_far_future_sentinels=True,
         )
         if bad is not None and pc.any(bad).as_py():
@@ -3907,9 +3939,7 @@ def _audit_search_entities_parquet(
                             f"{label}: matching_alias labels must never be displayed in public search_entities (P5 D6)"
                         )
                 if "export_public" in tbl.column_names:
-                    exp_col = tbl["export_public"].combine_chunks()
-                    exp_bool = exp_col if pa.types.is_boolean(exp_col.type) else exp_col.cast(pa.bool_())
-                    if pc.any(pc.invert(pc.fill_null(exp_bool, False))).as_py():
+                    if pc.any(pc.invert(_to_fail_closed_bool_array(tbl["export_public"].combine_chunks()))).as_py():
                         _add_violation(
                             f"{label}: export_public=False rows must never appear in public search_entities"
                         )
@@ -5805,28 +5835,32 @@ def _write_sharded_public_table(
     parts: list[dict[str, Any]] = []
     seq = [0]
 
-    # Avoid tiny-file sprawl (< 1 MiB partitions from rare relationship_type / org_kind values):
-    # when max_shard_bytes is at production scale (>= 1 MiB) and the smallest domain partition
-    # compresses below DEFAULT_COALESCE_TINY_PARTITION_BYTES, coalesce into sorted shard_bucket
-    # parts so every non-tail shard targets max_shard_bytes while preserving row-group sort stats.
+    # Coalesce to sorted `shard_bucket` parts ONLY when every domain partition is estimated tiny
+    # (< DEFAULT_COALESCE_TINY_PARTITION_BYTES) using a bounded <=4,096-row sample probe. Whenever
+    # any domain partition is >= 1 MiB, keep `[domain_col, "shard_bucket"]` to preserve HTTP
+    # partition pruning and per-domain 100-shard headroom.
     use_coalesced_buckets = False
     if max_shard_bytes >= DEFAULT_COALESCE_TINY_PARTITION_BYTES and len(distinct_vals) > 1:
         vc = pc.value_counts(col)
-        smallest_idx = min(range(len(vc)), key=lambda i: int(vc[i]["counts"].as_py()))
-        smallest_val = str(vc[smallest_idx]["values"].as_py())
-        smallest_tbl = tbl.filter(pc.equal(tbl[domain_col], smallest_val))
+        largest_idx = max(range(len(vc)), key=lambda i: int(vc[i]["counts"].as_py()))
+        largest_val = str(vc[largest_idx]["values"].as_py())
+        largest_rows = int(vc[largest_idx]["counts"].as_py())
+        largest_tbl = tbl.filter(pc.equal(tbl[domain_col], largest_val))
+        sample_n = min(largest_rows, 4_096)
+        sample_tbl = largest_tbl.slice(0, sample_n) if largest_rows > sample_n else largest_tbl
         probe_buf = io.BytesIO()
         pq.write_table(
-            smallest_tbl,
+            sample_tbl,
             probe_buf,
             compression=PARQUET_COMPRESSION,
             compression_level=PARQUET_COMPRESSION_LEVEL,
-            use_dictionary=_select_dictionary_columns(smallest_tbl),
+            use_dictionary=_select_dictionary_columns(sample_tbl),
             dictionary_pagesize_limit=PARQUET_DICTIONARY_PAGE_SIZE_LIMIT,
             write_statistics=PARQUET_WRITE_STATISTICS,
             write_page_index=PARQUET_WRITE_PAGE_INDEX,
         )
-        if probe_buf.tell() < DEFAULT_COALESCE_TINY_PARTITION_BYTES:
+        est_largest_bytes = int(probe_buf.tell() * (largest_rows / max(1, sample_n)))
+        if est_largest_bytes < DEFAULT_COALESCE_TINY_PARTITION_BYTES:
             use_coalesced_buckets = True
 
     with tempfile.TemporaryDirectory(prefix=f".shard-{table_name}-", dir=table_dir) as tmp_stage:
@@ -6318,7 +6352,12 @@ def _emit_publication_v2(
                 else:
                     pr_input = pa.concat_tables([pq.read_table(p) for p in ownership_paths])
             else:
-                pr_input = pa.concat_tables([pq.read_table(out_root / p["path"]) for p in pr_parts])
+                import pyarrow.dataset as ds
+
+                pr_dset = ds.dataset([out_root / p["path"] for p in pr_parts], format="parquet")
+                pr_input = pr_dset.to_table(
+                    filter=ds.field("relationship_type").isin(sorted(PREDICATE_ORIENTATION))
+                )
         duc_filename = DERIVED_TABLE_FILENAMES["ultimate_controllers"]
         duc_path = release_dir / duc_filename
         tmp_duc = duc_path.with_name(f"{duc_filename}.tmp")
@@ -6372,6 +6411,10 @@ def _emit_publication_v2(
                     release_dir,
                     require_zstd_and_sort=True,
                     require_search_entities=True,
+                )
+            if v2_manifest.get("searchEntities") is not None and pre_consumer_audit.get("searchEntitiesAudited") is not True:
+                raise PrivacyAuditError(
+                    "Privacy audit refused: pre-consumer audit did not verify searchEntities (searchEntitiesAudited=False)"
                 )
             v2_manifest["privacyAudit"] = {
                 **v2_manifest["privacyAudit"],
@@ -6600,11 +6643,28 @@ def export_public_release(
     def _write_public_table(name: str, tbl: pa.Table) -> None:
         spec = PUBLIC_TABLE_MAP[name]
         dom_col = SHARDED_TABLE_PARTITION_COLUMNS.get(name)
-        dest = release_dir / spec.output_filename
-        actual_keys, written = _write_optimized_parquet_with_meta(tbl, dest, spec.sort_keys)
-        if direct_v2_shard and dom_col is not None and tbl.num_rows > 0 and written.bytes > effective_shard_max_bytes:
+        if direct_v2_shard and dom_col is not None and tbl.num_rows > 0:
             assert effective_shard_max_bytes is not None
-            dest.unlink(missing_ok=True)
+            # Cheap uncompressed bound avoids sorting & writing a doomed multi-GiB monolith only to delete it.
+            if tbl.nbytes <= effective_shard_max_bytes:
+                dest = release_dir / spec.output_filename
+                actual_keys, written = _write_optimized_parquet_with_meta(tbl, dest, spec.sort_keys)
+                if written.bytes <= effective_shard_max_bytes:
+                    written_hashes[dest.resolve()] = written.sha256
+                    table_part_paths[name] = [dest]
+                    rel_path = f"{rel_prefix}/{spec.output_filename}"
+                    raw_tables_manifest[name] = {
+                        "path": rel_path,
+                        "url": f"{clean_base}/{rel_path}",
+                        "sha256": written.sha256,
+                        "bytes": written.bytes,
+                        "rows": written.rows,
+                        "rowGroups": written.num_row_groups,
+                        "sortKey": list(actual_keys),
+                        "audience": "publishable",
+                    }
+                    return
+                dest.unlink(missing_ok=True)
             v2_entry = _write_sharded_public_table(
                 tbl,
                 table_name=name,
@@ -6625,6 +6685,8 @@ def export_public_release(
                 "audience": "publishable",
             }
             return
+        dest = release_dir / spec.output_filename
+        actual_keys, written = _write_optimized_parquet_with_meta(tbl, dest, spec.sort_keys)
         written_hashes[dest.resolve()] = written.sha256
         table_part_paths[name] = [dest]
         rel_path = f"{rel_prefix}/{spec.output_filename}"
@@ -6643,6 +6705,16 @@ def export_public_release(
     rev = seed_revision(verified.release_id) or 0
     eff_published_at = published_at or _utc_now_iso()
     as_of_str: str | None = None
+    # Peek release as_of up front so entity_identifiers.observed_at > as_of scrubs cleanly on step 2.
+    for _as_of_src in ("person_crosswalk", "entity_resolution", "projected_relationships", "relationship_episodes"):
+        _as_of_path = verified.table_paths.get(_as_of_src)
+        if _as_of_path is None:
+            continue
+        _pf_schema = pq.read_schema(_as_of_path)
+        if "as_of" in _pf_schema.names:
+            as_of_str = _extract_as_of(pq.read_table(_as_of_path, columns=["as_of"]))
+            if as_of_str is not None:
+                break
 
     people_raw = pq.read_table(verified.table_paths["people"])
     people_pub = _filter_publishable_audience(people_raw)
@@ -7157,11 +7229,11 @@ def export_public_release(
                     require_zstd_and_sort=True,
                     require_search_entities=True,
                 )
+            if v2_manifest.get("searchEntities") is not None and final_audit.get("searchEntitiesAudited") is not True:
+                raise PrivacyAuditError(
+                    "Privacy audit refused: publication.v2.json includes searchEntities but searchEntitiesAudited is False"
+                )
             if not emit_legacy_v1:
-                if v2_manifest.get("searchEntities") is not None and final_audit.get("searchEntitiesAudited") is not True:
-                    raise PrivacyAuditError(
-                        "Privacy audit refused: publication.v2.json includes searchEntities but searchEntitiesAudited is False"
-                    )
                 v2_manifest["privacyAudit"] = {
                     "passed": True,
                     "publishablePeople": final_audit["publishablePeople"],
@@ -7621,6 +7693,13 @@ def verify_export_dir(export_dir: Path) -> dict[str, Any]:
             raise ValueError(
                 f"Unsupported schemaVersion {manifest.get('schemaVersion')!r}; expected {SCHEMA_VERSION!r}"
             )
+        v1_pa = manifest.get("privacyAudit")
+        if not isinstance(v1_pa, Mapping) or v1_pa.get("passed") is not True:
+            raise PrivacyAuditError("publication.v1.json privacyAudit.passed is not true")
+        if manifest.get("searchEntities") is not None and v1_pa.get("searchEntitiesAudited") is not True:
+            raise PrivacyAuditError(
+                "publication.v1.json includes searchEntities but privacyAudit.searchEntitiesAudited is not true"
+            )
 
         prefix = str(manifest.get("prefix") or "").strip("/")
         release_dir = (root / prefix).resolve() if prefix else root
@@ -7790,6 +7869,13 @@ def verify_export_dir(export_dir: Path) -> dict[str, Any]:
             raise ValueError("publication.v2.json must be a JSON object")
         if v2_manifest.get("schemaVersion") != SCHEMA_VERSION_V2:
             raise ValueError(f"Unsupported v2 schemaVersion {v2_manifest.get('schemaVersion')!r}")
+        v2_pa = v2_manifest.get("privacyAudit")
+        if not isinstance(v2_pa, Mapping) or v2_pa.get("passed") is not True:
+            raise PrivacyAuditError("publication.v2.json privacyAudit.passed is not true")
+        if v2_manifest.get("searchEntities") is not None and v2_pa.get("searchEntitiesAudited") is not True:
+            raise PrivacyAuditError(
+                "publication.v2.json includes searchEntities but privacyAudit.searchEntitiesAudited is not true"
+            )
         if manifest is not None:
             if v2_manifest.get("releaseId") != manifest["releaseId"] or v2_manifest.get("lockSha256") != manifest["lockSha256"]:
                 raise ValueError("publication.v2.json releaseId/lockSha256 disagrees with publication.v1.json")

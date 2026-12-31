@@ -519,14 +519,15 @@ _FEC_CANDIDATE_STATE_RE = re.compile(r"^[HSP][0-9]([A-Z]{2})[A-Z0-9]+$")
 def _probe_base_name_birth_year_legislators(
     base_tables: Mapping[str, Path],
 ) -> dict[tuple[str, int], list[dict[str, Any]]]:
-    """Index redirect-free, non-judicial publishable base ``legislator`` rows by ``(normalized_name, birth_year)``.
+    """Index redirect-resolved, non-judicial publishable base Congress ``legislator`` rows by ``(normalized_name, birth_year)``.
 
-    Used solely as a conservative fallback when an OpenStates ``state_legislator`` record lacks an
-    external-ID match yet shares exact ``(normalized_name, birth_year)`` (and compatible state when
-    state evidence exists via ``fec_candidate`` IDs) with a unique Congress ``legislator`` row.
+    Requires:
+    - redirect-resolved ``bioguide`` anchor (Daniel Anderl multi-ID exclusion applies across redirects),
+    - explicit non-empty ``states`` evidence from redirect-resolved ``fec_candidate`` IDs (never wildcarded).
     """
     people_path = base_tables.get("linked/people")
     ids_path = base_tables.get("linked/entity-identifiers")
+    redir_path = base_tables.get("linked/entity-redirects")
     if (
         not people_path
         or not ids_path
@@ -541,20 +542,37 @@ def _probe_base_name_birth_year_legislators(
         p_cols = {str(r[0]).lower() for r in con.execute("DESCRIBE b_people").fetchall()}
         if "birth_year" not in p_cols or "normalized_name" not in p_cols:
             return {}
+        if redir_path and Path(redir_path).is_file():
+            _register_parquet_literal(con, "b_redir", Path(redir_path))
+            redir_join = "LEFT JOIN b_redir AS r ON r.superseded_id = i.person_id"
+            resolved_pid = "COALESCE(r.current_id, i.person_id)"
+        else:
+            redir_join = ""
+            resolved_pid = "i.person_id"
         rows = con.execute(
-            """
-            WITH judicial_people AS (
+            f"""
+            WITH resolved_ids AS (
+                SELECT i.source_system, i.source_identifier, {resolved_pid} AS resolved_person_id
+                FROM b_ids AS i
+                {redir_join}
+                WHERE i.entity_kind = 'person'
+                  AND i.person_id IS NOT NULL
+            ),
+            judicial_people AS (
                 SELECT person_id FROM b_people
                 WHERE primary_role IN ('judge', 'non_article_iii_judge')
                 UNION
-                SELECT person_id FROM b_ids
-                WHERE entity_kind = 'person'
-                  AND person_id IS NOT NULL
-                  AND source_system IN ('fjc', 'courtlistener_person', 'scdb_justice')
+                SELECT resolved_person_id AS person_id FROM resolved_ids
+                WHERE source_system IN ('fjc', 'courtlistener_person', 'scdb_justice')
+            ),
+            congress_people AS (
+                SELECT DISTINCT resolved_person_id AS person_id FROM resolved_ids
+                WHERE source_system = 'bioguide'
             )
             SELECT p.person_id, p.normalized_name, p.birth_year,
                    prim.source_system AS prim_sys, prim.source_identifier AS prim_id
             FROM b_people AS p
+            JOIN congress_people AS cp ON cp.person_id = p.person_id
             JOIN b_ids AS prim
               ON prim.person_id = p.person_id
              AND prim.entity_kind = 'person'
@@ -571,18 +589,19 @@ def _probe_base_name_birth_year_legislators(
         ).fetchall()
         states_by_pid: dict[str, set[str]] = {}
         for pid_s, fec_id in con.execute(
-            """
-            SELECT person_id, source_identifier
-            FROM b_ids
-            WHERE entity_kind = 'person'
-              AND person_id IS NOT NULL
-              AND source_system = 'fec_candidate'
+            f"""
+            SELECT {resolved_pid} AS resolved_person_id, i.source_identifier
+            FROM b_ids AS i
+            {redir_join}
+            WHERE i.entity_kind = 'person'
+              AND i.person_id IS NOT NULL
+              AND i.source_system = 'fec_candidate'
             """
         ).fetchall():
             if not pid_s or not fec_id:
                 continue
             m = _FEC_CANDIDATE_STATE_RE.fullmatch(str(fec_id).strip().upper())
-            if m and m.group(1) not in {"US", "00"}:
+            if m and m.group(1) != "US":
                 states_by_pid.setdefault(str(pid_s), set()).add(m.group(1))
         out: dict[tuple[str, int], list[dict[str, Any]]] = {}
         seen_pids: set[str] = set()
@@ -846,7 +865,7 @@ class OpenStatesConnector:
         # 2. People (state legislators & state executives) + other_names labels + external IDs via judgement_or_queue.
         # Pre-pass: detect multiple distinct ocd_person rows claiming the same base_pid in one snapshot!
         parsed_people: list[dict[str, Any]] = []
-        base_pid_claimants: dict[str, set[str]] = {}
+        explicit_pid_claimants: dict[str, set[str]] = {}
         for (
             pid_raw,
             name_raw,
@@ -896,68 +915,83 @@ class OpenStatesConnector:
                         )
                     else:
                         unmatched_ext.append((scheme, raw_val))
-            distinct_base_pids = {h[2] for h in compatible_hits}
-            norm_os_name = normalize_name(name)
+            explicit_pids = {h[2] for h in compatible_hits}
+            if len(explicit_pids) == 1:
+                explicit_pid_claimants.setdefault(next(iter(explicit_pids)), set()).add(pid)
+            parsed_people.append(
+                {
+                    "pid": pid,
+                    "name": name,
+                    "other_names": other_names,
+                    "birth_year": byear_int,
+                    "other_json": other_json,
+                    "st_raw": st_raw,
+                    "rec_status": rec_status,
+                    "role_bucket": str(role_bucket_raw or "legislature").strip().lower(),
+                    "compatible_hits": compatible_hits,
+                    "name_byear_hit": None,
+                    "unmatched_ext": unmatched_ext,
+                    "distinct_base_pids": explicit_pids,
+                }
+            )
+
+        # Pass 2: resolve weak (normalized_name, birth_year, state) fallback strictly AFTER explicit
+        # external-ID claimants so a weak fallback can NEVER cancel a verified explicit match!
+        colliding_explicit_pids = {
+            bpid for bpid, claimers in explicit_pid_claimants.items() if len(claimers) > 1
+        }
+        explicit_claimed_pids = set(explicit_pid_claimants)
+        fallback_pid_claimants: dict[str, set[str]] = {}
+        for pinfo in parsed_people:
+            if pinfo["compatible_hits"] or self.defer_unverified_crosslinks:
+                continue
+            if pinfo["role_bucket"] != "legislature":
+                continue
+            # Never invoke fallback when OpenStates carries an unmatched/contradictory bioguide ID
+            # or an authoritative external ID that disagrees with base_ext_people.
+            has_contradictory_ext = any(
+                sc == "bioguide" or (sc, _normalize_external_id(sc, raw_v)) in base_ext_people
+                for sc, raw_v in pinfo["unmatched_ext"]
+            )
+            if has_contradictory_ext:
+                continue
+            byear_int = pinfo["birth_year"]
+            st_raw = pinfo["st_raw"]
             st_upper = (
                 str(st_raw).upper()
                 if (st_raw and re.fullmatch(r"[A-Za-z]{2}", str(st_raw)))
                 else None
             )
-            role_bucket_l = str(role_bucket_raw or "legislature").strip().lower()
-            name_byear_hit: dict[str, Any] | None = None
+            norm_os_name = normalize_name(pinfo["name"])
             if (
-                not compatible_hits
-                and not self.defer_unverified_crosslinks
-                and role_bucket_l != "executive"
-                and byear_int is not None
-                and 1850 <= byear_int <= ctx.as_of.year - 18
-                and len(norm_os_name.split()) >= 2
+                not st_upper
+                or byear_int is None
+                or not (1850 <= byear_int <= ctx.as_of.year - 18)
+                or len(norm_os_name.split()) < 2
             ):
-                candidates = base_name_byear_legs.get((norm_os_name, byear_int), ())
-                if st_upper:
-                    # Prefer state-compatible candidates; reject any candidate whose known state(s) conflict.
-                    candidates = [
-                        c
-                        for c in candidates
-                        if not c["states"] or st_upper in c["states"]
-                    ]
-                candidates = [
-                    c
-                    for c in candidates
-                    if _person_match_compatible(
-                        os_name=name,
-                        os_aliases=other_names,
-                        os_birth_year=byear_int,
-                        base_norm_name=c["normalized_name"],
-                        base_aliases=(),
-                        base_birth_year=c["birth_year"],
-                    )
-                ]
-                if len(candidates) == 1:
-                    name_byear_hit = candidates[0]
-                    distinct_base_pids = {name_byear_hit["person_id"]}
-            if len(distinct_base_pids) == 1:
-                base_pid_claimants.setdefault(
-                    next(iter(distinct_base_pids)), set()
-                ).add(pid)
-            parsed_people.append(
-                {
-                    "pid": pid,
-                    "name": name,
-                    "birth_year": byear_int,
-                    "other_json": other_json,
-                    "st_raw": st_raw,
-                    "rec_status": rec_status,
-                    "role_bucket": role_bucket_l,
-                    "compatible_hits": compatible_hits,
-                    "name_byear_hit": name_byear_hit,
-                    "unmatched_ext": unmatched_ext,
-                    "distinct_base_pids": distinct_base_pids,
-                }
-            )
+                continue
+            candidates = [
+                c
+                for c in base_name_byear_legs.get((norm_os_name, byear_int), ())
+                if c["person_id"] not in explicit_claimed_pids
+                and st_upper in c["states"]
+                and _person_match_compatible(
+                    os_name=pinfo["name"],
+                    os_aliases=pinfo["other_names"],
+                    os_birth_year=byear_int,
+                    base_norm_name=c["normalized_name"],
+                    base_aliases=(),
+                    base_birth_year=c["birth_year"],
+                )
+            ]
+            if len(candidates) == 1:
+                hit = candidates[0]
+                pinfo["name_byear_hit"] = hit
+                pinfo["distinct_base_pids"] = {hit["person_id"]}
+                fallback_pid_claimants.setdefault(hit["person_id"], set()).add(pinfo["pid"])
 
-        colliding_base_pids = {
-            bpid for bpid, claimers in base_pid_claimants.items() if len(claimers) > 1
+        colliding_base_pids = colliding_explicit_pids | {
+            bpid for bpid, claimers in fallback_pid_claimants.items() if len(claimers) > 1
         }
 
         valid_person_ids: set[str] = set()

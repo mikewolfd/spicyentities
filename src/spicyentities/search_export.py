@@ -796,7 +796,7 @@ def _prepare_search_context(
 
         lbl_exp_filter = ""
         if "export_public" in lbl_schema.names:
-            lbl_exp_filter = " AND COALESCE(CAST(lbl_export_public AS BOOLEAN), FALSE) = TRUE"
+            lbl_exp_filter = " AND COALESCE(TRY_CAST(lbl_export_public AS BOOLEAN), FALSE) = TRUE"
             lbl_exp_select = ", export_public AS lbl_export_public"
         else:
             lbl_exp_select = ""
@@ -1260,7 +1260,7 @@ def _ensure_alias_enrichment(ctx: _PreparedSearchContext) -> None:
         ppl_cname = _col_varchar(ctx.schemas["people"], "canonical_name")
         lbl_cols = {str(r[0]).lower() for r in ctx.con.execute("DESCRIBE __labels_base").fetchall()}
         alias_exp_filter = (
-            " AND COALESCE(CAST(lbl_export_public AS BOOLEAN), FALSE) = TRUE"
+            " AND COALESCE(TRY_CAST(lbl_export_public AS BOOLEAN), FALSE) = TRUE"
             if "lbl_export_public" in lbl_cols
             else ""
         )

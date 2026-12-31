@@ -190,32 +190,58 @@ def _iter_decoded_lines(
     encoding: str,
     fallback_encodings: tuple[str, ...],
 ) -> Iterator[str]:
-    """Stream raw bytes line-by-line, decoding strictly with ``encoding`` then ``fallback_encodings``."""
+    """Stream raw bytes into universal-newline lines (``\\r\\n``, ``\\n``, bare ``\\r``),
+    decoding each line strictly with ``encoding`` then ``fallback_encodings``."""
     first_line = True
     bom = b"\xef\xbb\xbf" if encoding.lower() in {"utf-8-sig", "utf_8_sig"} else b""
     primary = "utf-8" if bom else encoding
     encodings = (primary, *fallback_encodings)
-    for raw_line in raw_stream:
+
+    def _decode_one(raw_line: bytes) -> str:
+        nonlocal first_line
         if first_line:
             first_line = False
             if bom and raw_line.startswith(bom):
                 raw_line = raw_line[len(bom) :]
-        decoded: str | None = None
         for enc in encodings:
             try:
-                decoded = raw_line.decode(enc, errors="strict")
-                break
+                return raw_line.decode(enc, errors="strict")
             except UnicodeDecodeError:
                 continue
-        if decoded is None:
-            raise UnicodeDecodeError(
-                primary,
-                raw_line,
-                0,
-                len(raw_line),
-                f"failed to decode ZIP member line with encodings {encodings}",
-            )
-        yield decoded
+        raise UnicodeDecodeError(
+            primary,
+            raw_line,
+            0,
+            len(raw_line),
+            f"failed to decode ZIP member line with encodings {encodings}",
+        )
+
+    buf = bytearray()
+    while True:
+        chunk = raw_stream.read(_READ_CHUNK_BYTES)
+        if not chunk:
+            if buf:
+                yield _decode_one(bytes(buf))
+            return
+        buf.extend(chunk)
+        start = 0
+        n = len(buf)
+        while start < n:
+            idx_n = buf.find(b"\n", start)
+            idx_r = buf.find(b"\r", start)
+            if idx_n == -1 and idx_r == -1:
+                break
+            if idx_r != -1 and (idx_n == -1 or idx_r < idx_n):
+                if idx_r + 1 == n:
+                    # Wait for next chunk to distinguish bare \r from \r\n split across boundary.
+                    break
+                end = idx_r + 2 if buf[idx_r + 1] == 0x0A else idx_r + 1
+            else:
+                end = idx_n + 1
+            yield _decode_one(bytes(buf[start:end]))
+            start = end
+        if start > 0:
+            del buf[:start]
 
 
 @contextmanager

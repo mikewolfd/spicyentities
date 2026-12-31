@@ -1008,3 +1008,64 @@ def test_canada_lobbying_decodes_utf8_cp1252_and_latin1_french_names_without_rep
     # Future sentinel END_DATE_FIN=2099-12-31 must NOT leak into last_observed_on!
     for r in out.rel_claim.to_pylist():
         assert r["last_observed_on"] <= date(2026, 12, 25)
+
+
+def test_wave3b_bare_cr_universal_newlines_and_canada_future_comm_clamping(tmp_path: Path) -> None:
+    """P1-2 & P2-1: bare \\r cp1252 CSVs parse cleanly and future eff_dt/comm_dt clamp observed dates."""
+    import csv
+    from spicyentities.connectors._wave3b_zip import open_zip_member_bounded_text
+
+    cr_zip = tmp_path / "bare_cr.zip"
+    with zipfile.ZipFile(cr_zip, "w") as zf:
+        zf.writestr("bare.csv", b"a,b\r1,Montr\xe9al\r2,Qu\xe9bec\r")
+    with zipfile.ZipFile(cr_zip, "r") as zf:
+        with open_zip_member_bounded_text(
+            zf, "bare.csv", label="bare_cr", fallback_encodings=("cp1252", "latin-1")
+        ) as txt:
+            rows = list(csv.reader(txt))
+    assert rows == [["a", "b"], ["1", "Montréal"], ["2", "Québec"]]
+
+    # P2-1: future eff_dt (2099-12-31) and future COMM_DATE (2099-12-31) clamp first/last_observed_on <= as_of!
+    reg_zip = tmp_path / "future_reg.zip"
+    with zipfile.ZipFile(reg_zip, "w") as zf:
+        zf.writestr(
+            "Registration_PrimaryExport.csv",
+            "REG_ID_ENR,REG_TYPE_ENR,REG_NUM_ENR,VERSION_CODE,EN_FIRM_NM_FIRME_AN,FR_FIRM_NM_FIRME,"
+            "FIRM_ADDRESS_ADRESSE_FIRME,FIRM_TEL_FIRME,FIRM_FAX_FIRME,RGSTRNT_NUM_DECLARANT,"
+            "RGSTRNT_LAST_NM_DCLRNT,RGSTRNT_1ST_NM_PRENOM_DCLRNT,RGSTRNT_ADDRESS_ADRESSE_DCLRNT,"
+            "RGSTRNT_TEL_DCLRNT,RGSTRNT_FAX_DCLRNT,CLIENT_ORG_CORP_PROFIL_ID_PROFIL_CLIENT_ORG_CORP,"
+            "CLIENT_ORG_CORP_NUM,EN_CLIENT_ORG_CORP_NM_AN,FR_CLIENT_ORG_CORP_NM,"
+            "CLIENT_ORG_CORP_ADDRESS_ADRESSE_CLIENT_ORG_CORP,CLIENT_ORG_CORP_TEL,CLIENT_ORG_CORP_FAX,"
+            "EFFECTIVE_DATE_VIGUEUR,END_DATE_FIN,POSTED_DATE_PUBLICATION\n"
+            "910001,1,910001-1,V1,Future Firm Inc.,null,null,null,null,910001,Test,Ada,null,null,null,"
+            "410001,51001,Future Client Inc.,null,null,null,null,2099-12-31,2099-12-31,2099-12-31\n",
+        )
+    comm_zip = tmp_path / "future_comm.zip"
+    with zipfile.ZipFile(comm_zip, "w") as zf:
+        zf.writestr(
+            "Communication_PrimaryExport.csv",
+            "COMLOG_ID,CLIENT_ORG_CORP_NUM,EN_CLIENT_ORG_CORP_NM_AN,FR_CLIENT_ORG_CORP_NM,COMM_DATE,POSTED_DATE_PUBLICATION\n"
+            "88001,51001,Future Client Inc.,null,2099-12-31,2099-12-31\n",
+        )
+        zf.writestr(
+            "Communication_DpohExport.csv",
+            "COMLOG_ID,DPOH_LAST_NM_TCPD,DPOH_FIRST_NM_PRENOM_TCPD,DPOH_TITLE_TITRE_TCPD,INSTITUTION\n"
+            "88001,Smith,Jordan,ADM,Health Canada\n",
+        )
+    as_of = date(2026, 12, 25)
+    out = CanadaLobbyingConnector().extract(
+        ConnectorContext(
+            as_of=as_of,
+            base_tables={},
+            scratch_dir=tmp_path / "scratch_fut",
+            input_pins={
+                "canada_ocl_registrations": _pin_file(reg_zip, "canada_ocl_registrations"),
+                "canada_ocl_communications": _pin_file(comm_zip, "canada_ocl_communications"),
+            },
+        )
+    )
+    assert out.rel_claim.num_rows >= 2
+    for r in out.rel_claim.to_pylist():
+        assert r["first_observed_on"] <= as_of
+        assert r["last_observed_on"] <= as_of
+        assert r["first_observed_on"] <= r["last_observed_on"]

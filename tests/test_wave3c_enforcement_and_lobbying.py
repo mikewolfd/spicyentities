@@ -7,6 +7,7 @@ import gzip
 import hashlib
 import json
 import zipfile
+from dataclasses import replace
 from datetime import date
 from pathlib import Path
 
@@ -26,6 +27,7 @@ from spicyentities.connectors._wave3c_archives import (
     iter_safe_zip_members,
     open_bounded_gzip_text,
 )
+from spicyentities.connectors._enforcement_dates import check_enforcement_dates
 from spicyentities.connectors.enforcement_tracker import (
     ENFORCEMENT_TRACKER_ASSERTER,
     US_PUBLIC_DOMAIN_LICENSE,
@@ -207,6 +209,100 @@ def test_enforcement_tracker_direct_gov_org_only_and_pii_hygiene(tmp_path: Path)
     assert ("npi", "1972902351") in obj_pairs
     assert ("cms_ccn", "015019") in obj_pairs
     assert ("epa_frs", "110000318193") in obj_pairs
+
+
+def test_epa_join_uses_only_unambiguous_milestones_for_the_same_case(tmp_path):
+    archive = tmp_path / "cases.zip"
+    with zipfile.ZipFile(archive, "w") as zf:
+        zf.writestr(
+            "CASE_FACILITIES.csv",
+            "ACTIVITY_ID,CASE_NUMBER,REGISTRY_ID,FISCAL_YEAR\n"
+            "1,A,110000000001,2022\n2,B,110000000002,2022\n3,C,110000000003,2022\n"
+            "4,D,110000000004,2022\n5,E,110000000005,2022\n",
+        )
+        zf.writestr(
+            "CASE_MILESTONES.csv",
+            "ACTIVITY_ID,CASE_NUMBER,SUB_ACTIVITY_TYPE_CODE,ACTUAL_DATE\n"
+            "1,A,CPOA,01/02/2022\n1,A,FOE,04/01/2022\n1,A,CAFO,04/01/2022\n2,B,CMF,2022-05-06\n"
+            "3,C,ROPNA,2022-07-01\n3,C,CLOSE,2022-07-01\n3,X,FOE,2022-08-01\n"
+            "4,D,CAFO,2022-01-01\n4,D,CAFO,2022-02-01\n5,E,FOE,9999-12-31\n",
+        )
+        zf.writestr(
+            "EPA_INFORMAL_ENFORCEMENT_ACTIONS.csv",
+            "REGISTRY_ID,ACTIVITY_ID,CASE_NUMBER,ACHIEVED_DATE\n110000000006,1,A,\n",
+        )
+    pin = replace(_pin(archive), observed_at="2026-12-20T12:00:00Z")
+    ctx = ConnectorContext(AS_OF, {}, tmp_path / "stage", input_pins={"epa_echo": pin})
+    claims = EnforcementTrackerConnector().extract(ctx).rel_claim
+    assert claims.equals(EnforcementTrackerConnector().extract(replace(ctx, as_of=date(2027, 1, 1))).rel_claim)
+    rows = claims.to_pylist()
+    assert len(rows) == 6
+    assert [(r["valid_from"], r["validity_basis"]) for r in rows[:2]] == [
+        (date(2022, 4, 1), "stated"), (date(2022, 5, 6), "stated"),
+    ]
+    order = json.loads(rows[0]["evidence_locator"].split("#")[1])
+    assert order["row"] == "CASE_FACILITIES.csv:line=2"
+    assert order["date_row"] == "CASE_MILESTONES.csv:line=4"
+    assert order["milestone"] == "CAFO"
+    for row in rows[2:]:
+        assert row["validity_basis"] == "snapshot"
+        assert row["first_observed_on"] == row["valid_from"] == date(2026, 12, 20)
+        assert json.loads(row["evidence_locator"].split("#")[1])["date_basis"] == "listed_as_of"
+        assert "date_basis=listed_as_of" in row["role_detail"]
+
+
+def test_enforcement_recovers_closure_and_alternate_dates(tmp_path):
+    fdic = tmp_path / "banks.csv"
+    fdic.write_bytes(b"Bank Name\xa0,Cert\xa0,Closing Date\xa0\nExample Bank Inc,12345,2-Feb-01\n")
+    failures = _write_csv(
+        tmp_path / "failures.csv", ["NAME", "CERT", "FAILDATE", "RESDATE", "BRDATE"],
+        [["Example Bank Corp", "12346", "1/16/2009", "2/16/2009", "4/5/2026"]],
+    )
+    sec = _write_csv(
+        tmp_path / "orders.csv", ["company", "date", "order_date", "filing_date", "year"],
+        [["Example Inc", "2024", "9999-12-31", "Date filed: AUG 21, 2024", "2024"]],
+    )
+    epa = _write_csv(
+        tmp_path / "settlements.csv", ["registry_id", "settlement_entered_date", "settlement_lodged_date"],
+        [["110000000005", "unreadable", "01/02/2024"]],
+    )
+    pins = {
+        "fdic_failed_banks": _pin(failures), "fdic_failed_banks:list": _pin(fdic),
+        "sec_enforcement": _pin(sec), "epa_echo": _pin(epa),
+    }
+    ctx = ConnectorContext(AS_OF, {}, tmp_path / "stage", input_pins=pins)
+    rows = EnforcementTrackerConnector().extract(ctx).rel_claim.to_pylist()
+    assert all(row["validity_basis"] == "stated" for row in rows)
+    assert {json.loads(row["evidence_locator"].split("#")[1])["date_field"]: row["valid_from"]
+            for row in rows} == {
+        "faildate": date(2009, 1, 16),
+        "closing date": date(2001, 2, 2),
+        "filing_date": date(2024, 8, 21),
+        "settlement_lodged_date": date(2024, 1, 2),
+    }
+
+
+def test_enforcement_build_date_spike_is_per_source_and_exempts_listings(tmp_path):
+    def pin(name, day, count):
+        return _pin(_write_csv(tmp_path / name, ["company", "cik", "date"],
+                               [["Test Corp", str(i + 1), day] for i in range(count)]))
+
+    pins = {"sec_enforcement": pin("sec.csv", AS_OF.isoformat(), 5),
+            "cfpb_enforcement": pin("cfpb.csv", "2020-10-10", 20)}
+    ctx = ConnectorContext(AS_OF, {}, tmp_path / "stage", input_pins=pins)
+    with pytest.raises(ValueError, match="source=sec_gov.*5/5.*2026-12-25"):
+        EnforcementTrackerConnector().extract(ctx)
+    pins["sec_enforcement"] = pin("undated.csv", "", 5)
+    rows = EnforcementTrackerConnector().extract(ctx).rel_claim.to_pylist()
+    assert sum(r["validity_basis"] == "snapshot" for r in rows) == 5
+    # Plant a regression to the old observed_span fallback, below the share
+    # threshold but at the absolute limit.
+    bad = {"relationship_type": "enforcement_action_against", "role_detail": "source=test",
+           "valid_from": AS_OF, "validity_basis": "observed_span"}
+    other = bad | {"valid_from": date(2020, 1, 1)}
+    check_enforcement_dates(pa.Table.from_pylist([bad] * 99 + [other] * 200), AS_OF)
+    with pytest.raises(ValueError, match="100/300"):
+        check_enforcement_dates(pa.Table.from_pylist([bad] * 100 + [other] * 200), AS_OF)
 
 
 def test_enforcement_tracker_refuses_mirrors_enclaves_statutory_walls_and_symlinks(tmp_path: Path) -> None:

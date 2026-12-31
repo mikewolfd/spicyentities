@@ -63,7 +63,11 @@ def _project(con):
 
 
 def _project_rows(con, rows, as_of):
-    con.register("entity_relationships", pa.Table.from_pylist(rows))
+    table = pa.Table.from_pylist(rows)
+    # An all-open set still has a nullable date column in the catalog.
+    table = table.set_column(table.schema.get_field_index("valid_through"), "valid_through",
+                             table["valid_through"].cast(pa.date32()))
+    con.register("entity_relationships", table)
     con.execute("""
         CREATE TABLE people AS SELECT 'person:1' AS person_id, 'publishable' AS audience,
                                       'legislator' AS primary_role;
@@ -74,6 +78,8 @@ def _project_rows(con, rows, as_of):
         CREATE TABLE entity_identifiers AS SELECT * FROM (VALUES
           ('ct_witness_appearance','aaaaaaaaaaaaaaaa','person:1',NULL,NULL::DATE,NULL::DATE,'publishable'),
           ('bioguide','B001236','person:1', NULL,NULL::DATE,NULL::DATE,'publishable'),
+          ('federal_agencies','environmental-protection-agency',NULL,'org:1',NULL::DATE,NULL::DATE,'publishable'),
+          ('epa_frs','110000000001',NULL,'org:2',NULL::DATE,NULL::DATE,'publishable'),
           ('house_committee','ssaf00',NULL,'org:1',NULL::DATE,NULL::DATE,'publishable'),
           ('house_committee','ssag00',NULL,'org:2',NULL::DATE,NULL::DATE,'publishable')
         ) t(source_system, source_identifier, person_id, org_id, valid_from, valid_through, audience);
@@ -89,6 +95,28 @@ def _project_rows(con, rows, as_of):
     projection = (DATAMAP_ROOT / "answers/sql/projected_relationships.sql").read_text()
     con.execute("CREATE TABLE projected_relationships AS " + projection, {"as_of": as_of})
     con.execute((REPO_ROOT / "sql/official_tenures.sql").read_text())
+
+
+@pytest.mark.parametrize("basis", ["snapshot", "observed_span"])
+def test_enforcement_listing_cannot_establish_action_date_or_current_status(basis):
+    listing = _edge(
+        "enforcement_action_against", ("federal_agencies", "environmental-protection-agency"),
+        ("epa_frs", "110000000001"), DAY("2026-12-24"), "epa_echo", "listing", validity=basis,
+    ) | {"audience": "publishable", "asserted_by": "federal:agency-enforcement"}
+    with duckdb.connect() as con:
+        _project_rows(con, [listing], "2026-12-27")
+        assert con.execute("SELECT date_precision, date_basis, end_kind FROM relationship_episodes").fetchall() == [
+            ("unknown", basis, "unknown")
+        ]
+        assert con.execute("SELECT date_precision, is_current FROM projected_relationships").fetchall() == [
+            ("unknown", False)
+        ]
+    action = listing | {"valid_from": DAY("2026-12-25"), "validity_basis": "stated"}
+    with duckdb.connect() as con:
+        _project_rows(con, [listing, action], "2026-12-27")
+        assert con.execute("SELECT date_precision, date_basis FROM relationship_episodes ORDER BY valid_from").fetchall() == [
+            ("unknown", basis), ("exact_day", "stated")
+        ]
 
 
 def test_interval_queries_do_not_bridge_gaps_and_reopen_exact_episodes():

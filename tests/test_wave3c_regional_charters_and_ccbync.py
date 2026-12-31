@@ -499,21 +499,28 @@ def test_cc_by_nc_connector_attribution_pii_strip_and_enclave_refusal(tmp_path: 
     uva_edge_csv = tmp_path / "uva_edge.csv"
     with uva_edge_csv.open("wt", encoding="utf-8", newline="") as fh:
         w = csv.writer(fh)
-        w.writerow(["COMPANY", "DISPOSITION_TYPE", "PRIMARY_CRIME_CODE", "DATE", "CASE_ID"])
+        w.writerow(["COMPANY", "DISPOSITION_TYPE", "PRIMARY_CRIME_CODE", "DATE", "CASE_ID", "JUDGMENT_DATE", "PLEA_DATE"])
         w.writerow(["John Smith", "DP", "Fraud", "2024-01-01", "C-1"])  # Bare 2-word human -> MUST DROP!
-        w.writerow(["Midwest Logistics LLC", "NP", "Fraud", "", "C-2"])  # Missing date -> validity_basis='observed_span'!
+        w.writerow(["Midwest Logistics LLC", "NP", "Fraud", "", "C-2", "", ""])
+        w.writerow(["Test Logistics Corp", "NP", "", "unknown", "C-3", "9999-12-31", "05/02/2024"])
     out_uva = conn.extract(
         ConnectorContext(
-            as_of=AS_OF,
+            as_of=date(2026, 12, 30),
             base_tables={},
             scratch_dir=tmp_path / "s_uva_edge",
             input_pins={"uva_duke_prosecutions": _pin(uva_edge_csv, system="federal_agencies")},
         )
     )
     uva_rels = out_uva.rel_claim.to_pylist()
-    assert len(uva_rels) == 1
-    assert uva_rels[0]["object_mention_text"] == "Midwest Logistics LLC"
-    assert uva_rels[0]["validity_basis"] == "observed_span"
+    assert len(uva_rels) == 2
+    by_name = {r["object_mention_text"]: r for r in uva_rels}
+    listing = by_name["Midwest Logistics LLC"]
+    assert listing["validity_basis"] == "snapshot"
+    assert listing["valid_from"] == date(2026, 12, 25)
+    assert "date_basis=listed_as_of" in listing["role_detail"]
+    plea = by_name["Test Logistics Corp"]
+    assert plea["valid_from"] == date(2024, 5, 2)
+    assert json.loads(plea["evidence_locator"].split("#")[1])["date_field"] == "plea_date"
 
     # WARNING 9: JSONL forbidden column on record #2 caught fail-closed!
     ddg_late = tmp_path / "ddg_late.jsonl"

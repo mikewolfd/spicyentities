@@ -136,6 +136,10 @@ obj_resolved AS (
     -- Precision describes the recorded interval, not an inferred duration of employment.
     CASE
       WHEN e.valid_from IS NULL THEN CAST(NULL AS VARCHAR)
+      -- Snapshots date the listing only. Older connectors used observed_span
+      -- for missing days, reporting years and first-seen dates in frozen bases.
+      WHEN e.relationship_type = 'enforcement_action_against'
+       AND e.validity_basis IN ('snapshot', 'observed_span') THEN 'unknown'
       WHEN e.validity_basis = 'congress' THEN 'congress'
       WHEN e.validity_basis IN ('cycle', 'tax_year') THEN 'year'
       WHEN e.validity_basis = 'filing_period' THEN 'month'
@@ -380,7 +384,7 @@ islands AS (
       CASE
         WHEN prev_max_end IS NULL
           OR date_precision = 'unknown'
-          OR relationship_type IN ('testified_representing', 'appointed_to')
+          OR relationship_type IN ('testified_representing', 'appointed_to', 'enforcement_action_against')
           OR (prev_max_end < DATE '9999-12-31' AND valid_from > prev_max_end + INTERVAL '1 day')
         THEN 1
         ELSE 0

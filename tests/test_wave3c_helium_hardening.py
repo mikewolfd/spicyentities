@@ -51,12 +51,12 @@ from spicyentities.connectors.cc_by_nc_sources import (
     CcByNcPublicConnector,
     _probe_base_lookup,
 )
+from spicyentities.connectors._enforcement_dates import parse_enforcement_date
 from spicyentities.connectors.enforcement_tracker import (
     _ENF_REL_STAGE_DB_NAME,
     EnforcementTrackerConnector,
     _aggregate_staged_enf_rels,
     _date_to_days,
-    _parse_enforcement_date,
 )
 from spicyentities.connectors.il_ia_la_ri_charters import (
     RING2_REGIONAL_CHARTERS_REF_FILENAME,
@@ -241,14 +241,9 @@ def test_enforcement_tracker_scrubs_pii_in_ids_without_crashing(tmp_path: Path) 
 def test_enforcement_tracker_rejects_zero_cik_and_9999_sentinel_dates(tmp_path: Path) -> None:
     conn = EnforcementTrackerConnector()
 
-    # Direct unit checks on _parse_enforcement_date
     for sentinel in ("9999-12-31", "99991231", "12/31/9999", "2101-01-01", "Dec 31, 9999"):
-        parsed_dt, basis = _parse_enforcement_date(sentinel, fallback=AS_OF)
-        assert parsed_dt == AS_OF
-        assert basis == "observed_span"
-    ok_dt, ok_basis = _parse_enforcement_date("2100-12-31", fallback=AS_OF)
-    assert ok_dt == date(2100, 12, 31)
-    assert ok_basis == "stated"
+        assert parse_enforcement_date(sentinel) is None
+    assert parse_enforcement_date("2100-12-31") == date(2100, 12, 31)
 
     sec_csv = _write_csv(
         tmp_path / "sec_zero_cik_and_dates.csv",
@@ -292,7 +287,7 @@ def test_enforcement_tracker_rejects_zero_cik_and_9999_sentinel_dates(tmp_path: 
         "PATHOLOGICAL DIGITS EPSILON CORP",
     }
 
-    # No 9999-12-31 sentinel dates leaked anywhere; all 3 sentinel rows fell back to AS_OF
+    # No 9999-12-31 sentinel dates leaked anywhere; all 3 sentinel rows are listings
     for r in rels:
         assert r["valid_from"] <= date(2100, 12, 31)
         if r["object_identifier"] == "0000789019":
@@ -303,7 +298,7 @@ def test_enforcement_tracker_rejects_zero_cik_and_9999_sentinel_dates(tmp_path: 
             assert r["validity_basis"] == "stated"
         else:
             assert r["valid_from"] == AS_OF
-            assert r["validity_basis"] == "observed_span"
+            assert r["validity_basis"] == "snapshot"
 
 
 # ---------------------------------------------------------------------------
@@ -943,7 +938,7 @@ def test_sentinel_9999_dates_rejected_across_lobbying_charters_and_ccbync(tmp_pa
     assert len(uva_rels) == 2
     for r in uva_rels:
         assert r["valid_from"] == AS_OF
-        assert r["validity_basis"] == "observed_span"
+        assert r["validity_basis"] == "snapshot"
 
     # 5c. il_ia_la_ri_charters (IA CSV, LA NewCorp text, RI TSV)
     ia_csv = _write_csv(

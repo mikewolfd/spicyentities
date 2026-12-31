@@ -555,18 +555,19 @@ def _is_valid_lobbying_org(raw_name: object, *, lobbyist_name: str = "") -> bool
     if lobbyist_name and norm == normalize_name(lobbyist_name):
         return False
     reason = sdp.non_person_reason(cleaned)
-    if reason == "placeholder":
+    if reason in {"placeholder", "error_marker", "empty_or_non_alpha", "empty", "calendar_date", "contact_or_url"}:
         return False
     if has_corporate_or_institutional_marker(cleaned) or reason == "organization":
         return True
     toks = set(norm.split())
     if toks & _CIVIC_ORG_TOKENS:
         return True
-    if len(toks) >= 2 and reason is None:
-        # Allow multi-word trade/civic entities that do not look like personal first+last names
-        if any(ch.isdigit() or ch in "&/" for ch in cleaned):
-            return True
-    return False
+    # The person filter above already rejects joint names such as "John & Mary Smith".
+    return (
+        len(toks) >= 2
+        and reason in (None, "organization_or_multi_entity")
+        and any(ch.isdigit() or ch in "&/" for ch in cleaned)
+    )
 
 
 def _is_valid_lobbyist_person(raw_name: object) -> bool:

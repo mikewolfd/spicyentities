@@ -1114,20 +1114,20 @@ def pre_normalize_fec_name(raw_name: str | None) -> ScrubbedFecName:
             parsed = sdp.normalize_person_name(prepped, surname_first=True)
             # A title can be the given name when stripping it leaves only initials.
             # Keep the parser's suffix and initials separate, and respect a full given name.
-            title_before_initials = (
-                parsed.is_initial_only_given and parsed.detected_titles == (after.partition(" ")[0].lower(),)
-            )
-            if parsed.last and not parsed.is_non_person and (not parsed.first or title_before_initials):
+            if parsed.last and not parsed.is_non_person and (not parsed.first or parsed.is_initial_only_given):
                 a_no_paren = _PAREN_NICK_RE.sub(" ", after)
                 a_toks = re.findall(r"[A-Za-z]+", a_no_paren.lower())
-                if a_toks and a_toks[0] in _REAL_GIVEN_TITLE_COLLISIONS:
-                    first_ov = a_toks[0]
+                first_ov = a_toks[0] if a_toks else ""
+                title_before_initials = parsed.is_initial_only_given and parsed.detected_titles == (first_ov,)
+                if first_ov in _REAL_GIVEN_TITLE_COLLISIONS and (not parsed.first or title_before_initials):
                     suf_ov = parsed.suffix
-                    rem_toks = a_toks[1:]
                     if title_before_initials:
                         rem_toks = list(parsed.given_tokens)
-                    elif not suf_ov and rem_toks and rem_toks[-1] in ("jr", "sr", "ii", "iii", "iv", "v"):
-                        suf_ov = rem_toks.pop()
+                    else:
+                        rem_toks = a_toks[1:]
+                        if rem_toks and rem_toks[-1] in ("jr", "sr", "ii", "iii", "iv", "v"):
+                            popped = rem_toks.pop()
+                            suf_ov = suf_ov or popped
                     mid_ov = " ".join(rem_toks)
                     mid_init = "".join(t[0] for t in rem_toks if t)
                     parsed = sdp.NormalizedPersonName(

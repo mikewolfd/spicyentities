@@ -12,6 +12,7 @@ import duckdb
 import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
+import spicy_docs_persons
 from ddk.catalog import build_catalog as ddk_build_catalog
 
 from spicyentities.base_snapshot import (
@@ -26,6 +27,7 @@ from spicyentities.connector_engine import (
     EngineOptions,
     StatutoryWallViolationError,
     UnissuedAnchorError,
+    compute_phase_key,
     run_connectors,
 )
 from spicyentities.connector_spec import (
@@ -43,6 +45,7 @@ from spicyentities.connector_spec import (
     StatutoryWallAttestation,
     empty_connector_output,
 )
+from spicyentities.connectors.state_charters import StateChartersConnector
 from spicyentities.ddk_backend import DdkSeedCatalogBackend
 from spicyentities.fixtures import write_fixture_ledger
 from spicyentities.guards import (
@@ -549,6 +552,25 @@ class _CustomConnector:
 
     def extract(self, ctx: ConnectorContext) -> ConnectorOutput:
         return self.output_fn(ctx)
+
+
+def test_phase_key_tracks_persons_version_for_a_single_connector(monkeypatch: pytest.MonkeyPatch) -> None:
+    connector = StateChartersConnector()
+
+    def key() -> str:
+        return compute_phase_key(
+            phase_index=0,
+            prior_key=VALID_HEX64,
+            connectors=(connector,),
+            global_pins={},
+            per_connector_pins={},
+            as_of=AS_OF,
+        )[0]
+
+    current = key()
+    assert key() == current
+    monkeypatch.setattr(spicy_docs_persons, "__version__", "0.1.0")
+    assert key() != current
 
 
 # ---------------------------------------------------------------------------

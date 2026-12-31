@@ -44,6 +44,7 @@ import duckdb
 import pyarrow as pa
 import pyarrow.dataset as ds
 import pyarrow.parquet as pq
+import spicy_docs_persons
 
 from spicyentities import _seed_data, irs_roster
 from spicyentities.base_snapshot import (
@@ -1788,6 +1789,7 @@ def compute_phase_key(
         "prior_phase_key_or_base_lock_sha256": prior_key,
         "ledger_head_sha256": ledger_head_sha256 or "",
         "connector_names_and_versions": conn_entries,
+        "spicy_docs_persons_version": spicy_docs_persons.__version__,
         "input_pin_digests_sorted": input_pin_digests,
         "as_of_iso": as_of.isoformat(),
         "engine_flags": {

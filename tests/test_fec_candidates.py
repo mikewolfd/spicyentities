@@ -397,13 +397,36 @@ def test_corrupted_surname_pii_and_non_candidate_junk_are_quarantined_and_redact
 # --- 3. 2-Comma Pre-Normalizer & `spicy_docs_persons` Edge Cases ----------------------------------
 
 
-def test_fec_distinguishes_given_name_from_rank_after_comma() -> None:
-    candidate = mod.pre_normalize_fec_name("EXAMPLE, MAJOR Q. JR.")
+@pytest.mark.parametrize("raw", [
+    "EXAMPLE, MAJOR Q. JR.",
+    "EXAMPLE, MAJOR. Q. JR.",
+    'EXAMPLE, "MAJOR" Q. JR.',
+    "EXAMPLE, (MAC) MAJOR Q. JR.",
+])
+def test_fec_recovers_given_name_before_initials(raw: str) -> None:
+    candidate = mod.pre_normalize_fec_name(raw)
     assert candidate.display_name == "Major Q. Example Jr."
     assert candidate.normalized is not None
+    assert candidate.normalized.first == "major"
     assert candidate.normalized.effective_given == "major"
     assert candidate.normalized.middle == "q"
     assert candidate.normalized.suffix == "jr"
+
+
+@pytest.mark.parametrize("raw", ["EXAMPLE, EDD JR.", "EXAMPLE, EDD, JR."])
+def test_fec_keeps_suffix_out_of_recovered_middle_name(raw: str) -> None:
+    candidate = mod.pre_normalize_fec_name(raw)
+    assert candidate.display_name == "Edd Example Jr."
+    name = candidate.normalized
+    assert name is not None
+    assert (name.first, name.middle, name.suffix) == ("edd", "", "jr")
+    assert name.given_tokens == ("edd",)
+
+
+def test_fec_distinguishes_given_name_from_rank_after_comma() -> None:
+    abbreviated = mod.pre_normalize_fec_name("EXAMPLE, MAJ. Q. JR.")
+    assert abbreviated.display_name == "Q. Example Jr."
+    assert abbreviated.normalized is not None and abbreviated.normalized.is_initial_only_given
 
     ranked = mod.pre_normalize_fec_name("EXAMPLE, MAJOR ARIA Q.")
     assert ranked.display_name == "Aria Q. Example"

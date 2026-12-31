@@ -32,12 +32,14 @@ from spicyentities.connectors.enforcement_tracker import (
     ENFORCEMENT_TRACKER_ASSERTER,
     US_PUBLIC_DOMAIN_LICENSE,
     EnforcementTrackerConnector,
+    _extract_row_target,
 )
 from spicyentities.connectors.state_lobbying_40 import (
     MIN_SPOT_RECONCILIATION_ROWS,
     GovSpotReconciliationReceipt,
     StateLobbying40Connector,
     ThirdPartyMirrorRefusedError,
+    _is_valid_lobbying_org,
     _normalize_state_code,
 )
 
@@ -84,6 +86,34 @@ def _valid_spot_receipt(mirror_sha: str, feed_key: str) -> GovSpotReconciliation
 # ---------------------------------------------------------------------------
 # 1. EnforcementTrackerConnector: positive coverage + planted negative controls
 # ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(("kind", "name"), [
+    ("vessel", "UNASSIGNED UNASSIGNED"),
+    ("vessel", "N/A N/A"),
+    ("vessel", "UNKNOWN UNKNOWN"),
+    ("aircraft", "UNASSIGNED UNASSIGNED"),
+    ("aircraft", "DELETE / ERROR"),
+    ("vessel", "12/30/2026"),
+    ("entity", "John & Mary Smith"),
+    ("entity", "Mr. & Mrs. Doe"),
+    ("entity", "Avery Example & Robin Sample"),
+    ("", "Smith & Wesson"),
+])
+def test_trade_gov_rejects_junk_and_unconfirmed_entities(kind: str, name: str) -> None:
+    assert _extract_row_target("trade_gov", {"type": kind, "name": name}, listed_on=AS_OF) is None
+
+
+@pytest.mark.parametrize(("kind", "name"), [
+    ("entity", "Al-Noor & Sons"),
+    ("entity", "Smith & Wesson"),
+    ("entity", "Avery Example & Robin Sample LLP"),
+    ("vessel", "Example Voyager"),
+    ("aircraft", "N123AB"),
+])
+def test_trade_gov_keeps_commercial_entities_and_named_assets(kind: str, name: str) -> None:
+    target = _extract_row_target("trade_gov", {"type": kind, "name": name}, listed_on=AS_OF)
+    assert target is not None and target[3] == name
 
 
 def test_enforcement_tracker_direct_gov_org_only_and_pii_hygiene(tmp_path: Path) -> None:
@@ -373,6 +403,25 @@ def test_enforcement_tracker_refuses_mirrors_enclaves_statutory_walls_and_symlin
 # ---------------------------------------------------------------------------
 # 2. StateLobbying40Connector: CHORUS + states + PII strip + 25-row mirror gate
 # ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("name", [
+    "Covington & Burling", "Ernst & Young", "K&L Gates", "Procter & Gamble",
+    "Skadden & Arps", "S&P Global", "H&R Block",
+    "Avery Example & Robin Sample LLP",
+])
+def test_state_lobbying_accepts_ampersand_firms(name: str) -> None:
+    assert _is_valid_lobbying_org(name)
+
+
+@pytest.mark.parametrize("name", [
+    "N/A N/A", "UNKNOWN UNKNOWN", "NONE / NONE", "DELETE / ERROR",
+    "John & Mary Smith", "Mr. & Mrs. Doe", "Avery Example & Robin Sample",
+    "12/30/2026", "January 2, 2026",
+    "https://example.com/association",
+])
+def test_state_lobbying_rejects_junk_and_joint_personal_names(name: str) -> None:
+    assert not _is_valid_lobbying_org(name)
 
 
 def test_state_lobbying_ignores_repeated_placeholders(tmp_path: Path) -> None:

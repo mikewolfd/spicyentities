@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import re
 from collections import Counter
+from importlib.metadata import version
 
 import pytest
 
@@ -178,6 +179,9 @@ def test_full_367_challenge_corpus_zero_false_merges_and_hard_positives() -> Non
 
     assert false_merges == [], f"False merges detected on challenge.jsonl: {false_merges}"
     assert result.manifest.matcher_version == MATCHER_VERSION
+    installed = version("spicy-docs-persons")
+    assert installed == "0.1.5"
+    assert result.manifest.normalizer_version.startswith(f"spicy-docs-persons@{installed}:")
     assert result.manifest.term_frequency_adjustments is True
     assert result.manifest.input_left_count == 726
 
@@ -600,13 +604,27 @@ def test_train_em_small_dataset_fallback_and_deterministic_em_training() -> None
     assert len(r1.accepted) == len(r2.accepted) == 500
 
 
+@pytest.mark.parametrize(
+    "raw, first, middle, last",
+    [
+        ("M[aría] Q. de la Prueba, U.S.D.J.", "maria", "q", "de la prueba"),
+        ("Łucja van der Voorbeeld", "lucja", "", "van der voorbeeld"),
+    ],
+)
+def test_matcher_preserves_full_given_name_and_surname_particles(
+    raw: str, first: str, middle: str, last: str
+) -> None:
+    parsed = PersonMatcher().normalizer.normalize(raw)
+    assert (parsed.first, parsed.middle, parsed.last, parsed.suffix) == (first, middle, last, "")
+    assert not parsed.is_initial_only_given and not parsed.is_non_person
+
+
 def test_spicy_docs_persons_default_normalizer_and_guards() -> None:
     """Verify `SpicyDocsPersonsNormalizer` is the default normalizer and preserves all P0/P1/DIME/nickname guards."""
     from spicyentities.matcher import SpicyDocsPersonsNormalizer, load_default_normalizer
 
     default_norm = load_default_normalizer()
     assert isinstance(default_norm, SpicyDocsPersonsNormalizer)
-    assert default_norm.version.startswith("spicy-docs-persons@0.1.0:")
     assert isinstance(PersonMatcher().normalizer, SpicyDocsPersonsNormalizer)
 
     # P0 #1: Middle initial "V." preserved on default normalizer.
@@ -680,7 +698,9 @@ def test_spicy_docs_persons_default_normalizer_and_guards() -> None:
     ) is None
 
     # Non-person / placeholder / org names refused by hard cannot-link guard.
-    for bad in ("UNKNOWN", "N/A", "Acme LLC", "Committee to Elect John Smith"):
+    for bad in (
+        "UNKNOWN", "N/A", "N/A N/A", "Acme LLC", "Example County School District", "Committee to Elect John Smith",
+    ):
         parsed_bad = default_norm.normalize(bad)
         assert parsed_bad.is_non_person is True, f"Expected non-person flag for {bad!r}"
         cl_bad = check_cannot_link(

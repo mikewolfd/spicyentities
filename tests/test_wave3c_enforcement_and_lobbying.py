@@ -107,7 +107,7 @@ def test_enforcement_tracker_direct_gov_org_only_and_pii_hygiene(tmp_path: Path)
         ],
     )
 
-    # Trade.gov CSL: 1 explicit Entity + 1 explicit Individual + 1 blank-type BIS individual + 1 DOB-bearing row!
+    # Only the first Trade.gov row supplies evidence of an organization.
     csl_csv = _write_csv(
         tmp_path / "csl_consolidated.csv",
         [
@@ -120,6 +120,7 @@ def test_enforcement_tracker_direct_gov_org_only_and_pii_hygiene(tmp_path: Path)
             ["101", "Specially Designated Nationals (SDN) - Treasury Department", "101", "Individual", "SDGT", "IVAN PETROV", "", "Moscow", "", "2022-03-01", "", "1975-01-01", "Moscow", "RU", "RU"],
             ["102", "Entity List (EL) - Bureau of Industry and Security", "", "", "", "Abdul Satar Ghoura", "", "Kabul", "76 FR 71867", "2011-11-21", "", "", "", "", ""],
             ["103", "Entity List (EL) - Bureau of Industry and Security", "", "Entity", "", "Ghost Shell Corp", "", "Dubai", "", "2023-05-05", "", "1980-02-02", "", "", ""],
+            ["104", "Entity List", "", "Entity", "", "UNASSIGNED UNASSIGNED", "", "", "", "2023-05-05", "", "", "", "", ""],
         ],
     )
 
@@ -372,6 +373,22 @@ def test_enforcement_tracker_refuses_mirrors_enclaves_statutory_walls_and_symlin
 # ---------------------------------------------------------------------------
 # 2. StateLobbying40Connector: CHORUS + states + PII strip + 25-row mirror gate
 # ---------------------------------------------------------------------------
+
+
+def test_state_lobbying_ignores_repeated_placeholders(tmp_path: Path) -> None:
+    feed = _write_csv(
+        tmp_path / "lobbying.csv",
+        ["Type", "Lobbying Firm", "Client_Name", "Lobbyist_Name", "State"],
+        [["Lobbying", "Example Advisors LLC", "N/A N/A", "UNKNOWN UNKNOWN", "MA"]],
+    )
+    out = StateLobbying40Connector().extract(ConnectorContext(
+        as_of=AS_OF,
+        base_tables={},
+        scratch_dir=tmp_path / "scratch",
+        input_pins={"muni_lobbying:boston": _pin(feed, system="state_lobbying_firm")},
+    ))
+    assert out.entity_obs.column("canonical_name").to_pylist() == ["Example Advisors LLC"]
+    assert out.rel_claim.num_rows == 0
 
 
 def test_state_lobbying_40_chorus_states_pii_strip_and_contribution_drop(tmp_path: Path) -> None:

@@ -1112,17 +1112,22 @@ def pre_normalize_fec_name(raw_name: str | None) -> ScrubbedFecName:
         else:
             prepped = f"{before}, {after}"
             parsed = sdp.normalize_person_name(prepped, surname_first=True)
-            if not parsed.first and parsed.last:
-                # Real given names that collide with sdp title/credential vocabularies ("EDD", "MAJOR", "JUSTICE", "RABBI", "GEN").
+            # A title can be the given name when stripping it leaves only initials.
+            # Keep the parser's suffix and initials separate, and respect a full given name.
+            title_before_initials = (
+                parsed.is_initial_only_given and parsed.detected_titles == (after.partition(" ")[0].lower(),)
+            )
+            if parsed.last and not parsed.is_non_person and (not parsed.first or title_before_initials):
                 a_no_paren = _PAREN_NICK_RE.sub(" ", after)
-                a_toks = re.findall(r"[A-Za-z]+", a_no_paren)
-                if a_toks and a_toks[0].lower() in _REAL_GIVEN_TITLE_COLLISIONS:
-                    first_ov = a_toks[0].lower()
-                    rem_toks = [t.lower() for t in a_toks[1:]]
+                a_toks = re.findall(r"[A-Za-z]+", a_no_paren.lower())
+                if a_toks and a_toks[0] in _REAL_GIVEN_TITLE_COLLISIONS:
+                    first_ov = a_toks[0]
                     suf_ov = parsed.suffix
-                    if rem_toks and rem_toks[-1] in ("jr", "sr", "ii", "iii", "iv", "v"):
-                        if not suf_ov:
-                            suf_ov = rem_toks.pop()
+                    rem_toks = a_toks[1:]
+                    if title_before_initials:
+                        rem_toks = list(parsed.given_tokens)
+                    elif not suf_ov and rem_toks and rem_toks[-1] in ("jr", "sr", "ii", "iii", "iv", "v"):
+                        suf_ov = rem_toks.pop()
                     mid_ov = " ".join(rem_toks)
                     mid_init = "".join(t[0] for t in rem_toks if t)
                     parsed = sdp.NormalizedPersonName(

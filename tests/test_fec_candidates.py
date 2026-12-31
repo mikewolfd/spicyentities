@@ -397,6 +397,19 @@ def test_corrupted_surname_pii_and_non_candidate_junk_are_quarantined_and_redact
 # --- 3. 2-Comma Pre-Normalizer & `spicy_docs_persons` Edge Cases ----------------------------------
 
 
+def test_fec_distinguishes_given_name_from_rank_after_comma() -> None:
+    candidate = mod.pre_normalize_fec_name("EXAMPLE, MAJOR Q. JR.")
+    assert candidate.display_name == "Major Q. Example Jr."
+    assert candidate.normalized is not None
+    assert candidate.normalized.effective_given == "major"
+    assert candidate.normalized.middle == "q"
+    assert candidate.normalized.suffix == "jr"
+
+    ranked = mod.pre_normalize_fec_name("EXAMPLE, MAJOR ARIA Q.")
+    assert ranked.display_name == "Aria Q. Example"
+    assert mod.pre_normalize_fec_name("EXAMPLE COUNTY SCHOOL DISTRICT, MAJOR Q.").normalized is None
+
+
 def test_fec_two_comma_and_name_prenormalization() -> None:
     # 2-comma "LAST, SUFFIX, FIRST"
     biden = mod.pre_normalize_fec_name("BIDEN, JR., JOSEPH R.")

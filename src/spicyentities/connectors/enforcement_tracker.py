@@ -95,7 +95,7 @@ from spicyentities.connectors._wavec_common import (
 from spicyentities.names import normalize_name
 from spicyentities.relationships import mention_identifier
 
-ENFORCEMENT_TRACKER_METHOD_VERSION = "enforcement-tracker-connector@1.2"
+ENFORCEMENT_TRACKER_METHOD_VERSION = "enforcement-tracker-connector@1.3"
 ENFORCEMENT_TRACKER_ASSERTER = "federal:agency-enforcement"
 ENFORCEMENT_TRACKER_LOCATOR_NS = "agency-enforcement"
 ENFORCEMENT_TRACKER_LOCATOR_TABLE = "agency_enforcement_actions"
@@ -662,15 +662,10 @@ def _extract_row_target(
         if rec_type not in {"entity", "vessel", "aircraft"}:
             if not _is_org_respondent(raw_name, strict_corporate=True):
                 return None
-        else:
-            if not _is_org_respondent(raw_name, strict_corporate=False):
-                # Allow non-US sanctioned entities/vessels/aircraft that are NOT detected as natural persons
-                if _INMATE_RE.search(raw_name) or is_natural_person_or_placeholder_org(raw_name):
-                    return None
-                if rec_type == "entity" and sdp.non_person_reason(raw_name) is None:
-                    # Guard against mislabeled person names in CSL entity rows regardless of word count
-                    if not has_corporate_or_institutional_marker(raw_name):
-                        return None
+        elif not _is_org_respondent(raw_name):
+            # Entity rows need positive organization evidence. A placeholder can also fail the person check.
+            if rec_type == "entity" or _INMATE_RE.search(raw_name) or is_natural_person_or_placeholder_org(raw_name):
+                return None
         source_list = _get("source")
         agency_slug = _resolve_csl_agency_slug(source_list)
         start_d, vbasis, evidence = enforcement_date(ci, ("start_date", "effective_date", "listing_date"), listed_on)
@@ -1034,7 +1029,7 @@ class EnforcementTrackerConnector:
     """Declarative Wave 3C connector for direct ``.gov`` corporate enforcement actions."""
 
     name: str = "enforcement_tracker"
-    version: str = "3c.1.2"
+    version: str = "3c.1.3"
     export_tier: ExportTier = "public_clean"
     mint_tier: MintTier = "tier2_ref"
     statutory_wall_attestation: StatutoryWallAttestation = field(

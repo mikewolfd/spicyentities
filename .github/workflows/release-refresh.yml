@@ -13,6 +13,12 @@ on:
           - sidecar-publish
           - publish
         default: dry-run
+      expected_prior_release_id:
+        description: 'For sidecar-publish or publish, enter the 64-character DDK release ID to replace.'
+        type: string
+      key_indexes_json:
+        description: 'For sidecar-publish or publish, paste the JSON list of lookup files built and uploaded for this release. Required if live lookups exist.'
+        type: string
       check_network:
         description: 'Probe live upstream source endpoints (warn-only on transient upstream errors)'
         type: boolean
@@ -128,15 +134,23 @@ jobs:
           R2_BUCKET_NAME: ${{ secrets.R2_BUCKET_NAME }}
           R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
           R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          EXPECTED_PRIOR_RELEASE_ID: ${{ inputs.expected_prior_release_id }}
+          KEY_INDEXES_JSON: ${{ inputs.key_indexes_json }}
           SPICYENTITIES_PUBLIC_URL: ${{ vars.SPICYENTITIES_PUBLIC_URL }}
         run: |
           set -euo pipefail
+          if [[ ! "$EXPECTED_PRIOR_RELEASE_ID" =~ ^[0-9a-f]{64}$ ]]; then
+            echo "::error::Set expected_prior_release_id to the live DDK release ID."
+            exit 1
+          fi
+          printf '%s\n' "${KEY_INDEXES_JSON:-[]}" > "$RUNNER_TEMP/lookups.json"
           PUBLIC_BASE="${SPICYENTITIES_PUBLIC_URL:-https://data.spicygov.ai}"
           PUBLIC_BASE="${PUBLIC_BASE%/}"
           uv run --frozen python -m spicyentities.ddk_sidecar publish \
-            --publication-url "${PUBLIC_BASE}/spicyentities/publication.v1.json" \
+            --publication-url "${PUBLIC_BASE}/spicyentities/publication.v2.json" \
             --public-base-url "${PUBLIC_BASE}" \
-            --expect-prior-release-id auto \
+            --expect-prior-release-id "$EXPECTED_PRIOR_RELEASE_ID" \
+            --key-indexes "$RUNNER_TEMP/lookups.json" \
             > sidecar-publish.json
           RELEASE_ID=$(python3 -c 'import json; print(json.load(open("sidecar-publish.json"))["release_id"])')
           uv run --frozen python -m spicyentities.ddk_sidecar verify \
@@ -371,6 +385,8 @@ jobs:
 
       - name: Build, verify, and publish release to R2
         env:
+          SPICYENTITIES_EXPECT_PRIOR_RELEASE_ID: ${{ inputs.expected_prior_release_id }}
+          SPICYENTITIES_KEY_INDEXES_JSON: ${{ inputs.key_indexes_json }}
           R2_ENDPOINT: ${{ secrets.R2_ENDPOINT }}
           R2_BUCKET_NAME: ${{ secrets.R2_BUCKET_NAME }}
           R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}

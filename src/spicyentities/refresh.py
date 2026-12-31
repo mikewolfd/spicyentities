@@ -852,6 +852,8 @@ def _try_publish_sidecar(
     base_url: str,
     expected_lock_sha256: str,
     dry_run: bool,
+    expected_prior_release_id: str | None = None,
+    key_indexes: Sequence[Mapping[str, Any]] = (),
 ) -> dict[str, Any]:
     """If optional `spicyentities.ddk_sidecar` is importable, execute dry-run or live sidecar publish."""
     clean_prefix = validate_sidecar_r2_prefix(prefix)
@@ -917,6 +919,8 @@ def _try_publish_sidecar(
         storage = mod.SidecarStorageAdapter(client=client, bucket=bucket, sidecar_prefix=clean_prefix)
         result = mod.publish_sidecar(
             storage=storage,
+            expected_prior_release_id=expected_prior_release_id,
+            key_indexes=key_indexes,
             publication_manifest=pub_manifest_path,
             public_dir=stage_dir,
             public_base_url=origin_url,
@@ -1369,6 +1373,21 @@ def run_refresh(
                 access_key_id=env["R2_ACCESS_KEY_ID"].strip(),
                 secret_access_key=env["R2_SECRET_ACCESS_KEY"].strip(),
             )
+            # The public selection precedes the sidecar write. Refuse a stale ID
+            # or dropped lookup before moving either pointer, then recheck at cutover.
+            prior = env.get("SPICYENTITIES_EXPECT_PRIOR_RELEASE_ID") or None
+            indexes = json.loads(env.get("SPICYENTITIES_KEY_INDEXES_JSON") or "[]")
+            if not isinstance(indexes, list):
+                raise ValueError("SPICYENTITIES_KEY_INDEXES_JSON must contain a JSON list")
+            if mode == "full":
+                from spicyentities import ddk_sidecar
+
+                ddk_sidecar.check_sidecar_replacement(
+                    storage=ddk_sidecar.SidecarStorageAdapter(client, bucket=bucket, sidecar_prefix=clean_sidecar_prefix),
+                    bucket=bucket, sidecar_prefix=clean_sidecar_prefix,
+                    public_base_url=_origin_base_url(effective_base_url),
+                    expected_prior_release_id=prior, key_indexes=indexes,
+                )
             public_res = publish_public.publish_export_to_r2(
                 stage_dir,
                 client=client,
@@ -1388,6 +1407,8 @@ def run_refresh(
                 base_url=effective_base_url,
                 expected_lock_sha256=release.lock_sha256,
                 dry_run=False,
+                expected_prior_release_id=prior,
+                key_indexes=indexes,
             )
             stages["publish"] = {
                 "ok": True,

@@ -882,6 +882,26 @@ def test_run_full_mode_gates_fail_closed_and_pass_when_verified(
     assert ok_full["stages"]["verify"]["checks"]["ledgerIntegrity"]["pinBehind"] is False
     assert ok_full["stages"]["publish"]["status"] == "dry-run"
 
+    # The full refresh also uses the sidecar publisher. A stale expected
+    # release must stop it before it selects even the public manifest.
+    with mock_aws(), monkeypatch.context() as local:
+        client = boto3.client("s3", region_name="us-east-1")
+        bucket = "test-refresh-prior"
+        client.create_bucket(Bucket=bucket)
+        pointer = "ddk-catalogs/spicyentities/current.json"
+        client.put_object(Bucket=bucket, Key=pointer, Body=json.dumps({"release_id": "a" * 64}))
+        local.setattr(publish_public, "make_r2_client", lambda *args, **kwargs: client)
+        for key in refresh.REQUIRED_R2_ENV:
+            local.setenv(key, "test")
+        local.setenv("R2_BUCKET_NAME", bucket)
+        local.setenv("SPICYENTITIES_EXPECT_PRIOR_RELEASE_ID", "b" * 64)
+        refused = refresh.run_refresh(
+            mode="full", output=tmp_path / "stale", publish=True, ledger_path=tail_ledger,
+        )
+        assert not refused["published"]
+        assert "CAS precondition failed" in refused["stages"]["publish"]["error"]
+        assert [r["Key"] for r in client.list_objects_v2(Bucket=bucket)["Contents"]] == [pointer]
+
     # Exercise the opt-in local comment bridge through the same full-mode gates.
     with monkeypatch.context() as local:
         path = tmp_path / "refresh.json"
@@ -1042,6 +1062,17 @@ def test_release_refresh_workflow_yaml_contract() -> None:
         assert secret_name in sidecar_steps_text
     assert "spicyentities.ddk_sidecar publish" in sidecar_steps_text
     assert "spicyentities.ddk_sidecar verify" in sidecar_steps_text
+    assert dispatch_inputs["expected_prior_release_id"]["type"] == "string"
+    assert dispatch_inputs["key_indexes_json"]["type"] == "string"
+    publish = next(step for step in sidecar_job["steps"] if "ddk_sidecar publish" in step.get("run", ""))
+    assert publish["env"]["EXPECTED_PRIOR_RELEASE_ID"] == "${{ inputs.expected_prior_release_id }}"
+    assert publish["env"]["KEY_INDEXES_JSON"] == "${{ inputs.key_indexes_json }}"
+    assert '--publication-url "${PUBLIC_BASE}/spicyentities/publication.v2.json"' in publish["run"]
+    assert "publication.v1.json" not in publish["run"]
+    assert '--expect-prior-release-id "$EXPECTED_PRIOR_RELEASE_ID"' in publish["run"]
+    assert "--expect-prior-release-id auto" not in publish["run"]
+    assert '--key-indexes "$RUNNER_TEMP/lookups.json"' in publish["run"]
+    assert '"${KEY_INDEXES_JSON:-[]}"' in publish["run"]
 
     docspec_job = jobs["build-docspec"]
     assert docspec_job["needs"] == "refresh-check"
@@ -1074,6 +1105,8 @@ def test_release_refresh_workflow_yaml_contract() -> None:
     assert "SPICYENTITIES_IRS_EO_BMF_ROOT" in verify_step["run"]
     run_step = next(step for step in pub_job["steps"] if "Build, verify, and publish release" in step["name"])
     assert run_step["env"]["SPICYENTITIES_IRS_EO_BMF_ROOT"] == "${{ vars.SPICYENTITIES_IRS_EO_BMF_ROOT }}"
+    assert run_step["env"]["SPICYENTITIES_EXPECT_PRIOR_RELEASE_ID"] == "${{ inputs.expected_prior_release_id }}"
+    assert run_step["env"]["SPICYENTITIES_KEY_INDEXES_JSON"] == "${{ inputs.key_indexes_json }}"
     assert "spicyentities.refresh run" in pub_steps_text
     assert "--publish" in pub_steps_text
 

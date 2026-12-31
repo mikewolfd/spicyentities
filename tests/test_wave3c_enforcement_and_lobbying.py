@@ -225,7 +225,7 @@ def test_epa_join_uses_only_unambiguous_milestones_for_the_same_case(tmp_path):
             "ACTIVITY_ID,CASE_NUMBER,SUB_ACTIVITY_TYPE_CODE,ACTUAL_DATE\n"
             "1,A,CPOA,01/02/2022\n1,A,FOE,04/01/2022\n1,A,CAFO,04/01/2022\n2,B,CMF,2022-05-06\n"
             "3,C,ROPNA,2022-07-01\n3,C,CLOSE,2022-07-01\n3,X,FOE,2022-08-01\n"
-            "4,D,CAFO,2022-01-01\n4,D,CAFO,2022-02-01\n5,E,FOE,9999-12-31\n",
+            "4,D,CAFO,2022-01-01\n4,D,CAFO,2022-02-01\n5,E,FOE,2026-12-21\n",
         )
         zf.writestr(
             "EPA_INFORMAL_ENFORCEMENT_ACTIONS.csv",
@@ -253,7 +253,7 @@ def test_epa_join_uses_only_unambiguous_milestones_for_the_same_case(tmp_path):
 
 def test_enforcement_recovers_closure_and_alternate_dates(tmp_path):
     fdic = tmp_path / "banks.csv"
-    fdic.write_bytes(b"Bank Name\xa0,Cert\xa0,Closing Date\xa0\nExample Bank Inc,12345,2-Feb-01\n")
+    fdic.write_bytes(b"Bank Name\xa0,Cert\xa0,Closing Date\xa0\nExample Bank Inc,12345,2-Feb-01\xa0\n")
     failures = _write_csv(
         tmp_path / "failures.csv", ["NAME", "CERT", "FAILDATE", "RESDATE", "BRDATE"],
         [["Example Bank Corp", "12346", "1/16/2009", "2/16/2009", "4/5/2026"]],
@@ -300,9 +300,31 @@ def test_enforcement_build_date_spike_is_per_source_and_exempts_listings(tmp_pat
     bad = {"relationship_type": "enforcement_action_against", "role_detail": "source=test",
            "valid_from": AS_OF, "validity_basis": "observed_span"}
     other = bad | {"valid_from": date(2020, 1, 1)}
-    check_enforcement_dates(pa.Table.from_pylist([bad] * 99 + [other] * 200), AS_OF)
+    captured = date(2026, 12, 24)
+    dates = {AS_OF, captured}
+    on_capture = bad | {"valid_from": captured, "validity_basis": "stated"}
+    # Separate days must not combine to reach the threshold.
+    check_enforcement_dates(pa.Table.from_pylist([bad] * 99 + [on_capture] * 99 + [other] * 102), dates)
     with pytest.raises(ValueError, match="100/300"):
-        check_enforcement_dates(pa.Table.from_pylist([bad] * 100 + [other] * 200), AS_OF)
+        check_enforcement_dates(pa.Table.from_pylist([bad] * 100 + [other] * 200), dates)
+
+
+def test_enforcement_refuses_capture_day_spike_in_utc_even_on_a_later_build(tmp_path):
+    def extract(day, as_of=AS_OF):
+        csv_file = _write_csv(tmp_path / "capture.csv", ["company", "cik", "date"],
+                              [["Example Corp", str(i + 1), day] for i in range(500)])
+        pin = replace(_pin(csv_file), observed_at="2026-12-25T01:30:00+03:00")
+        ctx = ConnectorContext(as_of, {}, tmp_path / "stage", input_pins={"sec_enforcement": pin})
+        return EnforcementTrackerConnector().extract(ctx).rel_claim.to_pylist()
+
+    with pytest.raises(ValueError, match="source=sec_gov.*500/500.*2026-12-24"):
+        extract("2026-12-24")
+    # A stated day after the UTC capture cannot date an action.
+    rows = extract("2026-12-25")
+    assert len(rows) == 500
+    assert {(r["valid_from"], r["validity_basis"]) for r in rows} == {(date(2026, 12, 24), "snapshot")}
+    cutoff = date(2026, 12, 23)
+    assert all(r["first_observed_on"] == r["last_observed_on"] == cutoff for r in extract("", cutoff))
 
 
 def test_enforcement_tracker_refuses_mirrors_enclaves_statutory_walls_and_symlinks(tmp_path: Path) -> None:

@@ -62,6 +62,32 @@ def test_committee_refresh_requires_new_terms_even_with_continuing_senators(monk
         }
 
 
+def test_newest_roster_supersedes_transition_misses_but_not_stale_terms(monkeypatch, tmp_path):
+    def git(repo, command, *args):
+        if command == "log":
+            return b"transition 2027-01-04T12:00:00Z\nlatest 2027-02-01T12:00:00Z\n"
+        if args[0].startswith("transition:"):
+            return b"HSTT: [{bioguide: X000001}]\nSSAF: [{bioguide: X000002}]"
+        return b"SSAF: [{bioguide: X000002}]"
+
+    monkeypatch.setattr(tenures, "_git", git)
+    terms = {
+        "X000001": [("2025-01-03", "2027-01-03", "rep")],
+        "X000002": [("2025-01-03", "2031-01-03", "sen")],
+    }
+    with pytest.raises(ValueError, match="2027-01-04 .*Congress 120.*1/2"):
+        list(tenures._snapshots(tmp_path, terms, Counter()))
+
+    # Both pins cover the 120th. An outgoing member remains in January only.
+    terms["X000003"] = [("2027-01-03", "2029-01-03", "rep")]
+    stats = Counter()
+    rows = list(_memberships(tenures._snapshots(tmp_path, terms, stats)))
+    assert stats["no_matching_term"] == 1
+    assert len(rows) == 1
+    assert rows[0]["observation_count"] == 2
+    assert rows[0]["valid_through"] == DAY("2027-02-01")
+
+
 def test_snapshot_counts_only_supported_seats_and_allows_five_percent_missing(monkeypatch, tmp_path):
     terms = {f"X{i:06}": [("2025-01-03", "2031-01-03", "sen")] for i in range(19)}
     members = [*terms, "X999999"]
@@ -167,6 +193,25 @@ def test_enforcement_listing_cannot_establish_action_date_or_current_status(basi
         _project_rows(con, [listing, action], "2026-12-27")
         assert con.execute("SELECT date_precision, date_basis FROM relationship_episodes ORDER BY valid_from").fetchall() == [
             ("unknown", basis), ("exact_day", "stated")
+        ]
+
+
+@pytest.mark.parametrize("other_source", [False, True])
+def test_dated_action_keeps_its_role_detail_alongside_a_listing(other_source):
+    action = _edge(
+        "enforcement_action_against", ("federal_agencies", "environmental-protection-agency"),
+        ("epa_frs", "110000000001"), DAY("2022-04-01"), "epa_echo", "order", validity="stated",
+    ) | {"asserted_by": "federal:agency-enforcement", "role_detail": "source=epa_echo"}
+    listing = action | {
+        "valid_from": DAY("2026-12-24"), "validity_basis": "snapshot",
+        "role_detail": "source=epa_echo;date_basis=listed_as_of",
+    }
+    if other_source:
+        listing["asserted_by"] = "test:another-source"
+    with duckdb.connect() as con:
+        _project_rows(con, [action, listing], "2026-12-27")
+        assert con.execute("SELECT valid_from, role_detail, date_precision FROM projected_relationships").fetchall() == [
+            (DAY("2022-04-01"), "source=epa_echo", "mixed")
         ]
 
 

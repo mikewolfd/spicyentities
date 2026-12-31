@@ -734,17 +734,18 @@ def test_run_publish_succeeds_with_moto_r2_and_optional_sidecar(
         "R2_SECRET_ACCESS_KEY": secret_access,
     }
 
+    from spicyentities import ddk_sidecar
+
+    # Keep the real origin preflight even when this test runs in isolation.
     sidecar_uploads: list[dict[str, Any]] = []
-    fake_sidecar = types.ModuleType("spicyentities.ddk_sidecar")
 
-    def _publish_sidecar(catalog_dir: Path, *, client: Any, bucket: str, prefix: str, dry_run: bool = False) -> dict[str, Any]:
-        assert not dry_run
-        assert client is not None
-        sidecar_uploads.append({"bucket": bucket, "prefix": prefix})
-        return {"dryRun": False, "prefix": prefix, "uploaded": [f"{prefix}/catalog.lock.json"]}
+    def record_sidecar(*, storage, bucket, sidecar_prefix, publication_manifest, **kwargs):
+        assert storage.client is s3
+        assert publication_manifest.name == "publication.v2.json"
+        sidecar_uploads.append({"bucket": bucket, "prefix": sidecar_prefix})
+        return {"dryRun": False, "prefix": sidecar_prefix}
 
-    fake_sidecar.publish_sidecar = _publish_sidecar  # type: ignore[attr-defined]
-    monkeypatch.setitem(sys.modules, "spicyentities.ddk_sidecar", fake_sidecar)
+    monkeypatch.setattr(ddk_sidecar, "publish_sidecar", record_sidecar)
 
     exports = []
     original_export = publish_public.export_public_release
@@ -829,6 +830,53 @@ def test_run_publish_succeeds_with_moto_r2_and_optional_sidecar(
         assert secret_key not in serialized
         assert secret_access not in serialized
         assert "https://fake.r2.example.invalid" not in serialized
+
+
+@mock_aws
+def test_refresh_checks_staged_and_uploaded_lookups_before_public_write(tmp_path, monkeypatch):
+    from spicyentities import ddk_sidecar
+    from tests.test_ddk_sidecar import _build_realistic_12_table_export, _people_key_index
+
+    # The staged v2 files must actually pass DDK column and row checks.
+    _, manifest = _build_realistic_12_table_export(tmp_path)
+    catalog = tmp_path / "compiled-catalog"
+    release = build.SeedReleaseResult(
+        catalog_dir=catalog, data_dir=tmp_path / "compiled-data",
+        lock_sha256=_sha256_file(catalog / "catalog.lock.json"),
+        catalog_sha256=_sha256_file(catalog / "catalog.ddk.json"),
+        release_id=json.loads((catalog / "catalog.lock.json").read_bytes())["releaseId"],
+        bindings={}, row_counts={}, report={"decision": "passed"},
+    )
+    monkeypatch.setattr(refresh, "check_ddk_project", _stub_ddk_pass)
+    monkeypatch.setattr(build, "resolve_docspec_binary", lambda explicit=None: "/mock/docspec")
+    monkeypatch.setattr(build, "build_seed_release", lambda *args, **kwargs: release)
+    client = boto3.client("s3", region_name="us-east-1")
+    bucket = "test-lookup-guard"
+    client.create_bucket(Bucket=bucket)
+    monkeypatch.setattr(publish_public, "make_r2_client", lambda *args, **kwargs: client)
+    monkeypatch.setattr(publish_public, "publish_export_to_r2", lambda *a, **kw: pytest.fail("early upload"))
+    monkeypatch.setattr(ddk_sidecar.AnonymousPublicFetcher, "head_url",
+                        lambda *args: pytest.fail("missing origin object should fail first"))
+
+    entry = _people_key_index(manifest)
+    key = f"ddk-catalogs/spicyentities/key-indexes/v1/{entry['sha256']}.parquet"
+    client.put_object(Bucket=bucket, Key=key, Body=b"nine byte")
+
+    def refused(label, *, publish=True, **changes):
+        env = {key: "test" for key in refresh.REQUIRED_R2_ENV}
+        env.update(R2_BUCKET_NAME=bucket, SPICYENTITIES_KEY_INDEXES_JSON=json.dumps([{**entry, **changes}]))
+        result = refresh.run_refresh(
+            mode="fixture", output=tmp_path / label, skip_failcases=True, publish=publish, environ=env,
+        )
+        assert not result["ok"] and not result["published"]
+        return result["stages"]["publish"]["error"]
+
+    assert "covers 999 rows" in refused("bad-count", rows=999)
+    assert "covers 999 rows" in refused("dry-count", publish=False, rows=999)
+    assert "invalid sha256" in refused("bad-digest", sha256="invalid")
+    assert "missing" in refused("stale-digest", sha256="cd" * 32)
+    assert "has 9 bytes at origin" in refused("bad-size", byteSize=10)
+    assert [obj["Key"] for obj in client.list_objects_v2(Bucket=bucket)["Contents"]] == [key]
 
 
 def test_run_full_mode_gates_fail_closed_and_pass_when_verified(
@@ -1092,6 +1140,12 @@ def test_release_refresh_workflow_yaml_contract() -> None:
 
     pub_job = jobs["publish-release"]
     assert pub_job["needs"] == ["refresh-check", "build-docspec"]
+    caches = [step["with"] for job in (docspec_job, pub_job) for step in job["steps"]
+              if step.get("uses", "").startswith("actions/cache/")]
+    assert len(caches) == 3
+    for cache in caches:
+        assert cache["path"] == "${{ runner.temp }}/docspec-ci"
+        assert cache["key"] == "docspec-linux-amd64-${{ env.DOCSPEC_RS_REV }}-v3"
     assert pub_job["runs-on"] == "ubuntu-latest"
     assert pub_job["timeout-minutes"] == 30
     assert "workflow_dispatch" in pub_job["if"]

@@ -1067,6 +1067,31 @@ def test_audit_refuses_key_index_outside_the_catalog_prefix(tmp_path: Path) -> N
         ds.audit_sidecar_bundle(sidecar)
 
 
+@pytest.mark.parametrize("bad", [
+    None, "people", {}, {"dataset": " ", "columns": ["person_id"]},
+    {"dataset": 1, "columns": ["person_id"]}, {"dataset": "people"},
+    {"dataset": "people", "columns": "person_id"}, {"dataset": "people", "columns": []},
+    {"dataset": "people", "columns": [None]}, {"dataset": "people", "columns": {}},
+])
+def test_malformed_lookup_declarations_raise_sidecar_error(monkeypatch, bad):
+    live = {"dataset": "people", "columns": ["person_id"]}
+    extension = {"schemaVersion": 1, "indexes": [live]}
+    catalog = {"extensions": {dp.KEY_INDEXES_EXT: extension}}
+    monkeypatch.setattr(dp, "verify_http_consumer_readback", lambda *a, **kw: {"catalog": catalog})
+
+    def check(entries):
+        ds._require_live_lookups(
+            None, ds.make_sidecar_destination(), "a" * 64, dp.ExpectedPointer.absent(),
+            entries, allow_insecure_http=False,
+        )
+
+    with pytest.raises(ds.SidecarError, match="(?i)key.index"):
+        check([bad])
+    extension["indexes"] = [bad]
+    with pytest.raises(ds.SidecarError, match="(?i)key.index"):
+        check([live])
+
+
 @mock_aws
 def test_publish_and_live_verify_require_uploaded_key_index_files(tmp_path: Path) -> None:
     bucket, base_url = "spicy-regs", "https://public.example.test"

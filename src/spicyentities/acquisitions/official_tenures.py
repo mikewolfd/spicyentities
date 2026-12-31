@@ -108,7 +108,7 @@ def _snapshots(repo: Path, terms: dict, stats: Counter):
     # A continuing senator's end date cannot establish coverage of a new Congress.
     last_term_start = max(start for spans in terms.values() for start, _, _ in spans)
     terms_congress = _congress(date.fromisoformat(last_term_start))
-    roster_congress = _congress(max(revisions))
+    latest_day = max(revisions)
     committee = re.compile(system_pattern("house_committee"))
     for day, commit in revisions.items():
         supported = missing = 0
@@ -140,9 +140,10 @@ def _snapshots(repo: Path, terms: dict, stats: Counter):
                     continue
                 pairs.add((bio, code))
         congress = _congress(day)
-        # Check every snapshot in the newest Congress, including partial rosters.
-        # Older transitions (notably January 2013) exceed 5% even with complete terms.
-        if missing and (congress > terms_congress or (congress == roster_congress and missing * 20 > supported)):
+        # Transitions can retain departing members until the next roster.
+        # Only the latest day must meet the coverage threshold. Any roster
+        # ahead of the terms must still refuse an unmatched seat.
+        if missing and (congress > terms_congress or (day == latest_day and missing * 20 > supported)):
             raise ValueError(
                 f"Committee snapshot {day} ({commit}, Congress {congress}): "
                 f"{missing}/{supported} supported seats have no matching term. "

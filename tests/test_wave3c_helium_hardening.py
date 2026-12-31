@@ -238,12 +238,25 @@ def test_enforcement_tracker_scrubs_pii_in_ids_without_crashing(tmp_path: Path) 
 # ---------------------------------------------------------------------------
 
 
+def test_enforcement_two_digit_years_respect_the_capture_day():
+    for raw, expected in (
+        ("15-Oct-68", date(1968, 10, 15)), ("01/02/68", date(1968, 1, 2)),
+        ("02/29/68", date(1968, 2, 29)), ("2-Feb-01", date(2001, 2, 2)),
+        ("12/25/26", AS_OF), ("12/26/26", date(1926, 12, 26)),
+    ):
+        assert parse_enforcement_date(raw, max_date=AS_OF) == expected
+    assert parse_enforcement_date("02/29/00", max_date=date(1999, 1, 1)) is None
+    assert parse_enforcement_date("01/02/34", min_year=1950, max_date=AS_OF) is None
+    for raw in ("2026-12-26", "15-Oct-2068", "01/02/2068", "20680102"):
+        assert parse_enforcement_date(raw, max_date=AS_OF) is None
+
+
 def test_enforcement_tracker_rejects_zero_cik_and_9999_sentinel_dates(tmp_path: Path) -> None:
     conn = EnforcementTrackerConnector()
 
     for sentinel in ("9999-12-31", "99991231", "12/31/9999", "2101-01-01", "Dec 31, 9999"):
-        assert parse_enforcement_date(sentinel) is None
-    assert parse_enforcement_date("2100-12-31") == date(2100, 12, 31)
+        assert parse_enforcement_date(sentinel, max_date=AS_OF) is None
+    assert parse_enforcement_date("2100-12-31", max_date=AS_OF) is None
 
     sec_csv = _write_csv(
         tmp_path / "sec_zero_cik_and_dates.csv",
@@ -289,7 +302,7 @@ def test_enforcement_tracker_rejects_zero_cik_and_9999_sentinel_dates(tmp_path: 
 
     # No 9999-12-31 sentinel dates leaked anywhere; all 3 sentinel rows are listings
     for r in rels:
-        assert r["valid_from"] <= date(2100, 12, 31)
+        assert r["valid_from"] <= AS_OF
         if r["object_identifier"] == "0000789019":
             assert r["valid_from"] == date(2024, 6, 15)
             assert r["validity_basis"] == "stated"

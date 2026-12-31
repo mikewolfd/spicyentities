@@ -9,6 +9,7 @@ import io
 import json
 import tarfile
 import zipfile
+from dataclasses import replace
 from datetime import date
 from pathlib import Path
 
@@ -363,6 +364,35 @@ def test_regional_state_charters_ring1_ring2_disjoint_and_privacy_wall(tmp_path:
 # ---------------------------------------------------------------------------
 # 2. CcByNcPublicConnector (ss-k7uc): attribution + PII strip + enclave refusal
 # ---------------------------------------------------------------------------
+
+
+def test_licensed_enforcement_checks_utc_capture_dates_and_caps_observations(tmp_path):
+    conn = CcByNcPublicConnector()
+    captured = date(2026, 12, 24)
+
+    def extract(day, as_of=AS_OF):
+        uva = tmp_path / "prosecutions.csv"
+        uva.write_text("COMPANY,DATE\n" + "".join(f"Example {i} Corp,{day}\n" for i in range(5)))
+        sanctions = tmp_path / "sanctions.csv"
+        sanctions.write_text("schema,name,sanctions,program_ids,first_seen\nCompany,Example Ltd,SDN,US-OFAC,2068-01-01\n")
+        pins = {
+            key: replace(_pin(path, system=system), observed_at="2026-12-23T22:00:00-04:00")
+            for key, path, system in (
+                ("uva_duke_prosecutions", uva, "federal_agencies"),
+                ("opensanctions_targets", sanctions, "lei"),
+            )
+        }
+        ctx = ConnectorContext(as_of, {}, tmp_path / "stage", input_pins=pins)
+        return conn.extract(ctx).rel_claim.to_pylist()
+
+    with pytest.raises(ValueError, match="source=uva_duke.*5/5.*2026-12-24"):
+        extract("2026-12-24")
+    cutoff = date(2026, 12, 23)
+    rows = extract("2068-01-01", cutoff)
+    assert len(rows) == 6
+    for row in rows:
+        assert row["validity_basis"] == "snapshot" and row["valid_from"] == captured
+        assert row["first_observed_on"] == row["last_observed_on"] == cutoff
 
 
 def test_cc_by_nc_connector_attribution_pii_strip_and_enclave_refusal(tmp_path: Path) -> None:

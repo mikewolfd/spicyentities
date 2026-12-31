@@ -45,7 +45,7 @@ import sqlite3
 import sys
 from collections.abc import Iterator, Mapping
 from dataclasses import dataclass, field
-from datetime import date, datetime
+from datetime import date
 from pathlib import Path
 from typing import Any
 
@@ -70,6 +70,7 @@ from spicyentities.connector_spec import (
     verify_input_pin,
 )
 from spicyentities.connectors._enforcement_dates import (
+    capture_day,
     check_enforcement_dates,
     enforcement_date,
     parse_enforcement_date,
@@ -94,7 +95,7 @@ from spicyentities.connectors._wavec_common import (
 from spicyentities.names import normalize_name
 from spicyentities.relationships import mention_identifier
 
-ENFORCEMENT_TRACKER_METHOD_VERSION = "enforcement-tracker-connector@1.1"
+ENFORCEMENT_TRACKER_METHOD_VERSION = "enforcement-tracker-connector@1.2"
 ENFORCEMENT_TRACKER_ASSERTER = "federal:agency-enforcement"
 ENFORCEMENT_TRACKER_LOCATOR_NS = "agency-enforcement"
 ENFORCEMENT_TRACKER_LOCATOR_TABLE = "agency_enforcement_actions"
@@ -536,7 +537,7 @@ def _iter_records_from_file(
             yield f"csv:line={idx}", dict(row)
 
 
-def _stage_epa_milestones(con: sqlite3.Connection, path: Path) -> None:
+def _stage_epa_milestones(con: sqlite3.Connection, path: Path, listed_on: date) -> None:
     """Index only this archive's formal case dates, using the bounded scratch database."""
     con.execute("DROP TABLE IF EXISTS milestones")
     con.execute("""
@@ -555,7 +556,7 @@ def _stage_epa_milestones(con: sqlite3.Connection, path: Path) -> None:
                 continue
             activity = clean_text(fields.get("activity_id"))
             case_no = clean_text(fields.get("case_number"))
-            day = parse_enforcement_date(fields.get("actual_date"))
+            day = parse_enforcement_date(fields.get("actual_date"), max_date=listed_on)
             if activity and case_no and day:
                 yield activity, case_no, _EPA_MILESTONES[code], day.isoformat(), code, locator
 
@@ -602,7 +603,7 @@ def _extract_row_target(
     # FDIC's single-byte nonbreaking spaces decode as replacement characters in UTF-8.
     ci = {clean_text(k).lower(): v for k, v in row.items() if k is not None}
     if family == "fdic":
-        ci = {k.rstrip("\ufffd").strip(): v for k, v in ci.items()}
+        ci = {k.strip("\ufffd "): clean_text(v).strip("\ufffd ") for k, v in ci.items()}
 
     def _get(*names: str) -> str:
         for n in names:
@@ -1033,7 +1034,7 @@ class EnforcementTrackerConnector:
     """Declarative Wave 3C connector for direct ``.gov`` corporate enforcement actions."""
 
     name: str = "enforcement_tracker"
-    version: str = "3c.1.1"
+    version: str = "3c.1.2"
     export_tier: ExportTier = "public_clean"
     mint_tier: MintTier = "tier2_ref"
     statutory_wall_attestation: StatutoryWallAttestation = field(
@@ -1107,6 +1108,7 @@ class EnforcementTrackerConnector:
             )
 
         used_pins: list[ConnectorInputPin] = []
+        check_dates = {ctx.as_of}
 
         # Stream & aggregate relationships in a bounded on-disk SQLite scratch DB inside
         # ctx.scratch_dir (~16 MiB cache) so 3.47M EPA ECHO + 3.8M MSHA rows never OOM RAM.
@@ -1164,11 +1166,12 @@ class EnforcementTrackerConnector:
 
             for pin_key, family, pin in matched_pins:
                 used_pins.append(pin)
-                listed_on = datetime.fromisoformat(pin.observed_at).date()
+                listed_on = capture_day(pin.observed_at)
+                check_dates.add(listed_on)
                 zip_filter: tuple[str, ...] = ()
                 if family == "epa":
                     if pin.path.suffix.lower() == ".zip":
-                        _stage_epa_milestones(sql_con, pin.path)
+                        _stage_epa_milestones(sql_con, pin.path, listed_on)
                     zip_filter = (
                         "case_facilities",
                         "case_defendants",
@@ -1246,6 +1249,7 @@ class EnforcementTrackerConnector:
                         f"@sha256:{pin.sha256}#{compact_json(loc_payload)}"
                     )
                     vfrom_days = _date_to_days(vfrom)
+                    observed_days = _date_to_days(min(vfrom, ctx.as_of))
                     assert vfrom_days is not None
                     seq_num += 1
                     pending.append(
@@ -1259,8 +1263,8 @@ class EnforcementTrackerConnector:
                             vfrom_days,
                             None,
                             vbasis,
-                            vfrom_days,
-                            vfrom_days,
+                            observed_days,
+                            observed_days,
                             role_detail,
                             ev_locator,
                             (
@@ -1286,7 +1290,7 @@ class EnforcementTrackerConnector:
             stage_db.unlink(missing_ok=True)
             gc.collect()
 
-        check_enforcement_dates(rel_table, ctx.as_of)
+        check_enforcement_dates(rel_table, check_dates)
         output = ConnectorOutput(
             entity_obs=ENTITY_OBS_SCHEMA.empty_table(),
             id_claim=ID_CLAIM_SCHEMA.empty_table(),

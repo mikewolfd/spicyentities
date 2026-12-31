@@ -57,7 +57,7 @@ import re
 import sys
 from collections.abc import Iterator, Mapping
 from dataclasses import dataclass, field
-from datetime import date, datetime
+from datetime import date
 from pathlib import Path
 from typing import Any, ClassVar
 from uuid import uuid4
@@ -83,7 +83,7 @@ from spicyentities.connector_spec import (
     validate_arrow_table_schema,
     verify_input_pin,
 )
-from spicyentities.connectors._enforcement_dates import check_enforcement_dates, enforcement_date
+from spicyentities.connectors._enforcement_dates import capture_day, check_enforcement_dates, enforcement_date
 from spicyentities.connectors._io import (
     clean_text,
     compact_json,
@@ -106,7 +106,7 @@ from spicyentities.guards import NON_MERGE_KEY_SYSTEMS
 from spicyentities.names import normalize_name, normalized_sql
 from spicyentities.relationships import mention_identifier
 
-CC_BY_NC_METHOD_VERSION = "cc-by-nc-public-connector@1.1"
+CC_BY_NC_METHOD_VERSION = "cc-by-nc-public-connector@1.2"
 CC_BY_NC_ATTRIBUTION_FILENAME = "cc_by_nc_attribution.json"
 CC_BY_NC_ATTRIBUTION_SCHEMA_VERSION = "spicyentities.cc_by_nc_attribution.v1"
 CC_BY_NC_ENFORCEMENT_ASSERTER = "federal:agency-enforcement"
@@ -903,7 +903,7 @@ class CcByNcPublicConnector:
     """Owner-approved (``ss-k7uc``) public CC-BY-NC 4.0 / CC-BY-NC-SA 4.0 attribution connector."""
 
     name: str = "cc_by_nc_sources"
-    version: str = "3c.1.1"
+    version: str = "3c.1.2"
     export_tier: ExportTier = "public_clean"
     mint_tier: MintTier = "hybrid"
     statutory_wall_attestation: StatutoryWallAttestation = field(
@@ -1001,6 +1001,7 @@ class CcByNcPublicConnector:
         rel_agg: dict[tuple[str, str, str, str, date], dict[str, Any]] = {}
         label_claims: dict[tuple[str, str, str, str], dict[str, Any]] = {}
         used_pins: list[ConnectorInputPin] = []
+        check_dates = {ctx.as_of}
 
         def _register_minted_obs(
             *,
@@ -1062,7 +1063,8 @@ class CcByNcPublicConnector:
         for pin_key, src_key, pin in resolved_pins:
             used_pins.append(pin)
             lic = CC_BY_NC_SOURCE_CATALOG[src_key]
-            listed_on = datetime.fromisoformat(pin.observed_at).date()
+            listed_on = capture_day(pin.observed_at)
+            check_dates.add(listed_on)
             rows_read = 0
             rows_emitted = 0
             rows_dropped_privacy = 0
@@ -1099,7 +1101,7 @@ class CcByNcPublicConnector:
                     lei, oc_id = _extract_os_identifiers(clean_text(ci.get("identifiers")))
                     sanctions_txt = _scrub_pii(ci.get("sanctions"), max_len=120)
                     prog_ids = _scrub_pii(ci.get("program_ids"), max_len=100)
-                    first_seen = parse_iso_date(ci.get("first_seen"), min_year=1900, max_year=2100)
+                    first_seen = parse_iso_date(ci.get("first_seen"), min_year=1900, max_date=listed_on)
                     vfrom = first_seen or ctx.as_of
 
                     base_loc_payload = {
@@ -1192,8 +1194,8 @@ class CcByNcPublicConnector:
                                 "valid_from": vfrom,
                                 "valid_through": None,
                                 "validity_basis": "snapshot",
-                                "first_observed_on": vfrom,
-                                "last_observed_on": vfrom,
+                                "first_observed_on": min(vfrom, ctx.as_of),
+                                "last_observed_on": min(vfrom, ctx.as_of),
                                 "observation_count": 1,
                                 "role_detail": f"source=opensanctions;license=CC-BY-NC-4.0;date_basis=listed_as_of;programs={prog_ids or 'sanctions'}",
                                 "asserted_by": CC_BY_NC_ENFORCEMENT_ASSERTER,
@@ -1331,8 +1333,8 @@ class CcByNcPublicConnector:
                             "valid_from": vfrom,
                             "valid_through": None,
                             "validity_basis": uva_vbasis,
-                            "first_observed_on": vfrom,
-                            "last_observed_on": vfrom,
+                            "first_observed_on": min(vfrom, ctx.as_of),
+                            "last_observed_on": min(vfrom, ctx.as_of),
                             "observation_count": 1,
                             "role_detail": f"source=uva_duke;license=CC-BY-NC-4.0;disposition={disp}" + (
                                 f";crime={crime}" if crime else ""
@@ -1564,7 +1566,7 @@ class CcByNcPublicConnector:
                         )
 
         rel_claim = table_from_rows(rel_rows, REL_CLAIM_SCHEMA)
-        check_enforcement_dates(rel_claim, ctx.as_of)
+        check_enforcement_dates(rel_claim, check_dates)
 
         # Write cc_by_nc_attribution.json atomically.
         attribution_doc: dict[str, Any] = {

@@ -35,6 +35,26 @@ DEFAULT_DUCKDB_THREADS = 3
 DEFAULT_DUCKDB_TIMEZONE = "UTC"
 DEFAULT_ARROW_CHUNK_SIZE = 100_000
 DEFAULT_DATE_FORMATS: tuple[str, ...] = ("%Y-%m-%d", "%m/%d/%Y", "%Y/%m/%d")
+# Database/spreadsheet epoch sentinels that never represent real civic observation or validity dates.
+SENTINEL_DATES: frozenset[date] = frozenset(
+    {
+        date(1753, 1, 1),   # SQL Server DATETIME minimum
+        date(1899, 12, 30), # Excel / COM OLE Automation epoch
+    }
+)
+
+
+def sanitize_sentinel_date(
+    value: date | None,
+    *,
+    max_date: date | None = None,
+) -> date | None:
+    """Return ``None`` for known database/epoch sentinel dates or dates strictly after ``max_date``."""
+    if value is None or value in SENTINEL_DATES:
+        return None
+    if max_date is not None and value > max_date:
+        return None
+    return value
 
 _CTRL_RE = re.compile(r"[\x00-\x1f\x7f]+")
 _WS_RE = re.compile(r"\s+")
@@ -447,6 +467,8 @@ def _apply_date_bounds(
     min_date: date | None = None,
     max_date: date | None = None,
 ) -> date | None:
+    if parsed in SENTINEL_DATES:
+        return None
     if min_year is not None and parsed.year < min_year:
         return None
     if max_year is not None and parsed.year > max_year:
@@ -606,6 +628,7 @@ __all__ = [
     "DEFAULT_DUCKDB_MEMORY_LIMIT",
     "DEFAULT_DUCKDB_THREADS",
     "DEFAULT_DUCKDB_TIMEZONE",
+    "SENTINEL_DATES",
     "clean_text",
     "compact_json",
     "open_bounded_duckdb",
@@ -614,5 +637,6 @@ __all__ = [
     "register_parquet_glob",
     "register_parquet_union",
     "register_parquet_view",
+    "sanitize_sentinel_date",
     "table_from_rows",
 ]

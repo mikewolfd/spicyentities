@@ -946,3 +946,148 @@ def test_canada_ocl_preserves_open_ended_null_valid_through_and_scratch_symlink_
     big_xlsx.write_bytes(b"X" * 2_048)
     with pytest.raises(ValueError, match="XLSX file byte size exceeds cap"):
         open_bounded_xlsx(big_xlsx, label="test_size_cap", max_total_bytes=1_024)
+
+
+def test_canada_lobbying_decodes_utf8_cp1252_and_latin1_french_names_without_replacement_char(
+    tmp_path: Path,
+) -> None:
+    """Bug 1 & Bug 5: French accented names in UTF-8, cp1252, and mixed rows emit zero U+FFFD,
+    and future sentinel end dates never leak into last_observed_on."""
+    conn = CanadaLobbyingConnector()
+    reg_zip = tmp_path / "ca_french_mixed.zip"
+    primary_header = (
+        "REG_ID_ENR,REG_TYPE_ENR,REG_NUM_ENR,VERSION_CODE,EN_FIRM_NM_FIRME_AN,FR_FIRM_NM_FIRME,"
+        "FIRM_ADDRESS_ADRESSE_FIRME,FIRM_TEL_FIRME,FIRM_FAX_FIRME,RGSTRNT_NUM_DECLARANT,"
+        "RGSTRNT_LAST_NM_DCLRNT,RGSTRNT_1ST_NM_PRENOM_DCLRNT,RGSTRNT_ADDRESS_ADRESSE_DCLRNT,"
+        "RGSTRNT_TEL_DCLRNT,RGSTRNT_FAX_DCLRNT,CLIENT_ORG_CORP_PROFIL_ID_PROFIL_CLIENT_ORG_CORP,"
+        "CLIENT_ORG_CORP_NUM,EN_CLIENT_ORG_CORP_NM_AN,FR_CLIENT_ORG_CORP_NM,"
+        "CLIENT_ORG_CORP_ADDRESS_ADRESSE_CLIENT_ORG_CORP,CLIENT_ORG_CORP_TEL,CLIENT_ORG_CORP_FAX,"
+        "EFFECTIVE_DATE_VIGUEUR,END_DATE_FIN,POSTED_DATE_PUBLICATION\n"
+    )
+    row_cp1252 = (
+        "900001,1,800001-1,V1,Bélanger & Côté Consulting,Cabinet Bélanger,123 RUE SECRET,"
+        "514-555-0101,514-555-0102,800001,Généreux,François,456 SECRET,514-555-0103,514-555-0104,"
+        "300001,40001,Montréal Santé Inc.,null,789 SECRET,514-555-0105,514-555-0106,"
+        "2024-01-01,2099-12-31,2024-01-02\n"
+    )
+    row_utf8 = (
+        "900002,1,800002-1,V1,Groupe Éric d’Orléans,null,123 RUE SECRET,"
+        "514-555-0201,514-555-0202,800002,Côté,Éric,456 SECRET,514-555-0203,514-555-0204,"
+        "300002,40002,Société Québécoise Inc.,null,789 SECRET,514-555-0205,514-555-0206,"
+        "2024-03-01,null,2024-03-02\n"
+    )
+    # Mix a Windows-1252 row (with single-byte accents) and a UTF-8 row (with multi-byte accents + smart quote).
+    primary_bytes = primary_header.encode("utf-8") + row_cp1252.encode("cp1252") + row_utf8.encode("utf-8")
+    consult_header = (
+        "RGSTRNT_NUM_DECLARANT,CLIENT_ORG_CORP_PROFIL_ID_PROFIL_CLIENT_ORG_CORP,LBBYST_ID_LBBYST,"
+        "LBBYST_LAST_NM_LBBYST,LBBYST_1ST_NM_PRENOM_LBBYST,DPOH_IND_TCPD,POH_IND_TCP\n"
+    )
+    consult_row = "800001,300001,990001,Bélanger,François,N,N\n"
+    with zipfile.ZipFile(reg_zip, "w") as zf:
+        zf.writestr("Registration_PrimaryExport.csv", primary_bytes)
+        zf.writestr("Registration_ConsultantLobbyistsExport.csv", consult_header.encode("utf-8") + consult_row.encode("latin-1"))
+
+    out = conn.extract(
+        ConnectorContext(
+            as_of=date(2026, 12, 25),
+            base_tables={},
+            scratch_dir=tmp_path / "scratch_fr",
+            input_pins={"canada_ocl_registrations": _pin_file(reg_zip, "canada_ocl_registrations")},
+        )
+    )
+    # Zero U+FFFD anywhere across every emitted table!
+    assert not _output_contains_text(out, "\ufffd")
+    names = {r["canonical_name"] for r in out.entity_obs.to_pylist()}
+    assert "François Généreux" in names
+    assert "François Bélanger" in names
+    assert "Éric Côté" in names
+    assert "Bélanger & Côté Consulting" in names
+    assert "Montréal Santé Inc." in names
+    assert "Groupe Éric d\u2019Orléans" in names
+    assert "Société Québécoise Inc." in names
+    # Future sentinel END_DATE_FIN=2099-12-31 must NOT leak into last_observed_on!
+    for r in out.rel_claim.to_pylist():
+        assert r["last_observed_on"] <= date(2026, 12, 25)
+
+
+def test_wave3b_bare_cr_universal_newlines_and_canada_future_comm_clamping(tmp_path: Path) -> None:
+    """P1-2 & P2-1: bare \\r cp1252 CSVs parse cleanly and future eff_dt/comm_dt clamp observed dates."""
+    import csv
+    from spicyentities.connectors._wave3b_zip import open_zip_member_bounded_text
+
+    cr_zip = tmp_path / "bare_cr.zip"
+    with zipfile.ZipFile(cr_zip, "w") as zf:
+        zf.writestr("bare.csv", b"a,b\r1,Montr\xe9al\r2,Qu\xe9bec\r")
+    with zipfile.ZipFile(cr_zip, "r") as zf:
+        with open_zip_member_bounded_text(
+            zf, "bare.csv", label="bare_cr", fallback_encodings=("cp1252", "latin-1")
+        ) as txt:
+            rows = list(csv.reader(txt))
+    assert rows == [["a", "b"], ["1", "Montréal"], ["2", "Québec"]]
+
+    # P2-1 + P0-R2 + P1-R2: future eff_dt/comm_dt (2099-12-31) clamp first/last_observed_on <= as_of,
+    # and beneficiary after a 2099-12-31 primary row uses its own registration eff_dt (2015-01-01), NOT stale first_obs!
+    reg_zip = tmp_path / "future_reg.zip"
+    with zipfile.ZipFile(reg_zip, "w") as zf:
+        zf.writestr(
+            "Registration_PrimaryExport.csv",
+            "REG_ID_ENR,REG_TYPE_ENR,REG_NUM_ENR,VERSION_CODE,EN_FIRM_NM_FIRME_AN,FR_FIRM_NM_FIRME,"
+            "FIRM_ADDRESS_ADRESSE_FIRME,FIRM_TEL_FIRME,FIRM_FAX_FIRME,RGSTRNT_NUM_DECLARANT,"
+            "RGSTRNT_LAST_NM_DCLRNT,RGSTRNT_1ST_NM_PRENOM_DCLRNT,RGSTRNT_ADDRESS_ADRESSE_DCLRNT,"
+            "RGSTRNT_TEL_DCLRNT,RGSTRNT_FAX_DCLRNT,CLIENT_ORG_CORP_PROFIL_ID_PROFIL_CLIENT_ORG_CORP,"
+            "CLIENT_ORG_CORP_NUM,EN_CLIENT_ORG_CORP_NM_AN,FR_CLIENT_ORG_CORP_NM,"
+            "CLIENT_ORG_CORP_ADDRESS_ADRESSE_CLIENT_ORG_CORP,CLIENT_ORG_CORP_TEL,CLIENT_ORG_CORP_FAX,"
+            "EFFECTIVE_DATE_VIGUEUR,END_DATE_FIN,POSTED_DATE_PUBLICATION\n"
+            "910000,1,910000-1,V1,Hist Firm Inc.,null,null,null,null,910000,Hist,Ada,null,null,null,"
+            "410000,51000,Hist Client Inc.,null,null,null,null,2015-01-01,2016-01-01,2015-01-02\n"
+            "910001,1,910001-1,V1,Future Firm Inc.,null,null,null,null,910001,Test,Ada,null,null,null,"
+            "410001,51001,Future Client Inc.,null,null,null,null,2099-12-31,2099-12-31,2099-12-31\n",
+        )
+        zf.writestr(
+            "Registration_BeneficiariesExport.csv",
+            "REG_ID_ENR,BNF_TYPE,EN_BNF_NM_AN,FR_BNF_NM,STREET_RUE_1,STREET_RUE_2,CITY_VILLE,POST_CODE_POSTAL,PROV_STATE_PROV_ETAT,COUNTRY_PAYS\n"
+            "910000,3,Hist Parent Corp.,null,null,null,Toronto,null,ON,CAN\n",
+        )
+        zf.writestr(
+            "Registration_GovernmentInstExport.csv",
+            "REG_ID_ENR,INSTITUTION\n"
+            "910001,Health Canada\n",
+        )
+    comm_zip = tmp_path / "future_comm.zip"
+    with zipfile.ZipFile(comm_zip, "w") as zf:
+        zf.writestr(
+            "Communication_PrimaryExport.csv",
+            "COMLOG_ID,CLIENT_ORG_CORP_NUM,EN_CLIENT_ORG_CORP_NM_AN,FR_CLIENT_ORG_CORP_NM,COMM_DATE,POSTED_DATE_PUBLICATION\n"
+            "88001,51001,Future Client Inc.,null,2099-12-31,2099-12-31\n",
+        )
+        zf.writestr(
+            "Communication_DpohExport.csv",
+            "COMLOG_ID,DPOH_LAST_NM_TCPD,DPOH_FIRST_NM_PRENOM_TCPD,DPOH_TITLE_TITRE_TCPD,INSTITUTION\n"
+            "88001,Smith,Jordan,ADM,Health Canada\n",
+        )
+    as_of = date(2026, 12, 25)
+    out = CanadaLobbyingConnector().extract(
+        ConnectorContext(
+            as_of=as_of,
+            base_tables={},
+            scratch_dir=tmp_path / "scratch_fut",
+            input_pins={
+                "canada_ocl_registrations": _pin_file(reg_zip, "canada_ocl_registrations"),
+                "canada_ocl_communications": _pin_file(comm_zip, "canada_ocl_communications"),
+            },
+        )
+    )
+    rels = out.rel_claim.to_pylist()
+    assert len(rels) >= 4
+    for r in rels:
+        assert r["first_observed_on"] <= as_of
+        assert r["last_observed_on"] <= as_of
+        assert r["first_observed_on"] <= r["last_observed_on"]
+    bnf_rels = [r for r in rels if "beneficiary_type=3" in (r["role_detail"] or "")]
+    assert len(bnf_rels) == 1
+    assert bnf_rels[0]["first_observed_on"] == date(2015, 1, 1)
+    assert bnf_rels[0]["last_observed_on"] == date(2016, 1, 1)
+    reg_inst_rels = [r for r in rels if "channel=registration_target_institution" in (r["role_detail"] or "")]
+    assert len(reg_inst_rels) == 1
+    assert reg_inst_rels[0]["first_observed_on"] == as_of
+    assert reg_inst_rels[0]["last_observed_on"] == as_of

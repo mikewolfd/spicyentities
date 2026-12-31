@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import json
 from collections.abc import Mapping, Sequence
+from datetime import date
 from typing import Any
 
 from refspec.spicyentities.definitions import definition_path
@@ -212,6 +213,15 @@ def confidence_for_grade(evidence_grade: str) -> float:
     return EVIDENCE_GRADE_CONFIDENCE[evidence_grade]
 # alias: another published name; matching_alias: a free-text token kept for matching, never displayed (P5 D6).
 LABEL_KINDS = ("canonical", "dba", "former", "short", "alias", "matching_alias")
+PUBLIC_EXCLUDED_LABEL_KINDS: tuple[str, ...] = ("matching_alias",)
+# Database/spreadsheet epoch sentinels that never represent real civic observation or validity dates.
+# Mirrored in connectors/_io.py (which stays zero-internal-imports).
+SENTINEL_DATES: frozenset[date] = frozenset(
+    {
+        date(1753, 1, 1),   # SQL Server DATETIME minimum
+        date(1899, 12, 30), # Excel / COM OLE Automation epoch
+    }
+)
 LIFECYCLE_EVENT_KINDS = ("renamed", "merged", "split", "duplicate", "withdrawn", "deactivated", "reactivated", "rekinded")
 METHOD_VERSION_PATTERN = r"^[a-z0-9][a-z0-9_.:-]*@[0-9A-Za-z][0-9A-Za-z_.+-]*$"
 

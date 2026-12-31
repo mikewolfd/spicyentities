@@ -625,6 +625,10 @@ def validate_publication_manifest(
     audit = manifest.get("privacyAudit")
     if not isinstance(audit, Mapping) or audit.get("passed") is not True:
         raise SidecarError("Fail-closed privacy refusal: publication manifest is missing privacyAudit.passed == true")
+    if manifest.get("searchEntities") is not None and audit.get("searchEntitiesAudited") is not True:
+        raise SidecarError(
+            "Fail-closed privacy refusal: publication manifest includes searchEntities but privacyAudit.searchEntitiesAudited != true"
+        )
     release_id, lock_sha256 = manifest.get("releaseId"), manifest.get("lockSha256")
     if not isinstance(release_id, str) or not release_id.strip():
         raise SidecarError("publication manifest missing valid releaseId")
@@ -1605,6 +1609,8 @@ def audit_sidecar_bundle(sidecar: SidecarBundle) -> dict[str, Any]:
     _, hosted_aliases, violations = _check_catalog_datasets(cat_doc, hosted, label="bundle")
     if sidecar.publication.privacy_audit.get("passed") is not True:
         violations.append("publication manifest privacyAudit.passed is not True")
+    if sidecar.publication.raw_manifest.get("searchEntities") is not None and sidecar.publication.privacy_audit.get("searchEntitiesAudited") is not True:
+        violations.append("publication manifest includes searchEntities but privacyAudit.searchEntitiesAudited is not True")
     for rep in cat_doc.get("representations") or ():
         if not str(rep.get("location") or "").startswith(req_parquet_prefix):
             violations.append(f"Representation {rep.get('id')!r} location outside {req_parquet_prefix!r}")

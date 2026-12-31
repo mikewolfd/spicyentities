@@ -794,6 +794,13 @@ def _prepare_search_context(
             )
         t_is_null_e, t_str_e, t_int_e = _build_tenure_sql(lbl_schema)
 
+        lbl_exp_filter = ""
+        if "export_public" in lbl_schema.names:
+            lbl_exp_filter = " AND COALESCE(TRY_CAST(TRIM(CAST(lbl_export_public AS VARCHAR)) AS BOOLEAN), FALSE) = TRUE"
+            lbl_exp_select = ", export_public AS lbl_export_public"
+        else:
+            lbl_exp_select = ""
+
         con.execute(
             f"""
             CREATE TEMP VIEW __labels_base AS
@@ -804,7 +811,7 @@ def _prepare_search_context(
               {ekind_e} AS ekind,
               ({t_is_null_e}) AS tenure_is_null,
               ({t_str_e}) AS tenure_s,
-              ({t_int_e}) AS tenure_int
+              ({t_int_e}) AS tenure_int{lbl_exp_select}
             FROM __src_entity_labels
             """
         )
@@ -820,8 +827,8 @@ def _prepare_search_context(
                   AND length(_se_trim(eid)) > 0
                   AND length(eid) <= {SEARCH_MAX_KEY_CHARS}
                   AND lkind IS NOT NULL
-                  AND lower(lkind) <> 'matching_alias'
-                  AND lbl IS NOT NULL
+                  AND lower(_se_trim(lkind)) <> 'matching_alias'
+                  AND lbl IS NOT NULL{lbl_exp_filter}
                 """
             )
             con.execute(
@@ -1251,6 +1258,12 @@ def _ensure_alias_enrichment(ctx: _PreparedSearchContext) -> None:
         ppl_id_e = _col_varchar(ctx.schemas["people"], "person_id")
         org_cname = _col_varchar(ctx.schemas["organizations"], "canonical_name")
         ppl_cname = _col_varchar(ctx.schemas["people"], "canonical_name")
+        lbl_cols = {str(r[0]).lower() for r in ctx.con.execute("DESCRIBE __labels_base").fetchall()}
+        alias_exp_filter = (
+            " AND COALESCE(TRY_CAST(TRIM(CAST(lbl_export_public AS VARCHAR)) AS BOOLEAN), FALSE) = TRUE"
+            if "lbl_export_public" in lbl_cols
+            else ""
+        )
         alias_path = ctx.spill_dir / "alias_enrichment.parquet"
         ctx.con.execute(
             f"""
@@ -1264,9 +1277,9 @@ def _ensure_alias_enrichment(ctx: _PreparedSearchContext) -> None:
                   AND length(_se_trim(eid)) > 0
                   AND length(eid) <= {SEARCH_MAX_KEY_CHARS}
                   AND lkind IS NOT NULL
-                  AND lower(lkind) NOT IN ('matching_alias', 'canonical')
+                  AND lower(_se_trim(lkind)) NOT IN ('matching_alias', 'canonical')
                   AND lbl IS NOT NULL
-                  AND length(eid || '@' || lkind || '@' || lbl || '@' || tenure_s) BETWEEN 1 AND {SEARCH_MAX_KEY_CHARS}
+                  AND length(eid || '@' || lkind || '@' || lbl || '@' || tenure_s) BETWEEN 1 AND {SEARCH_MAX_KEY_CHARS}{alias_exp_filter}
               ),
               ring1_names AS (
                 SELECT {org_id_e} AS eid, lower(_se_clean_text({org_cname})) AS cname_lower

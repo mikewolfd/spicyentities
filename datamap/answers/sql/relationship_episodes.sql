@@ -425,7 +425,14 @@ SELECT
   CASE WHEN MAX(date_precision) IS NULL THEN CAST(NULL AS VARCHAR)
        WHEN MIN(date_precision) = MAX(date_precision) THEN MAX(date_precision) ELSE 'mixed' END AS date_precision,
   MIN(validity_basis) AS date_basis,
-  COALESCE(MAX(last_observed_on), MAX(first_observed_on)) AS observed_at,
+  COALESCE(
+    MAX(CASE WHEN last_observed_on NOT IN (DATE '1753-01-01', DATE '1899-12-30', DATE '2099-12-31', DATE '9999-12-31')
+              AND last_observed_on <= CAST($as_of AS DATE)
+             THEN last_observed_on END),
+    MAX(CASE WHEN first_observed_on NOT IN (DATE '1753-01-01', DATE '1899-12-30', DATE '2099-12-31', DATE '9999-12-31')
+              AND first_observed_on <= CAST($as_of AS DATE)
+             THEN first_observed_on END)
+  ) AS observed_at,
   MIN(evidence_locator) AS evidence_locator,
   CASE WHEN MIN(ep_pub) = 1 THEN 'publishable' ELSE 'internal_evidence_only' END AS audience
 FROM islands

@@ -184,6 +184,66 @@ def read_zip_member_bounded(
     return bytes(buf)
 
 
+def _iter_decoded_lines(
+    raw_stream: io.BufferedReader,
+    *,
+    encoding: str,
+    fallback_encodings: tuple[str, ...],
+) -> Iterator[str]:
+    """Stream raw bytes into universal-newline lines (``\\r\\n``, ``\\n``, bare ``\\r``),
+    decoding each line strictly with ``encoding`` then ``fallback_encodings``."""
+    first_line = True
+    bom = b"\xef\xbb\xbf" if encoding.lower() in {"utf-8-sig", "utf_8_sig"} else b""
+    primary = "utf-8" if bom else encoding
+    encodings = (primary, *fallback_encodings)
+
+    def _decode_one(raw_line: bytes) -> str:
+        nonlocal first_line
+        if first_line:
+            first_line = False
+            if bom and raw_line.startswith(bom):
+                raw_line = raw_line[len(bom) :]
+        for enc in encodings:
+            try:
+                return raw_line.decode(enc, errors="strict")
+            except UnicodeDecodeError:
+                continue
+        raise UnicodeDecodeError(
+            primary,
+            raw_line,
+            0,
+            len(raw_line),
+            f"failed to decode ZIP member line with encodings {encodings}",
+        )
+
+    buf = bytearray()
+    while True:
+        chunk = raw_stream.read(_READ_CHUNK_BYTES)
+        if not chunk:
+            if buf:
+                yield _decode_one(bytes(buf))
+            return
+        buf.extend(chunk)
+        start = 0
+        n = len(buf)
+        while start < n:
+            idx_n = buf.find(b"\n", start)
+            idx_r = buf.find(b"\r", start)
+            if idx_n == -1 and idx_r == -1:
+                break
+            if idx_r != -1 and (idx_n == -1 or idx_r < idx_n):
+                if idx_r + 1 == n:
+                    # Wait for next chunk to distinguish bare \r from \r\n split across boundary.
+                    break
+                end = idx_r + 2 if buf[idx_r + 1] == 0x0A else idx_r + 1
+            else:
+                end = idx_n + 1
+            yield _decode_one(bytes(buf[start:end]))
+            start = end
+        if start > 0:
+            del buf[:start]
+
+
 @contextmanager
 def open_zip_member_bounded_text(
     zf: zipfile.ZipFile,
@@ -192,8 +252,14 @@ def open_zip_member_bounded_text(
     label: str,
     max_bytes: int = DEFAULT_MAX_MEMBER_BYTES,
     encoding: str = "utf-8-sig",
-) -> Iterator[io.TextIOBase]:
-    """Stream a ZIP member as text while enforcing a live decompressed byte ceiling."""
+    fallback_encodings: tuple[str, ...] = (),
+) -> Iterator[io.TextIOBase | Iterator[str]]:
+    """Stream a ZIP member as text while enforcing a live decompressed byte ceiling.
+
+    When ``fallback_encodings`` is provided, each raw line is decoded strictly using
+    ``encoding`` first and then each fallback codec in order (e.g. ``("cp1252", "latin-1")``),
+    preventing ``\\uFFFD`` replacement characters on valid Windows-1252 / Latin-1 exports.
+    """
     info = member if isinstance(member, zipfile.ZipInfo) else zf.getinfo(member)
     _validate_member_name(info.filename, label=label)
     if _is_zip_symlink(info):
@@ -206,8 +272,15 @@ def open_zip_member_bounded_text(
     with zf.open(info, "r") as raw_bin:
         bounded = _BoundedBinaryReader(raw_bin, max_bytes=max_bytes, label=f"{label}:{info.filename}")
         buffered = io.BufferedReader(bounded)
-        with io.TextIOWrapper(buffered, encoding=encoding, errors="replace", newline="") as txt:
-            yield txt
+        if fallback_encodings:
+            yield _iter_decoded_lines(
+                buffered,
+                encoding=encoding,
+                fallback_encodings=fallback_encodings,
+            )
+        else:
+            with io.TextIOWrapper(buffered, encoding=encoding, errors="replace", newline="") as txt:
+                yield txt
 
 
 def validate_xlsx_zip_bytes(

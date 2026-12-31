@@ -1441,16 +1441,15 @@ def test_v2_only_default_export_skips_v1_monoliths_verifies_and_measures_savings
     assert (out_v2 / "publication.v2.json").is_file()
 
     rel_v2 = out_v2 / manifest_v2["prefix"]
-    # Zero unsharded monolithic Parquets for all sharded tables present in the release!
+    # Small tables under shard_max_bytes coalesce to 1 single Parquet part (eliminating tiny-file sprawl);
+    # zero legacy publication.v1.json and zero monolithic search_entities/part-*.parquet!
     for tname in pp.SHARDED_TABLE_PARTITION_COLUMNS:
         if tname in manifest_v2["tables"] and manifest_v2["tables"][tname]["rows"] > 0:
-            assert not (rel_v2 / pp.PUBLIC_TABLE_MAP[tname].output_filename).exists(), (
-                f"Monolithic {tname}.parquet must not exist in default v2-only export"
-            )
-            assert manifest_v2["tables"][tname]["partitionKeys"] == [
-                pp.SHARDED_TABLE_PARTITION_COLUMNS[tname],
-                "shard_bucket",
-            ]
+            tentry = manifest_v2["tables"][tname]
+            assert tentry["bytes"] <= pp.DEFAULT_V2_SHARD_MAX_BYTES
+            assert tentry["partitionKeys"] == []
+            assert len(tentry["parts"]) == 1
+            assert (rel_v2 / pp.PUBLIC_TABLE_MAP[tname].output_filename).is_file()
     # Zero monolithic search_entities/part-*.parquet; only sharded source_id=*/shard_bucket=*/part-*.parquet!
     assert not list((rel_v2 / pp.SEARCH_ENTITIES_DIR).glob("part-*.parquet"))
     assert list((rel_v2 / pp.SEARCH_ENTITIES_DIR).rglob("part-*.parquet"))
@@ -1461,6 +1460,7 @@ def test_v2_only_default_export_skips_v1_monoliths_verifies_and_measures_savings
     # verify_export_dir passes 100% with zero false failures expecting publication.v1.json!
     verified = pp.verify_export_dir(out_v2)
     assert verified["audit"]["passed"] is True
+    assert verified["audit"]["searchEntitiesAudited"] is True
     v2_sha = verified["publicationV2Sha256"]
     assert verified["publicationSha256"] == v2_sha
 
@@ -1492,9 +1492,10 @@ def test_v2_only_default_export_skips_v1_monoliths_verifies_and_measures_savings
     )
     assert not (out_v68_v2 / "publication.v1.json").exists()
     assert (out_v68_v2 / "publication.v2.json").is_file()
-    rel_v68 = out_v68_v2 / man_v68_v2["prefix"]
     for tname in pp.SHARDED_TABLE_PARTITION_COLUMNS:
-        assert not (rel_v68 / pp.PUBLIC_TABLE_MAP[tname].output_filename).exists()
+        assert man_v68_v2["tables"][tname]["partitionKeys"] == []
+        assert len(man_v68_v2["tables"][tname]["parts"]) == 1
+    assert man_v68_v2["privacyAudit"]["searchEntitiesAudited"] is True
     assert pp.verify_export_dir(out_v68_v2)["audit"]["passed"] is True
 
     # 3. Compare total release bytes vs explicit dual v1+v2 baseline (emit_legacy_v1=True, emit_v2=True).

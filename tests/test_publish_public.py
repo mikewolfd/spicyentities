@@ -7,6 +7,7 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 from datetime import UTC, date, datetime
@@ -5539,6 +5540,357 @@ def test_v2_manifest_never_persists_when_final_audit_or_atomic_commit_fails(
             clean_base="https://data.spicygov.ai/spicyentities",
             max_shard_bytes=True,
             written_hashes={},
+        )
+
+
+def test_r2_tick4_matching_alias_sentinels_search_audit_and_coalescing(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Bugs 2, 3, 5, 6:
+    - matching_alias and export_public=False labels are stripped from public entity_labels and rejected by audit;
+    - searchEntitiesAudited is True on v2 sharded exports, and False fails closed when search_entities exists;
+    - temporal sentinels (1753-01-01, 1899-12-30, future observed_at) are scrubbed while keeping future valid_through;
+    - small tables coalesce to 1 part while production-scale tiny partitions coalesce to sorted shard_bucket parts.
+    """
+    from spicyentities.connectors._io import SENTINEL_DATES as IO_SENTINELS
+    from spicyentities.guards import SENTINEL_DATES as GUARD_SENTINELS
+
+    assert IO_SENTINELS == GUARD_SENTINELS
+
+    cat_dir, data_dir = _build_synthetic_catalog(tmp_path / "compiled")
+    # Inject matching_alias + export_public=False labels and 1753-01-01 / 1899-12-30 / future valid_through into compiled tables.
+    lbl_path = data_dir / "tables" / "linked" / "entity-labels.parquet"
+    lbl_tbl = pq.read_table(lbl_path)
+    pub_eid = lbl_tbl["entity_id"][0].as_py()
+    lbl_with_exp = lbl_tbl.append_column("export_public", pa.array([True] * lbl_tbl.num_rows, type=pa.bool_()))
+    extra_lbl = pa.table(
+        {
+            col: (
+                pa.array([pub_eid, pub_eid], type=lbl_with_exp.schema.field(col).type)
+                if col == "entity_id"
+                else pa.array(["matching_alias", "alias"], type=lbl_with_exp.schema.field(col).type)
+                if col == "label_kind"
+                else pa.array(["SECRET_MATCH_TOKEN", "HIDDEN_EXPORT_FALSE"], type=lbl_with_exp.schema.field(col).type)
+                if col == "label"
+                else pa.array([False, False], type=pa.bool_())
+                if col == "export_public"
+                else pa.array(
+                    [0, 0] if pa.types.is_integer(lbl_with_exp.schema.field(col).type) else ["0", "0"],
+                    type=lbl_with_exp.schema.field(col).type,
+                )
+                if col == "tenure"
+                else pa.array(["publishable", "publishable"], type=lbl_with_exp.schema.field(col).type)
+                if col == "audience"
+                else pa.nulls(2, type=lbl_with_exp.schema.field(col).type)
+            )
+            for col in lbl_with_exp.column_names
+        }
+    )
+    pq.write_table(pa.concat_tables([lbl_with_exp, extra_lbl]), lbl_path)
+
+    id_path = data_dir / "tables" / "linked" / "entity-identifiers.parquet"
+    id_tbl = pq.read_table(id_path)
+    id_rows = id_tbl.to_pylist()
+    id_rows[0]["valid_from"] = date(1753, 1, 1)
+    id_rows[0]["valid_through"] = date(2029, 1, 3)  # legitimate scheduled future term end -> preserved!
+    if len(id_rows) > 1:
+        id_rows[1]["valid_from"] = date(1899, 12, 30)
+    pq.write_table(pa.Table.from_pylist(id_rows, schema=id_tbl.schema), id_path)
+
+    # Refresh synthetic catalog digests after mutating entity-labels & entity-identifiers.
+    ddk_path = cat_dir / "catalog.ddk.json"
+    ddk_doc = json.loads(ddk_path.read_text(encoding="utf-8"))
+    for ver in ddk_doc["versions"]:
+        if ver["dataset"] == "linked/entity-labels":
+            ver["reference"]["value"]["sha256"] = _sha256_file(lbl_path)
+        elif ver["dataset"] == "linked/entity-identifiers":
+            ver["reference"]["value"]["sha256"] = _sha256_file(id_path)
+    ddk_path.write_text(json.dumps(ddk_doc, indent=2), encoding="utf-8")
+    lock_path = cat_dir / "catalog.lock.json"
+    lock_doc = json.loads(lock_path.read_text(encoding="utf-8"))
+    lock_doc["extensions"]["urn:ddk:catalog:output-set"][0]["sha256"] = _sha256_file(ddk_path)
+    lock_path.write_text(json.dumps(lock_doc, indent=2), encoding="utf-8")
+    summary_path = data_dir / "release-summary.json"
+    summary_doc = json.loads(summary_path.read_text(encoding="utf-8"))
+    summary_doc["lockSha256"] = _sha256_file(lock_path)
+    summary_path.write_text(json.dumps(summary_doc, indent=2), encoding="utf-8")
+
+    out_dir = tmp_path / "export_v2_tick4"
+    v2 = pp.export_public_release(cat_dir, out_dir, published_at="2026-12-30T00:00:00Z")
+    assert v2["privacyAudit"]["passed"] is True
+    assert v2["privacyAudit"]["searchEntitiesAudited"] is True
+    for tname in pp.SHARDED_TABLE_PARTITION_COLUMNS:
+        if tname in v2["tables"]:
+            assert v2["tables"][tname]["partitionKeys"] == []
+            assert len(v2["tables"][tname]["parts"]) == 1
+
+    # Verify exported entity_labels has zero matching_alias and zero export_public=False rows.
+    exp_lbl = pq.read_table(out_dir / v2["tables"]["entity_labels"]["path"])
+    assert "matching_alias" not in {str(v).strip().lower() for v in exp_lbl["label_kind"].to_pylist() if v is not None}
+    assert "SECRET_MATCH_TOKEN" not in exp_lbl["label"].to_pylist()
+    assert "HIDDEN_EXPORT_FALSE" not in exp_lbl["label"].to_pylist()
+
+    # Verify exported entity_identifiers scrubbed 1753-01-01 & 1899-12-30 while preserving 2029-01-03.
+    exp_ids = pq.read_table(out_dir / v2["tables"]["entity_identifiers"]["path"])
+    assert date(1753, 1, 1) not in exp_ids["valid_from"].to_pylist()
+    assert date(1899, 12, 30) not in exp_ids["valid_from"].to_pylist()
+    assert date(2029, 1, 3) in exp_ids["valid_through"].to_pylist()
+
+    # Planted negative control: injecting matching_alias into exported entity_labels fails audit fail-closed!
+    bad_lbl_dir = tmp_path / "bad_lbl_export"
+    shutil.copytree(out_dir, bad_lbl_dir)
+    bad_lbl_path = bad_lbl_dir / v2["tables"]["entity_labels"]["path"]
+    good_l = pq.read_table(bad_lbl_path)
+    planted_l = pa.concat_tables(
+        [
+            good_l,
+            good_l.slice(0, 1).set_column(
+                good_l.schema.get_field_index("label_kind"),
+                "label_kind",
+                pa.array(["matching_alias"], type=pa.string()),
+            ),
+        ]
+    )
+    pq.write_table(planted_l, bad_lbl_path)
+    with pytest.raises(pp.PrivacyAuditError, match="matching_alias"):
+        pp.audit_export_dir(bad_lbl_dir / v2["prefix"])
+
+    # Planted negative control: injecting 1753-01-01 into exported entity_identifiers fails audit fail-closed!
+    bad_date_dir = tmp_path / "bad_date_export"
+    shutil.copytree(out_dir, bad_date_dir)
+    bad_id_path = bad_date_dir / v2["tables"]["entity_identifiers"]["path"]
+    good_id = pq.read_table(bad_id_path)
+    planted_id = good_id.set_column(
+        good_id.schema.get_field_index("valid_from"),
+        "valid_from",
+        pa.array([date(1753, 1, 1)] + good_id["valid_from"].to_pylist()[1:], type=pa.date32()),
+    )
+    pq.write_table(planted_id, bad_id_path)
+    with pytest.raises(pp.PrivacyAuditError, match="sentinel date"):
+        pp.audit_export_dir(bad_date_dir / v2["prefix"])
+
+    # Planted negative control: relationship_episodes.observed_at > as_of (2099-12-31) scrubbed & rejected by audit!
+    ep_tbl = pa.table(
+        {
+            "relationship_key": ["k1", "k2"],
+            "as_of": pa.array([date(2026, 12, 30), date(2026, 12, 30)], type=pa.date32()),
+            "observed_at": pa.array([date(2099, 12, 31), date(2026, 12, 1)], type=pa.date32()),
+        }
+    )
+    scrubbed_ep = pp._scrub_public_temporal_sentinels(ep_tbl, table_name="relationship_episodes", release_as_of=date(2026, 12, 30))
+    assert scrubbed_ep["observed_at"].to_pylist() == [None, date(2026, 12, 1)]
+    assert pp._temporal_sentinel_violations(ep_tbl, table_name="relationship_episodes", label="ep", release_as_of=date(2026, 12, 30))
+
+    # Planted negative control: leaked non-publishable row in v2 search_entities fails audit fail-closed!
+    bad_se_dir = tmp_path / "bad_se_export"
+    shutil.copytree(out_dir, bad_se_dir)
+    se_part = bad_se_dir / v2["searchEntities"]["parts"][0]["path"]
+    se_tbl = pq.read_table(se_part)
+    se_bad = pa.concat_tables(
+        [
+            se_tbl,
+            se_tbl.slice(0, 1).set_column(
+                se_tbl.schema.get_field_index("entity_id"),
+                se_tbl.schema.field("entity_id"),
+                pa.array(["org:deadbeefdeadbeef"], type=pa.string()),
+            ),
+        ]
+    )
+    pq.write_table(se_bad, se_part)
+    with pytest.raises(pp.PrivacyAuditError):
+        pp.audit_export_dir(bad_se_dir / v2["prefix"])
+
+    # Planted negative control: searchEntities present with searchEntitiesAudited=False fails closed in export_public_release and ddk_sidecar!
+    from spicyentities import ddk_sidecar as ds
+
+    bad_man = json.loads((out_dir / "publication.v2.json").read_text(encoding="utf-8"))
+    bad_man["privacyAudit"]["searchEntitiesAudited"] = False
+    bad_man_path = tmp_path / "bad_pub_v2.json"
+    bad_man_path.write_text(json.dumps(bad_man), encoding="utf-8")
+    with pytest.raises(ds.SidecarError, match="searchEntitiesAudited"):
+        ds.load_publication_manifest(publication_manifest=bad_man_path)
+
+    orig_audit = pp.audit_export_dir
+
+    def _lie_unaudited(rel_dir: Path, **kwargs: Any) -> dict[str, Any]:
+        rep = orig_audit(rel_dir, **kwargs)
+        return {**rep, "searchEntitiesAudited": False}
+
+    monkeypatch.setattr(pp, "audit_export_dir", _lie_unaudited)
+    with pytest.raises(pp.PrivacyAuditError, match="searchEntitiesAudited"):
+        pp.export_public_release(cat_dir, tmp_path / "lie_unaudited", published_at="2026-12-30T00:00:00Z")
+    monkeypatch.undo()
+
+    # Bug 6: production-scale shard cap with tiny domain partitions coalesces into sorted shard_bucket parts (0 tiny dom files!).
+    n_big = 200
+    big_rel = pa.table(
+        {
+            "relationship_type": pa.array([f"rare_{i % 20:02d}" for i in range(n_big)], type=pa.string()),
+            "subject_entity_id": pa.array([f"person:{i:016x}" for i in range(n_big)], type=pa.string()),
+            "object_entity_id": pa.array([f"org:{i:016x}" for i in range(n_big)], type=pa.string()),
+            "relationship_key": pa.array([f"k:{i:08d}" for i in range(n_big)], type=pa.string()),
+            "audience": pa.array(["publishable"] * n_big, type=pa.string()),
+        }
+    )
+    shard_res = pp._write_sharded_public_table(
+        big_rel,
+        table_name="projected_relationships",
+        domain_col="relationship_type",
+        sort_keys=("relationship_type", "relationship_key"),
+        release_dir=tmp_path / "coalesced_shards",
+        rel_prefix="releases/coalesced",
+        clean_base="https://data.spicygov.ai/spicyentities",
+        max_shard_bytes=pp.DEFAULT_V2_SHARD_MAX_BYTES,
+        written_hashes={},
+    )
+    assert shard_res["partitionKeys"] == ["shard_bucket"]
+    assert len(shard_res["parts"]) == 1
+    assert shard_res["rows"] == n_big
+    assert shard_res["parts"][0]["partitionValues"] == {"shard_bucket": "00"}
+
+
+def test_r2_tick4_review_regressions_p0_3_and_p1_1_3_4(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """PR #24 review regressions:
+    - P0-3: entity_identifiers future observed_at scrubbed using peeked as_of; timestamp[UTC] & ISO-string 1753-01-01 caught;
+    - P1-1: mixed-size table (one >= 1 MiB domain + one tiny tail) preserves [domain_col, 'shard_bucket'];
+    - P1-3: build_search_entities_table & search_export reject ' matching_alias ', export_public=False, and export_public='';
+    - P1-4: verify_export_dir rejects tampered privacyAudit & dual v1+v2 fails closed on searchEntitiesAudited=False.
+    """
+    from spicyentities.search_export import write_search_entities_duckdb
+
+    # P0-3: timestamp[us, tz=UTC] and ISO string 1753-01-01 + future observed_at scrubbed cleanly!
+    id_mixed = pa.table(
+        {
+            "valid_from": pa.array(
+                [datetime(1753, 1, 1, tzinfo=UTC), datetime(2020, 5, 1, tzinfo=UTC)],
+                type=pa.timestamp("us", tz="UTC"),
+            ),
+            "valid_through": pa.array(["1753-01-01", "2029-01-03"], type=pa.string()),
+            "observed_at": pa.array([date(2028, 5, 1), date(2026, 12, 1)], type=pa.date32()),
+        }
+    )
+    scrubbed = pp._scrub_public_temporal_sentinels(
+        id_mixed, table_name="entity_identifiers", release_as_of=date(2026, 12, 6)
+    )
+    assert scrubbed["valid_from"].to_pylist()[0] is None
+    assert scrubbed["valid_from"].to_pylist()[1] == datetime(2020, 5, 1, tzinfo=UTC)
+    assert scrubbed["valid_through"].to_pylist() == [None, "2029-01-03"]
+    assert scrubbed["observed_at"].to_pylist() == [None, date(2026, 12, 1)]
+    assert len(pp._temporal_sentinel_violations(id_mixed, table_name="entity_identifiers", label="ids", release_as_of=date(2026, 12, 6))) == 3
+
+    # P0-3 end-to-end: export_public_release peeks person_crosswalk.as_of (2026-12-06) before scrubbing entity_identifiers.observed_at!
+    cat_dir, data_dir = _build_synthetic_catalog(tmp_path / "compiled_p03")
+    id_path = data_dir / "tables" / "linked" / "entity-identifiers.parquet"
+    id_orig = pq.read_table(id_path)
+    id_with_obs = id_orig.append_column(
+        "observed_at", pa.array([date(2028, 5, 1)] + [date(2026, 12, 1)] * (id_orig.num_rows - 1), type=pa.date32())
+    )
+    pq.write_table(id_with_obs, id_path)
+    ddk_path = cat_dir / "catalog.ddk.json"
+    ddk_doc = json.loads(ddk_path.read_text(encoding="utf-8"))
+    for ver in ddk_doc["versions"]:
+        if ver["dataset"] == "linked/entity-identifiers":
+            ver["reference"]["value"]["sha256"] = _sha256_file(id_path)
+    ddk_path.write_text(json.dumps(ddk_doc, indent=2), encoding="utf-8")
+    lock_path = cat_dir / "catalog.lock.json"
+    lock_doc = json.loads(lock_path.read_text(encoding="utf-8"))
+    lock_doc["extensions"]["urn:ddk:catalog:output-set"][0]["sha256"] = _sha256_file(ddk_path)
+    lock_path.write_text(json.dumps(lock_doc, indent=2), encoding="utf-8")
+    summary_path = data_dir / "release-summary.json"
+    summary_doc = json.loads(summary_path.read_text(encoding="utf-8"))
+    summary_doc["lockSha256"] = _sha256_file(lock_path)
+    summary_path.write_text(json.dumps(summary_doc, indent=2), encoding="utf-8")
+    out_p03 = tmp_path / "out_p03"
+    v2_p03 = pp.export_public_release(cat_dir, out_p03, published_at="2026-12-30T00:00:00Z")
+    out_ids_p03 = pq.read_table(out_p03 / v2_p03["tables"]["entity_identifiers"]["path"])
+    assert date(2028, 5, 1) not in out_ids_p03["observed_at"].to_pylist()
+    assert pp.verify_export_dir(out_p03)["audit"]["passed"] is True
+
+    # P1-1: mixed-size table (one >= 1 MiB incompressible partition + one tiny 5-row tail) keeps [domain_col, 'shard_bucket']!
+    n_big = 20_000
+    payloads = [
+        hashlib.sha256(f"a-{i}".encode()).hexdigest()
+        + hashlib.sha256(f"b-{i}".encode()).hexdigest()
+        + hashlib.sha256(f"c-{i}".encode()).hexdigest()
+        for i in range(n_big)
+    ] + ["tiny"] * 5
+    doms = ["big_pred"] * n_big + ["rare_tail"] * 5
+    mixed = pa.table(
+        {
+            "relationship_type": pa.array(doms, type=pa.string()),
+            "relationship_key": pa.array([f"k:{i:08d}" for i in range(n_big + 5)], type=pa.string()),
+            "role_detail": pa.array(payloads, type=pa.string()),
+            "audience": pa.array(["publishable"] * (n_big + 5), type=pa.string()),
+        }
+    )
+    mixed_res = pp._write_sharded_public_table(
+        mixed,
+        table_name="projected_relationships",
+        domain_col="relationship_type",
+        sort_keys=("relationship_type", "relationship_key"),
+        release_dir=tmp_path / "mixed_shards",
+        rel_prefix="releases/mixed",
+        clean_base="https://data.spicygov.ai/spicyentities",
+        max_shard_bytes=pp.DEFAULT_V2_SHARD_MAX_BYTES,
+        written_hashes={},
+    )
+    assert mixed_res["partitionKeys"] == ["relationship_type", "shard_bucket"]
+    assert {p["partitionValues"]["relationship_type"] for p in mixed_res["parts"]} == {"big_pred", "rare_tail"}
+
+    # P1-3: ' matching_alias ', export_public='false', and export_public='' fail closed in BOTH builders!
+    orgs_s = pa.table({"org_id": ["org:0000000000000001"], "canonical_name": ["Acme"], "audience": ["publishable"]})
+    ppl_s = pa.table({"person_id": ["person:0000000000000001"], "canonical_name": ["Ada"], "audience": ["publishable"]})
+    lbl_s = pa.table(
+        {
+            "entity_id": ["org:0000000000000001"] * 4,
+            "label_kind": [" matching_alias ", "alias", "alias", "alias"],
+            "label": ["PAD_MATCH", "EXP_FALSE", "EXP_EMPTY", "KEEP_ME"],
+            "tenure": [0, 0, 0, 0],
+            "export_public": ["true", "false", "", "true"],
+        }
+    )
+    built_se, _ = pp.build_search_entities_table(orgs_s, lbl_s, ppl_s)
+    lbl_rows_py = [r["label"] for r in built_se.to_pylist() if r["source_id"] == "entity_labels"]
+    assert lbl_rows_py == ["KEEP_ME"]
+    se_duck = write_search_entities_duckdb(orgs_s, lbl_s, ppl_s, tmp_path / "se_duck_p13")
+    duck_lbls = [r["label"] for r in pq.read_table(se_duck["path"]).to_pylist() if r["source_id"] == "entity_labels"]
+    assert duck_lbls == ["KEEP_ME"]
+
+    # P1-4: verify_export_dir rejects tampered privacyAudit; dual v1+v2 rejects searchEntitiesAudited=False!
+    tampered_v2_dir = tmp_path / "tampered_v2"
+    shutil.copytree(out_p03, tampered_v2_dir)
+    v2_doc = json.loads((tampered_v2_dir / "publication.v2.json").read_text(encoding="utf-8"))
+    v2_doc["privacyAudit"] = {"passed": False, "searchEntitiesAudited": False}
+    (tampered_v2_dir / "publication.v2.json").write_text(json.dumps(v2_doc), encoding="utf-8")
+    with pytest.raises(pp.PrivacyAuditError, match="passed"):
+        pp.verify_export_dir(tampered_v2_dir)
+
+    v2_doc["privacyAudit"] = {"passed": True, "searchEntitiesAudited": False}
+    (tampered_v2_dir / "publication.v2.json").write_text(json.dumps(v2_doc), encoding="utf-8")
+    with pytest.raises(pp.PrivacyAuditError, match="searchEntitiesAudited"):
+        pp.verify_export_dir(tampered_v2_dir)
+
+    orig_audit = pp.audit_export_dir
+    dual_calls = 0
+
+    def _dual_lie_unaudited(rel_dir: Path, **kwargs: Any) -> dict[str, Any]:
+        nonlocal dual_calls
+        dual_calls += 1
+        rep = orig_audit(rel_dir, **kwargs)
+        return {**rep, "searchEntitiesAudited": False} if dual_calls == 2 else rep
+
+    monkeypatch.setattr(pp, "audit_export_dir", _dual_lie_unaudited)
+    with pytest.raises(pp.PrivacyAuditError, match="searchEntitiesAudited"):
+        pp.export_public_release(
+            cat_dir,
+            tmp_path / "dual_lie",
+            published_at="2026-12-30T00:00:00Z",
+            emit_v2=True,
+            emit_legacy_v1=True,
         )
 
 

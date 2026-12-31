@@ -180,7 +180,7 @@ def test_full_367_challenge_corpus_zero_false_merges_and_hard_positives() -> Non
     assert false_merges == [], f"False merges detected on challenge.jsonl: {false_merges}"
     assert result.manifest.matcher_version == MATCHER_VERSION
     installed = version("spicy-docs-persons")
-    assert installed == "0.1.5"
+    assert installed == "0.1.7"
     assert result.manifest.normalizer_version.startswith(f"spicy-docs-persons@{installed}:")
     assert result.manifest.term_frequency_adjustments is True
     assert result.manifest.input_left_count == 726
@@ -609,6 +609,7 @@ def test_train_em_small_dataset_fallback_and_deterministic_em_training() -> None
     [
         ("M[aría] Q. de la Prueba, U.S.D.J.", "maria", "q", "de la prueba"),
         ("Łucja van der Voorbeeld", "lucja", "", "van der voorbeeld"),
+        ("Judge, Alex, District Court", "alex", "", "judge"),
     ],
 )
 def test_matcher_preserves_full_given_name_and_surname_particles(
@@ -700,6 +701,7 @@ def test_spicy_docs_persons_default_normalizer_and_guards() -> None:
     # Non-person / placeholder / org names refused by hard cannot-link guard.
     for bad in (
         "UNKNOWN", "N/A", "N/A N/A", "Acme LLC", "Example County School District", "Committee to Elect John Smith",
+        "Judge, Civil Division, District Court", "Hon. Per Curiam", "Seat Vacant", "Position To Be Filled",
     ):
         parsed_bad = default_norm.normalize(bad)
         assert parsed_bad.is_non_person is True, f"Expected non-person flag for {bad!r}"

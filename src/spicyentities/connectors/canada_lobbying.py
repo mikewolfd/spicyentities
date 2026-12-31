@@ -1151,7 +1151,7 @@ class CanadaLobbyingConnector:
                                 object_mention_text=None,
                                 valid_from=eff_dt,
                                 valid_through=end_dt,
-                                first_observed_on=first_obs,
+                                first_observed_on=_bounded_first_observed(eff_dt, ctx.as_of),
                                 last_observed_on=_bounded_last_observed(eff_dt, end_dt, ctx.as_of),
                                 role_detail=f"jurisdiction=CA-FED;beneficiary_type={bnf_type}",
                                 evidence_locator=ev_locator,
@@ -1246,6 +1246,7 @@ class CanadaLobbyingConnector:
                     GROUP BY subject_system, subject_identifier, object_identifier
                     """
                 )
+                as_of_days = _date_to_days(ctx.as_of)
                 sql_con.execute(
                     """
                     INSERT INTO rel_stage (
@@ -1280,7 +1281,10 @@ class CanadaLobbyingConnector:
                         s.object_mention_text,
                         k.min_valid_from,
                         k.max_valid_through,
-                        k.min_valid_from,
+                        CASE
+                            WHEN k.min_valid_from IS NOT NULL AND k.min_valid_from > ? THEN ?
+                            ELSE k.min_valid_from
+                        END,
                         k.max_last_obs,
                         k.obs_count,
                         'jurisdiction=CA-FED;channel=registration_target_institution',
@@ -1290,7 +1294,7 @@ class CanadaLobbyingConnector:
                     FROM reg_inst_agg_keys AS k
                     JOIN reg_inst_stage AS s ON s.seq = k.first_seq
                     """,
-                    (seq_num,),
+                    (seq_num, as_of_days, as_of_days),
                 )
                 added_inst = sql_con.execute("SELECT COUNT(*) FROM reg_inst_agg_keys").fetchone()[0]
                 seq_num += int(added_inst)

@@ -1025,7 +1025,8 @@ def test_wave3b_bare_cr_universal_newlines_and_canada_future_comm_clamping(tmp_p
             rows = list(csv.reader(txt))
     assert rows == [["a", "b"], ["1", "Montréal"], ["2", "Québec"]]
 
-    # P2-1: future eff_dt (2099-12-31) and future COMM_DATE (2099-12-31) clamp first/last_observed_on <= as_of!
+    # P2-1 + P0-R2 + P1-R2: future eff_dt/comm_dt (2099-12-31) clamp first/last_observed_on <= as_of,
+    # and beneficiary after a 2099-12-31 primary row uses its own registration eff_dt (2015-01-01), NOT stale first_obs!
     reg_zip = tmp_path / "future_reg.zip"
     with zipfile.ZipFile(reg_zip, "w") as zf:
         zf.writestr(
@@ -1037,8 +1038,20 @@ def test_wave3b_bare_cr_universal_newlines_and_canada_future_comm_clamping(tmp_p
             "CLIENT_ORG_CORP_NUM,EN_CLIENT_ORG_CORP_NM_AN,FR_CLIENT_ORG_CORP_NM,"
             "CLIENT_ORG_CORP_ADDRESS_ADRESSE_CLIENT_ORG_CORP,CLIENT_ORG_CORP_TEL,CLIENT_ORG_CORP_FAX,"
             "EFFECTIVE_DATE_VIGUEUR,END_DATE_FIN,POSTED_DATE_PUBLICATION\n"
+            "910000,1,910000-1,V1,Hist Firm Inc.,null,null,null,null,910000,Hist,Ada,null,null,null,"
+            "410000,51000,Hist Client Inc.,null,null,null,null,2015-01-01,2016-01-01,2015-01-02\n"
             "910001,1,910001-1,V1,Future Firm Inc.,null,null,null,null,910001,Test,Ada,null,null,null,"
             "410001,51001,Future Client Inc.,null,null,null,null,2099-12-31,2099-12-31,2099-12-31\n",
+        )
+        zf.writestr(
+            "Registration_BeneficiariesExport.csv",
+            "REG_ID_ENR,BNF_TYPE,EN_BNF_NM_AN,FR_BNF_NM,STREET_RUE_1,STREET_RUE_2,CITY_VILLE,POST_CODE_POSTAL,PROV_STATE_PROV_ETAT,COUNTRY_PAYS\n"
+            "910000,3,Hist Parent Corp.,null,null,null,Toronto,null,ON,CAN\n",
+        )
+        zf.writestr(
+            "Registration_GovernmentInstExport.csv",
+            "REG_ID_ENR,INSTITUTION\n"
+            "910001,Health Canada\n",
         )
     comm_zip = tmp_path / "future_comm.zip"
     with zipfile.ZipFile(comm_zip, "w") as zf:
@@ -1064,8 +1077,17 @@ def test_wave3b_bare_cr_universal_newlines_and_canada_future_comm_clamping(tmp_p
             },
         )
     )
-    assert out.rel_claim.num_rows >= 2
-    for r in out.rel_claim.to_pylist():
+    rels = out.rel_claim.to_pylist()
+    assert len(rels) >= 4
+    for r in rels:
         assert r["first_observed_on"] <= as_of
         assert r["last_observed_on"] <= as_of
         assert r["first_observed_on"] <= r["last_observed_on"]
+    bnf_rels = [r for r in rels if "beneficiary_type=3" in (r["role_detail"] or "")]
+    assert len(bnf_rels) == 1
+    assert bnf_rels[0]["first_observed_on"] == date(2015, 1, 1)
+    assert bnf_rels[0]["last_observed_on"] == date(2016, 1, 1)
+    reg_inst_rels = [r for r in rels if "channel=registration_target_institution" in (r["role_detail"] or "")]
+    assert len(reg_inst_rels) == 1
+    assert reg_inst_rels[0]["first_observed_on"] == as_of
+    assert reg_inst_rels[0]["last_observed_on"] == as_of

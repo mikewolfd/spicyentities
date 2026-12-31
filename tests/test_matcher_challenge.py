@@ -180,7 +180,7 @@ def test_full_367_challenge_corpus_zero_false_merges_and_hard_positives() -> Non
     assert false_merges == [], f"False merges detected on challenge.jsonl: {false_merges}"
     assert result.manifest.matcher_version == MATCHER_VERSION
     installed = version("spicy-docs-persons")
-    assert installed == "0.1.7"
+    assert installed == "0.1.8"
     assert result.manifest.normalizer_version.startswith(f"spicy-docs-persons@{installed}:")
     assert result.manifest.term_frequency_adjustments is True
     assert result.manifest.input_left_count == 726

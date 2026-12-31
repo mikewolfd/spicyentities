@@ -946,3 +946,65 @@ def test_canada_ocl_preserves_open_ended_null_valid_through_and_scratch_symlink_
     big_xlsx.write_bytes(b"X" * 2_048)
     with pytest.raises(ValueError, match="XLSX file byte size exceeds cap"):
         open_bounded_xlsx(big_xlsx, label="test_size_cap", max_total_bytes=1_024)
+
+
+def test_canada_lobbying_decodes_utf8_cp1252_and_latin1_french_names_without_replacement_char(
+    tmp_path: Path,
+) -> None:
+    """Bug 1 & Bug 5: French accented names in UTF-8, cp1252, and mixed rows emit zero U+FFFD,
+    and future sentinel end dates never leak into last_observed_on."""
+    conn = CanadaLobbyingConnector()
+    reg_zip = tmp_path / "ca_french_mixed.zip"
+    primary_header = (
+        "REG_ID_ENR,REG_TYPE_ENR,REG_NUM_ENR,VERSION_CODE,EN_FIRM_NM_FIRME_AN,FR_FIRM_NM_FIRME,"
+        "FIRM_ADDRESS_ADRESSE_FIRME,FIRM_TEL_FIRME,FIRM_FAX_FIRME,RGSTRNT_NUM_DECLARANT,"
+        "RGSTRNT_LAST_NM_DCLRNT,RGSTRNT_1ST_NM_PRENOM_DCLRNT,RGSTRNT_ADDRESS_ADRESSE_DCLRNT,"
+        "RGSTRNT_TEL_DCLRNT,RGSTRNT_FAX_DCLRNT,CLIENT_ORG_CORP_PROFIL_ID_PROFIL_CLIENT_ORG_CORP,"
+        "CLIENT_ORG_CORP_NUM,EN_CLIENT_ORG_CORP_NM_AN,FR_CLIENT_ORG_CORP_NM,"
+        "CLIENT_ORG_CORP_ADDRESS_ADRESSE_CLIENT_ORG_CORP,CLIENT_ORG_CORP_TEL,CLIENT_ORG_CORP_FAX,"
+        "EFFECTIVE_DATE_VIGUEUR,END_DATE_FIN,POSTED_DATE_PUBLICATION\n"
+    )
+    row_cp1252 = (
+        "900001,1,800001-1,V1,Bélanger & Côté Consulting,Cabinet Bélanger,123 RUE SECRET,"
+        "514-555-0101,514-555-0102,800001,Généreux,François,456 SECRET,514-555-0103,514-555-0104,"
+        "300001,40001,Montréal Santé Inc.,null,789 SECRET,514-555-0105,514-555-0106,"
+        "2024-01-01,2099-12-31,2024-01-02\n"
+    )
+    row_utf8 = (
+        "900002,1,800002-1,V1,Groupe Éric d’Orléans,null,123 RUE SECRET,"
+        "514-555-0201,514-555-0202,800002,Côté,Éric,456 SECRET,514-555-0203,514-555-0204,"
+        "300002,40002,Société Québécoise Inc.,null,789 SECRET,514-555-0205,514-555-0206,"
+        "2024-03-01,null,2024-03-02\n"
+    )
+    # Mix a Windows-1252 row (with single-byte accents) and a UTF-8 row (with multi-byte accents + smart quote).
+    primary_bytes = primary_header.encode("utf-8") + row_cp1252.encode("cp1252") + row_utf8.encode("utf-8")
+    consult_header = (
+        "RGSTRNT_NUM_DECLARANT,CLIENT_ORG_CORP_PROFIL_ID_PROFIL_CLIENT_ORG_CORP,LBBYST_ID_LBBYST,"
+        "LBBYST_LAST_NM_LBBYST,LBBYST_1ST_NM_PRENOM_LBBYST,DPOH_IND_TCPD,POH_IND_TCP\n"
+    )
+    consult_row = "800001,300001,990001,Bélanger,François,N,N\n"
+    with zipfile.ZipFile(reg_zip, "w") as zf:
+        zf.writestr("Registration_PrimaryExport.csv", primary_bytes)
+        zf.writestr("Registration_ConsultantLobbyistsExport.csv", consult_header.encode("utf-8") + consult_row.encode("latin-1"))
+
+    out = conn.extract(
+        ConnectorContext(
+            as_of=date(2026, 12, 25),
+            base_tables={},
+            scratch_dir=tmp_path / "scratch_fr",
+            input_pins={"canada_ocl_registrations": _pin_file(reg_zip, "canada_ocl_registrations")},
+        )
+    )
+    # Zero U+FFFD anywhere across every emitted table!
+    assert not _output_contains_text(out, "\ufffd")
+    names = {r["canonical_name"] for r in out.entity_obs.to_pylist()}
+    assert "François Généreux" in names
+    assert "François Bélanger" in names
+    assert "Éric Côté" in names
+    assert "Bélanger & Côté Consulting" in names
+    assert "Montréal Santé Inc." in names
+    assert "Groupe Éric d\u2019Orléans" in names
+    assert "Société Québécoise Inc." in names
+    # Future sentinel END_DATE_FIN=2099-12-31 must NOT leak into last_observed_on!
+    for r in out.rel_claim.to_pylist():
+        assert r["last_observed_on"] <= date(2026, 12, 25)

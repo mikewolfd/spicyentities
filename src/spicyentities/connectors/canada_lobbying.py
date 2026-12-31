@@ -353,6 +353,15 @@ def _normalize_country_iso2(raw: str) -> str:
     return "CA"
 
 
+def _bounded_last_observed(eff_dt: date, end_dt: date | None, as_of: date) -> date:
+    """Derive ``last_observed_on`` without leaking future/sentinel ``end_dt`` values."""
+    if eff_dt > as_of:
+        return eff_dt
+    if end_dt is None or end_dt <= eff_dt:
+        return eff_dt
+    return min(end_dt, as_of)
+
+
 def _iter_zip_csv_indexed(
     zf: zipfile.ZipFile,
     target_basename: str,
@@ -369,7 +378,13 @@ def _iter_zip_csv_indexed(
             break
     if target_info is None:
         return
-    with open_zip_member_bounded_text(zf, target_info, label=label) as txt:
+    with open_zip_member_bounded_text(
+        zf,
+        target_info,
+        label=label,
+        encoding="utf-8-sig",
+        fallback_encodings=("cp1252", "latin-1"),
+    ) as txt:
         _ensure_csv_field_size_limit()
         reader = csv.reader(txt)
         header = next(reader, None)
@@ -820,7 +835,7 @@ class CanadaLobbyingConnector:
                         end_dt = _parse_ocl_date(_idx_cell(row, idx_map.get("END_DATE_FIN")))
                         if end_dt is not None and end_dt < eff_dt:
                             end_dt = None
-                        last_obs = max(eff_dt, end_dt) if end_dt is not None else eff_dt
+                        last_obs = _bounded_last_observed(eff_dt, end_dt, ctx.as_of)
 
                         loc_meta: dict[str, Any] = {
                             "jurisdiction": "CA-FED",
@@ -1053,7 +1068,7 @@ class CanadaLobbyingConnector:
                                     valid_from=t_from,
                                     valid_through=t_to,
                                     first_observed_on=t_from,
-                                    last_observed_on=max(t_from, t_to) if t_to else t_from,
+                                    last_observed_on=_bounded_last_observed(t_from, t_to, ctx.as_of),
                                     role_detail=";".join(p for p in detail_parts if p)[:500],
                                     evidence_locator=ev_locator,
                                     assertion_basis="publisher_stated",
@@ -1132,7 +1147,7 @@ class CanadaLobbyingConnector:
                                 valid_from=eff_dt,
                                 valid_through=end_dt,
                                 first_observed_on=eff_dt,
-                                last_observed_on=max(eff_dt, end_dt) if end_dt else eff_dt,
+                                last_observed_on=_bounded_last_observed(eff_dt, end_dt, ctx.as_of),
                                 role_detail=f"jurisdiction=CA-FED;beneficiary_type={bnf_type}",
                                 evidence_locator=ev_locator,
                                 assertion_basis="publisher_stated",
@@ -1194,7 +1209,7 @@ class CanadaLobbyingConnector:
                                 inst,
                                 _date_to_days(eff_dt),
                                 _date_to_days(end_dt),
-                                _date_to_days(max(eff_dt, end_dt) if end_dt else eff_dt),
+                                _date_to_days(_bounded_last_observed(eff_dt, end_dt, ctx.as_of)),
                                 ev_locator,
                                 pin_sha,
                             )

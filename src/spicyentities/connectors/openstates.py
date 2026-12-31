@@ -513,6 +513,103 @@ def _probe_base_external_people(
         con.close()
 
 
+_FEC_CANDIDATE_STATE_RE = re.compile(r"^[HSP][0-9]([A-Z]{2})[A-Z0-9]+$")
+
+
+def _probe_base_name_birth_year_legislators(
+    base_tables: Mapping[str, Path],
+) -> dict[tuple[str, int], list[dict[str, Any]]]:
+    """Index redirect-free, non-judicial publishable base ``legislator`` rows by ``(normalized_name, birth_year)``.
+
+    Used solely as a conservative fallback when an OpenStates ``state_legislator`` record lacks an
+    external-ID match yet shares exact ``(normalized_name, birth_year)`` (and compatible state when
+    state evidence exists via ``fec_candidate`` IDs) with a unique Congress ``legislator`` row.
+    """
+    people_path = base_tables.get("linked/people")
+    ids_path = base_tables.get("linked/entity-identifiers")
+    if (
+        not people_path
+        or not ids_path
+        or not Path(people_path).is_file()
+        or not Path(ids_path).is_file()
+    ):
+        return {}
+    con = _open_duckdb()
+    try:
+        _register_parquet_literal(con, "b_people", Path(people_path))
+        _register_parquet_literal(con, "b_ids", Path(ids_path))
+        p_cols = {str(r[0]).lower() for r in con.execute("DESCRIBE b_people").fetchall()}
+        if "birth_year" not in p_cols or "normalized_name" not in p_cols:
+            return {}
+        rows = con.execute(
+            """
+            WITH judicial_people AS (
+                SELECT person_id FROM b_people
+                WHERE primary_role IN ('judge', 'non_article_iii_judge')
+                UNION
+                SELECT person_id FROM b_ids
+                WHERE entity_kind = 'person'
+                  AND person_id IS NOT NULL
+                  AND source_system IN ('fjc', 'courtlistener_person', 'scdb_justice')
+            )
+            SELECT p.person_id, p.normalized_name, p.birth_year,
+                   prim.source_system AS prim_sys, prim.source_identifier AS prim_id
+            FROM b_people AS p
+            JOIN b_ids AS prim
+              ON prim.person_id = p.person_id
+             AND prim.entity_kind = 'person'
+             AND prim.is_primary = TRUE
+            WHERE p.primary_role = 'legislator'
+              AND p.status IN ('active', 'inactive')
+              AND p.audience = 'publishable'
+              AND p.birth_year IS NOT NULL
+              AND p.normalized_name IS NOT NULL
+              AND TRIM(p.normalized_name) <> ''
+              AND p.person_id NOT IN (SELECT person_id FROM judicial_people)
+            ORDER BY p.person_id ASC, prim.source_system ASC, prim.source_identifier ASC
+            """
+        ).fetchall()
+        states_by_pid: dict[str, set[str]] = {}
+        for pid_s, fec_id in con.execute(
+            """
+            SELECT person_id, source_identifier
+            FROM b_ids
+            WHERE entity_kind = 'person'
+              AND person_id IS NOT NULL
+              AND source_system = 'fec_candidate'
+            """
+        ).fetchall():
+            if not pid_s or not fec_id:
+                continue
+            m = _FEC_CANDIDATE_STATE_RE.fullmatch(str(fec_id).strip().upper())
+            if m and m.group(1) not in {"US", "00"}:
+                states_by_pid.setdefault(str(pid_s), set()).add(m.group(1))
+        out: dict[tuple[str, int], list[dict[str, Any]]] = {}
+        seen_pids: set[str] = set()
+        for pid, norm_name, byear, prim_sys, prim_id in rows:
+            pid_s = str(pid)
+            if pid_s in seen_pids:
+                continue
+            seen_pids.add(pid_s)
+            norm_s = normalize_name(str(norm_name))
+            if len(norm_s.split()) < 2:
+                continue
+            key = (norm_s, int(byear))
+            out.setdefault(key, []).append(
+                {
+                    "person_id": pid_s,
+                    "normalized_name": norm_s,
+                    "birth_year": int(byear),
+                    "primary_system": str(prim_sys),
+                    "primary_identifier": str(prim_id),
+                    "states": frozenset(states_by_pid.get(pid_s, ())),
+                }
+            )
+        return out
+    finally:
+        con.close()
+
+
 def _surname_compatible(name_a: str, name_b: str) -> bool:
     return _single_name_pair_compatible(name_a, name_b)
 
@@ -592,6 +689,7 @@ class OpenStatesConnector:
         roles_sha, _ = verify_input_pin(roles_pin)
 
         base_ext_people = _probe_base_external_people(ctx.base_tables)
+        base_name_byear_legs = _probe_base_name_birth_year_legislators(ctx.base_tables)
         now_utc = datetime(ctx.as_of.year, ctx.as_of.month, ctx.as_of.day, tzinfo=UTC)
 
         con = _open_duckdb()
@@ -799,6 +897,45 @@ class OpenStatesConnector:
                     else:
                         unmatched_ext.append((scheme, raw_val))
             distinct_base_pids = {h[2] for h in compatible_hits}
+            norm_os_name = normalize_name(name)
+            st_upper = (
+                str(st_raw).upper()
+                if (st_raw and re.fullmatch(r"[A-Za-z]{2}", str(st_raw)))
+                else None
+            )
+            role_bucket_l = str(role_bucket_raw or "legislature").strip().lower()
+            name_byear_hit: dict[str, Any] | None = None
+            if (
+                not compatible_hits
+                and not self.defer_unverified_crosslinks
+                and role_bucket_l != "executive"
+                and byear_int is not None
+                and 1850 <= byear_int <= ctx.as_of.year - 18
+                and len(norm_os_name.split()) >= 2
+            ):
+                candidates = base_name_byear_legs.get((norm_os_name, byear_int), ())
+                if st_upper:
+                    # Prefer state-compatible candidates; reject any candidate whose known state(s) conflict.
+                    candidates = [
+                        c
+                        for c in candidates
+                        if not c["states"] or st_upper in c["states"]
+                    ]
+                candidates = [
+                    c
+                    for c in candidates
+                    if _person_match_compatible(
+                        os_name=name,
+                        os_aliases=other_names,
+                        os_birth_year=byear_int,
+                        base_norm_name=c["normalized_name"],
+                        base_aliases=(),
+                        base_birth_year=c["birth_year"],
+                    )
+                ]
+                if len(candidates) == 1:
+                    name_byear_hit = candidates[0]
+                    distinct_base_pids = {name_byear_hit["person_id"]}
             if len(distinct_base_pids) == 1:
                 base_pid_claimants.setdefault(
                     next(iter(distinct_base_pids)), set()
@@ -811,10 +948,9 @@ class OpenStatesConnector:
                     "other_json": other_json,
                     "st_raw": st_raw,
                     "rec_status": rec_status,
-                    "role_bucket": str(role_bucket_raw or "legislature")
-                    .strip()
-                    .lower(),
+                    "role_bucket": role_bucket_l,
                     "compatible_hits": compatible_hits,
+                    "name_byear_hit": name_byear_hit,
                     "unmatched_ext": unmatched_ext,
                     "distinct_base_pids": distinct_base_pids,
                 }
@@ -860,8 +996,32 @@ class OpenStatesConnector:
                 and unique_target_pid is not None
                 and unique_target_pid not in colliding_base_pids
             ):
-                # Single unambiguous corroborated base legislator (no intra-snapshot collision)!
-                _sc0, _v0, _bpid0, _bnorm0, prim_sys, prim_id = compatible_hits[0]
+                name_byear_hit = pinfo["name_byear_hit"]
+                if compatible_hits:
+                    # Single unambiguous corroborated base legislator (no intra-snapshot collision)!
+                    _sc0, _v0, _bpid0, _bnorm0, prim_sys, prim_id = compatible_hits[0]
+                    judge_pairs = [
+                        (
+                            scheme,
+                            val,
+                            f"OpenStates explicit {scheme}={val} corroborated by compatible name ({name!r} ~ {base_norm_name!r})",
+                            {"ocd_person_id": pid, "scheme": scheme, "id": val},
+                        )
+                        for scheme, val, _bpid, base_norm_name, _ps, _pi in compatible_hits
+                    ]
+                else:
+                    assert name_byear_hit is not None
+                    prim_sys = name_byear_hit["primary_system"]
+                    prim_id = name_byear_hit["primary_identifier"]
+                    st_note = f",state={st_val}" if (st_val and st_val in name_byear_hit["states"]) else ""
+                    judge_pairs = [
+                        (
+                            prim_sys,
+                            prim_id,
+                            f"OpenStates exact (normalized_name,birth_year=({name_byear_hit['normalized_name']!r},{byear}){st_note}) matched unique base legislator {name_byear_hit['person_id']}",
+                            {"ocd_person_id": pid, "matched_on": "normalized_name_birth_year", "birth_year": byear},
+                        )
+                    ]
                 label_anchor_sys, label_anchor_id = prim_sys, prim_id
                 id_claim_rows.append(
                     {
@@ -881,8 +1041,8 @@ class OpenStatesConnector:
                     }
                 )
                 if self.emit_judgements:
-                    for scheme, val, _bpid, base_norm_name, _ps, _pi in compatible_hits:
-                        ext_loc = f"spicy-regs:openstates_people@sha256:{people_sha}#{_compact_json({'ocd_person_id': pid, 'scheme': scheme, 'id': val})}"
+                    for scheme, val, rationale, loc_meta in judge_pairs:
+                        ext_loc = f"spicy-regs:openstates_people@sha256:{people_sha}#{_compact_json(loc_meta)}"
                         jq_rows.append(
                             {
                                 "record_kind": "judgement",
@@ -897,7 +1057,7 @@ class OpenStatesConnector:
                                 "actor": OPENSTATES_ACTOR,
                                 "created_at": now_utc,
                                 "retracted_at": None,
-                                "rationale_or_detail": f"OpenStates explicit {scheme}={val} corroborated by compatible name ({name!r} ~ {base_norm_name!r})",
+                                "rationale_or_detail": rationale,
                                 "audience": "publishable",
                                 "category": None,
                                 "reason": None,

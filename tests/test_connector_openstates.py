@@ -537,3 +537,245 @@ def test_openstates_connector_refuses_personal_pii_columns(tmp_path: Path) -> No
                 },
             )
         )
+
+
+def test_openstates_merges_exact_name_birth_year_legislator_and_blocks_conflicts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Bug 4: Merge exact (normalized_name, birth_year) state_legislator onto unique state-compatible
+    Congress legislator, while refusing cross-state conflicts, missing birth_year, and ambiguous pairs."""
+    _patch_stream_3d_registries(monkeypatch)
+    base_dir = tmp_path / "base_split"
+    base_dir.mkdir()
+    pq.write_table(
+        pa.Table.from_pylist(
+            [
+                {
+                    "person_id": "person:aa00000000000001",
+                    "canonical_name": "Dana Rivera",
+                    "normalized_name": "dana rivera",
+                    "birth_year": 1978,
+                    "primary_role": "legislator",
+                    "status": "active",
+                    "audience": "publishable",
+                },
+                {
+                    "person_id": "person:aa00000000000002",
+                    "canonical_name": "Chris Morales",
+                    "normalized_name": "chris morales",
+                    "birth_year": 1970,
+                    "primary_role": "legislator",
+                    "status": "active",
+                    "audience": "publishable",
+                },
+                {
+                    "person_id": "person:aa00000000000003",
+                    "canonical_name": "Alex Chen",
+                    "normalized_name": "alex chen",
+                    "birth_year": None,
+                    "primary_role": "legislator",
+                    "status": "active",
+                    "audience": "publishable",
+                },
+            ]
+        ),
+        base_dir / "people.parquet",
+    )
+    pq.write_table(
+        pa.Table.from_pylist(
+            [
+                {
+                    "entity_kind": "person",
+                    "source_system": "bioguide",
+                    "source_identifier": "R000901",
+                    "person_id": "person:aa00000000000001",
+                    "org_id": None,
+                    "is_primary": True,
+                    "valid_from": None,
+                    "valid_through": None,
+                    "audience": "publishable",
+                },
+                {
+                    "entity_kind": "person",
+                    "source_system": "fec_candidate",
+                    "source_identifier": "H8CA12345",
+                    "person_id": "person:aa00000000000001",
+                    "org_id": None,
+                    "is_primary": False,
+                    "valid_from": None,
+                    "valid_through": None,
+                    "audience": "publishable",
+                },
+                {
+                    "entity_kind": "person",
+                    "source_system": "bioguide",
+                    "source_identifier": "M000902",
+                    "person_id": "person:aa00000000000002",
+                    "org_id": None,
+                    "is_primary": True,
+                    "valid_from": None,
+                    "valid_through": None,
+                    "audience": "publishable",
+                },
+                {
+                    "entity_kind": "person",
+                    "source_system": "fec_candidate",
+                    "source_identifier": "H8NY54321",
+                    "person_id": "person:aa00000000000002",
+                    "org_id": None,
+                    "is_primary": False,
+                    "valid_from": None,
+                    "valid_through": None,
+                    "audience": "publishable",
+                },
+                {
+                    "entity_kind": "person",
+                    "source_system": "bioguide",
+                    "source_identifier": "C000903",
+                    "person_id": "person:aa00000000000003",
+                    "org_id": None,
+                    "is_primary": True,
+                    "valid_from": None,
+                    "valid_through": None,
+                    "audience": "publishable",
+                },
+            ]
+        ),
+        base_dir / "entity-identifiers.parquet",
+    )
+    pid_match = "ocd-person/10000000-0000-4000-8000-000000000001"
+    pid_diff_state = "ocd-person/10000000-0000-4000-8000-000000000002"
+    pid_no_byear = "ocd-person/10000000-0000-4000-8000-000000000003"
+    pid_base_no_byear = "ocd-person/10000000-0000-4000-8000-000000000004"
+
+    p_pin = _write_pin(
+        tmp_path / "os_p.parquet",
+        pa.Table.from_pylist(
+            [
+                {
+                    "ocd_person_id": pid_match,
+                    "name": "Dana Rivera",
+                    "given_name": "Dana",
+                    "family_name": "Rivera",
+                    "birth_year": 1978,
+                    "primary_party": "Democratic",
+                    "other_names_json": "[]",
+                    "external_ids_json": "{}",
+                    "state_code": "CA",
+                    "record_status": "active",
+                    "role_bucket": "legislature",
+                    "source_locator_json": "{}",
+                },
+                # Same name & birth_year, DIFFERENT state (TX vs NY) -> must NOT merge!
+                {
+                    "ocd_person_id": pid_diff_state,
+                    "name": "Chris Morales",
+                    "given_name": "Chris",
+                    "family_name": "Morales",
+                    "birth_year": 1970,
+                    "primary_party": "Republican",
+                    "other_names_json": "[]",
+                    "external_ids_json": "{}",
+                    "state_code": "TX",
+                    "record_status": "active",
+                    "role_bucket": "legislature",
+                    "source_locator_json": "{}",
+                },
+                # Missing birth_year on OpenStates side -> must NOT merge!
+                {
+                    "ocd_person_id": pid_no_byear,
+                    "name": "Dana Rivera",
+                    "given_name": "Dana",
+                    "family_name": "Rivera",
+                    "birth_year": None,
+                    "primary_party": "Democratic",
+                    "other_names_json": "[]",
+                    "external_ids_json": "{}",
+                    "state_code": "CA",
+                    "record_status": "active",
+                    "role_bucket": "legislature",
+                    "source_locator_json": "{}",
+                },
+                # Missing birth_year on base legislator side -> must NOT merge!
+                {
+                    "ocd_person_id": pid_base_no_byear,
+                    "name": "Alex Chen",
+                    "given_name": "Alex",
+                    "family_name": "Chen",
+                    "birth_year": 1982,
+                    "primary_party": "Democratic",
+                    "other_names_json": "[]",
+                    "external_ids_json": "{}",
+                    "state_code": "CA",
+                    "record_status": "active",
+                    "role_bucket": "legislature",
+                    "source_locator_json": "{}",
+                },
+            ]
+        ),
+        "ocd_person",
+    )
+    o_pin = _write_pin(
+        tmp_path / "os_o.parquet",
+        pa.Table.from_pylist(
+            [
+                {
+                    "ocd_organization_id": "ocd-organization/f47ac10b-58cc-4372-a567-0e02b2c3d479",
+                    "name": "CA Leg",
+                    "classification": "legislature",
+                    "chamber": None,
+                    "jurisdiction": "ocd-jurisdiction/country:us/state:ca/government",
+                    "state_code": "CA",
+                    "parent_organization_id": None,
+                    "source_locator_json": "{}",
+                }
+            ]
+        ),
+        "ocd_organization",
+    )
+    r_pin = _write_pin(
+        tmp_path / "os_r.parquet",
+        pa.schema(
+            [
+                ("role_record_id", pa.string()),
+                ("ocd_person_id", pa.string()),
+                ("role_kind", pa.string()),
+                ("role_type", pa.string()),
+                ("ocd_organization_id", pa.string()),
+                ("jurisdiction", pa.string()),
+                ("state_code", pa.string()),
+                ("district", pa.string()),
+                ("party", pa.string()),
+                ("role_title", pa.string()),
+                ("start_date", pa.string()),
+                ("end_date", pa.string()),
+                ("source_locator_json", pa.string()),
+            ]
+        ).empty_table(),
+        "ocd_person",
+    )
+    out = OpenStatesConnector().extract(
+        ConnectorContext(
+            as_of=AS_OF,
+            base_tables={
+                "linked/people": base_dir / "people.parquet",
+                "linked/entity-identifiers": base_dir / "entity-identifiers.parquet",
+            },
+            scratch_dir=tmp_path / "scratch_split",
+            input_pins={
+                "openstates_people": p_pin,
+                "openstates_organizations": o_pin,
+                "openstates_roles": r_pin,
+            },
+        )
+    )
+    minted = {r["anchor_identifier"] for r in out.entity_obs.to_pylist() if r["entity_kind"] == "person"}
+    assert minted == {pid_diff_state, pid_no_byear, pid_base_no_byear}
+    claims = out.id_claim.to_pylist()
+    assert len(claims) == 1
+    assert claims[0]["anchor_system"] == "bioguide"
+    assert claims[0]["anchor_identifier"] == "R000901"
+    assert claims[0]["source_identifier"] == pid_match
+    judgements = [r for r in out.judgement_or_queue.to_pylist() if r["record_kind"] == "judgement"]
+    assert len(judgements) == 1
+    assert "normalized_name,birth_year" in judgements[0]["rationale_or_detail"]

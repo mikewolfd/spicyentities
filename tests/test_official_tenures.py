@@ -1,5 +1,6 @@
 """Date precision, source boundaries and public interval reads (ss-gtwx/ss-llh1)."""
 
+from collections import Counter
 from datetime import date
 import json
 
@@ -8,6 +9,7 @@ import pyarrow as pa
 import pytest
 
 from spicyentities._seed_data import _edge
+from spicyentities.acquisitions import official_tenures as tenures
 from spicyentities.acquisitions.official_tenures import _episode, _memberships, _president
 from spicyentities.guards import relationship_guards
 from spicyentities.paths import DATAMAP_ROOT, REPO_ROOT
@@ -34,6 +36,81 @@ def test_history_splits_on_a_gap_or_a_new_congress_and_preserves_bounds():
     assert locators[0]["next"] == locators[1]["prior"] == "c"
     assert locators[1]["next"] is locators[2]["prior"] is None
     assert all(r["audience"] == "internal_evidence_only" and r["validity_basis"] == "observed_span" for r in rows)
+
+
+def test_committee_refresh_requires_new_terms_even_with_continuing_senators(monkeypatch, tmp_path):
+    log = b"old 2027-01-02T12:00:00Z\nnew 2027-01-03T12:00:00Z\n"
+    roster = b"HSTT: [{bioguide: X000001}]\nSSAF: [{bioguide: X000002}]\nJSEC: [{bioguide: X000001}]"
+    monkeypatch.setattr(tenures, "_git", lambda repo, command, *args: log if command == "log" else roster)
+    terms = {
+        "X000001": [("2025-01-03", "2027-01-03", "rep")],
+        "X000002": [("2025-01-03", "2031-01-03", "sen")],
+    }
+    stats = Counter()
+    with pytest.raises(ValueError, match=r"2027-01-03 .*Congress 120.*2/3.*p1-receipts.*REVISION"):
+        list(_memberships(tenures._snapshots(tmp_path, terms, stats)))
+    assert stats["no_matching_term"] == 2
+
+    terms["X000001"].append(("2027-01-03", "2029-01-03", "rep"))
+    stats = Counter()
+    rows = list(_memberships(tenures._snapshots(tmp_path, terms, stats)))
+    assert stats["no_matching_term"] == 0
+    assert len(rows) == 6
+    for day in (DAY("2027-01-02"), DAY("2027-01-03")):
+        assert {r["object_identifier"] for r in rows if r["valid_from"] == r["valid_through"] == day} == {
+            "hstt00", "ssaf00", "jsec00",
+        }
+
+
+def test_newest_roster_supersedes_transition_misses_but_not_stale_terms(monkeypatch, tmp_path):
+    def git(repo, command, *args):
+        if command == "log":
+            return b"transition 2027-01-04T12:00:00Z\nlatest 2027-02-01T12:00:00Z\n"
+        if args[0].startswith("transition:"):
+            return b"HSTT: [{bioguide: X000001}]\nSSAF: [{bioguide: X000002}]"
+        return b"SSAF: [{bioguide: X000002}]"
+
+    monkeypatch.setattr(tenures, "_git", git)
+    terms = {
+        "X000001": [("2025-01-03", "2027-01-03", "rep")],
+        "X000002": [("2025-01-03", "2031-01-03", "sen")],
+    }
+    with pytest.raises(ValueError, match="2027-01-04 .*Congress 120.*1/2"):
+        list(tenures._snapshots(tmp_path, terms, Counter()))
+
+    # Both pins cover the 120th. An outgoing member remains in January only.
+    terms["X000003"] = [("2027-01-03", "2029-01-03", "rep")]
+    stats = Counter()
+    rows = list(_memberships(tenures._snapshots(tmp_path, terms, stats)))
+    assert stats["no_matching_term"] == 1
+    assert len(rows) == 1
+    assert rows[0]["observation_count"] == 2
+    assert rows[0]["valid_through"] == DAY("2027-02-01")
+
+
+def test_snapshot_counts_only_supported_seats_and_allows_five_percent_missing(monkeypatch, tmp_path):
+    terms = {f"X{i:06}": [("2025-01-03", "2031-01-03", "sen")] for i in range(19)}
+    members = [*terms, "X999999"]
+
+    def git(repo, command, *args):
+        if command == "log":
+            return b"reset 2027-01-03T12:00:00Z\nnew 2027-01-12T12:00:00Z\n"
+        if args[0].startswith("reset:"):
+            return b"[]"
+        return json.dumps({"SSAF": [{"bioguide": bio} for bio in members], "invalid": [{}] * 30}).encode()
+
+    monkeypatch.setattr(tenures, "_git", git)
+    # Even a small miss matters when every match is a continuing senator.
+    with pytest.raises(ValueError, match="1/20 supported seats"):
+        list(tenures._snapshots(tmp_path, terms, Counter()))
+    terms["X000000"] = [("2027-01-03", "2033-01-03", "sen")]
+    stats = Counter()
+    assert len(list(_memberships(tenures._snapshots(tmp_path, terms, stats)))) == 19
+    assert stats["no_matching_term"] == stats["empty_rosters"] == 1
+    assert stats["unsupported_committee"] == 30
+    members.append("X999998")
+    with pytest.raises(ValueError, match="2/21 supported seats"):
+        list(tenures._snapshots(tmp_path, terms, Counter()))
 
 
 def test_president_needs_both_the_named_officeholder_and_the_presidential_term():
@@ -63,7 +140,11 @@ def _project(con):
 
 
 def _project_rows(con, rows, as_of):
-    con.register("entity_relationships", pa.Table.from_pylist(rows))
+    table = pa.Table.from_pylist(rows)
+    # An all-open set still has a nullable date column in the catalog.
+    table = table.set_column(table.schema.get_field_index("valid_through"), "valid_through",
+                             table["valid_through"].cast(pa.date32()))
+    con.register("entity_relationships", table)
     con.execute("""
         CREATE TABLE people AS SELECT 'person:1' AS person_id, 'publishable' AS audience,
                                       'legislator' AS primary_role;
@@ -74,6 +155,8 @@ def _project_rows(con, rows, as_of):
         CREATE TABLE entity_identifiers AS SELECT * FROM (VALUES
           ('ct_witness_appearance','aaaaaaaaaaaaaaaa','person:1',NULL,NULL::DATE,NULL::DATE,'publishable'),
           ('bioguide','B001236','person:1', NULL,NULL::DATE,NULL::DATE,'publishable'),
+          ('federal_agencies','environmental-protection-agency',NULL,'org:1',NULL::DATE,NULL::DATE,'publishable'),
+          ('epa_frs','110000000001',NULL,'org:2',NULL::DATE,NULL::DATE,'publishable'),
           ('house_committee','ssaf00',NULL,'org:1',NULL::DATE,NULL::DATE,'publishable'),
           ('house_committee','ssag00',NULL,'org:2',NULL::DATE,NULL::DATE,'publishable')
         ) t(source_system, source_identifier, person_id, org_id, valid_from, valid_through, audience);
@@ -89,6 +172,47 @@ def _project_rows(con, rows, as_of):
     projection = (DATAMAP_ROOT / "answers/sql/projected_relationships.sql").read_text()
     con.execute("CREATE TABLE projected_relationships AS " + projection, {"as_of": as_of})
     con.execute((REPO_ROOT / "sql/official_tenures.sql").read_text())
+
+
+@pytest.mark.parametrize("basis", ["snapshot", "observed_span"])
+def test_enforcement_listing_cannot_establish_action_date_or_current_status(basis):
+    listing = _edge(
+        "enforcement_action_against", ("federal_agencies", "environmental-protection-agency"),
+        ("epa_frs", "110000000001"), DAY("2026-12-24"), "epa_echo", "listing", validity=basis,
+    ) | {"audience": "publishable", "asserted_by": "federal:agency-enforcement"}
+    with duckdb.connect() as con:
+        _project_rows(con, [listing], "2026-12-27")
+        assert con.execute("SELECT date_precision, date_basis, end_kind FROM relationship_episodes").fetchall() == [
+            ("unknown", basis, "unknown")
+        ]
+        assert con.execute("SELECT date_precision, is_current FROM projected_relationships").fetchall() == [
+            ("unknown", False)
+        ]
+    action = listing | {"valid_from": DAY("2026-12-25"), "validity_basis": "stated"}
+    with duckdb.connect() as con:
+        _project_rows(con, [listing, action], "2026-12-27")
+        assert con.execute("SELECT date_precision, date_basis FROM relationship_episodes ORDER BY valid_from").fetchall() == [
+            ("unknown", basis), ("exact_day", "stated")
+        ]
+
+
+@pytest.mark.parametrize("other_source", [False, True])
+def test_dated_action_keeps_its_role_detail_alongside_a_listing(other_source):
+    action = _edge(
+        "enforcement_action_against", ("federal_agencies", "environmental-protection-agency"),
+        ("epa_frs", "110000000001"), DAY("2022-04-01"), "epa_echo", "order", validity="stated",
+    ) | {"asserted_by": "federal:agency-enforcement", "role_detail": "source=epa_echo"}
+    listing = action | {
+        "valid_from": DAY("2026-12-24"), "validity_basis": "snapshot",
+        "role_detail": "source=epa_echo;date_basis=listed_as_of",
+    }
+    if other_source:
+        listing["asserted_by"] = "test:another-source"
+    with duckdb.connect() as con:
+        _project_rows(con, [action, listing], "2026-12-27")
+        assert con.execute("SELECT valid_from, role_detail, date_precision FROM projected_relationships").fetchall() == [
+            (DAY("2022-04-01"), "source=epa_echo", "mixed")
+        ]
 
 
 def test_interval_queries_do_not_bridge_gaps_and_reopen_exact_episodes():

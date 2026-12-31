@@ -734,17 +734,18 @@ def test_run_publish_succeeds_with_moto_r2_and_optional_sidecar(
         "R2_SECRET_ACCESS_KEY": secret_access,
     }
 
+    from spicyentities import ddk_sidecar
+
+    # Keep the real origin preflight even when this test runs in isolation.
     sidecar_uploads: list[dict[str, Any]] = []
-    fake_sidecar = types.ModuleType("spicyentities.ddk_sidecar")
 
-    def _publish_sidecar(catalog_dir: Path, *, client: Any, bucket: str, prefix: str, dry_run: bool = False) -> dict[str, Any]:
-        assert not dry_run
-        assert client is not None
-        sidecar_uploads.append({"bucket": bucket, "prefix": prefix})
-        return {"dryRun": False, "prefix": prefix, "uploaded": [f"{prefix}/catalog.lock.json"]}
+    def record_sidecar(*, storage, bucket, sidecar_prefix, publication_manifest, **kwargs):
+        assert storage.client is s3
+        assert publication_manifest.name == "publication.v2.json"
+        sidecar_uploads.append({"bucket": bucket, "prefix": sidecar_prefix})
+        return {"dryRun": False, "prefix": sidecar_prefix}
 
-    fake_sidecar.publish_sidecar = _publish_sidecar  # type: ignore[attr-defined]
-    monkeypatch.setitem(sys.modules, "spicyentities.ddk_sidecar", fake_sidecar)
+    monkeypatch.setattr(ddk_sidecar, "publish_sidecar", record_sidecar)
 
     exports = []
     original_export = publish_public.export_public_release
@@ -831,6 +832,53 @@ def test_run_publish_succeeds_with_moto_r2_and_optional_sidecar(
         assert "https://fake.r2.example.invalid" not in serialized
 
 
+@mock_aws
+def test_refresh_checks_staged_and_uploaded_lookups_before_public_write(tmp_path, monkeypatch):
+    from spicyentities import ddk_sidecar
+    from tests.test_ddk_sidecar import _build_realistic_12_table_export, _people_key_index
+
+    # The staged v2 files must actually pass DDK column and row checks.
+    _, manifest = _build_realistic_12_table_export(tmp_path)
+    catalog = tmp_path / "compiled-catalog"
+    release = build.SeedReleaseResult(
+        catalog_dir=catalog, data_dir=tmp_path / "compiled-data",
+        lock_sha256=_sha256_file(catalog / "catalog.lock.json"),
+        catalog_sha256=_sha256_file(catalog / "catalog.ddk.json"),
+        release_id=json.loads((catalog / "catalog.lock.json").read_bytes())["releaseId"],
+        bindings={}, row_counts={}, report={"decision": "passed"},
+    )
+    monkeypatch.setattr(refresh, "check_ddk_project", _stub_ddk_pass)
+    monkeypatch.setattr(build, "resolve_docspec_binary", lambda explicit=None: "/mock/docspec")
+    monkeypatch.setattr(build, "build_seed_release", lambda *args, **kwargs: release)
+    client = boto3.client("s3", region_name="us-east-1")
+    bucket = "test-lookup-guard"
+    client.create_bucket(Bucket=bucket)
+    monkeypatch.setattr(publish_public, "make_r2_client", lambda *args, **kwargs: client)
+    monkeypatch.setattr(publish_public, "publish_export_to_r2", lambda *a, **kw: pytest.fail("early upload"))
+    monkeypatch.setattr(ddk_sidecar.AnonymousPublicFetcher, "head_url",
+                        lambda *args: pytest.fail("missing origin object should fail first"))
+
+    entry = _people_key_index(manifest)
+    key = f"ddk-catalogs/spicyentities/key-indexes/v1/{entry['sha256']}.parquet"
+    client.put_object(Bucket=bucket, Key=key, Body=b"nine byte")
+
+    def refused(label, *, publish=True, **changes):
+        env = {key: "test" for key in refresh.REQUIRED_R2_ENV}
+        env.update(R2_BUCKET_NAME=bucket, SPICYENTITIES_KEY_INDEXES_JSON=json.dumps([{**entry, **changes}]))
+        result = refresh.run_refresh(
+            mode="fixture", output=tmp_path / label, skip_failcases=True, publish=publish, environ=env,
+        )
+        assert not result["ok"] and not result["published"]
+        return result["stages"]["publish"]["error"]
+
+    assert "covers 999 rows" in refused("bad-count", rows=999)
+    assert "covers 999 rows" in refused("dry-count", publish=False, rows=999)
+    assert "invalid sha256" in refused("bad-digest", sha256="invalid")
+    assert "missing" in refused("stale-digest", sha256="cd" * 32)
+    assert "has 9 bytes at origin" in refused("bad-size", byteSize=10)
+    assert [obj["Key"] for obj in client.list_objects_v2(Bucket=bucket)["Contents"]] == [key]
+
+
 def test_run_full_mode_gates_fail_closed_and_pass_when_verified(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -881,6 +929,26 @@ def test_run_full_mode_gates_fail_closed_and_pass_when_verified(
     assert ok_full["stages"]["verify"]["checks"]["precisionGate"]["oneSidedLower"] == 0.996
     assert ok_full["stages"]["verify"]["checks"]["ledgerIntegrity"]["pinBehind"] is False
     assert ok_full["stages"]["publish"]["status"] == "dry-run"
+
+    # The full refresh also uses the sidecar publisher. A stale expected
+    # release must stop it before it selects even the public manifest.
+    with mock_aws(), monkeypatch.context() as local:
+        client = boto3.client("s3", region_name="us-east-1")
+        bucket = "test-refresh-prior"
+        client.create_bucket(Bucket=bucket)
+        pointer = "ddk-catalogs/spicyentities/current.json"
+        client.put_object(Bucket=bucket, Key=pointer, Body=json.dumps({"release_id": "a" * 64}))
+        local.setattr(publish_public, "make_r2_client", lambda *args, **kwargs: client)
+        for key in refresh.REQUIRED_R2_ENV:
+            local.setenv(key, "test")
+        local.setenv("R2_BUCKET_NAME", bucket)
+        local.setenv("SPICYENTITIES_EXPECT_PRIOR_RELEASE_ID", "b" * 64)
+        refused = refresh.run_refresh(
+            mode="full", output=tmp_path / "stale", publish=True, ledger_path=tail_ledger,
+        )
+        assert not refused["published"]
+        assert "CAS precondition failed" in refused["stages"]["publish"]["error"]
+        assert [r["Key"] for r in client.list_objects_v2(Bucket=bucket)["Contents"]] == [pointer]
 
     # Exercise the opt-in local comment bridge through the same full-mode gates.
     with monkeypatch.context() as local:
@@ -1042,6 +1110,17 @@ def test_release_refresh_workflow_yaml_contract() -> None:
         assert secret_name in sidecar_steps_text
     assert "spicyentities.ddk_sidecar publish" in sidecar_steps_text
     assert "spicyentities.ddk_sidecar verify" in sidecar_steps_text
+    assert dispatch_inputs["expected_prior_release_id"]["type"] == "string"
+    assert dispatch_inputs["key_indexes_json"]["type"] == "string"
+    publish = next(step for step in sidecar_job["steps"] if "ddk_sidecar publish" in step.get("run", ""))
+    assert publish["env"]["EXPECTED_PRIOR_RELEASE_ID"] == "${{ inputs.expected_prior_release_id }}"
+    assert publish["env"]["KEY_INDEXES_JSON"] == "${{ inputs.key_indexes_json }}"
+    assert '--publication-url "${PUBLIC_BASE}/spicyentities/publication.v2.json"' in publish["run"]
+    assert "publication.v1.json" not in publish["run"]
+    assert '--expect-prior-release-id "$EXPECTED_PRIOR_RELEASE_ID"' in publish["run"]
+    assert "--expect-prior-release-id auto" not in publish["run"]
+    assert '--key-indexes "$RUNNER_TEMP/lookups.json"' in publish["run"]
+    assert '"${KEY_INDEXES_JSON:-[]}"' in publish["run"]
 
     docspec_job = jobs["build-docspec"]
     assert docspec_job["needs"] == "refresh-check"
@@ -1061,6 +1140,12 @@ def test_release_refresh_workflow_yaml_contract() -> None:
 
     pub_job = jobs["publish-release"]
     assert pub_job["needs"] == ["refresh-check", "build-docspec"]
+    caches = [step["with"] for job in (docspec_job, pub_job) for step in job["steps"]
+              if step.get("uses", "").startswith("actions/cache/")]
+    assert len(caches) == 3
+    for cache in caches:
+        assert cache["path"] == "${{ runner.temp }}/docspec-ci"
+        assert cache["key"] == "docspec-linux-amd64-${{ env.DOCSPEC_RS_REV }}-v3"
     assert pub_job["runs-on"] == "ubuntu-latest"
     assert pub_job["timeout-minutes"] == 30
     assert "workflow_dispatch" in pub_job["if"]
@@ -1074,6 +1159,8 @@ def test_release_refresh_workflow_yaml_contract() -> None:
     assert "SPICYENTITIES_IRS_EO_BMF_ROOT" in verify_step["run"]
     run_step = next(step for step in pub_job["steps"] if "Build, verify, and publish release" in step["name"])
     assert run_step["env"]["SPICYENTITIES_IRS_EO_BMF_ROOT"] == "${{ vars.SPICYENTITIES_IRS_EO_BMF_ROOT }}"
+    assert run_step["env"]["SPICYENTITIES_EXPECT_PRIOR_RELEASE_ID"] == "${{ inputs.expected_prior_release_id }}"
+    assert run_step["env"]["SPICYENTITIES_KEY_INDEXES_JSON"] == "${{ inputs.key_indexes_json }}"
     assert "spicyentities.refresh run" in pub_steps_text
     assert "--publish" in pub_steps_text
 

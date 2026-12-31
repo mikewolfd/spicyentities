@@ -1790,6 +1790,23 @@ def _validate_peer_imports(peer_imports: Mapping[str, Mapping[str, Any]] | None)
     return clean
 
 
+def _lookup_key(entry: object) -> tuple[str, tuple[str, ...]]:
+    """A rebuild may change the file, but must retain the table and ordered key."""
+    if not isinstance(entry, Mapping):
+        raise SidecarError("Each --key-indexes entry must be a JSON object")
+    dataset, columns = entry.get("dataset"), entry.get("columns")
+    if not isinstance(dataset, str) or not dataset.strip():
+        raise SidecarError("Each --key-indexes entry needs a non-empty dataset name")
+    if (
+        not isinstance(columns, Sequence)
+        or isinstance(columns, (str, bytes, bytearray))
+        or not columns
+        or any(not isinstance(col, str) or not col.strip() for col in columns)
+    ):
+        raise SidecarError(f"Key index {dataset!r} needs a non-empty list of column names")
+    return dataset, tuple(columns)
+
+
 def build_sidecar_bundle(
     publication: ValidatedPublication,
     *,
@@ -1823,12 +1840,22 @@ def build_sidecar_bundle(
     clean_base = validate_public_base_url(publication.public_base_url, allow_insecure_http=allow_insecure_http)
     clean_peer_imports = _validate_peer_imports(peer_imports)
     # Lookup files: sorted keys that point at rows of the release's own files. Uploaded by content name beside this catalog.
-    located_key_indexes = [{**entry, "url": f"{clean_base}/{clean_prefix}/key-indexes/v1/{entry['sha256']}.parquet"} for entry in key_indexes]
-    # Row positions only mean something against this release's files; assembly checks an entry's shape but not its row count.
+    located_key_indexes = []
     rows_by_alias = {t.meta.alias: t.rows for t in publication.tables.values()}
-    for entry in located_key_indexes:
-        if entry["rows"] != rows_by_alias.get(entry["dataset"]):
-            raise SidecarError(f"Key index {entry['dataset']!r} {entry['columns']!r} covers {entry['rows']} rows, but this release has {rows_by_alias.get(entry['dataset'])}")
+    for entry in key_indexes:
+        dataset, columns = _lookup_key(entry)
+        digest, rows = entry.get("sha256"), entry.get("rows")
+        if not isinstance(digest, str) or not _HEX64_RE.fullmatch(digest):
+            raise SidecarError(f"Key index {dataset!r} has invalid sha256")
+        if not _is_non_bool_int(entry.get("byteSize")) or entry["byteSize"] <= 0:
+            raise SidecarError(f"Key index {dataset!r} has invalid byteSize")
+        if not _is_non_bool_int(rows) or rows != rows_by_alias.get(dataset):
+            raise SidecarError(
+                f"Key index {dataset!r} {columns!r} covers {rows} rows, "
+                f"but this release has {rows_by_alias.get(dataset)}"
+            )
+        url = f"{clean_base}/{clean_prefix}/key-indexes/v1/{digest}.parquet"
+        located_key_indexes.append({**entry, "url": url})
     resolved_docspec = _resolve_docspec_binary(docspec)
     if require_docspec_recipe_gate and resolved_docspec is None:
         raise SidecarError("DocSpec binary is required for recipe SQL gating (pass --docspec or set DDK_DOCSPEC_BINARY).")
@@ -2130,33 +2157,122 @@ def _storage_has_key(storage: Any, key: str) -> bool:
         return False
 
 
+def _require_live_lookups(
+    storage: Any,
+    destination: dp.RemoteDestination,
+    prior: str,
+    pointer: dp.ExpectedPointer,
+    key_indexes: Sequence[Mapping[str, Any]],
+    *,
+    allow_insecure_http: bool,
+) -> None:
+    """Read the same origin generation as the conditional write, never a cached CDN copy."""
+    def fetch(key: str) -> tuple[bytes, str | None]:
+        if key == destination.pointer_key:
+            return storage.get_bytes(key, if_match=pointer.etag), pointer.etag
+        return storage.get_bytes(key), None
+
+    catalog = dp.verify_http_consumer_readback(
+        fetch,
+        destination,
+        expected_release_id=prior,
+        verify_member_head=False,
+        allow_insecure_http=allow_insecure_http,
+    )["catalog"]
+    supplied = {_lookup_key(entry) for entry in key_indexes}
+    extension = catalog["extensions"].get(dp.KEY_INDEXES_EXT)
+    if extension is None:
+        return
+    if (
+        not isinstance(extension, Mapping)
+        or extension.get("schemaVersion") != 1
+        or not isinstance(extension.get("indexes"), list)
+    ):
+        raise SidecarError("Cannot verify the live key indexes")
+    missing = {_lookup_key(entry) for entry in extension["indexes"]} - supplied
+    if missing:
+        raise SidecarError(
+            f"Refusing to drop live key indexes {sorted(missing)}. "
+            "Pass --key-indexes with lookup files rebuilt for this release."
+        )
+
+
+def check_sidecar_replacement(
+    *,
+    storage: Any,
+    bucket: str,
+    sidecar_prefix: str,
+    public_base_url: str,
+    expected_prior_release_id: str | None,
+    key_indexes: Sequence[Mapping[str, Any]],
+    staged_dir: Path | None = None,
+    allow_insecure_http: bool = False,
+) -> tuple[str | None, dp.ExpectedPointer]:
+    """Check the origin before any upload. An omitted ID permits an empty destination only."""
+    if expected_prior_release_id not in (None, "none") and not _HEX64_RE.fullmatch(expected_prior_release_id):
+        raise SidecarError("Expected the exact prior DDK release ID or none for an empty destination")
+    clean_prefix = validate_sidecar_prefix(sidecar_prefix)
+    pointer_key = f"{clean_prefix}/current.json"
+    live_prior, origin_ptr = _resolve_origin_pointer_state(pointer_key, storage=storage)
+    eff_prior = None if expected_prior_release_id == "none" else expected_prior_release_id
+    if live_prior != eff_prior:
+        raise CatalogError(
+            "CATALOG-REMOTE-CONFLICT",
+            f"CAS precondition failed: live release_id {live_prior!r} differs from expected {eff_prior!r}",
+        )
+    if live_prior is not None:
+        destination = make_sidecar_destination(
+            bucket=bucket, sidecar_prefix=clean_prefix, public_base_url=public_base_url,
+            allow_insecure_http=allow_insecure_http,
+        )
+        _require_live_lookups(
+            storage, destination, live_prior, origin_ptr, key_indexes,
+            allow_insecure_http=allow_insecure_http,
+        )
+    # Refresh moves the public selection first. Verify the proposed indexes
+    # against the staged files and their uploaded objects before that write.
+    if staged_dir is not None and key_indexes:
+        publication = load_publication_manifest(
+            publication_manifest=staged_dir / "publication.v2.json", public_dir=staged_dir,
+            public_base_url=public_base_url, allow_insecure_http=allow_insecure_http,
+        )
+        with tempfile.TemporaryDirectory(prefix="spicyentities-index-check-") as tmp_dir:
+            sidecar = build_sidecar_bundle(
+                publication, output_dir=Path(tmp_dir) / "catalog", bucket=bucket,
+                sidecar_prefix=clean_prefix, key_indexes=key_indexes, verify_schema_parity=True,
+                expected_prior_release_id=live_prior, expected_pointer=origin_ptr,
+                allow_insecure_http=allow_insecure_http,
+            )
+            _check_key_index_files(
+                json.loads((sidecar.bundle.catalog_dir / "catalog.ddk.json").read_bytes()),
+                fetcher=AnonymousPublicFetcher(public_base_url, allow_insecure_http=allow_insecure_http),
+                storage=storage,
+            )
+    return live_prior, origin_ptr
+
+
 def publish_sidecar(
     *, storage: SidecarStorageAdapter | Any, publication_manifest: Path | None = None, public_dir: Path | None = None,
     publication_url: str = DEFAULT_PUBLICATION_URL, public_base_url: str = DEFAULT_PUBLIC_BASE_URL, sidecar_prefix: str = SIDECAR_PREFIX,
     bucket: str = DEFAULT_BUCKET, fetcher: AnonymousPublicFetcher | None = None, output_dir: Path | str | None = None,
-    bundle_dir: Path | str | None = None, expected_prior_release_id: Any = "auto", observed_at: str | None = None,
+    bundle_dir: Path | str | None = None, expected_prior_release_id: str | None = None, observed_at: str | None = None,
     user_agent: str = SIDECAR_USER_AGENT, allow_insecure_http: bool = False, docspec: Path | str | None = None, require_docspec_recipe_gate: bool = False, key_indexes: Sequence[Mapping[str, Any]] = (),
 ) -> dict[str, Any]:
     clean_prefix = validate_sidecar_prefix(sidecar_prefix)
+    eff_prior, origin_ptr = check_sidecar_replacement(
+        storage=storage, bucket=bucket, sidecar_prefix=clean_prefix, public_base_url=public_base_url,
+        expected_prior_release_id=expected_prior_release_id, key_indexes=key_indexes,
+        allow_insecure_http=allow_insecure_http,
+    )
     active_fetcher = fetcher or AnonymousPublicFetcher(public_base_url, user_agent=user_agent, allow_insecure_http=allow_insecure_http)
     publication = load_publication_manifest(publication_manifest=publication_manifest, public_dir=public_dir, publication_url=publication_url, fetcher=active_fetcher, public_base_url=public_base_url, user_agent=user_agent, allow_insecure_http=allow_insecure_http)
-    pointer_key = f"{clean_prefix}/current.json"
-    live_prior, origin_ptr = _resolve_origin_pointer_state(pointer_key, storage=storage)
-    if expected_prior_release_id == "auto":
-        eff_prior = live_prior
-    elif expected_prior_release_id in ("none", None):
-        eff_prior = None
-        if origin_ptr.kind != "absent":
-            raise CatalogError("CATALOG-REMOTE-CONFLICT", f"CAS precondition failed: {pointer_key!r} already exists (release_id={live_prior!r}) while expected_prior_release_id is None")
-    else:
-        eff_prior = expected_prior_release_id
-        if origin_ptr.kind == "absent" or live_prior != eff_prior:
-            raise CatalogError("CATALOG-REMOTE-CONFLICT", f"CAS precondition failed: live release_id {live_prior!r} differs from expected {eff_prior!r}")
-
     read_storage = storage if all(p.local_path is None for t in publication.tables.values() for p in t.parts) and _storage_has_key(storage, publication.tables["people"].parts[0].remote_key) else PublicHttpReadOnlyStorage(active_fetcher)
     with tempfile.TemporaryDirectory(prefix="spicyentities-ddk-publish-") as tmp_dir:
         sidecar = build_sidecar_bundle(publication, key_indexes=key_indexes, output_dir=Path(output_dir) if output_dir is not None else Path(tmp_dir) / "catalog", bundle_dir=bundle_dir, bucket=bucket, sidecar_prefix=clean_prefix, expected_prior_release_id=eff_prior, expected_pointer=origin_ptr, storage=read_storage, pointer_storage=storage, verify_schema_parity=True, observed_at=observed_at, user_agent=user_agent, allow_insecure_http=allow_insecure_http, docspec=docspec, require_docspec_recipe_gate=require_docspec_recipe_gate)
-        _check_key_index_files(json.loads((sidecar.bundle.catalog_dir / "catalog.ddk.json").read_bytes()), fetcher=active_fetcher)
+        _check_key_index_files(
+            json.loads((sidecar.bundle.catalog_dir / "catalog.ddk.json").read_bytes()),
+            fetcher=active_fetcher, storage=storage,
+        )
         pub_receipt = dp.publish_and_verify_remote_publication(sidecar.bundle, storage=storage, anonymous_fetch=active_fetcher, expected_prior_release_id=eff_prior, verify_schema_parity=False, verify_member_bytes=False, allow_insecure_http=allow_insecure_http, user_agent=active_fetcher.user_agent)
 
     avro_keys = {a.remote_key for a in sidecar.iceberg_avro_artifacts if a.remote_key is not None}
@@ -2210,10 +2326,17 @@ def verify_local_bundle(bundle_dir: Path | str, *, public_base_url: str = DEFAUL
     return {"verified": True, "release_id": rel_id, "tables": len(hosted_aliases), "catalog_datasets": len(seen_aliases), "upstream_l1_sources": len(PUBLIC_L1_SOURCE_META), "iceberg_snapshots": len(pointer_doc.get("iceberg_snapshots") or ()), "iceberg_avro_checked": avro_checked}
 
 
-def _check_key_index_files(cat_doc: Mapping[str, Any], *, fetcher: AnonymousPublicFetcher) -> int:
-    """Require every declared lookup file at its public address with its declared size."""
+def _check_key_index_files(
+    cat_doc: Mapping[str, Any], *, fetcher: AnonymousPublicFetcher, storage: SidecarStorageAdapter | None = None,
+) -> int:
+    """Check the origin when publishing, then require the declared size at the public address."""
     entries = ((cat_doc.get("extensions") or {}).get(dp.KEY_INDEXES_EXT) or {}).get("indexes") or ()
     for entry in entries:
+        if storage is not None:
+            key = urlsplit(entry["url"]).path.lstrip("/")
+            size = storage.head_object(key)["size"]
+            if size != entry["byteSize"]:
+                raise SidecarError(f"Key index {key!r} has {size} bytes at origin, expected {entry['byteSize']}")
         size = fetcher.head_url(entry["url"])["size"]
         if size != entry["byteSize"]:
             raise SidecarError(f"Key index {entry['dataset']!r} {entry['columns']!r} has {size} bytes at {entry['url']!r}, expected {entry['byteSize']}")
@@ -2314,7 +2437,7 @@ def build_parser() -> argparse.ArgumentParser:
     _src(pub)
     pub.add_argument("--endpoint", default=os.environ.get("R2_ENDPOINT"))
     pub.add_argument("--bundle-dir", type=Path, default=None)
-    pub.add_argument("--expect-prior-release-id", default="auto")
+    pub.add_argument("--expect-prior-release-id", help="Live DDK release ID, or none for an empty destination")
     pub.add_argument("--dry-run", action="store_true")
     return parser
 
@@ -2322,6 +2445,11 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: Sequence[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
+    if args.command == "publish":
+        if args.dry_run and args.expect_prior_release_id is None:
+            args.expect_prior_release_id = "auto"
+        elif not args.dry_run and args.expect_prior_release_id != "none" and not _HEX64_RE.fullmatch(args.expect_prior_release_id or ""):
+            parser.error("publish requires --expect-prior-release-id with the exact DDK release ID or none for an empty destination")
     try:
         if args.command in {"build", "publish"} and getattr(args, "catalog_dir", None) is not None:
             with tempfile.TemporaryDirectory(prefix="spicyentities-sidecar-export-") as stage_export:
@@ -2336,6 +2464,8 @@ def main(argv: Sequence[str] | None = None) -> int:
 
 def _run_with_public_dir(args: argparse.Namespace, parser: argparse.ArgumentParser, *, public_dir: Path | None) -> int:
     key_indexes = json.loads(args.key_indexes.read_bytes()) if getattr(args, "key_indexes", None) else ()
+    if getattr(args, "key_indexes", None) and not isinstance(key_indexes, list):
+        raise SidecarError("--key-indexes must contain a JSON list")
     common = dict(key_indexes=key_indexes, publication_manifest=getattr(args, "publication_manifest", None), public_dir=public_dir, publication_url=getattr(args, "publication_url", DEFAULT_PUBLICATION_URL), public_base_url=args.public_base_url, sidecar_prefix=args.sidecar_prefix, bucket=args.bucket, observed_at=getattr(args, "observed_at", None), user_agent=args.user_agent, allow_insecure_http=args.allow_insecure_http, docspec=getattr(args, "docspec", None))
     if args.command == "build":
         out_root = args.output_dir.resolve()

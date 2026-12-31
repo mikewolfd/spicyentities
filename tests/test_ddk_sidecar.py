@@ -968,6 +968,7 @@ def test_moto_publish_upload_order_sibling_isolation_and_idempotent_republish(tm
         storage2 = ds.SidecarStorageAdapter(s3, bucket=bucket)
         receipt2 = ds.publish_sidecar(
             storage=storage2,
+            expected_prior_release_id=receipt1["release_id"],
             publication_url=pub_url,
             public_base_url=base_url,
             bucket=bucket,
@@ -991,6 +992,17 @@ def test_moto_publish_upload_order_sibling_isolation_and_idempotent_republish(tm
 # ---------------------------------------------------------------------------
 # 5. CLI subcommands (build / verify / publish --dry-run)
 # ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("prior", [None, "", "auto", " "])
+def test_live_publish_requires_explicit_prior(prior, capsys):
+    args = ["publish"]
+    if prior is not None:
+        args.extend(["--expect-prior-release-id", prior])
+    with pytest.raises(SystemExit) as exc:
+        ds.main(args)
+    assert exc.value.code == 2
+    assert "--expect-prior-release-id" in capsys.readouterr().err
 
 
 def test_cli_build_and_verify_local(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
@@ -1055,6 +1067,31 @@ def test_audit_refuses_key_index_outside_the_catalog_prefix(tmp_path: Path) -> N
         ds.audit_sidecar_bundle(sidecar)
 
 
+@pytest.mark.parametrize("bad", [
+    None, "people", {}, {"dataset": " ", "columns": ["person_id"]},
+    {"dataset": 1, "columns": ["person_id"]}, {"dataset": "people"},
+    {"dataset": "people", "columns": "person_id"}, {"dataset": "people", "columns": []},
+    {"dataset": "people", "columns": [None]}, {"dataset": "people", "columns": {}},
+])
+def test_malformed_lookup_declarations_raise_sidecar_error(monkeypatch, bad):
+    live = {"dataset": "people", "columns": ["person_id"]}
+    extension = {"schemaVersion": 1, "indexes": [live]}
+    catalog = {"extensions": {dp.KEY_INDEXES_EXT: extension}}
+    monkeypatch.setattr(dp, "verify_http_consumer_readback", lambda *a, **kw: {"catalog": catalog})
+
+    def check(entries):
+        ds._require_live_lookups(
+            None, ds.make_sidecar_destination(), "a" * 64, dp.ExpectedPointer.absent(),
+            entries, allow_insecure_http=False,
+        )
+
+    with pytest.raises(ds.SidecarError, match="(?i)key.index"):
+        check([bad])
+    extension["indexes"] = [bad]
+    with pytest.raises(ds.SidecarError, match="(?i)key.index"):
+        check([live])
+
+
 @mock_aws
 def test_publish_and_live_verify_require_uploaded_key_index_files(tmp_path: Path) -> None:
     bucket, base_url = "spicy-regs", "https://public.example.test"
@@ -1091,9 +1128,26 @@ def test_publish_and_live_verify_require_uploaded_key_index_files(tmp_path: Path
         assert "Contents" not in s3.list_objects_v2(Bucket=bucket, Prefix="ddk-catalogs/spicyentities/current.json")
 
         s3.put_object(Bucket=bucket, Key=index_key, Body=b"nine byte")
-        publish()
+        prior = publish()["release_id"]
+        storage = ds.SidecarStorageAdapter(s3, bucket=bucket)
+        for replacement in ([], [{**entry, "columns": ["another_key"]}]):
+            with pytest.raises(ds.SidecarError, match="drop live key indexes.*person_id"):
+                ds.publish_sidecar(
+                    storage=storage, public_base_url=base_url, bucket=bucket, fetcher=fetcher,
+                    expected_prior_release_id=prior, key_indexes=replacement,
+                )
+            assert storage.put_keys == []
+        # A rebuilt lookup can have different bytes, but must cover the same columns.
+        rebuilt = {**entry, "sha256": "cd" * 32}
+        s3.put_object(Bucket=bucket, Key=index_key.replace(entry["sha256"], rebuilt["sha256"]), Body=b"new bytes")
+        result = ds.publish_sidecar(
+            storage=storage, public_base_url=base_url, bucket=bucket, fetcher=fetcher,
+            publication_url=f"{base_url}/spicyentities/publication.v1.json",
+            expected_prior_release_id=prior, key_indexes=[rebuilt],
+        )
+        assert result["release_id"] != prior
         assert ds.verify_live_sidecar(public_base_url=base_url, bucket=bucket, fetcher=fetcher)["verified_key_indexes"] == 1
-        s3.delete_object(Bucket=bucket, Key=index_key)
+        s3.delete_object(Bucket=bucket, Key=index_key.replace(entry["sha256"], rebuilt["sha256"]))
         with pytest.raises(ds.CatalogError, match="missing"):
             ds.verify_live_sidecar(public_base_url=base_url, bucket=bucket, fetcher=fetcher)
     finally:
@@ -1503,6 +1557,7 @@ def test_publish_sidecar_local_dir_uses_origin_cas_not_cdn_weak_or_stale_etag(tm
 
         receipt2 = ds.publish_sidecar(
             storage=storage2,
+            expected_prior_release_id=receipt1["release_id"],
             publication_manifest=export_dir / "publication.v1.json",
             public_dir=export_dir,
             public_base_url=base_url,

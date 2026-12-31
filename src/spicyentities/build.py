@@ -342,7 +342,8 @@ MATERIALIZED_RECIPE_IDS: frozenset[str] = frozenset({
 # stated end close an appointment the base holds open, and calls appointments open or ended, not one-day events.
 # A Plum Book appointment ends when OPM says the person left, not when a term was due to end, and keeps its subject.
 # It also gives Canadian federal lobbying its own relationship types, and keeps the whole text of a conviction.
-SEED_VERSION = "seed-v74"
+# seed-v75 recovers enforcement dates and separates undated listings from dated actions.
+SEED_VERSION = "seed-v75"
 # Pinned inputs that decide rows of a linked dataset without being any identifier's L1 record (R8).
 DECIDING_INPUTS: dict[str, tuple[str, ...]] = {
     "linked/organization-history": ("zz-organization-history",),

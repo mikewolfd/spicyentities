@@ -69,12 +69,16 @@ from spicyentities.connector_spec import (
     validate_arrow_table_schema,
     verify_input_pin,
 )
+from spicyentities.connectors._enforcement_dates import (
+    capture_day,
+    check_enforcement_dates,
+    enforcement_date,
+    parse_enforcement_date,
+)
 from spicyentities.connectors._io import (
     clean_text,
     compact_json,
     open_bounded_duckdb,
-    parse_date,
-    parse_iso_date,
     register_parquet_view,
 )
 from spicyentities.connectors._wave3c_archives import (
@@ -91,7 +95,7 @@ from spicyentities.connectors._wavec_common import (
 from spicyentities.names import normalize_name
 from spicyentities.relationships import mention_identifier
 
-ENFORCEMENT_TRACKER_METHOD_VERSION = "enforcement-tracker-connector@1.0"
+ENFORCEMENT_TRACKER_METHOD_VERSION = "enforcement-tracker-connector@1.2"
 ENFORCEMENT_TRACKER_ASSERTER = "federal:agency-enforcement"
 ENFORCEMENT_TRACKER_LOCATOR_NS = "agency-enforcement"
 ENFORCEMENT_TRACKER_LOCATOR_TABLE = "agency_enforcement_actions"
@@ -186,17 +190,10 @@ _PIN_FAMILY_PREFIXES: tuple[tuple[str, str], ...] = (
     ("ofccp_enforcement", "ofccp"),
 )
 
-_ENF_DATE_FORMATS: tuple[str, ...] = (
-    "%Y-%m-%d",
-    "%m/%d/%Y",
-    "%m/%d/%y",
-    "%Y/%m/%d",
-    "%Y%m%d",
-    "%b %d, %Y",
-    "%b. %d, %Y",
-    "%B %d, %Y",
-    "%d-%b-%Y",
-)
+# EPA case-level milestones, in order of preference. Status changes, data
+# entry and closure are not evidence of an order or complaint.
+_EPA_MILESTONES = {"CAFO": 0, "FOE": 0, "CPOA": 1, "CMF": 1}
+
 
 _EXTRA_ORG_TOKENS: frozenset[str] = frozenset(
     {
@@ -322,38 +319,6 @@ def _assert_direct_gov_pin_safe(pin_key: str, pin: ConnectorInputPin) -> None:
                 f"refused mirror/non-commercial/enclave input {pin_key!r} ({probe!r})"
             )
     assert_statutory_walls_on_pin(pin_key, pin, connector_name="enforcement_tracker")
-
-
-def _parse_enforcement_date(value: object, *, fallback: date) -> tuple[date, str]:
-    """Parse varied agency date formats (e.g. 'Date filed: AUG 21, 2025', 'Dec. 21, 2026', '20240901')."""
-    if value is None:
-        return fallback, "observed_span"
-    if isinstance(value, date):
-        parsed = parse_iso_date(value, min_year=1900, max_year=2100)
-        return (parsed, "stated") if parsed is not None else (fallback, "observed_span")
-    raw = clean_text(value)
-    if not raw:
-        return fallback, "observed_span"
-    # Strip prefixes like "Date filed: "
-    if ":" in raw and raw.lower().startswith("date"):
-        raw = clean_text(raw.split(":", 1)[1])
-    # Normalize "Sept." -> "Sep" and "Dec." -> "Dec"
-    raw_norm = re.sub(r"\bSept\.?\b", "Sep", raw, flags=re.I)
-    raw_norm = re.sub(r"\b([A-Za-z]{3})\.\s+", r"\1 ", raw_norm)
-    parsed = parse_iso_date(raw_norm, allow_compact_yyyymmdd=True, min_year=1900, max_year=2100)
-    if parsed is None:
-        parsed = parse_date(
-            raw_norm,
-            formats=_ENF_DATE_FORMATS,
-            min_date=date(1900, 1, 1),
-            max_date=date(2100, 12, 31),
-        )
-    if parsed is not None:
-        return parsed, "stated"
-    # Year-only fallback (e.g. sec_fcpa_cases year="2024")
-    if re.fullmatch(r"(?:19|20)\d{2}", raw_norm):
-        return date(int(raw_norm), 1, 1), "observed_span"
-    return fallback, "observed_span"
 
 
 def _is_org_respondent(raw_name: object, *, strict_corporate: bool = False) -> bool:
@@ -572,6 +537,51 @@ def _iter_records_from_file(
             yield f"csv:line={idx}", dict(row)
 
 
+def _stage_epa_milestones(con: sqlite3.Connection, path: Path, listed_on: date) -> None:
+    """Index only this archive's formal case dates, using the bounded scratch database."""
+    con.execute("DROP TABLE IF EXISTS milestones")
+    con.execute("""
+        CREATE TABLE milestones (
+            activity TEXT, case_no TEXT, priority INTEGER, day TEXT, code TEXT, locator TEXT
+        )
+    """)
+
+    def dates():
+        for locator, row in _iter_records_from_file(path, zip_member_filter=("case_milestones.csv",)):
+            if locator.split(":", 1)[0].lower() != "case_milestones.csv":
+                continue
+            fields = {k.lower(): v for k, v in row.items()}
+            code = clean_text(fields.get("sub_activity_type_code"))
+            if code not in _EPA_MILESTONES:
+                continue
+            activity = clean_text(fields.get("activity_id"))
+            case_no = clean_text(fields.get("case_number"))
+            day = parse_enforcement_date(fields.get("actual_date"), max_date=listed_on)
+            if activity and case_no and day:
+                yield activity, case_no, _EPA_MILESTONES[code], day.isoformat(), code, locator
+
+    con.executemany("INSERT INTO milestones VALUES (?, ?, ?, ?, ?, ?)", dates())
+    con.execute("CREATE INDEX case_dates ON milestones(activity, case_no, priority)")
+
+
+def _epa_case_date(con: sqlite3.Connection, row: Mapping[str, Any]) -> tuple[date, dict[str, str]] | None:
+    # ACTIVITY_ID links the formal case tables. Require the case number to agree
+    # too. A facility identifier alone must never transfer another case's date.
+    fields = {k.lower(): v for k, v in row.items()}
+    result = con.execute(
+        """
+        SELECT day, MAX(day) OVER (PARTITION BY priority), code, locator
+        FROM milestones WHERE activity = ? AND case_no = ?
+        ORDER BY priority, day, code, locator LIMIT 1
+        """,
+        (clean_text(fields.get("activity_id")), clean_text(fields.get("case_number"))),
+    ).fetchone()
+    if not result or result[0] != result[1]:
+        return None
+    day, _, code, locator = result
+    return date.fromisoformat(day), {"date_field": "actual_date", "milestone": code, "date_row": locator}
+
+
 def _resolve_csl_agency_slug(source_text: str) -> str:
     s = clean_text(source_text).lower()
     if "ofac" in s or "sdn" in s or "treasury" in s or "foreign assets" in s:
@@ -587,11 +597,13 @@ def _extract_row_target(
     family: str,
     row: Mapping[str, Any],
     *,
-    as_of: date,
+    listed_on: date,
 ) -> tuple[str, str, str, str | None, date, str, str, dict[str, Any]] | None:
     """Map one raw enforcement row into ``(agency_slug, obj_sys, obj_id, obj_mention, vfrom, vbasis, role_detail, meta)``."""
-    # Case-insensitive lookup helper
-    ci: dict[str, Any] = {clean_text(k).lower(): v for k, v in row.items() if k is not None}
+    # FDIC's single-byte nonbreaking spaces decode as replacement characters in UTF-8.
+    ci = {clean_text(k).lower(): v for k, v in row.items() if k is not None}
+    if family == "fdic":
+        ci = {k.strip("\ufffd "): clean_text(v).strip("\ufffd ") for k, v in ci.items()}
 
     def _get(*names: str) -> str:
         for n in names:
@@ -615,7 +627,7 @@ def _extract_row_target(
             return None
         npi = _get("npi")
         excl_type = _scrub_pii_text(_get("excltype", "exclusion_type"), max_len=60) or "oig_leie"
-        excl_date, vbasis = _parse_enforcement_date(_get("excldate", "excl_date"), fallback=as_of)
+        excl_date, vbasis, evidence = enforcement_date(ci, ("excldate", "excl_date", "exclusion_date"), listed_on)
         if _NPI_RE.fullmatch(npi) and npi != "0000000000":
             obj_sys, obj_id, obj_mention = "npi", npi, None
         else:
@@ -623,7 +635,7 @@ def _extract_row_target(
             obj_id = mention_identifier("enf-oig-leie", busname)
             obj_mention = busname
         role_detail = f"source=hhs_oig_leie;excl_type={excl_type}"
-        meta = {"action_type": excl_type, "specialty": _scrub_pii_text(_get("specialty"), max_len=80)}
+        meta = {**evidence, "action_type": excl_type, "specialty": _scrub_pii_text(_get("specialty"), max_len=80)}
         return (
             ENFORCEMENT_AGENCY_SLUGS["hhs_oig"],
             obj_sys,
@@ -661,7 +673,7 @@ def _extract_row_target(
                         return None
         source_list = _get("source")
         agency_slug = _resolve_csl_agency_slug(source_list)
-        start_d, vbasis = _parse_enforcement_date(_get("start_date"), fallback=as_of)
+        start_d, vbasis, evidence = enforcement_date(ci, ("start_date", "effective_date", "listing_date"), listed_on)
         csl_id = _scrub_pii_text(_get("_id", "entity_number"), max_len=80)
         programs = _scrub_pii_text(_get("programs"), max_len=120)
         safe_rec_type = _scrub_pii_text(rec_type, max_len=40) or "entity"
@@ -670,7 +682,7 @@ def _extract_row_target(
         role_detail = f"source=trade_gov_csl;type={safe_rec_type}" + (
             f";programs={programs}" if programs else ""
         )
-        meta = {"csl_id": csl_id, "source_list": _scrub_pii_text(source_list, max_len=120)}
+        meta = {**evidence, "csl_id": csl_id, "source_list": _scrub_pii_text(source_list, max_len=120)}
         return (agency_slug, obj_sys, obj_id, raw_name, start_d, vbasis, role_detail, meta)
 
     # 3. CMS Nursing Home Penalties -> validated 6-char cms_ccn!
@@ -679,7 +691,7 @@ def _extract_row_target(
         prov = _scrub_pii_text(_get("provider name", "provider_name"))
         if not ccn and not prov:
             return None
-        pen_date, vbasis = _parse_enforcement_date(_get("penalty date", "penalty_date"), fallback=as_of)
+        pen_date, vbasis, evidence = enforcement_date(ci, ("penalty date", "penalty_date"), listed_on)
         pen_type = _scrub_pii_text(_get("penalty type", "penalty_type"), max_len=60) or "penalty"
         fine_amt = _scrub_pii_text(_get("fine amount", "fine_amount"), max_len=40)
         fine_id = _scrub_pii_text(_get("fine id", "fine_id"), max_len=80)
@@ -692,7 +704,7 @@ def _extract_row_target(
         role_detail = f"source=cms_nhp;penalty_type={pen_type}" + (
             f";fine_usd={fine_amt}" if fine_amt else ""
         )
-        meta = {"fine_id": fine_id, "penalty_type": pen_type}
+        meta = {**evidence, "fine_id": fine_id, "penalty_type": pen_type}
         return (
             ENFORCEMENT_AGENCY_SLUGS["cms"],
             obj_sys,
@@ -711,9 +723,11 @@ def _extract_row_target(
             _get("defendant_name", "facility_name", "case_name", "activity_name", "enf_conclusion_name")
         )
         case_no = _scrub_pii_text(_get("case_number", "activity_id", "enf_identifier"), max_len=80)
-        enf_date, vbasis = _parse_enforcement_date(
-            _get("settlement_entered_date", "settlement_lodged_date", "achieved_date", "fiscal_year"),
-            fallback=as_of,
+        enf_date, vbasis, evidence = enforcement_date(
+            ci,
+            ("settlement_entered_date", "settlement_lodged_date", "achieved_date",
+             "enforcement_action_date", "order_date", "filing_date", "action_date"),
+            listed_on,
         )
         if _EPA_FRS_RE.fullmatch(frs):
             obj_sys, obj_id, obj_mention = "epa_frs", frs, None
@@ -723,7 +737,7 @@ def _extract_row_target(
             return None
         enf_type = _scrub_pii_text(_get("enf_type_desc", "activity_type_desc", "statute"), max_len=80) or "civil_enforcement"
         role_detail = f"source=epa_echo;action={enf_type}"
-        meta = {"case_number": case_no}
+        meta = {**evidence, "case_number": case_no}
         return (
             ENFORCEMENT_AGENCY_SLUGS["epa"],
             obj_sys,
@@ -748,9 +762,8 @@ def _extract_row_target(
                 if cand_s and _is_org_respondent(cand_s):
                     name = cand_s
                     break
-        enf_date, vbasis = _parse_enforcement_date(
-            _get("final_determination_date", "open_date", "close_date", "report_year"),
-            fallback=as_of,
+        enf_date, vbasis, evidence = enforcement_date(
+            ci, ("final_determination_date", "filing_date", "open_date", "close_date"), listed_on,
         )
         # Note: fec_committee is not in enforcement_action_against object systems, so use org_mention
         # unless corroborated to sam/sec/lei/ein; preserve validated committee_id in evidence_locator metadata!
@@ -763,7 +776,7 @@ def _extract_row_target(
         role_detail = f"source=fec_legal;docket_type={docket_type}" + (
             f";committee_id={cmte_id}" if cmte_id else ""
         )
-        meta = {"case_id": case_no, "committee_id": cmte_id}
+        meta = {**evidence, "case_id": case_no, "committee_id": cmte_id}
         return (
             ENFORCEMENT_AGENCY_SLUGS["fec"],
             obj_sys,
@@ -852,27 +865,18 @@ def _extract_row_target(
     elif ein_digits and _EIN_RE.fullmatch(ein_digits) and ein_digits not in {"000000000", "999999999"}:
         obj_sys, obj_id, obj_mention = "ein", ein_digits, None
 
-    if family == "nhtsa" and "col_5" in ci:
-        is_rcl = "col_15" in ci or len(ci) >= 20
-        date_raw = _get("col_12", "col_15", "col_16", "col_8") if is_rcl else _get("col_6", "col_7")
-        enf_date, vbasis = _parse_enforcement_date(date_raw, fallback=as_of)
+    if family == "fdic":
+        fields = ("faildate", "closing date", "closing_date", "resdate", "effective_date", "date")
+    elif family == "nhtsa" and "col_5" in ci:
+        fields = ("col_12", "col_15", "col_16", "col_8") if is_rcl else ("col_6", "col_7")
     else:
-        enf_date, vbasis = _parse_enforcement_date(
-            _get(
-                "date",
-                "action_date",
-                "matterenforcementdate",
-                "inc_date",
-                "inc_issue_date",
-                "insp_end_date",
-                "closing date",
-                "effective_date",
-                "col1",
-                "year",
-                "col_6",
-            ),
-            fallback=as_of,
+        fields = (
+            "action_date", "order_date", "date_of_order", "date_issued", "filing_date",
+            "filed_date", "date_filed", "matterenforcementdate", "inc_issue_date",
+            "inc_date", "effective_date", "date",
+            "insp_end_date", "col1", "col_6",
         )
+    enf_date, vbasis, evidence = enforcement_date(ci, fields, listed_on)
     case_id = _scrub_pii_text(
         _get(
             "case_number",
@@ -901,7 +905,7 @@ def _extract_row_target(
         max_len=80,
     ) or f"{family}_enforcement"
     role_detail = f"source={family}_gov;action={action_type}"
-    meta = {"case_id": case_id, "action_type": action_type}
+    meta = {**evidence, "case_id": case_id, "action_type": action_type}
     return (agency_slug, obj_sys, obj_id, obj_mention, enf_date, vbasis, role_detail, meta)
 
 
@@ -973,7 +977,7 @@ def _aggregate_staged_enf_rels(
         """
         CREATE TABLE rel_agg_keys AS
         SELECT
-            MIN(seq) AS first_seq,
+            COALESCE(MIN(CASE WHEN validity_basis = 'stated' THEN seq END), MIN(seq)) AS first_seq,
             COUNT(*) AS observation_count,
             MIN(valid_from) AS valid_from,
             CASE
@@ -1030,7 +1034,7 @@ class EnforcementTrackerConnector:
     """Declarative Wave 3C connector for direct ``.gov`` corporate enforcement actions."""
 
     name: str = "enforcement_tracker"
-    version: str = "3c.1.0"
+    version: str = "3c.1.2"
     export_tier: ExportTier = "public_clean"
     mint_tier: MintTier = "tier2_ref"
     statutory_wall_attestation: StatutoryWallAttestation = field(
@@ -1104,6 +1108,7 @@ class EnforcementTrackerConnector:
             )
 
         used_pins: list[ConnectorInputPin] = []
+        check_dates = {ctx.as_of}
 
         # Stream & aggregate relationships in a bounded on-disk SQLite scratch DB inside
         # ctx.scratch_dir (~16 MiB cache) so 3.47M EPA ECHO + 3.8M MSHA rows never OOM RAM.
@@ -1161,8 +1166,12 @@ class EnforcementTrackerConnector:
 
             for pin_key, family, pin in matched_pins:
                 used_pins.append(pin)
+                listed_on = capture_day(pin.observed_at)
+                check_dates.add(listed_on)
                 zip_filter: tuple[str, ...] = ()
                 if family == "epa":
+                    if pin.path.suffix.lower() == ".zip":
+                        _stage_epa_milestones(sql_con, pin.path, listed_on)
                     zip_filter = (
                         "case_facilities",
                         "case_defendants",
@@ -1195,7 +1204,7 @@ class EnforcementTrackerConnector:
                     headerless=(family == "nhtsa"),
                     max_rows=self.max_rows_per_pin,
                 ):
-                    extracted = _extract_row_target(family, record, as_of=ctx.as_of)
+                    extracted = _extract_row_target(family, record, listed_on=listed_on)
                     if extracted is None:
                         continue
                     (
@@ -1208,6 +1217,21 @@ class EnforcementTrackerConnector:
                         role_detail,
                         meta,
                     ) = extracted
+                    if (
+                        family == "epa"
+                        and vbasis == "snapshot"
+                        and row_loc.split(":", 1)[0].lower() in {
+                            "case_facilities.csv", "case_defendants.csv", "case_enforcements.csv"
+                        }
+                    ):
+                        case_date = _epa_case_date(sql_con, record)
+                        if case_date:
+                            vfrom, date_fields = case_date
+                            vbasis = "stated"
+                            meta.pop("date_basis")
+                            meta.update(date_fields)
+                    if vbasis == "snapshot":
+                        role_detail += ";date_basis=listed_as_of"
                     loc_payload: dict[str, Any] = {
                         "agency": agency_slug,
                         "dataset": family,
@@ -1225,6 +1249,7 @@ class EnforcementTrackerConnector:
                         f"@sha256:{pin.sha256}#{compact_json(loc_payload)}"
                     )
                     vfrom_days = _date_to_days(vfrom)
+                    observed_days = _date_to_days(min(vfrom, ctx.as_of))
                     assert vfrom_days is not None
                     seq_num += 1
                     pending.append(
@@ -1238,8 +1263,8 @@ class EnforcementTrackerConnector:
                             vfrom_days,
                             None,
                             vbasis,
-                            vfrom_days,
-                            vfrom_days,
+                            observed_days,
+                            observed_days,
                             role_detail,
                             ev_locator,
                             (
@@ -1265,6 +1290,7 @@ class EnforcementTrackerConnector:
             stage_db.unlink(missing_ok=True)
             gc.collect()
 
+        check_enforcement_dates(rel_table, check_dates)
         output = ConnectorOutput(
             entity_obs=ENTITY_OBS_SCHEMA.empty_table(),
             id_claim=ID_CLAIM_SCHEMA.empty_table(),

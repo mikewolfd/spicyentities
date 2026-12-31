@@ -852,6 +852,8 @@ def _try_publish_sidecar(
     base_url: str,
     expected_lock_sha256: str,
     dry_run: bool,
+    expected_prior_release_id: str | None = None,
+    key_indexes: Sequence[Mapping[str, Any]] = (),
 ) -> dict[str, Any]:
     """If optional `spicyentities.ddk_sidecar` is importable, execute dry-run or live sidecar publish."""
     clean_prefix = validate_sidecar_r2_prefix(prefix)
@@ -885,19 +887,20 @@ def _try_publish_sidecar(
         and hasattr(mod, "SidecarStorageAdapter")
     ):
         origin_url = _origin_base_url(base_url)
-        publication = mod.load_publication_manifest(
-            publication_manifest=pub_manifest_path,
-            public_dir=stage_dir,
-            public_base_url=origin_url,
-        )
         if dry_run:
+            publication = mod.load_publication_manifest(
+                publication_manifest=pub_manifest_path,
+                public_dir=stage_dir,
+                public_base_url=origin_url,
+            )
             with tempfile.TemporaryDirectory(prefix="spicyentities-refresh-sidecar-") as tmp_sidecar:
                 sidecar = mod.build_sidecar_bundle(
                     publication,
                     output_dir=Path(tmp_sidecar) / "catalog",
                     bucket=bucket,
                     sidecar_prefix=clean_prefix,
-                    verify_schema_parity=False,
+                    key_indexes=key_indexes,
+                    verify_schema_parity=bool(key_indexes),
                 )
             return {
                 "available": True,
@@ -917,6 +920,8 @@ def _try_publish_sidecar(
         storage = mod.SidecarStorageAdapter(client=client, bucket=bucket, sidecar_prefix=clean_prefix)
         result = mod.publish_sidecar(
             storage=storage,
+            expected_prior_release_id=expected_prior_release_id,
+            key_indexes=key_indexes,
             publication_manifest=pub_manifest_path,
             public_dir=stage_dir,
             public_base_url=origin_url,
@@ -1323,17 +1328,11 @@ def run_refresh(
             has_v1_manifest = bool(pub_audit.get("hasLegacyV1", (stage_dir / "publication.v1.json").is_file()))
             expected_v1_sha = pub_audit["publicationSha256"] if has_v1_manifest else None
             expected_v2_sha = pub_audit.get("publicationV2Sha256")
+            indexes = json.loads(env.get("SPICYENTITIES_KEY_INDEXES_JSON") or "[]")
+            if not isinstance(indexes, list):
+                raise ValueError("SPICYENTITIES_KEY_INDEXES_JSON must contain a JSON list")
             if not publish:
                 dry_bucket = (env.get("R2_BUCKET_NAME") or "").strip() or "dry-run-bucket"
-                public_plan = publish_public.publish_export_to_r2(
-                    stage_dir,
-                    client=None,
-                    bucket=dry_bucket,
-                    prefix=clean_r2_prefix,
-                    expected_manifest_sha256=expected_v1_sha,
-                    expected_manifest_v2_sha256=expected_v2_sha,
-                    dry_run=True,
-                )
                 sidecar_plan = _try_publish_sidecar(
                     catalog_dir=release.catalog_dir,
                     data_dir=release.data_dir,
@@ -1343,6 +1342,16 @@ def run_refresh(
                     prefix=clean_sidecar_prefix,
                     base_url=effective_base_url,
                     expected_lock_sha256=release.lock_sha256,
+                    key_indexes=indexes,
+                    dry_run=True,
+                )
+                public_plan = publish_public.publish_export_to_r2(
+                    stage_dir,
+                    client=None,
+                    bucket=dry_bucket,
+                    prefix=clean_r2_prefix,
+                    expected_manifest_sha256=expected_v1_sha,
+                    expected_manifest_v2_sha256=expected_v2_sha,
                     dry_run=True,
                 )
                 stages["publish"] = {
@@ -1369,6 +1378,17 @@ def run_refresh(
                 access_key_id=env["R2_ACCESS_KEY_ID"].strip(),
                 secret_access_key=env["R2_SECRET_ACCESS_KEY"].strip(),
             )
+            # The public selection precedes the sidecar write. Refuse a stale ID
+            # or dropped lookup before moving either pointer, then recheck at cutover.
+            prior = env.get("SPICYENTITIES_EXPECT_PRIOR_RELEASE_ID") or None
+            from spicyentities import ddk_sidecar
+
+            ddk_sidecar.check_sidecar_replacement(
+                storage=ddk_sidecar.SidecarStorageAdapter(client, bucket=bucket, sidecar_prefix=clean_sidecar_prefix),
+                bucket=bucket, sidecar_prefix=clean_sidecar_prefix,
+                public_base_url=_origin_base_url(effective_base_url), staged_dir=stage_dir,
+                expected_prior_release_id=prior, key_indexes=indexes,
+            )
             public_res = publish_public.publish_export_to_r2(
                 stage_dir,
                 client=client,
@@ -1388,6 +1408,8 @@ def run_refresh(
                 base_url=effective_base_url,
                 expected_lock_sha256=release.lock_sha256,
                 dry_run=False,
+                expected_prior_release_id=prior,
+                key_indexes=indexes,
             )
             stages["publish"] = {
                 "ok": True,

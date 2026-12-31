@@ -29,7 +29,11 @@ WITH per_asserter AS (
     COUNT(*) AS episodes,
     CASE WHEN MAX(date_precision) IS NULL THEN CAST(NULL AS VARCHAR)
          WHEN MIN(date_precision) = MAX(date_precision) THEN MAX(date_precision) ELSE 'mixed' END AS date_precision,
-    MAX(role_detail) AS role_detail,
+    -- A listing marker must not describe a dated action for the same pair.
+    COALESCE(
+      MAX(CASE WHEN COALESCE(date_precision, '') <> 'unknown' THEN role_detail END),
+      MAX(role_detail)
+    ) AS role_detail,
     MIN(CASE WHEN audience = 'publishable' THEN 1 ELSE 0 END) AS is_pub
   FROM relationship_episodes
   GROUP BY
@@ -57,7 +61,10 @@ per_key AS (
     object_system,
     object_identifier,
     object_entity_id,
-    MAX(role_detail) AS role_detail,
+    COALESCE(
+      MAX(CASE WHEN COALESCE(date_precision, '') <> 'unknown' THEN role_detail END),
+      MAX(role_detail)
+    ) AS role_detail,
     MIN(span_from) AS valid_from,
     CASE WHEN MAX(span_through) < DATE '9999-12-31' THEN MAX(span_through) END AS valid_through,
     MAX(current_flag) = 1 OR MAX(assumed_flag) = 1 AS is_current,

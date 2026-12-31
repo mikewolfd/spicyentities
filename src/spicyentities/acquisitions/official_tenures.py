@@ -90,6 +90,11 @@ def _terms(pins: Pins) -> dict[str, list[tuple[str, str, str]]]:
     return terms
 
 
+def _congress(day: date) -> int:
+    # Membership history begins in 2012, well after the January 3 rule.
+    return (day.year - ((day.month, day.day) < (1, 3)) - 1789) // 2 + 1
+
+
 def _snapshots(repo: Path, terms: dict, stats: Counter):
     # A day is the finest time unit supported by the release. Keep the last
     # first-parent revision for that day, including merges into main.
@@ -100,7 +105,14 @@ def _snapshots(repo: Path, terms: dict, stats: Counter):
         revisions[datetime.fromisoformat(timestamp).date()] = commit
     if not revisions or list(revisions) != sorted(revisions):
         raise ValueError("Missing or out-of-order committee history")
+    # A continuing senator's end date cannot establish coverage of a new Congress.
+    last_term_start = max(start for spans in terms.values() for start, _, _ in spans)
+    terms_congress = _congress(date.fromisoformat(last_term_start))
+    latest_day = max(revisions)
+    committee = re.compile(system_pattern("house_committee"))
     for day, commit in revisions.items():
+        supported = missing = 0
+        observed = day.isoformat()
         body = _git(repo, "show", f"{commit}:{MEMBERSHIP}")
         pairs = set()
         roster = _yaml(body)
@@ -116,15 +128,28 @@ def _snapshots(repo: Path, terms: dict, stats: Counter):
             for member in members or ():
                 stats["seat_rows"] += 1
                 bio = member.get("bioguide")
-                if not re.fullmatch(system_pattern("house_committee"), code):
+                if not committee.fullmatch(code):
                     stats["unsupported_committee"] += 1
                     continue
-                if not any(start <= day.isoformat() < end and (code[0] == "j" or
+                supported += 1
+                if not any(start <= observed < end and (code[0] == "j" or
                            (code[0] == "s" and chamber == "sen") or (code[0] == "h" and chamber == "rep"))
                            for start, end, chamber in terms.get(bio, ())):
+                    missing += 1
                     stats["no_matching_term"] += 1
                     continue
                 pairs.add((bio, code))
+        congress = _congress(day)
+        # Transitions can retain departing members until the next roster.
+        # Only the latest day must meet the coverage threshold. Any roster
+        # ahead of the terms must still refuse an unmatched seat.
+        if missing and (congress > terms_congress or (day == latest_day and missing * 20 > supported)):
+            raise ValueError(
+                f"Committee snapshot {day} ({commit}, Congress {congress}): "
+                f"{missing}/{supported} supported seats have no matching term. "
+                f"Latest pinned term starts {last_term_start}. Refresh p1-receipts "
+                "and both legislators YAML files together with REVISION."
+            )
         stats["snapshots"] += 1
         stats["observed_pairs"] += len(pairs)
         yield day, commit, sha256(body).hexdigest(), pairs
@@ -144,8 +169,7 @@ def _memberships(snapshots):
         return _episode("committee_member", bio, code, first[0], last[0], n, locator)
 
     for day, commit, digest, pairs in snapshots:
-        # Membership history begins in 2012, well after the January 3 rule.
-        congress = (day.year - ((day.month, day.day) < (1, 3)) - 1789) // 2 + 1
+        congress = _congress(day)
         same = previous is not None and previous[0] == congress
         for pair in sorted(opened.keys() - pairs if same else opened.keys()):
             yield finish(pair, commit if same else None)

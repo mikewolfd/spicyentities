@@ -249,7 +249,7 @@ jobs:
         id: docspec-cache
         uses: actions/cache/restore@v4
         with:
-          path: ~/.cache/docspec-ci
+          path: ${{ runner.temp }}/docspec-ci
           key: docspec-linux-amd64-${{ env.DOCSPEC_RS_REV }}-v2
 
       - name: Checkout Formspec-Labs/docspec-rs
@@ -269,27 +269,27 @@ jobs:
             sudo apt-get update -qq
             sudo apt-get install -y -qq protobuf-compiler
           fi
-          mkdir -p "$HOME/.cache/docspec-ci"
+          mkdir -p "$RUNNER_TEMP/docspec-ci"
           cd _docspec-rs
           CARGO_PROFILE_RELEASE_DEBUG=0 cargo build --locked --release --features remote,substrait --bin docspec
-          cp target/release/docspec "$HOME/.cache/docspec-ci/docspec"
-          strip "$HOME/.cache/docspec-ci/docspec"
-          chmod +x "$HOME/.cache/docspec-ci/docspec"
-          sha256sum "$HOME/.cache/docspec-ci/docspec" | awk '{print $1}' > "$HOME/.cache/docspec-ci/docspec.sha256"
+          cp target/release/docspec "$RUNNER_TEMP/docspec-ci/docspec"
+          strip "$RUNNER_TEMP/docspec-ci/docspec"
+          chmod +x "$RUNNER_TEMP/docspec-ci/docspec"
+          sha256sum "$RUNNER_TEMP/docspec-ci/docspec" | awk '{print $1}' > "$RUNNER_TEMP/docspec-ci/docspec.sha256"
 
       - name: Save DocSpec binary cache
         if: steps.docspec-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@v4
         with:
-          path: ~/.cache/docspec-ci
+          path: ${{ runner.temp }}/docspec-ci
           key: docspec-linux-amd64-${{ env.DOCSPEC_RS_REV }}-v2
 
       - name: Smoke-check DocSpec binary
         run: |
           set -euo pipefail
-          chmod +x "$HOME/.cache/docspec-ci/docspec"
-          "$HOME/.cache/docspec-ci/docspec" inspect-external --help >/dev/null
-          echo "DocSpec SHA-256: $(cat "$HOME/.cache/docspec-ci/docspec.sha256")"
+          chmod +x "$RUNNER_TEMP/docspec-ci/docspec"
+          "$RUNNER_TEMP/docspec-ci/docspec" inspect-external --help >/dev/null
+          echo "DocSpec SHA-256: $(cat "$RUNNER_TEMP/docspec-ci/docspec.sha256")"
 
   publish-release:
     needs: [refresh-check, build-docspec]
@@ -303,7 +303,7 @@ jobs:
       - name: Restore cached DocSpec Linux binary
         uses: actions/cache/restore@v4
         with:
-          path: ~/.cache/docspec-ci
+          path: ${{ runner.temp }}/docspec-ci
           key: docspec-linux-amd64-${{ env.DOCSPEC_RS_REV }}-v2
           fail-on-cache-miss: true
 
@@ -312,8 +312,8 @@ jobs:
           CONFIGURED_DOCSPEC_BIN: ${{ vars.SPICYENTITIES_DOCSPEC_BIN }}
         run: |
           set -euo pipefail
-          chmod +x "$HOME/.cache/docspec-ci/docspec"
-          DOCSPEC_PATH="${CONFIGURED_DOCSPEC_BIN:-$HOME/.cache/docspec-ci/docspec}"
+          chmod +x "$RUNNER_TEMP/docspec-ci/docspec"
+          DOCSPEC_PATH="${CONFIGURED_DOCSPEC_BIN:-$RUNNER_TEMP/docspec-ci/docspec}"
           echo "SPICYENTITIES_DOCSPEC_BIN=${DOCSPEC_PATH}" >> "${GITHUB_ENV}"
           echo "DDK_DOCSPEC_BINARY=${DOCSPEC_PATH}" >> "${GITHUB_ENV}"
 
